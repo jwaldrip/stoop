@@ -265,7 +265,7 @@ test('both shims consume identity-env values and leave CI planning to run all wo
 });
 
 test('exports the required environment for each mode and role', async () => {
-  for (const mode of ['on', 'shadow', 'off']) {
+  for (const mode of ['on', 'off', 'shadow', 'test=shadow', 'on,other=shadow']) {
     for (const [event, cacheMode, expectedRole, full] of [['push', undefined, 'record', false], ['pull_request', undefined, 'record', false],
       ['pull_request', 'read', 'check', false], ['push', 'none', 'check', false], ['schedule', undefined, 'record', true]]) {
       const ctx = await context({GITHUB_EVENT_NAME: event, ACTIONS_CACHE_MODE: cacheMode});
@@ -275,13 +275,32 @@ test('exports the required environment for each mode and role', async () => {
       assert.equal(ctx.coreApi.vars.STOOP_STORE, path.join(ctx.env.RUNNER_TEMP, 'stoop', 'store'));
       assert.equal(ctx.coreApi.vars.STOOP_LEARN_VOLATILE, '0');
       assert.equal(ctx.coreApi.vars.STOOP_NO_RECORD, expectedRole === 'check' ? '1' : undefined);
-      assert.equal(ctx.coreApi.vars.STOOP_SHADOW, mode === 'shadow' ? '1' : undefined);
-      assert.equal(ctx.coreApi.vars.STOOP_OFF, mode === 'off' ? '1' : undefined);
+      const off = mode !== 'on';
+      assert.equal(state.mode, off ? 'off' : 'on');
+      assert.equal(ctx.coreApi.vars.STOOP_SHADOW, undefined);
+      assert.equal(ctx.coreApi.vars.STOOP_OFF, off ? '1' : undefined);
       assert.equal(ctx.coreApi.vars.STOOP_FULL, full ? '1' : undefined);
-      assert.equal(ctx.coreApi.vars.STOOP_DROP_ON_FAILURE, expectedRole === 'record' && mode !== 'off' ? '1' : undefined);
-      assert.equal(ctx.coreApi.vars.STOOP_STORE_STATE, mode === 'off' || cacheMode === 'none' ? 'none' : 'cold');
+      assert.equal(ctx.coreApi.vars.STOOP_DROP_ON_FAILURE, undefined);
+      assert.equal(ctx.coreApi.vars.STOOP_STORE_STATE, off || cacheMode === 'none' ? 'none' : 'cold');
+      assert.equal(ctx.coreApi.warnings.some((warning) => warning.includes('invalid mode')), mode.includes('shadow'));
+      if (off) assert.equal(state.shim, true);
       assert.deepEqual(ctx.coreApi.paths, [path.join(ctx.env.RUNNER_TEMP, 'stoop', 'bin')]);
     }
+  }
+});
+
+test('removed modes run the command through the off shim', {skip: process.platform === 'win32'}, async () => {
+  for (const mode of ['shadow', 'test=shadow', 'on,other=shadow']) {
+    const ctx = await context();
+    ctx.inputMode = mode;
+    const state = await setup(ctx);
+    const marker = path.join(ctx.env.RUNNER_TEMP, 'ran');
+    await execFile(state.file, ['run', '--', process.execPath, '-e',
+      "require('node:fs').writeFileSync(process.argv[1], 'ran')", marker], {env: ctx.env});
+    assert.equal(await readFile(marker, 'utf8'), 'ran', mode);
+    assert.equal(state.mode, 'off', mode);
+    assert.equal(ctx.cacheApi.restores.length, 0, mode);
+    assert.ok(ctx.coreApi.warnings.some((warning) => warning.includes('invalid mode')), mode);
   }
 });
 
@@ -292,7 +311,7 @@ test('the outputs relay is started and exported only for a job that can read the
     const dir = path.join(options.base, 'relay');
     return {pid: 2 ** 22 + started.length, socket: path.join(dir, 'relay.sock'), dir};
   };
-  for (const [overrides, mode, served] of [[{}, 'on', true], [{}, 'shadow', true], [{ACTIONS_CACHE_MODE: 'read'}, 'on', true],
+  for (const [overrides, mode, served] of [[{}, 'on', true], [{}, 'shadow', false], [{ACTIONS_CACHE_MODE: 'read'}, 'on', true],
     [{ACTIONS_CACHE_MODE: 'write-only'}, 'on', false], [{ACTIONS_CACHE_MODE: 'none'}, 'on', false],
     [{}, 'off', false], [{RUNNER_OS: 'Windows'}, 'on', false]]) {
     started.length = 0;
@@ -612,7 +631,7 @@ test('post mints a fresh attestation and reports failed record commands', async 
   await finish({...ctx, state});
   assert.equal(await readFile(path.join(state.store, 'attest-v1.json'), 'utf8'), 'new attestation');
   assert.equal(ctx.cacheApi.saves.length, 1);
-  assert.match(ctx.coreApi.notices[0], /^2 commands failed on this recording run\. Their earlier proofs were dropped/);
+  assert.match(ctx.coreApi.notices[0], /^2 commands failed\. Stoop checks each command's inputs separately/);
 });
 
 test('attest and verify use the exact declared scope from the cache key', async () => {
@@ -1430,7 +1449,7 @@ const OUTPUT_B = 'b'.repeat(64);
 const LISTING = `${OUTPUT_A}\t1\t10\n${OUTPUT_B}\t2\t20`;
 
 test('outputs live beside the proof store, not inside it, for a job that can use the cache', {skip: process.platform === 'win32' && 'outputs are not captured on Windows'}, async () => {
-  for (const [overrides, mode, relocated] of [[{}, 'on', true], [{}, 'shadow', true], [{ACTIONS_CACHE_MODE: 'read'}, 'on', true],
+  for (const [overrides, mode, relocated] of [[{}, 'on', true], [{}, 'shadow', false], [{ACTIONS_CACHE_MODE: 'read'}, 'on', true],
     [{ACTIONS_CACHE_MODE: 'write-only'}, 'on', true], [{ACTIONS_CACHE_MODE: 'none'}, 'on', false], [{}, 'off', false],
     [{RUNNER_OS: 'Windows'}, 'on', false], [{STOOP_OUTPUTS_STORE: '/chosen/by/the/job'}, 'on', false]]) {
     const ctx = await context(overrides);

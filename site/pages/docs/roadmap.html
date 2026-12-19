@@ -14,11 +14,73 @@
   <dd>Run a step twice when recording and refuse to record one that disagrees with itself. Aimed at flaky tests and hidden clock or random reads.</dd>
   <dt>Static vetoes</dt>
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
-  <dt>Remote output stores</dt>
-  <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.19.0</h2>
+<h2 id="shipped">Released in 0.21.8</h2>
+<ul>
+  <li>When a newer job result rules out every older pass, the planner stops fetching logs for that check. It runs the check and saves GitHub requests for the remaining jobs.</li>
+</ul>
+
+<h2 id="release-0-21-7">Released in 0.21.7</h2>
+<ul>
+  <li>When the pass service rate limits a lookup, Stoop can <a href="ci.html#service-limits">retry the same page once</a> within the original deadline. A persistent refusal makes the check run.</li>
+</ul>
+
+<h2 id="release-0-21-6">Released in 0.21.6</h2>
+<ul>
+  <li>The planner can look past a canceled job that never received a runner. A missing log from a job that may have started still makes the check run.</li>
+  <li>Repositories can approve a GitHub App for <a href="ci.html#queue-senders">merge groups</a> and separately for <a href="ci.html#batch-senders">batch pull requests</a>. Neither approval covers ordinary bot pushes.</li>
+</ul>
+
+<h2 id="release-0-21-5">Released in 0.21.5</h2>
+<ul>
+  <li>The relay tells the <a href="ci.html#service-limits">managed pass service</a> which passes saved work. A command skip or a job omitted by the GitHub planner can refresh the pass up to its original seven-day limit.</li>
+</ul>
+
+<h2 id="release-0-21-4">Released in 0.21.4</h2>
+<ul>
+  <li>The planner and CI reports read GitHub jobs in smaller batches. Large workflows can now use history that GitHub failed to return in a single page.</li>
+  <li>Managed sharing recognizes the GitHub merge queue's push to the repository's default branch.</li>
+</ul>
+
+<h2 id="release-0-21-3">Released in 0.21.3</h2>
+<ul>
+  <li>With managed sharing, <a href="ci.html#preview-planning">the planner</a> can use a passing check from a pull request in the same repository before it starts another runner. GitHub must confirm which commit the check tested.</li>
+</ul>
+
+<h2 id="release-0-21-2">Released in 0.21.2</h2>
+<ul>
+  <li>Stoop groups small output files into <a href="ci.html#service-limits">packs</a> so a build with hundreds of files can share a pass without queuing a separate upload for each file.</li>
+</ul>
+
+<h2 id="release-0-21-1">Released in 0.21.1</h2>
+<ul>
+  <li>The planner avoids downloading job logs when no prior job can supply a matching pass. When a required log is missing, the affected job runs.</li>
+  <li>The <a href="ci.html#report-action">job reporter</a> can forward Full and Stooped command time to the public totals. Older reporters still receive the original counts.</li>
+</ul>
+
+<h2 id="release-0-21-0">Released in 0.21.0</h2>
+<ul>
+  <li>Repositories admitted to <a href="ci.html#managed-passes">managed sharing</a> can reuse passes across trusted Actions jobs without running their own service. Runners encrypt saved files and logs before upload.</li>
+  <li><a href="ci.html#preview-planning">The planner</a> can reuse a passing job even when another job failed. It checks each command against its recorded inputs.</li>
+  <li>Runners using a shared pass service can <a href="ci.html#early-exit">stop duplicate work</a> when a matching pass arrives.</li>
+  <li><a href="../#totals">Global metrics</a> and <a href="cli.html#ci-report">run reports</a> compare Full and Stooped command time. Saved excludes wrapper overhead. Run reports estimate the cost avoided at published rates and leave unknown runners unpriced.</li>
+  <li>Job metrics include commands that ran when a pass service was unavailable. The reporter also finds counters in jobs with custom step names.</li>
+</ul>
+
+<h2 id="release-0-20-0">Released in 0.20.0</h2>
+<ul>
+  <li><a href="../#totals">CI totals</a> show the percentage of estimated command time saved after overhead and how many jobs supplied complete timings. Check counts and net hours still include older jobs. See <a href="privacy.html#contents">what the job reports</a>.</li>
+  <li><a href="ci.html#dynamic-planning">Actions planning</a> schedules checks directly. The Action accepts <code>on</code> or <code>off</code>. Stoop no longer offers a shadow mode.</li>
+  <li><a href="cli.html#ci-report">Two-run reports</a> show combined savings and a dated bar for each attempt. A repeated attempt counts once.</li>
+</ul>
+
+<h2 id="release-0-19-1">Released in 0.19.1</h2>
+<ul>
+  <li><a href="cli.html#ci-report">CI reports</a> identify the tested revision when a job checks out its protected checker first. Jobs the planner always runs no longer inflate the count of unverified savings.</li>
+</ul>
+
+<h2 id="release-0-19-0">Released in 0.19.0</h2>
 <ul>
   <li><a href="ci.html#dynamic-planning">Plan a generated matrix</a> from the complete job list. Verify omissions against the original checks. Use <code>--always</code> to time a mandatory command that can never skip.</li>
   <li><a href="cli.html#ci-report">Compare two CI runs</a> or attach an <a href="ci.html#ci-report-action">HTML report and JSON evidence</a> to a workflow. See how much command time each run avoided before and after jobs started.</li>
@@ -54,7 +116,7 @@
 <h2 id="release-0-15-0">Released in 0.15.0</h2>
 <ul>
   <li>CI metadata and Stoop controls no longer count as command inputs by default. If a command uses one, name it with <code>--env GITHUB_SHA</code>, for example. To restore <a href="environment.html">automatic tracking</a> for both groups, use <code>--enable-ci-env</code> or set <code>STOOP_ENABLE_CI_ENV=1</code>.</li>
-  <li>The planner needs a fresh job record after upgrading. Older planners cannot reuse jobs recorded under the new default.</li>
+  <li>Version 0.15.0 required a fresh planner job record; older planners could not reuse jobs recorded under its default.</li>
 </ul>
 
 <h2 id="release-0-14-4">Released in 0.14.4</h2>
@@ -70,7 +132,7 @@
 
 <h2 id="release-0-14-2">Released in 0.14.2</h2>
 <ul>
-  <li>When the path guard keeps a pass out of the relay, the log, the job summary and <code>stoop: totals</code> now say which kinds of protected name its proof held and how, as counts only: never a file name, a fragment of one or a hash. See <a href="ci.html#guard-diagnostics">why the path guard kept a pass out</a>. What the guard refuses is unchanged.</li>
+  <li>When the path guard keeps a pass out of the relay, the log, job summary and <code>stoop: totals</code> report the kinds of protected name and how they were observed. Counts never include a file name, a fragment or a hash. See <a href="ci.html#guard-diagnostics">why the path guard kept a pass out</a>. The refusal rules did not change.</li>
 </ul>
 
 <h2 id="release-0-14-1">Released in 0.14.1</h2>
@@ -81,62 +143,66 @@
 <h2 id="release-0-14-0">Released in 0.14.0</h2>
 <ul>
   <li>The GitHub Action shares each eligible command as soon as it passes, with no minimum duration. A different branch, job or workflow can use the result if its inputs match and stoop can restore the outputs and replay the log. See <a href="ci.html#relay">Proofs across refs</a> for permissions and limits.</li>
-  <li><code>stoop sh</code> keys a command by script contents, arguments, working directory and explicit matrix. A workflow or job name counts when the command depends on it. The new keys can make the first run after upgrading cold.</li>
+  <li><code>stoop sh</code> keys a command by script contents, arguments, working directory and explicit matrix. A workflow or job name counts when the command depends on it. Version 0.14.0 introduced new keys.</li>
   <li>A duplicate command in a Linux overlay PID namespace can exit early on a verified peer pass. Stoop confirms the stop and checks the winner against the reads it observed. A command with consumable input or one that already wrote files or printed output finishes normally.</li>
 </ul>
 
 <h2 id="release-0-13-1">Released in 0.13.1</h2>
 <ul>
-  <li><code>--env-mention-ignore PATTERN</code> (<code>STOOP_ENV_MENTION_IGNORE</code>, one pattern per line) names input files whose text is not scanned for variable names or environment dumps. A command that reads workflow files as data no longer counts every runner variable those files name. The files stay inputs, so an edit still runs the command again, and a name in the command or forced with <code>--env</code> still counts. The pattern set is part of the proof.</li>
-  <li>A text input counts as an environment dump only when it runs <code>export</code> or <code>set</code> as a standalone command, <code>export -p</code>, <code>declare -px</code>, <code>compgen -e</code> or reads <code>/proc/*/environ</code>. A module's <code>export default</code>, <code>export NAME=value</code> and prose ending in "set" used to make every variable count. Of 859 text files in one large repository, 171 matched the old rule and 4 match the new one.</li>
+  <li><code>--env-mention-ignore PATTERN</code> (<code>STOOP_ENV_MENTION_IGNORE</code>, one pattern per line) names input files whose text is not scanned for variable names or environment dumps. A command reading workflow files as data no longer counts every runner variable they name.</li>
+  <li>Ignored files stay inputs, so edits rerun the command. Names in the command or forced with <code>--env</code> still count, and the pattern set is part of the proof.</li>
+  <li>A text input counts as an environment dump only for standalone <code>export</code> or <code>set</code>, <code>export -p</code>, <code>declare -px</code>, <code>compgen -e</code> or a read of <code>/proc/*/environ</code>.</li>
+  <li>The old rule counted every variable for a module's <code>export default</code>, <code>export NAME=value</code> and prose ending in "set". Of 859 text files in one large repository, 171 matched the old rule and 4 matched the new one.</li>
 </ul>
 
 <h2 id="release-0-13-0">Released in 0.13.0</h2>
 <ul>
-  <li>A command under the ptrace tracer sees its signals untouched. The 0.12.0 tracer took SIGSTOP and SIGTRAP for its own, so a process that stopped itself kept running and a SIGTRAP the program raised never reached it. The tracer now seizes the command, leaves a group-stop stopped until SIGCONT, and passes every signal on. The one difference from an untraced run is that <code>ps</code> shows a stopped process as <code>t</code>, stopped by a tracer, instead of <code>T</code>.</li>
-  <li>A command under the overlay no longer leaves zombies behind. The overlay runs the command in its own PID namespace, and the process that adopts every orphan there never reaped them, so a killed orphan stayed in state <code>Z</code> and <code>kill(pid, 0)</code> kept answering for it. The namespace init and the <code>fuse-host</code> guard now reap what they adopt, in every tier.</li>
-  <li>The Action shares long-running proofs between refs through workflow artifacts. A cache is scoped to the ref that saved it, so a merge queue run never saw the proofs of the pull request that did the same work. A record job that is not on the default branch packs the proofs that ran at least 60 seconds, with the logs and output bundles they name, and a later job takes the newest ones from this repository. It is on for private repositories and off for public ones unless <code>relay: on</code>. <code>relay: off</code> or <code>STOOP_RELAY=off</code> turns it off anywhere.</li>
+  <li>The 0.12.0 ptrace tracer took SIGSTOP and SIGTRAP for its own. A process that stopped itself kept running, and a raised SIGTRAP never reached the program. In 0.13.0 the tracer seized the command, left a group-stop stopped until SIGCONT, and passed every signal on. <code>ps</code> showed a stopped process as <code>t</code>, rather than <code>T</code>.</li>
+  <li>The overlay's PID namespace init and <code>fuse-host</code> guard began reaping adopted orphans in every tier. Previously, a killed orphan could remain in state <code>Z</code> and <code>kill(pid, 0)</code> kept answering for it.</li>
+  <li>The Action added sharing between refs through workflow artifacts. A cache is scoped to its ref, so a merge queue run could not see the pull request's proofs.</li>
+  <li>In this release a record job outside the default branch packed proofs that ran at least 60 seconds, with their logs and output bundles. Later jobs took the newest ones from the repository. Sharing was on for private repositories and off for public ones unless <code>relay: on</code>; <code>relay: off</code> or <code>STOOP_RELAY=off</code> turned it off.</li>
 </ul>
 
 <h2 id="release-0-12-0">Released in 0.12.0</h2>
 <ul>
-  <li>Tracing now works where the overlay cannot start. On Linux x86-64 and arm64, <code>--observer auto</code> records with the ptrace tracer when the overlay has no mount to use: no user namespaces, no <code>/dev/fuse</code>, a masked <code>/proc</code>, or a sandbox with <code>no_new_privs</code>. The tracer needs no mount and no privilege, and the run says so on stderr. <code>--observer overlay</code> turns the fallback off and <code>--observer ptrace</code> forces it. <code>stoop doctor</code> reports whether the tracer is available.</li>
-  <li>A proof names the observer that made it. A tracer proof is never read as an overlay proof, and the reverse, so a skip always rests on the observer that watched the run.</li>
-  <li>A command running under a different primary group than the checkout's files can write through the user namespace mount. Before, the mount refused every write, because Linux refuses writes to an inode whose group the namespace does not map. A write check in the mount helper now fails the tier when writes are still refused, so <code>auto</code> moves to the next tier or the tracer instead of running a command that cannot write.</li>
+  <li>Linux x86-64 and arm64 gained automatic ptrace fallback when an overlay cannot start. See <a href="how-it-works.html#trace">how recording and fallback work</a>.</li>
+  <li>Each proof names the observer that recorded it. <code>stoop doctor</code> reports tracer availability.</li>
+  <li>A mount write check began failing a tier when a command's primary group cannot write the checkout's files. The next tier or the tracer can then record instead. Linux refuses writes to an inode whose group the user namespace does not map.</li>
   <li>A command that does not exist, or that was already started, is never run again under the tracer.</li>
 </ul>
 
 <h2 id="release-0-11-0">Released in 0.11.0</h2>
 <ul>
-  <li>Outputs are on by default. A traced run that succeeds keeps what it created, and a later skip restores it, so a build that writes <code>dist/</code> or <code>target/</code> skips on a fresh checkout. At most 256 roots and 512 MiB are picked automatically, and the Action saves each bundle as its own Actions cache entry of at most 512 MiB. <code>STOOP_NO_OUTPUTS=1</code> or <code>--no-outputs</code> turns it off.</li>
+  <li>Successful recorded runs gained default output capture and restoration, allowing a build that writes <code>dist/</code> or <code>target/</code> to skip on a fresh checkout. At most 256 roots and 512 MiB are picked automatically. The Action saves each bundle in an Actions cache entry of at most 512 MiB. <code>STOOP_NO_OUTPUTS=1</code> or <code>--no-outputs</code> turns it off.</li>
   <li>A skip replays the log. On Unix, when neither stdout nor stderr is a terminal, stoop keeps the first 1 MiB and the last 3 MiB of what the command printed as a required output of the proof, and a skip prints it again. A missing, evicted, unreachable or refused log makes the command run again, with the reason on the decision line.</li>
   <li>A secret guard sits in front of capture. It refuses a capture that holds the value of a secret-named environment variable, a PEM private key, an AWS access key id, a GitHub token or another common credential shape, and prints the path and the rule, never the value. <code>STOOP_CAPTURE_ALLOW</code> and <code>STOOP_SECRET_ENV</code> tune it.</li>
   <li>The Action records in every job that can write the cache, so the role follows cache write access instead of the ref, the event or the attempt.</li>
-  <li>stoop does not host shared passes. <code>stoop relay start --url</code> refuses a <code>stoop.build</code> origin.</li>
-  <li>The first run after an upgrade runs every step once, because earlier proofs have no log. Shared passes carry no log yet, and a copied or moved checkout runs again while logs are on.</li>
+  <li>At this release, stoop did not host shared passes. <code>stoop relay start --url</code> refused a <code>stoop.build</code> origin.</li>
+  <li>In this release, earlier proofs had no log, shared passes carried no log, and a copied or moved checkout ran again while logs were on.</li>
   <li>The macOS guard that removes the overlay mount can no longer be stopped by a diagnostic written to a pipe nobody reads, and an overlay root lock is released when its owner drops it.</li>
 </ul>
 
 <h2 id="release-0-10-0">Released in 0.10.0</h2>
 <ul>
-  <li>Run options can be set from the environment: <code>STOOP_KEY</code>, <code>STOOP_ROOT</code>, <code>STOOP_MAX_AGE</code>, <code>STOOP_ENV</code>, <code>STOOP_IGNORE_ENV</code>, <code>STOOP_IGNORE</code>, <code>STOOP_PROBE</code>, <code>STOOP_ALLOW_ID_TOKEN</code>, <code>STOOP_QUIET</code> and <code>STOOP_LITERAL</code> for <code>run</code>, <code>explain</code> and <code>sh</code>. A flag wins over a scalar variable, and list variables add to the flags. A probe or ignore pattern set this way is part of the proof exactly as its flag is, and the variables themselves are not environment inputs. <code>stoop plan</code> reads them from workflow, job and step <code>env:</code>. See <a href="cli.html#option-variables">options from the environment</a>.</li>
-  <li>A <code>STOOP_MAX_AGE</code> that is not a duration now stops the command before it starts, with exit 2 and the variable's name. Before, it was ignored.</li>
+  <li>Environment options for <code>run</code>, <code>explain</code> and <code>sh</code>: <code>STOOP_KEY</code>, <code>STOOP_ROOT</code>, <code>STOOP_MAX_AGE</code>, <code>STOOP_ENV</code>, <code>STOOP_IGNORE_ENV</code>, <code>STOOP_IGNORE</code>, <code>STOOP_PROBE</code>, <code>STOOP_ALLOW_ID_TOKEN</code>, <code>STOOP_QUIET</code> and <code>STOOP_LITERAL</code>.</li>
+  <li>A flag wins over a scalar variable; list variables add to the flags. A probe or ignore pattern set this way is part of the proof, and the variables themselves are not environment inputs. <code>stoop plan</code> reads them from workflow, job and step <code>env:</code>. See <a href="cli.html#option-variables">options from the environment</a>.</li>
+  <li>A <code>STOOP_MAX_AGE</code> that is not a duration stops the command before it starts, with exit 2 and the variable's name. Earlier versions ignored it.</li>
   <li>A stored output object that no longer matches its hash is replaced by the next capture, so one corrupt object no longer leaves later proofs without outputs.</li>
 </ul>
 
 <h2 id="release-0-9-0">Released in 0.9.0</h2>
 <ul>
-  <li>The overlay is the only observer on Linux, macOS, and Windows. <code>--observer auto</code> and <code>--observer overlay</code> both select it; another value exits 2. The Linux ptrace and seccomp tracer, the macOS DTrace observer, and the runtime hooks are removed.</li>
-  <li>A refusal before the mount runs the command once without a proof. When a launch or teardown failure leaves command start or cleanup uncertain, stoop does not run it again and can return 1 without a proof.</li>
-  <li>Proofs from the removed observers are not reused. A tracer proof reports <code>provenance changed</code>, and a proof with runtime-hook evidence is discarded on read, so the next eligible run records again. <code>STOOP_SHIMS</code> and <code>STOOP_MACOS_TRACE</code> print one notice, <code>stoop prune --shims</code> exits 2, and the Action's <code>dtrace</code> input is ignored with a notice. To go back, pin the binary and the action to 0.8.0.</li>
-  <li>Known limits: on macOS, a plain step's bash working in the repository root prevents recording (<a href="ci.html#runner-mounts">runner mounts</a>); a folder rename followed by a read can produce a stale skip (<a href="https://github.com/jwaldrip/stoop/issues/330">issue #330</a>); on tested Ubuntu 26.04 images, forced unprivileged <code>fuse-host</code> mounts and runs the command once, then fails to record (<a href="https://github.com/jwaldrip/stoop/issues/352">issue #352</a>). Windows builds still require source; release archives cover Linux and macOS.</li>
+  <li>Stoop recorded commands through the filesystem overlay on Linux, macOS and Windows. A launch or teardown failure could return 1 rather than risk running the command twice. See <a href="how-it-works.html#trace">how recording works</a>.</li>
+  <li>Recorded limits included macOS root-directory bash (<a href="ci.html#runner-mounts">runner mounts</a>), stale skips after a folder rename and read (<a href="https://github.com/jwaldrip/stoop/issues/330">issue #330</a>), and unprivileged <code>fuse-host</code> failing to record on tested Ubuntu 26.04 images (<a href="https://github.com/jwaldrip/stoop/issues/352">issue #352</a>).</li>
+  <li>Windows builds required source; release archives covered Linux and macOS.</li>
 </ul>
 
 <h2 id="release-0-8-0">Released in 0.8.0</h2>
 <ul>
-  <li><code>--observer overlay</code> opts into an overlay observer on Linux, macOS, or Windows. The default observer remains the platform tracer. The overlay observes the checkout and, when enabled, the runtime-hook home. Changes to untracked file contents can be missed; external paths, network traffic, time, and randomness are not tracked. A folder rename followed by a read can produce a stale skip (<a href="https://github.com/jwaldrip/stoop/issues/330">issue #330</a>). Windows builds require source; release archives cover Linux and macOS.</li>
+  <li>Stoop added a filesystem overlay that records which files a command reads in the checkout.</li>
+  <li>At that release, changes to untracked file contents could be missed; external paths, network traffic, time and randomness were not tracked. A folder rename followed by a read could produce a stale skip (<a href="https://github.com/jwaldrip/stoop/issues/330">issue #330</a>). Windows builds required source; release archives covered Linux and macOS.</li>
   <li>Unit execution was removed. On a miss, recognized changed-unit placeholders and their owning options are removed before the full command runs; <code>--literal</code> preserves them. Old unit settings produce a warning.</li>
-  <li>With a configured relay, stoop can compare and publish shared passes. The GitHub Action does not start the relay yet.</li>
+  <li>With a configured relay, stoop could compare and publish shared passes. The GitHub Action did not start the relay in 0.8.0.</li>
 </ul>
 
 <h2 id="release-0-7-0">Released in 0.7.0</h2>

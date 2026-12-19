@@ -19,7 +19,7 @@
 
 <p align="center">
   <a href="https://github.com/jwaldrip/stoop/actions/workflows/ci.yml"><img src="https://github.com/jwaldrip/stoop/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://stoop.build/docs/privacy.html#totals"><img src="https://metrics.stoop.build/b/w62jzlh2cyxatx6qmrkvehe5ap.svg" alt="Net CI time saved in this repository over the last 30 days"></a>
+  <a href="https://github.com/jwaldrip/stoop/actions/workflows/stoop-report.yml"><img src="https://metrics.stoop.build/b/w62jzlh2cyxatx6qmrkvehe5ap.svg" alt="Net CI time saved in this repository over the last 30 days"></a>
   <img src="https://img.shields.io/badge/overlay-Linux%20%7C%20macOS%20%7C%20Windows%20source-4b5868" alt="Overlay: Linux, macOS and Windows source builds">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-4b5868" alt="MIT license"></a>
 </p>
@@ -29,11 +29,11 @@
   <img src="assets/readme-hero-dark.jpg#gh-dark-mode-only" alt="A murmuration of thousands of starlings over a frosted marsh, and one peregrine diving at a single bird at its edge." width="100%">
 </p>
 
-## Most of a pipeline has nothing new to say
+## Run the checks your change affects
 
-CI reruns every step on every push. Most of those steps read the same files they read last time and reach the same answer. When agents push all day, that waste compounds.
+Edit a README and push. Does the test suite need to run? That depends on whether the tests read the README.
 
-A stoop is a peregrine's hunting dive: it folds in, ignores the rest of the sky, and drops on the one thing that matters. **stoop** does that for CI. It picks out the step whose inputs moved and skips the rest.
+Wrap the test command with `stoop run --`. Stoop watches what the command reads through a filesystem overlay. After a passing run, it can skip the same command when the inputs and required outputs still match.
 
 <p align="center">
   <img src="assets/demo-terminal-light.png#gh-light-mode-only" alt="Terminal: stoop records a tracked file, skips an unchanged run, then explains that an edit makes the command run." width="760">
@@ -58,12 +58,15 @@ stoop ls                       # list proofs
 
 ## How it works
 
-1. Watch: stoop serves the repository through a filesystem overlay and observes the command's requests through that mount.
-2. Record: A passing run can record the contents of tracked files, absent names, directory listings, relevant environment, and outputs inside the repository. It also keeps a copy of the files the run created, so a later skip can put them back.
-3. Compare: Next time stoop checks those inputs, the effective ignore rules, outputs, and any probe results. If they match, the command is skipped.
-4. When unsure, run: A missing proof or clean pre-mount refusal runs the command once without a proof. Unsafe observations prevent recording, and if a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof.
+1. **Record a passing run.** A proof describes tracked files, missing names, directory listings, relevant environment variables and outputs. Stoop can also keep copies of files the command created.
+2. **Check the proof.** Stoop compares those inputs, the ignore rules, outputs and any probe results. A match lets it skip the command.
+3. **Run on a miss.** Without a matching proof, the command runs. An incomplete observation can prevent Stoop from recording the result.
 
-Where the overlay cannot start on Linux (x86-64 and arm64) because a sandbox or container has no user namespaces, no `/dev/fuse`, or a masked `/proc`, stoop records with the older ptrace tracer instead, says so on stderr, and names the tracer in the proof. The tracer needs no mount and no privilege. A proof from one observer is never read as a proof from the other. `--observer overlay` turns the fallback off and `--observer ptrace` forces it.
+If a launch or teardown failure leaves command start or cleanup uncertain, Stoop does not retry and can return 1 without a proof.
+
+On Linux x86-64 and arm64, if no overlay tier starts the command, stoop tries the ptrace tracer and reports the fallback on stderr. This can happen when user namespaces or `/dev/fuse` are unavailable, or `/proc` is masked.
+
+If the tracer cannot start either, or the overlay cannot start on macOS or Windows, the command runs once without a proof and returns its own exit status. See [how the fallback works](https://stoop.build/docs/how-it-works.html#trace).
 
 The full rules for what counts as an input, how proofs are keyed and stored, and what happens on failure are in the [reference](docs/reference.md).
 
@@ -74,9 +77,12 @@ The full rules for what counts as an input, how proofs are keyed and stored, and
 | Files the command reads | Tracked files count by content and execute bit. Protected inputs such as `.env.test` keep their fingerprints even when Git ignores them |
 | Files the command only inspects | A clean, nonempty tracked file can count by presence and execute bit. A committed edit can skip if the command only checked that the file exists. See [metadata limits](https://stoop.build/docs/blind-spots.html#metadata) |
 | Absent names and directory listings | A witnessed missing protected input must stay absent on disk. Ordinary untracked names are held absent from Git. Listings count tracked names below the root, including new matches for a glob |
-| The environment | Stoop checks the command and input bytes for names; runtime settings can also count implicitly. CI metadata, including `CI`, and `STOOP_*` controls are omitted by default. Use `--env NAME` or `STOOP_ENV` for a dependency, or `--enable-ci-env` / `STOOP_ENABLE_CI_ENV=1` to restore ordinary relevance for both families. See [environment variables](https://stoop.build/docs/environment.html) |
+| The environment | Stoop checks the command and input bytes for names; runtime settings can also count implicitly. See [environment variables](https://stoop.build/docs/environment.html) |
 | External state you can check | `--probe CMD`: its output must match for a skip |
 | What the run wrote in the repository | Must still be in place for a skip, unless stoop kept a copy (the files the run created, or paths named with `--restore`) and it is absent; throwaway output goes in `.stoopignore` |
+
+
+CI metadata, including `CI`, and `STOOP_*` controls are omitted by default. Use `--env NAME` or `STOOP_ENV` for a dependency, or `--enable-ci-env` / `STOOP_ENABLE_CI_ENV=1` to restore ordinary relevance for both families.
 
 [Blind spots and how to cover them](https://stoop.build/docs/blind-spots.html)
 
@@ -84,16 +90,12 @@ The full rules for what counts as an input, how proofs are keyed and stored, and
 
 The overlay's limits include:
 
-- Network activity: a network-dependent command can be recorded and skipped. Use `--probe` to check external state.
+- Network activity: an overlay run can be recorded and skipped even when it uses the network. Use `--probe` to check external state. The Linux tracer refuses to record network or local-service connections unless `--allow-network` or a `--probe` is supplied.
 - The clock and randomness: proofs expire after 7 days (`--max-age`), and `STOOP_FULL=1` re-proves everything.
 - Files outside the repository, including toolchains, and output written outside it.
 - Ordinary untracked files. Protected inputs are the exception: the proof can share a repository-relative name and fingerprint or a witnessed absence. `STOOP_ENV_SALT` keys fingerprints of protected files and environment values. Without a salt, a reader can test guesses about low-entropy values.
 - Another process changing the repository during a run, and the repository root's directory listing.
 - A command that renames an existing folder and then reads a file inside it can miss that file's prior bytes and produce a stale skip ([issue #330](https://github.com/jwaldrip/stoop/issues/330)).
-
-## Upgrading to the overlay
-
-This release changes which inputs count and when a command can skip. Read the [upgrade note](https://stoop.build/docs/ci.html#upgrading) before updating.
 
 ## One step in GitHub Actions
 
@@ -111,25 +113,34 @@ jobs:
         shell: stoop sh {0}
     steps:
       - uses: actions/checkout@v4
-      - uses: jwaldrip/stoop@v0.19.0
+      - uses: jwaldrip/stoop@v0
         with:
           scope: test
       - run: cargo test
 ```
 
-For supply-chain hardening, you may pin the commit SHA behind the release tag instead.
+The `v0` tag moves to each verified v0 release. For stricter supply-chain control, pin the commit SHA behind a specific release tag instead.
 
-The action installs stoop and manages the job's cache. A job that can write the Actions cache uses the record role, whatever its ref or event: it restores the scoped store, skips a command whose proof still matches, records what it runs, and saves the store. A job that cannot write the cache, such as one with a read-only cache mode, uses the check role: it uses existing proofs and runs misses without recording. Grant the job `id-token: write` so the action can attest the store it saves. The action hashes the scoped store before attesting it, verifies any attestation it finds before using a restored store, and never lets a check job use a store without one. GitHub scopes each cache to the ref that saved it, so a pull request reads the default branch's cache and its own, not another pull request's. The cache alone does not carry proofs between pull requests or into the merge queue; [Proofs across refs](#proofs-across-refs) covers how commands share a pass.
+The action installs stoop and manages the job's cache:
 
-See [CI recipes](https://stoop.build/docs/ci.html) for trust limits, shadow mode and other providers.
+- A job that can write the Actions cache uses the record role, whatever its ref or event: it restores the scoped store, skips matching commands, records eligible runs, and saves the store.
+- A job that cannot write the cache, such as one with a read-only cache mode, uses the check role: it uses existing proofs and runs misses without recording.
+
+Grant the job `id-token: write` so the action can attest the store it saves. The action hashes the scoped store before attesting it and verifies any attestation it finds before using a restored store. A check job cannot use a store without an attestation.
+
+GitHub scopes each cache to the ref that saved it, so a pull request reads the default branch's cache and its own, not another pull request's. The cache alone does not carry proofs between pull requests or into the merge queue; [Proofs across refs](#proofs-across-refs) covers how commands share a pass.
+
+See [CI recipes](https://stoop.build/docs/ci.html) for planning, trust limits and other providers.
 
 ### Proofs across refs
 
-A merge queue can use the pass a pull request just earned. In a private repository the Action shares a successful command through a GitHub artifact as soon as it records the proof. There is no minimum run time. The same command on another branch can skip if its inputs still match, even in a different job or workflow. A changed source file, relevant environment variable or probe still runs the command.
+The [managed passes pilot](https://stoop.build/docs/ci.html#managed-passes) is limited to approved GitHub repositories. Stoop runs the service. Your runners encrypt saved outputs and replay logs before upload. The service receives metadata but can't read those files without your repository's CI key.
+
+With the artifact relay, a merge queue can use the pass a pull request just earned. In a private repository the Action shares a successful command through a GitHub artifact as soon as it records the proof. There is no minimum run time. The same command on another branch can skip if its inputs still match, even in a different job or workflow. A changed source file, relevant environment variable or probe still runs the command.
 
 If two copies race, a Linux command running in its own overlay PID namespace can exit early and use the winner's verified result. A command with consumable stdin or other shared I/O, or one that has printed or started writing, finishes normally. Missing logs or outputs never count as a successful handoff.
 
-Reading artifacts needs `permissions: actions: read`. A pass includes command lines, paths, logs and captured outputs, up to 8 MiB, kept for one day by default. Anyone who can read the repository's artifacts can read these too. Public repositories must opt in with `relay: on`. Set `relay: off` to disable sharing.
+Reading artifacts needs `permissions: actions: read`. An artifact-relay pass includes command lines, paths, logs and captured outputs, up to 8 MiB, kept for one day by default. Anyone who can read the repository's artifacts can read these too. Public repositories must opt in with `relay: on`. Set `relay: off` to disable artifact sharing. Managed mode disables the artifact relay and Actions cache rather than falling back to plaintext.
 
 ## Restore what a run created
 
@@ -145,19 +156,39 @@ stoop run --no-outputs -- npm run build     # disable automatic outputs and logs
 stoop prune --outputs
 ```
 
-`--restore PATH` names the outputs instead, and since 0.4.0 the path must be inside the repository and absent before the run. A run that names paths accepts only a proof that named the same paths, and a run that names none accepts only a proof stoop chose itself. A command that scatters more than 256 separate files over existing directories keeps nothing and says so; name what to keep with `--restore`. So does a run that created more than 512 MiB, the most one Actions cache bundle holds: stoop adds up file sizes before it reads anything, so such a step costs nothing extra and records as it did before capture was the default. A `target` that large never restores from outputs; the supported case for the Actions cache is lint-sized. Windows keeps nothing.
+`--restore PATH` names outputs instead. Since 0.4.0 the path must be inside the repository and absent before the run. A run that names paths accepts only a proof that named the same paths; a run that names none accepts only a proof stoop chose itself.
 
-Output pruning removes unreferenced manifests and objects after a one-hour grace period by default. Captured bytes are plaintext in the output store and any shared cache. A secret guard refuses to capture a proof's outputs when a file appears to hold a secret (the value of a secret-named environment variable, the shape of a common credential, or a name like `.env`), and records the proof without outputs instead. See the [restore limits](https://stoop.build/docs/cli.html#opt-restore) and the [secret guard](https://stoop.build/docs/cli.html#opt-secret-guard).
+Capture has limits:
 
-On Unix, when neither stdout nor stderr is a terminal, a successful observed run also records its log. A matching skip replays it; if the required log is missing, refused or unreachable, the command runs again. Proofs recorded before log capture, in a terminal, or with `--no-outputs` have no log, so the first capturing CI run after upgrading reruns each step. `--no-outputs` and `STOOP_NO_OUTPUTS=1` disable log capture. Windows neither captures nor requires logs.
+- A command that scatters more than 256 separate files over existing directories keeps nothing and says so. Name what to keep with `--restore`.
+- Stoop checks file sizes before reading the contents. Above 512 MiB, it can record the proof but keeps no output bundle. A `target` directory that large won't be restored from the Actions cache.
+- Windows keeps nothing.
 
-The log is compressed but stored as plaintext in a separate object from captured files. stoop keeps the first 1 MiB and last 3 MiB, reporting omitted bytes during replay. The secret guard checks kept log bytes; `STOOP_CAPTURE_ALLOW` can exempt the path `stoop:log`. Logs containing NUL or a workflow add-mask command are refused, as are logs with detected secrets, a stream held open by a child for more than two seconds, or a reader that closes early. stoop reports `stoop: log not stored: REASON`; a later run requiring that log runs again.
+Output pruning removes unreferenced manifests and objects after a one-hour grace period by default. Captured bytes are plaintext in the output store and any shared cache. A secret guard refuses to capture outputs when a file appears to hold a secret, such as a secret-named environment variable's value, a common credential shape, or a name like `.env`. It records the proof without outputs instead.
 
-Replay preserves recorded chunk order across stdout and stderr, though separate pipes make their interleaving approximate. It neutralizes GitHub workflow commands, strips control characters and escape sequences other than color, and does not recreate annotations or groups. Captured commands see pipes even when their original destination was a file or `/dev/null`; both streams were already non-terminals. `STOOP_DEBUG` messages emitted during the capture are included.
+See the [restore limits](https://stoop.build/docs/cli.html#opt-restore) and the [secret guard](https://stoop.build/docs/cli.html#opt-secret-guard).
+
+### Captured logs
+
+On Unix, when neither stdout nor stderr is a terminal, a successful observed run also records its log. A matching skip replays it; if the required log is missing, refused or unreachable, the command runs again.
+
+Proofs recorded before log capture, in a terminal, or with `--no-outputs` have no log, so a CI run requiring a log reruns those steps. `--no-outputs` and `STOOP_NO_OUTPUTS=1` disable log capture. Windows neither captures nor requires logs.
+
+### Log safety
+
+The log is compressed but stored as plaintext in a separate object from captured files. stoop keeps the first 1 MiB and last 3 MiB, reporting omitted bytes during replay. The secret guard checks kept log bytes; `STOOP_CAPTURE_ALLOW` can exempt the path `stoop:log`.
+
+stoop refuses logs containing NUL, a workflow add-mask command, or detected secrets. It also refuses a stream held open by a child for more than two seconds or a reader that closes early. It reports `stoop: log not stored: REASON`; a later run requiring that log runs again.
+
+### Log replay
+
+Replay preserves recorded chunk order across stdout and stderr, though separate pipes make their interleaving approximate. It neutralizes GitHub workflow commands, strips control characters and escape sequences other than color, and does not recreate annotations or groups.
+
+Captured commands see pipes even when their original destination was a file or `/dev/null`; both streams were already non-terminals. `STOOP_DEBUG` messages emitted during the capture are included.
 
 ## Experimental job planning
 
-`stoop plan` can evaluate recorded job proofs before other runners start. **Do not enable plan-skips in workflow gates yet.** The trust model, the inputs it compares and the JSON output are in the [reference](docs/reference.md#experimental-job-planning).
+`stoop plan --ci` evaluates recorded job proofs before other runners start. A separate required aggregate verifies the plan and every scheduled check. The trust model, inputs and JSON output are in the [reference](docs/reference.md#experimental-job-planning).
 
 ## Declared inputs, observed inputs
 
@@ -220,7 +251,14 @@ Today a skip needs byte-equal inputs. The plan loosens that only where it can be
 
 ## Documentation
 
-The [field guide](https://stoop.build/docs/getting-started.html) covers [getting started](https://stoop.build/docs/getting-started.html), [how it works](https://stoop.build/docs/how-it-works.html), [CI recipes](https://stoop.build/docs/ci.html), [every flag](https://stoop.build/docs/cli.html), [the MCP server](https://stoop.build/docs/mcp.html), [`.stoopignore`](https://stoop.build/docs/stoopignore.html), [blind spots](https://stoop.build/docs/blind-spots.html) and the [FAQ](https://stoop.build/docs/faq.html). The [reference](docs/reference.md) holds the details that do not fit a README, and the [overlay measurements](docs/overlay-measurements.md) show workload timings across hosted runners. The site's source is in [`site/`](site/).
+The [field guide](https://stoop.build/docs/getting-started.html) covers:
+
+- [Getting started](https://stoop.build/docs/getting-started.html) and [how it works](https://stoop.build/docs/how-it-works.html)
+- [CI recipes](https://stoop.build/docs/ci.html) and [every flag](https://stoop.build/docs/cli.html)
+- [The MCP server](https://stoop.build/docs/mcp.html) and [`.stoopignore`](https://stoop.build/docs/stoopignore.html)
+- [Blind spots](https://stoop.build/docs/blind-spots.html) and the [FAQ](https://stoop.build/docs/faq.html)
+
+The [reference](docs/reference.md) holds the details that do not fit a README, and the [overlay measurements](docs/overlay-measurements.md) show workload timings across hosted runners. The site's source is in [`site/`](site/).
 
 ## Build
 

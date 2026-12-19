@@ -6,6 +6,7 @@ import {exitAfterDrain} from './lib/exit.js';
 import {validScope} from './lib/key.js';
 import {describe, echo, safe, warn} from './lib/log.js';
 import {childEnv} from './lib/child-env.js';
+import {extractMetrics} from './lib/metrics-line.js';
 import {runBinary} from './lib/install.js';
 import {publishBundles} from './lib/outputs-publish.js';
 import {buildPayload, retentionDays} from './lib/relay-artifacts.js';
@@ -82,7 +83,7 @@ async function summarize(state, env, coreApi) {
   if (!line) throw new Error('summary printed no totals');
   const totals = JSON.parse(line.slice('stoop: totals '.length));
   if (state.role === 'record' && Number.isSafeInteger(totals.failed) && totals.failed > 0) {
-    coreApi.notice(`${totals.failed} commands failed on this recording run. Their earlier proofs were dropped, so re-running the failed jobs runs them again.`, {title: 'stoop'});
+    coreApi.notice(`${totals.failed} ${totals.failed === 1 ? 'command' : 'commands'} failed. Stoop checks each command's inputs separately on the next run.`, {title: 'stoop'});
   }
 }
 
@@ -199,6 +200,9 @@ async function finishShim(state, env, coreApi, cacheApi, timeoutMs) {
 export async function finish(options) {
   const {coreApi, cacheApi, saveTimeoutMs = SAVE_TIMEOUT_MS} = options;
   let {env} = options;
+  // A JavaScript action's post step can receive the main step's scoped environment.
+  delete env.STOOP_SECRET_KEY;
+  env = {...env};
   let state;
   try {
     state = options.state ?? loadState(coreApi);
@@ -215,11 +219,12 @@ export async function finish(options) {
       return;
     }
     if (state.shim) {
-      await finishShim(state, env, coreApi, cacheApi, saveTimeoutMs);
+      if (!state.managed) await finishShim(state, env, coreApi, cacheApi, saveTimeoutMs);
       return;
     }
-    // The outputs store this job chose is not the one an environment file may have named since.
-    if (state.outputs) env = {...env, STOOP_OUTPUTS_STORE: state.outputs.store};
+    // Later setup steps cannot redirect this action's post commands into their stores.
+    env = {...env, STOOP_STORE: state.store,
+      STOOP_OUTPUTS_STORE: state.outputs?.store ?? state.postOutputsStore ?? ''};
     await attempt(coreApi, 'summary', () => summarize(state, env, coreApi));
     if (env.STOOP_REPORT === undefined && env.RUNNER_OS !== 'Windows') {
       await attempt(coreApi, 'report', async () => {
@@ -227,13 +232,17 @@ export async function finish(options) {
           env: childEnv(env, {oidc: true}), timeout: COMMAND_TIMEOUT_MS, windowsHide: true,
           maxBuffer: 4 * 1024 * 1024,
         });
-        for (const line of result.stdout.split(/\r?\n/)) {
-          if (/^stoop: metrics-v1 \{[^\r\n]*\}$/.test(line)) console.log(line);
+        const report = extractMetrics(result.stdout);
+        if (report) {
+          console.log(`stoop: metrics-v1 ${report.base}`);
+          if (report.timed) console.log(`stoop: metrics-v1-timed ${report.timed}`);
         }
-        echo({stderr: result.stderr});
+        for (const line of result.stderr.split(/\r?\n/)) {
+          if (line.startsWith('stoop: metrics: ')) echo({stderr: line});
+        }
       });
     }
-    if (state.role !== 'record') return;
+    if (state.managed || state.role !== 'record') return;
     await attempt(coreApi, 'prune', () => run(state.file, ['prune', '--local', '--max-age', '7d', '--max-size', `${MAX_STORE_MIB}M`], env));
     await attempt(coreApi, 'prune outputs', () => run(state.file, ['prune', '--outputs'], env));
     let stored = false;
@@ -244,6 +253,10 @@ export async function finish(options) {
   } catch (error) {
     warn(coreApi, `stoop post failed: ${describe(error)}`);
   } finally {
+    if (state?.managedStarted && state.file) {
+      await attempt(coreApi, 'managed relay flush', () => run(state.file, ['relay', 'flush', '--deadline-ms', '60000'], env, {timeout: 65000}));
+      await attempt(coreApi, 'managed relay stop', () => run(state.file, ['relay', 'stop'], env, {quiet: true}));
+    }
     await stopRelay(state?.relay);
   }
 }

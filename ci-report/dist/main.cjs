@@ -95984,14 +95984,14 @@ var BlobLeaseClient = class {
    * @param options - option to configure lease management operations.
    * @returns Response data for acquire lease operation.
    */
-  async acquireLease(duration2, options = {}) {
+  async acquireLease(duration3, options = {}) {
     if (this._isContainer && (options.conditions?.ifMatch && options.conditions?.ifMatch !== ETagNone || options.conditions?.ifNoneMatch && options.conditions?.ifNoneMatch !== ETagNone || options.conditions?.tagConditions)) {
       throw new RangeError("The IfMatch, IfNoneMatch and tags access conditions are ignored by the service. Values other than undefined or their default values are not acceptable.");
     }
     return tracingClient.withSpan("BlobLeaseClient-acquireLease", options, async (updatedOptions) => {
       return assertResponse(await this._containerOrBlobOperation.acquireLease({
         abortSignal: options.abortSignal,
-        duration: duration2,
+        duration: duration3,
         modifiedAccessConditions: {
           ...options.conditions,
           ifTags: options.conditions?.tagConditions
@@ -106395,7 +106395,7 @@ var OIDC_REQUEST = ["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TO
 var RUNTIME = ["ACTIONS_RUNTIME_TOKEN"];
 var LISTING = ["INPUT_GITHUB-TOKEN"];
 function childEnv(env, { oidc = false, platform: platform2 = process.platform } = {}) {
-  const withheld = /* @__PURE__ */ new Set([...LISTING, ...oidc ? RUNTIME : [...OIDC_REQUEST, ...RUNTIME]]);
+  const withheld = /* @__PURE__ */ new Set([...LISTING, "STOOP_SECRET_KEY", ...oidc ? RUNTIME : [...OIDC_REQUEST, ...RUNTIME]]);
   const name = platform2 === "win32" ? (key) => key.toUpperCase() : (key) => key;
   return Object.fromEntries(Object.entries(env).filter(([key]) => !withheld.has(name(key))));
 }
@@ -106721,6 +106721,15 @@ function executions(t) {
   }
   return known;
 }
+var comparisonKeys = ["without_ms", "with_ms", "matched", "unmatched"];
+function comparisonOf(report) {
+  if (!Object.hasOwn(report, "comparison")) return void 0;
+  const pair = report.comparison;
+  if (pair === null || typeof pair !== "object" || Array.isArray(pair) || Object.keys(pair).length !== comparisonKeys.length || !comparisonKeys.every((key) => Object.hasOwn(pair, key))) throw new Error("invalid hosted comparison");
+  for (const key of comparisonKeys) number(pair[key], key.endsWith("_ms") ? MAX_TIME : MAX_COUNT);
+  if (pair.matched === 0 && (pair.without_ms !== 0 || pair.with_ms !== 0) || pair.with_ms > pair.without_ms || pair.without_ms - pair.with_ms !== report.savings?.realized_ms) throw new Error("inconsistent hosted comparison");
+  return pair;
+}
 async function resolvePushRef(metadata2, repo, api) {
   if (metadata2.event !== "push" || typeof metadata2.head_branch !== "string" || !metadata2.head_branch || metadata2.head_branch.length > 1024 || /[\u0000-\u001f\u007f]/.test(metadata2.head_branch)) return "other";
   const name = metadata2.head_branch;
@@ -106752,6 +106761,7 @@ async function resolvePushRef(metadata2, repo, api) {
 function hostedRecord({ document: document2, metadata: metadata2, repoId, mode, includeCommands, pushRefKind = "other" }) {
   if (!["public", "private"].includes(mode) || !Number.isSafeInteger(repoId) || repoId < 1 || document2?.schema !== "stoop.ci.report/1" || !Array.isArray(document2.runs) || document2.runs.length !== 1) throw new Error("invalid hosted report");
   const report = document2.runs[0];
+  if (report.visibility != null && report.visibility !== mode) throw new Error("visibility mismatch");
   const run = {
     id: positive(metadata2.id),
     attempt: positive(metadata2.run_attempt, 1e4),
@@ -106796,6 +106806,7 @@ function hostedRecord({ document: document2, metadata: metadata2, repoId, mode, 
   const coverage = { complete: "tracked", partial: "partial", unavailable: "unavailable", untracked: "untracked", "not-run": "not_run", pending: "pending" };
   const commands = includeCommands ? [] : null;
   let truncated = false;
+  let hasPairs = false;
   for (const job of report.jobs) {
     if (!Object.hasOwn(coverage, job?.coverage)) throw new Error("invalid job coverage");
     totals[coverage[job.coverage]]++;
@@ -106816,14 +106827,24 @@ function hostedRecord({ document: document2, metadata: metadata2, repoId, mode, 
         if (t[key] != null) totals[key] = add(totals[key], number(t[key], MAX_TIME), MAX_TIME);
       }
     }
-    if (commands && job.commands != null) {
+    if (job.commands != null) {
       if (!Array.isArray(job.commands)) throw new Error("invalid commands");
       for (const entry of job.commands) {
+        if (typeof entry?.key !== "string" || !/^[A-Za-z0-9_./-]{1,256}$/.test(entry.key)) throw new Error("invalid command key");
+        const hasWithout = Object.hasOwn(entry, "without_ms");
+        const hasWith = Object.hasOwn(entry, "with_ms");
+        if (hasWithout !== hasWith) throw new Error("incomplete command comparison");
+        let pair;
+        if (hasWithout) {
+          hasPairs = true;
+          pair = { without_ms: number(entry.without_ms, MAX_TIME), with_ms: number(entry.with_ms, MAX_TIME) };
+          if (pair.with_ms > pair.without_ms || entry.decision === "run" && pair.with_ms !== pair.without_ms || entry.decision === "skip" && pair.with_ms !== 0 || !["run", "skip", "early"].includes(entry.decision)) throw new Error("inconsistent command comparison");
+        }
+        if (!commands) continue;
         if (commands.length === 1024) {
           truncated = true;
-          break;
+          continue;
         }
-        if (typeof entry?.key !== "string" || !/^[A-Za-z0-9_./-]{1,256}$/.test(entry.key)) throw new Error("invalid command key");
         commands.push({
           cmd: (0, import_node_crypto5.createHash)("sha256").update(`stoop hosted command v1
 ${repoId}
@@ -106831,7 +106852,8 @@ ${entry.key}`).digest("hex").slice(0, 32),
           decision: decisions.has(entry.decision) ? entry.decision : "unknown",
           ms: nullableTime(entry.ms),
           lookup_ms: nullableTime(entry.lookup_ms),
-          prior_ms: nullableTime(entry.prior_ms)
+          prior_ms: nullableTime(entry.prior_ms),
+          ...pair
         });
       }
     }
@@ -106842,6 +106864,20 @@ ${entry.key}`).digest("hex").slice(0, 32),
   if (savings.realized_ms !== savings.planner_ms + savings.post_launch_ms) throw new Error("inconsistent savings");
   if (savings.post_launch_ms > 0 && totals.skipped + totals.exited_early === 0) throw new Error("unsubstantiated savings");
   const record = { v: 1, mode, run, totals, savings, commands, truncated };
+  if (Object.hasOwn(report.savings, "cost")) {
+    const source = report.savings.cost;
+    if (source === null || typeof source !== "object" || Array.isArray(source) || typeof source.rates !== "string" || !/^stoop-rates\/[1-9][0-9]{0,5}$/.test(source.rates)) throw new Error("invalid hosted cost");
+    const cost = { rates: source.rates };
+    for (const key of ["usd_micros", "priced_ms", "unpriced_ms", "projected_usd_micros", "projected_priced_ms", "projected_unpriced_ms"]) {
+      cost[key] = number(source[key], key.endsWith("_ms") ? MAX_TIME : Number.MAX_SAFE_INTEGER);
+    }
+    if (cost.priced_ms + cost.unpriced_ms !== savings.realized_ms || cost.projected_priced_ms + cost.projected_unpriced_ms !== savings.projected_ms || cost.usd_micros > cost.priced_ms * 10 || cost.projected_usd_micros > cost.projected_priced_ms * 10) throw new Error("inconsistent hosted cost");
+    record.v = 2;
+    record.cost = cost;
+  }
+  const comparison = comparisonOf(report);
+  if (comparison) record.comparison = comparison;
+  if (record.v !== 2 && (record.comparison || hasPairs)) throw new Error("comparison requires hosted v2 cost");
   if (Buffer.byteLength(JSON.stringify(record)) > 256 * 1024) throw new Error("hosted record too large");
   return record;
 }
@@ -106879,6 +106915,24 @@ async function publishHosted({ env, coreApi, execute, fetcher = fetch, token, re
 var import_meta = {};
 var integer = (value) => Number.isSafeInteger(value) && value >= 0;
 var count = (value) => integer(value) ? value : null;
+function duration2(ms) {
+  if (ms < 1e3) return `${ms} ms`;
+  if (ms < 6e4) return `${ms / 1e3} s`;
+  return `${Math.floor(ms / 6e4)} m ${ms % 6e4 / 1e3} s`;
+}
+function comparisonLines(pair) {
+  if (!pair?.matched) {
+    return [`Full / Stooped / Saved: no paired command timings available.${pair?.unmatched ? ` Missing pairs: ${pair.unmatched}.` : ""}`, ""];
+  }
+  return [
+    "| Full (estimate) | Stooped | Saved |",
+    "| ---: | ---: | ---: |",
+    `| ${duration2(pair.without_ms)} | ${duration2(pair.with_ms)} | ${duration2(pair.without_ms - pair.with_ms)} |`,
+    "",
+    `Command work for ${pair.matched} ${pair.matched === 1 ? "command" : "commands"} with both timings.` + (pair.unmatched ? ` Missing pairs: ${pair.unmatched}.` : "") + " Commands that ran have the same work on both sides; wrapper overhead is excluded.",
+    ""
+  ];
+}
 function summaryFor(document2, repo, runId, attempt, artifactId, artifactRunId = runId, isCurrentRun = true) {
   const run = document2?.runs?.[0];
   const savings = run?.savings;
@@ -106907,21 +106961,26 @@ function summaryFor(document2, repo, runId, attempt, artifactId, artifactRunId =
     }
   }
   if (coverage.pending !== run.pending) throw new Error("invalid pending count");
-  const prefix2 = savings.unknown ? "At least " : "";
+  const pair = comparisonOf(run);
   const lines = [
     "## Stoop CI report",
     "",
+    ...comparisonLines(pair),
+    `[Download HTML and JSON](https://github.com/${repo}/actions/runs/${artifactRunId}/artifacts/${artifactId})`,
+    "",
+    "<details><summary>Jobs and evidence</summary>",
+    "",
     `Jobs: ${run.jobs.length} total, ${coverage.complete} complete, ${coverage.partial} partial, ${coverage.unavailable} unavailable, ${coverage.untracked} untracked, ${coverage["not-run"]} not run.`,
-    run.pending ? `${run.pending} jobs still running${isCurrentRun ? ", including this one" : ""}.` : "0 jobs still running.",
-    `Observed commands${missingTotals ? " (incomplete counts)" : ""}: ${totals.commands} total, ${totals.ran} ran, ${totals.skipped} skipped, ${totals.recorded} recorded, ${totals.failed} failed, ${totals.would_skip} would skip.`,
-    `${prefix2}saved: ${savings.realized_ms} ms (${savings.planner_ms} ms planner, ${savings.post_launch_ms} ms after launch).`,
-    `${prefix2}would save: ${savings.projected_ms} ms.`,
+    ...run.pending ? [`${run.pending} ${run.pending === 1 ? "job" : "jobs"} still running${isCurrentRun ? ", including this one" : ""}.`] : [],
+    `Observed commands${missingTotals ? " (incomplete counts)" : ""}: ${totals.commands} total, ${totals.ran} ran, ${totals.skipped} skipped, ${totals.recorded} recorded, ${totals.failed} failed.`,
+    ...savings.projected_ms ? [`Historical projection: ${duration2(savings.projected_ms)}. Excluded from savings.`] : [],
+    ...totals.would_skip ? [`Historical skip predictions: ${totals.would_skip}.`] : [],
     `Unknown durations: ${savings.unknown}; unverified: ${savings.unverified}; conflicts: ${savings.conflicts}; overlapping commands: ${savings.overlap_commands}.`,
     "",
-    `[Download HTML and JSON](https://github.com/${repo}/actions/runs/${artifactRunId}/artifacts/${artifactId})`,
+    "</details>",
     ""
   ];
-  return { text: lines.join("\n"), partial: missingTotals || coverage.partial + coverage.unavailable + coverage.untracked > 0 || savings.unknown + savings.unverified + savings.conflicts > 0 };
+  return { text: lines.join("\n"), partial: !pair?.matched || Boolean(pair.unmatched) || missingTotals || coverage.partial + coverage.unavailable + coverage.untracked > 0 || savings.unknown + savings.unverified + savings.conflicts > 0 };
 }
 async function ciReport({ env, coreApi, artifact, installer = install, execute = runBinary, publisher = publishHosted, fetcher = fetch }) {
   const repo = env.GITHUB_REPOSITORY || "";
@@ -106989,10 +107048,15 @@ async function ciReport({ env, coreApi, artifact, installer = install, execute =
       await coreApi.summary.addRaw(summary2.text).write();
       throw new Error("hosted publication failed");
     }
-    const hosted = published ? `
-[Hosted history](https://reports.stoop.build/github/${repo}) | [Hosted run](https://reports.stoop.build/github/${repo}/runs/${runId}/attempts/${attempt})
-` : "";
-    await coreApi.summary.addRaw(summary2.text + hosted).write();
+    let summaryText = summary2.text;
+    if (published) {
+      const prefix2 = /^(auth|github|v1)\//i.test(repo) ? "/github" : "";
+      const history = `https://reports.stoop.build${prefix2}/${repo}`;
+      summaryText += `
+[Hosted history](${history}) | [Hosted run](${history}/runs/${runId}/attempts/${attempt})
+`;
+    }
+    await coreApi.summary.addRaw(summaryText).write();
   } finally {
     await (0, import_promises5.rm)(dir, { recursive: true, force: true });
   }

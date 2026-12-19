@@ -61,6 +61,148 @@ func loopback(t *testing.T, addr string, isURL bool) {
 	}
 }
 
+func TestFirestoreContradictionOrdering(t *testing.T) {
+	fire := os.Getenv("FIRESTORE_EMULATOR_HOST")
+	if fire == "" {
+		t.Skip("Firestore emulator is required")
+	}
+	loopback(t, fire, false)
+	ctx := context.Background()
+	db, err := firestore.NewClient(ctx, fmt.Sprintf("stoop-veto-test-%d", time.Now().UnixNano()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := &Firestore{Client: db}
+	now := time.Now().UTC().Truncate(time.Second)
+	publisher := Origin{RunID: "11", RunAttempt: 1}
+	failure := Origin{RunID: "22", RunAttempt: 1}
+	hash := strings.Repeat("a", 64)
+	env := Envelope{
+		Key: "command", Signature: "s-" + strings.Repeat("1", 64), ProofHash: hash,
+		Pathset: Pathset{ID: "ps-" + hash, BlobHash: hash}, Content: "c-" + hash,
+	}
+	probe := []Probe{{Pathset: env.Pathset.ID, Content: env.Content}}
+
+	if err := store.Contradict(ctx, "100", env.Key, env.Signature, failure, now); err != nil {
+		t.Fatal(err)
+	}
+	page, err := store.Candidates(ctx, "100", env.Key, "", now)
+	if err != nil || len(page.Candidates) != 0 || page.NextCursor != nil {
+		t.Fatalf("reserved veto exposed as candidate: %+v %v", page, err)
+	}
+	found, err := store.Find(ctx, "100", env.Key, probe, now)
+	if err != nil || len(found) != 0 {
+		t.Fatalf("reserved veto exposed as pass: %+v %v", found, err)
+	}
+	if err := store.Publish(ctx, "100", env, publisher, now); err != nil {
+		t.Fatal(err)
+	}
+	sibling := env
+	sibling.Signature = "s-" + strings.Repeat("2", 64)
+	if err := store.Publish(ctx, "100", sibling, publisher, now); err != nil {
+		t.Fatal(err)
+	}
+	otherKey := env
+	otherKey.Key = "other-command"
+	if err := store.Publish(ctx, "100", otherKey, publisher, now); err != nil {
+		t.Fatal(err)
+	}
+	page, err = store.Candidates(ctx, "100", env.Key, "", now)
+	if err != nil || len(page.Candidates) != 2 || page.Candidates[0].ContestedBy == nil ||
+		page.Candidates[0].ContestedBy.RunID != failure.RunID || page.Candidates[1].ContestedBy != nil {
+		t.Fatalf("contradict then publish: %+v %v", page, err)
+	}
+	found, err = store.Find(ctx, "100", env.Key, probe, now)
+	if err != nil || len(found) != 2 {
+		t.Fatalf("find candidates: %+v %v", found, err)
+	}
+	contested, uncontested := 0, 0
+	for _, pass := range found {
+		if pass.ContestedBy != nil {
+			contested++
+		} else {
+			uncontested++
+		}
+	}
+	if contested != 1 || uncontested != 1 {
+		t.Fatalf("find returned incorrect contest states: %+v", found)
+	}
+	if err := store.Contradict(ctx, "100", sibling.Key, sibling.Signature, failure, now); err != nil {
+		t.Fatal(err)
+	}
+	page, err = store.Candidates(ctx, "100", env.Key, "", now)
+	if err != nil || len(page.Candidates) != 2 || page.Candidates[1].ContestedBy == nil {
+		t.Fatalf("publish then contradict: %+v %v", page, err)
+	}
+	page, err = store.Candidates(ctx, "100", otherKey.Key, "", now)
+	if err != nil || len(page.Candidates) != 1 || page.Candidates[0].ContestedBy != nil {
+		t.Fatalf("other key affected: %+v %v", page, err)
+	}
+
+	expired := env
+	expired.Key = "expired-veto"
+	if err := store.Contradict(ctx, "100", expired.Key, expired.Signature, failure, now); err != nil {
+		t.Fatal(err)
+	}
+	later := now.Add(Retention + time.Second)
+	if err := store.Publish(ctx, "100", expired, publisher, later); err != nil {
+		t.Fatal(err)
+	}
+	page, err = store.Candidates(ctx, "100", expired.Key, "", later)
+	if err != nil || len(page.Candidates) != 1 || page.Candidates[0].ContestedBy != nil {
+		t.Fatalf("expired veto affected new pass: %+v %v", page, err)
+	}
+
+	// Veto-only documents sort before the live pass. The client must be able
+	// to page past them without any becoming visible as proof.
+	paged := env
+	paged.Key = "pagination"
+	paged.Signature = "s-" + strings.Repeat("f", 64)
+	for i := range 32 {
+		if err := store.Contradict(ctx, "100", paged.Key, fmt.Sprintf("s-%064x", i), failure, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Publish(ctx, "100", paged, publisher, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range []time.Time{now, later} {
+		if at == later {
+			if err := store.Publish(ctx, "100", paged, publisher, later); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cursor := ""
+		for _, last := range []int{15, 31} {
+			page, err = store.Candidates(ctx, "100", paged.Key, cursor, at)
+			if err != nil || len(page.Candidates) != 0 || page.NextCursor == nil || *page.NextCursor != fmt.Sprintf("s-%064x", last) {
+				t.Fatalf("filtered page through %d: %+v %v", last, page, err)
+			}
+			cursor = *page.NextCursor
+		}
+		page, err = store.Candidates(ctx, "100", paged.Key, cursor, at)
+		if err != nil || len(page.Candidates) != 1 || page.Candidates[0].Signature != paged.Signature || page.NextCursor != nil {
+			t.Fatalf("live pass after filtered pages: %+v %v", page, err)
+		}
+	}
+
+	race := env
+	race.Key = "concurrent"
+	result := make(chan error, 2)
+	go func() { result <- store.Publish(ctx, "100", race, publisher, now) }()
+	go func() { result <- store.Contradict(ctx, "100", race.Key, race.Signature, failure, now) }()
+	for range 2 {
+		if err := <-result; err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, err = store.Candidates(ctx, "100", race.Key, "", now)
+	if err != nil || len(page.Candidates) != 1 || page.Candidates[0].ContestedBy == nil {
+		t.Fatalf("concurrent publish and contradict: %+v %v", page, err)
+	}
+}
+
 func TestSharedPassEmulators(t *testing.T) {
 	fire := os.Getenv("FIRESTORE_EMULATOR_HOST")
 	objects := os.Getenv("STORAGE_EMULATOR_HOST")
@@ -221,6 +363,8 @@ func TestSharedPassEmulators(t *testing.T) {
 			t.Fatalf("publish: %d proof=%s read=%v store=%v", w.Code, proof, readErr, storeErr)
 		}
 	}
+	h.Allowlist["110"] = RepoQuota
+	checkIdleObjects(t, db, blobs, now, makeEnv("idle-objects", "idle", "110", "11"))
 	// Exercise identical keys, pathsets and signatures through both real
 	// emulator stores. A provider mix-up would return another job's proof.
 	org := "12345678-1234-1234-1234-123456789abc"
@@ -573,10 +717,49 @@ func TestSharedPassEmulators(t *testing.T) {
 	if allowed, err := otherProcess.Allow(ctx, "777", now); err != nil || allowed {
 		t.Fatalf("shared rate budget reset across handlers: %v %v", allowed, err)
 	}
-	if allowed, err := h.Index.Allow(ctx, "777", now.Add(100*time.Millisecond)); err != nil || !allowed {
-		t.Fatalf("shared rate did not refill: %v %v", allowed, err)
+	// Both handlers must see the same future refills. A client that makes
+	// an immediate decision (including an old revision) cannot spend one.
+	for i := 1; i <= 10; i++ {
+		index := otherProcess
+		if i%2 == 1 {
+			index = h.Index.(*Firestore)
+		}
+		start, ok, err := index.reserveRate(ctx, "777", now, ordinaryWait, nil)
+		if err != nil || !ok || start.Sub(now) != time.Duration(i)*100*time.Millisecond {
+			t.Fatalf("slot %d: %v %v %v", i, start.Sub(now), ok, err)
+		}
+	}
+	if ok, err := otherProcess.Allow(ctx, "777", now.Add(900*time.Millisecond)); err != nil || ok {
+		t.Fatalf("immediate admission jumped a reservation: %v %v", ok, err)
+	}
+	// A full ordinary queue still admits a notice. Bad requests and
+	// missing proofs consume only the tenant's separate, shared use budget.
+	h.Allowlist["777"], h.Allowlist["778"] = RepoQuota, RepoQuota
+	use := Usage{Key: "rate", Signature: "s-" + idleHash(1), ProofHash: idleHash(2)}
+	findRate := map[string]string{"key": use.Key}
+	idleRequest(t, h, "777", "POST", "/v1/passes:find", findRate, 429)
+	idleRequest(t, h, "777", "POST", "/v1/passes:use", use, 404)
+	for range 59 {
+		idleRequest(t, h, "778", "POST", "/v1/passes:use", nil, 400)
+	}
+	idleRequest(t, h, "778", "POST", "/v1/passes:use", use, 404)
+	h.Index = otherProcess
+	idleRequest(t, h, "778", "POST", "/v1/passes:use", use, 429)
+	idleRequest(t, h, "777", "POST", "/v1/passes:use", use, 404)
+	idleRequest(t, h, "778", "POST", "/v1/passes:find", findRate, 200)
+	idleRequest(t, h, "778", "POST", "/v1/contradictions", map[string]string{"key": use.Key, "signature": use.Signature}, 204)
+	if allowed, err := h.Index.AllowUse(ctx, "778", now.Add(100*time.Millisecond)); err != nil || !allowed {
+		t.Fatalf("use budget did not refill: %v %v", allowed, err)
+	}
+	start, ok, err := otherProcess.reserveRate(ctx, "777", now, vetoWait, nil)
+	if err != nil || !ok || start.Sub(now) != 1100*time.Millisecond {
+		t.Fatalf("veto behind a full ordinary queue: %v %v %v", start.Sub(now), ok, err)
+	}
+	if allowed, err := h.Index.Allow(ctx, "777", start.Add(100*time.Millisecond)); err != nil || !allowed {
+		t.Fatalf("shared rate did not refill after the last reservation: %v %v", allowed, err)
 	}
 	if allowed, err := h.Index.Allow(ctx, "778", now); err != nil || !allowed {
 		t.Fatalf("other repository was rate limited: %v %v", allowed, err)
 	}
+	t.Run("queued requests", func(t *testing.T) { checkQueuedRequests(t, db, now) })
 }

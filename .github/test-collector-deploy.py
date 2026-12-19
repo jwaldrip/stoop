@@ -60,8 +60,9 @@ class WorkflowTest(unittest.TestCase):
             METRICS_WIF_PROVIDER="projects/123456/locations/global/workloadIdentityPools/stoop-github/providers/stoop-main",
             METRICS_TF_STATE_BUCKET="stoop-state-example",
             STOOP_PASSES_PROVISIONED="false",
+            STOOP_PASSES_ENABLED="false",
             TF_VAR_reports_provisioned="false",
-            TF_VAR_reports_repositories="",
+            TF_VAR_reports_owners="",
             MOCK_HEAD=NEW,
             MOCK_APIS="run.googleapis.com",
             MOCK_SERVICES="[]",
@@ -357,14 +358,14 @@ args = sys.argv[1:]
 if args[1] == "plan":
     files = {arg.partition("=")[2]: Path(arg.partition("=")[2]).read_text() for arg in args if arg.startswith("-var-file=")}
     with open(os.environ["TF_CALLS"], "a") as calls:
-        calls.write(json.dumps({"args": args, "files": files, "reports_repositories": os.environ.get("TF_VAR_reports_repositories")}) + "\n")
+        calls.write(json.dumps({"args": args, "files": files, "reports_owners": os.environ.get("TF_VAR_reports_owners")}) + "\n")
 elif args[1] == "show":
     sys.stdout.write(Path(os.environ["MOCK_PLAN"]).read_text())
 elif args[1] not in ("init", "apply"):
     sys.exit(9)
 ''')
 
-    def assert_boolean_var_files(self, calls, value, count, *, reports=False):
+    def assert_boolean_var_files(self, calls, value, count, *, reports=False, enabled=False):
         recorded = [json.loads(line) for line in calls.read_text().splitlines()]
         self.assertEqual(len(recorded), count)
         for call in recorded:
@@ -373,10 +374,11 @@ elif args[1] not in ("init", "apply"):
             [(path, text)] = call["files"].items()
             self.assertTrue(Path(path).is_absolute(), path)
             values = json.loads(text)
-            self.assertEqual(set(values), {"passes_provisioned", "reports_provisioned"})
+            self.assertEqual(set(values), {"passes_provisioned", "passes_enabled", "reports_provisioned"})
+            self.assertIs(values["passes_enabled"], enabled)
             self.assertIs(values["passes_provisioned"], value == "true")
             self.assertIs(values["reports_provisioned"], reports)
-            self.assertEqual(call["reports_repositories"], "1,2" if reports else "")
+            self.assertEqual(call["reports_owners"], "1,2" if reports else "")
 
     def test_runtime_apply_plans_take_boolean_provisioning_var_file(self):
         calls = self.directory / "terraform-calls"
@@ -388,9 +390,9 @@ elif args[1] not in ("init", "apply"):
         for value in ("true", "false"):
             with self.subTest(value=value):
                 calls.unlink(missing_ok=True)
-                result = self.run_step("Apply runtime plan", **(variables | {"STOOP_PASSES_PROVISIONED": value}))
+                result = self.run_step("Apply runtime plan", **(variables | {"STOOP_PASSES_PROVISIONED": value, "STOOP_PASSES_ENABLED": value}))
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assert_boolean_var_files(calls, value, count=2)
+                self.assert_boolean_var_files(calls, value, count=2, enabled=value == "true")
                 self.assertFalse(provisioning.exists())
         for value in ("True", "1", "yes", "", "true "):
             with self.subTest(value=value):
@@ -403,24 +405,24 @@ elif args[1] not in ("init", "apply"):
 
     def test_runtime_rejects_invalid_reports_provisioning(self):
         variables = {"RUNNER_TEMP": str(self.directory)}
-        for provisioned, repositories, message in (
+        for provisioned, owners, message in (
             ("True", "", "Invalid reports provisioning switch."),
         ):
             with self.subTest(provisioned=provisioned):
                 result = self.run_step("Apply runtime plan", **(variables | {
                     "TF_VAR_reports_provisioned": provisioned,
-                    "TF_VAR_reports_repositories": repositories,
+                    "TF_VAR_reports_owners": owners,
                 }))
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
                 self.assertNotIn("1,2", result.stderr)
 
     def test_reports_allowlist_is_masked_and_step_scoped(self):
-        binding = "TF_VAR_reports_repositories: ${{ secrets.METRICS_REPORTS_REPOSITORIES }}"
+        binding = "TF_VAR_reports_owners: ${{ secrets.METRICS_REPORTS_OWNERS }}"
         self.assertEqual(TEXT.count(binding), 2)
-        self.assertNotIn("vars.STOOP_REPORTS_REPOSITORIES", TEXT)
+        self.assertNotIn("vars.STOOP_REPORTS_OWNERS", TEXT)
         caller = (ROOT / ".github/workflows/collector.yml").read_text()
-        self.assertIn("METRICS_REPORTS_REPOSITORIES: ${{ secrets.METRICS_REPORTS_REPOSITORIES }}", caller)
+        self.assertIn("METRICS_REPORTS_OWNERS: ${{ secrets.METRICS_REPORTS_OWNERS }}", caller)
 
     def test_staged_reports_secret_is_not_passed_when_unprovisioned(self):
         calls = self.directory / "terraform-calls"
@@ -428,11 +430,11 @@ elif args[1] not in ("init", "apply"):
         variables = {"MOCK_PLAN": str(self.runtime_fixture()), "TF_CALLS": str(calls),
                      "RUNNER_TEMP": str(self.directory), "GITHUB_STEP_SUMMARY": str(self.directory / "step-summary"),
                      "IMAGE": "ignored", "PREVIEW_ACTIONS": "actions: create=5, update=0, replace=0, delete=0, no-op=0",
-                     "TF_VAR_reports_provisioned": "false", "TF_VAR_reports_repositories": "1,2"}
+                     "TF_VAR_reports_provisioned": "false", "TF_VAR_reports_owners": "1,2"}
         result = self.run_step("Apply runtime plan", **variables)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("1,2", result.stdout + result.stderr)
-        self.assertEqual([json.loads(line)["reports_repositories"] for line in calls.read_text().splitlines()], ["", ""])
+        self.assertEqual([json.loads(line)["reports_owners"] for line in calls.read_text().splitlines()], ["", ""])
 
     def test_provisioned_reports_secret_reaches_the_runtime_plans(self):
         calls = self.directory / "terraform-calls"
@@ -445,7 +447,7 @@ elif args[1] not in ("init", "apply"):
         variables = {"MOCK_PLAN": str(plan), "TF_CALLS": str(calls),
                      "RUNNER_TEMP": str(self.directory), "GITHUB_STEP_SUMMARY": str(self.directory / "step-summary"),
                      "IMAGE": "ignored", "PREVIEW_ACTIONS": "actions: create=3, update=0, replace=0, delete=0, no-op=5",
-                     "TF_VAR_reports_provisioned": "true", "TF_VAR_reports_repositories": "1,2"}
+                     "TF_VAR_reports_provisioned": "true", "TF_VAR_reports_owners": "1,2"}
         result = self.run_step("Apply runtime plan", **variables)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("1,2", result.stdout + result.stderr)
@@ -475,13 +477,13 @@ esac
         temp = self.directory / "runner-temp"
         temp.mkdir()
         env = self.env | {"MOCK_PLAN": str(self.runtime_fixture()), "TF_CALLS": str(calls),
-                          "TF_VAR_reports_repositories": "1,2",
+                          "TF_VAR_reports_owners": "1,2",
                           "RUNNER_TEMP": str(temp), "GITHUB_STEP_SUMMARY": str(self.directory / "step-summary")}
 
         def preview(value, reports="false"):
             calls.unlink(missing_ok=True)
             return subprocess.run(["bash", "collector/scripts/plan-readonly.sh", "runtime"], cwd=repo,
-                                  env=env | {"STOOP_PASSES_PROVISIONED": value, "TF_VAR_reports_provisioned": reports},
+                                  env=env | {"STOOP_PASSES_PROVISIONED": value, "STOOP_PASSES_ENABLED": value, "TF_VAR_reports_provisioned": reports},
                                   capture_output=True, text=True, timeout=20, check=False)
 
         for value in ("true", "false"):
@@ -489,7 +491,7 @@ esac
                 with self.subTest(value=value, reports=reports):
                     result = preview(value, reports)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assert_boolean_var_files(calls, value, count=1, reports=reports == "true")
+                    self.assert_boolean_var_files(calls, value, count=1, reports=reports == "true", enabled=value == "true")
                     self.assertEqual(list(temp.iterdir()), [])
         invalid = preview("false", "False")
         self.assertNotEqual(invalid.returncode, 0)
@@ -506,7 +508,7 @@ esac
     def test_plan_and_proof_contract(self):
         self.assertEqual(
             set(re.findall(r"\bMETRICS_[A-Z_0-9]+\b", TEXT)),
-            {"METRICS_GCP_PROJECT", "METRICS_GCP_PROJECT_NUMBER", "METRICS_WIF_PROVIDER", "METRICS_TF_STATE_BUCKET", "METRICS_OWNER_PRINCIPAL_SHA256", "METRICS_REPORT_DENIED", "METRICS_REPORTS_REPOSITORIES"},
+            {"METRICS_GCP_PROJECT", "METRICS_GCP_PROJECT_NUMBER", "METRICS_WIF_PROVIDER", "METRICS_TF_STATE_BUCKET", "METRICS_OWNER_PRINCIPAL_SHA256", "METRICS_REPORT_DENIED", "METRICS_REPORTS_OWNERS"},
         )
         for action in re.findall(r"(?m)^      - uses: ([^\s#]+)", TEXT):
             self.assertRegex(action, r"^[^@]+@[0-9a-f]{40}$")
@@ -917,6 +919,100 @@ printf '%s\n' "$*" >> "$PROOF_CALLS"
         self.assertIn("100% of traffic serves the revision", document)
         self.assertIn("Track that expiry separately", document)
 
+    def test_build_image_uses_pinned_mirror_and_fails_closed(self):
+        calls = self.directory / "docker-calls"
+        config = self.directory / "buildkit-config"
+        digest = "sha256:" + "c" * 64
+        pinned = "sha256:b2498ea62630c147e98f96145c2988a74720700b250e4cf7a4328e14f5b99fc3"
+        image = "us-central1-docker.pkg.dev/stoop-example/collector/stoop-metrics"
+        self._fake(
+            "docker",
+            r'''#!/usr/bin/env python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+with open(os.environ["DOCKER_CALLS"], "a") as log:
+    log.write(json.dumps(args) + "\n")
+if args[0] == "pull":
+    if os.environ.get("FAIL_MIRROR") and args[1].startswith("mirror.gcr.io/"):
+        sys.exit(1)
+    if os.environ.get("FAIL_HUB") and not args[1].startswith("mirror.gcr.io/"):
+        sys.exit(1)
+elif args[:2] == ["buildx", "create"]:
+    pathlib.Path(os.environ["CONFIG_CAPTURE"]).write_text(
+        pathlib.Path(args[args.index("--buildkitd-config") + 1]).read_text())
+    if os.environ.get("FAIL_CREATE"):
+        sys.exit(1)
+elif args[:2] == ["buildx", "build"]:
+    if os.environ.get("FAIL_BUILD"):
+        sys.exit(1)
+    metadata = pathlib.Path(args[args.index("--metadata-file") + 1])
+    metadata.write_text(json.dumps({"containerimage.digest": os.environ.get("BUILD_DIGEST", os.environ["DIGEST"])}))
+elif args[:2] != ["buildx", "rm"]:
+    sys.exit(90)
+''',
+        )
+        self._fake(
+            "gcloud",
+            r'''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+if args[:2] == ["auth", "configure-docker"]:
+    pass
+elif args[:4] == ["artifacts", "docker", "images", "describe"]:
+    print(os.environ.get("REMOTE_DIGEST", os.environ["DIGEST"]))
+elif args[:4] == ["artifacts", "docker", "tags", "list"]:
+    if os.environ.get("FAIL_TAG_LIST"):
+        sys.exit(1)
+    digest = os.environ["DIGEST"]
+    print(json.dumps([{"tag": "packages/p/tags/candidate-" + digest[7:],
+                       "version": "packages/p/versions/" + digest}]))
+else:
+    sys.exit(90)
+''',
+        )
+        variables = dict(
+            DOCKER_CALLS=str(calls), CONFIG_CAPTURE=str(config), DIGEST=digest,
+            RUNNER_TEMP=str(self.directory), GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1",
+        )
+
+        def run(**extra):
+            calls.unlink(missing_ok=True)
+            config.unlink(missing_ok=True)
+            self.output.unlink(missing_ok=True)
+            result = self.run_step("Build and push image", **(variables | extra))
+            entries = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+            return result, entries
+
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                result, entries = run(**({"FAIL_MIRROR": "1"} if fallback else {}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                pulls = [entry[1] for entry in entries if entry[0] == "pull"]
+                mirror = f"mirror.gcr.io/moby/buildkit:v0.17.3@{pinned}"
+                hub = f"moby/buildkit:v0.17.3@{pinned}"
+                self.assertEqual(pulls, [mirror, hub] if fallback else [mirror])
+                create = next(entry for entry in entries if entry[:2] == ["buildx", "create"])
+                self.assertIn(f"image={hub if fallback else mirror}", create)
+                self.assertEqual(config.read_text(), '[registry."docker.io"]\n  mirrors = ["mirror.gcr.io"]\n')
+                build = next(entry for entry in entries if entry[:2] == ["buildx", "build"])
+                self.assertIn(f"type=image,name={image},push-by-digest=true,name-canonical=true,push=true", build)
+                self.assertIn(f"image={image}@{digest}\n", self.output_text())
+
+        for failure in (
+            {"FAIL_MIRROR": "1", "FAIL_HUB": "1"},
+            {"FAIL_CREATE": "1"},
+            {"FAIL_BUILD": "1"},
+            {"BUILD_DIGEST": "sha256:short"},
+            {"REMOTE_DIGEST": "sha256:" + "d" * 64},
+            {"FAIL_TAG_LIST": "1"},
+        ):
+            with self.subTest(failure=failure):
+                result, entries = run(**failure)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.output_text(), "")
+                if "FAIL_HUB" in failure:
+                    self.assertFalse(any(entry[:2] == ["buildx", "create"] for entry in entries))
+
     def test_registry_protection_tag_is_created_once_and_never_moved(self):
         package = "projects/stoop-example/locations/us-central1/repositories/collector/packages/stoop-metrics"
         state = self.directory / "tags.json"
@@ -1145,8 +1241,13 @@ printf '%s\n' "$MOCK_DOMAIN"
                                 capture_output=True, text=True, timeout=5, check=False)
         self.assertEqual(result.returncode, 2)
 
-    def test_passes_verification_proves_disabled_without_healthz(self):
-        name = "Verify passes service stays disabled"
+    def test_passes_verification_checks_sealed_state_and_route(self):
+        name = "Verify passes service and route"
+        spec = importlib.util.spec_from_file_location("pass_fixtures", ROOT / "collector/terraform/check_plan_test.py")
+        fixtures = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixtures)
+        allowlist = fixtures.PassesPlanGuardTest().candidate()["variables"]["passes_repositories"]["value"]
+        quotas = json.dumps({k: v["quota_bytes"] for k, v in allowlist.items()})
         revision = "stoop-passes-00001-abc"
         digest = "sha256:" + "c" * 64
         image = f"us-central1-docker.pkg.dev/stoop-example/collector/stoop-metrics@{digest}"
@@ -1154,7 +1255,12 @@ printf '%s\n' "$MOCK_DOMAIN"
                    "status": {"latestReadyRevisionName": revision, "latestCreatedRevisionName": revision,
                               "conditions": [{"type": "Ready", "status": "True"}],
                               "traffic": [{"latestRevision": True, "percent": 100, "revisionName": revision}]}}
-        described = {"metadata": {"name": revision}, "spec": {"containers": [{"image": image}]}}
+        described = {"metadata": {"name": revision}, "spec": {"containers": [{"image": image, "env": [
+            {"name": "PASSES_ENABLED", "value": "false"},
+            {"name": "PASSES_SEALED", "value": "true"},
+            {"name": "PASSES_REPOSITORIES", "value": quotas},
+            {"name": "PASSES_IDLE_DAYS", "value": "5"},
+        ]}]}}
         self._fake("terraform", r'''#!/usr/bin/env bash
 set -eu
 [[ "$*" == "-chdir=collector/terraform/runtime output -raw passes_enabled" ]] || exit 9
@@ -1185,7 +1291,7 @@ fi
             urls.unlink(missing_ok=True)
             env = self.env | {
                 "MOCK_SERVICE": json.dumps(service), "MOCK_REVISION": json.dumps(described),
-                "MOCK_ENABLED": enabled, "MOCK_STATUS": status, "MOCK_HEADERS": headers,
+                "STOOP_PASSES_ENABLED": enabled, "MOCK_ENABLED": enabled, "MOCK_STATUS": status, "MOCK_HEADERS": headers,
                 "CURL_URLS": str(urls), "IMAGE_DIGEST": digest, "RUNNER_TEMP": str(self.directory),
                 "GITHUB_STEP_SUMMARY": str(summary),
             }
@@ -1197,11 +1303,23 @@ fi
         requested = urls.read_text().split()
         self.assertEqual(requested, ["https://stoop-passes-123456.us-central1.run.app/v1/pathsets"])
         self.assertIn("enabled=false", summary.read_text())
-        # The hosted deployment never accepts passes.
-        result = run(enabled="true", status="401")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("must not enable shared passes", result.stderr)
-        self.assertFalse(urls.exists())
+        described["spec"]["containers"][0]["env"][0]["value"] = "true"
+        self.assertEqual(run(enabled="true", status="401").returncode, 0)
+        self.assertNotEqual(run(enabled="true", status="410").returncode, 0)
+        described["spec"]["containers"][0]["env"][1]["value"] = "false"
+        self.assertNotEqual(run(enabled="true", status="401").returncode, 0)
+        described["spec"]["containers"][0]["env"][1]["value"] = "true"
+        for wrong in ('{"123":null}', json.dumps(dict.fromkeys(allowlist))):
+            described["spec"]["containers"][0]["env"][2]["value"] = wrong
+            self.assertNotEqual(run(enabled="true", status="401").returncode, 0)
+        described["spec"]["containers"][0]["env"][2]["value"] = quotas
+        env = described["spec"]["containers"][0]["env"]
+        idle = env.pop()
+        self.assertNotEqual(run(enabled="true", status="401").returncode, 0)
+        env.append(idle | {"value": "7"})
+        self.assertNotEqual(run(enabled="true", status="401").returncode, 0)
+        env[-1] = idle
+        env[0]["value"] = "false"
         for label, kwargs in {
             "route not gone": {"status": "401"},
             "route missing": {"status": "404", "headers": ""},
@@ -1271,11 +1389,14 @@ if [[ "$url" == *"$BAD_PATH" && -n "$BAD_PATH" ]]; then printf 200; else printf 
         result = run()
         self.assertEqual(result.returncode, 0, result.stderr)
         requested = urls.read_text().splitlines()
-        self.assertEqual(len(requested), 4)
-        self.assertTrue(any(url.startswith("https://stoop-example-reports.web.app/") for url in requested))
+        origins = ("https://stoop-reports-test.a.run.app", "https://stoop-example-reports.web.app")
+        paths = ("/v1/runs", "/", "/example/example", "/github/example/example")
+        self.assertCountEqual(requested, [origin + path for origin in origins for path in paths])
         self.assertFalse(any("reports.stoop.build" in url for url in requested))
-        for path in ("/v1/runs", "/github/example/example"):
-            self.assertNotEqual(run(BAD_PATH=path).returncode, 0)
+        for origin in origins:
+            for path in paths:
+                with self.subTest(origin=origin, path=path):
+                    self.assertNotEqual(run(BAD_PATH=origin + path).returncode, 0)
 
     def test_domain_readiness_tests_detect_a_weakened_gate(self):
         source = (ROOT / "collector/scripts/check-domain-ready.sh").read_text()

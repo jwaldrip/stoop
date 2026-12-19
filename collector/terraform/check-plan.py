@@ -2,6 +2,7 @@
 """Reject collector plans that escape the reviewed resource and safety boundaries."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -211,10 +212,6 @@ def check_pass_run(after, change, project, plan):
             "passes project number must be known")
     require(type(enabled) is bool and variable(plan, "passes_provisioned") is True,
             "passes service requires provisioned owner resources")
-    # The hosted deployment serves metrics only. Shared passes are a customer-deployable component:
-    # the service may exist here, but never accept requests, and no bucket is managed here (no storage
-    # resource type is allowed in either root).
-    require(enabled is False, "the hosted deployment never enables shared passes")
     repositories = variable(plan, "passes_repositories")
     require(isinstance(repositories, dict) and repositories, "passes repositories must be a nonempty map")
     quotas = {}
@@ -227,6 +224,13 @@ def check_pass_run(after, change, project, plan):
         require(quota is None or (type(quota) is int and 0 < quota <= 9223372036854775807),
                 "passes repository quota is invalid")
         quotas[repo_id] = quota
+    # Enabling may not expand the preapproved tenants or their byte limits.
+    # Disabled plans remain deployable for containment and quota preparation.
+    encoded_quotas = json.dumps(quotas, sort_keys=True, separators=(",", ":"))
+    if enabled:
+        require(hashlib.sha256(encoded_quotas.encode("utf-8")).hexdigest()
+                == "6314b07335d4ac16e655f547614278e4ece4b237cd003efe42c155b25c6d34b3",
+                "enabled passes require the approved repository allowlist and quotas")
     require(after.get("project") == project and after.get("name") == "stoop-passes"
             and after.get("location") == "us-central1", "unexpected passes service")
     require(after.get("ingress") == "INGRESS_TRAFFIC_ALL" and after.get("invoker_iam_disabled") is True
@@ -265,8 +269,10 @@ def check_pass_run(after, change, project, plan):
         "PASSES_BUCKET": f"{project}-passes",
         "PASSES_ORIGIN": f"https://stoop-passes-{number}.us-central1.run.app",
         "PASSES_ACCOUNT": f"stoop-metrics-passes-run@{project}.iam.gserviceaccount.com",
-        "PASSES_REPOSITORIES": json.dumps(quotas, sort_keys=True, separators=(",", ":")),
+        "PASSES_REPOSITORIES": encoded_quotas,
+        "PASSES_IDLE_DAYS": "5",
         "PASSES_ENABLED": str(enabled).lower(),
+        "PASSES_SEALED": "true",
     }
     by_name = {e["name"]: e for e in env}
     require(len(env) == len(by_name) and set(by_name) == set(expected), "passes environment differs")
@@ -318,9 +324,11 @@ def check_hosted_reports_run(after, change, project, plan):
     require(isinstance(app_id, str) and re.fullmatch(r"[1-9][0-9]*", app_id)
             and isinstance(client_id, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", client_id),
             "reports GitHub App identifiers must be configured")
-    repositories = variable(plan, "reports_repositories")
-    require(isinstance(repositories, str) and re.fullmatch(r"[1-9][0-9]*,[1-9][0-9]*", repositories)
-            and len(set(repositories.split(","))) == 2, "invalid reports repository allowlist")
+    owners = variable(plan, "reports_owners")
+    ids = owners.split(",") if isinstance(owners, str) else []
+    require(1 <= len(ids) <= 100 and len(set(ids)) == len(ids)
+            and all(re.fullmatch(r"[1-9][0-9]{0,15}", owner) for owner in ids),
+            "invalid reports owner allowlist")
     expected = {
         "GOOGLE_CLOUD_PROJECT": project,
         "FIRESTORE_DATABASE": "reports",
@@ -330,7 +338,7 @@ def check_hosted_reports_run(after, change, project, plan):
         "VIEWS_ACCEPTED": str(views).lower(),
         "GITHUB_APP_ID": app_id,
         "GITHUB_CLIENT_ID": client_id,
-        "REPORTS_REPOSITORIES": repositories,
+        "REPORTS_OWNERS": owners,
     }
     secrets = {
         "APP_KEY": "stoop-reports-app-key",
@@ -643,7 +651,11 @@ def check_plan(root, plan):
         if actions != ["delete"]:
             check_after(kind, change.get("after"), change, project, switches, plan)
     if root == "runtime" and "passes_enabled" in plan.get("variables", {}):
-        require(variable(plan, "passes_enabled") is False, "the hosted deployment never enables shared passes")
+        enabled = variable(plan, "passes_enabled")
+        require(type(enabled) is bool, "passes enabled must be a known boolean")
+        require(not enabled or ("passes_provisioned" in plan.get("variables", {})
+                                and variable(plan, "passes_provisioned") is True),
+                "enabled passes require owner provisioning")
     if root == "runtime" and "passes_provisioned" in plan.get("variables", {}):
         provisioned = variable(plan, "passes_provisioned")
         require(type(provisioned) is bool, "passes provisioning must be a known boolean")
@@ -680,7 +692,7 @@ def check_plan(root, plan):
                 "reports switches must be known booleans")
         if not provisioned:
             require(not publish and not views, "reports switches require provisioned resources")
-            require(variable(plan, "reports_repositories") == "", "reports allowlist requires provisioned resources")
+            require(variable(plan, "reports_owners") == "", "reports allowlist requires provisioned resources")
     if root == "runtime" and (switches["reports_accepted"] or switches["reads_accepted"]):
         require(("google_cloud_run_v2_service", "stoop-metrics") in singletons,
                 "enabling reports or totals requires an existing Cloud Run service in the plan")

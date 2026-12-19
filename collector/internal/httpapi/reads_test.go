@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"cloud.google.com/go/firestore"
+	"github.com/jwaldrip/stoop/collector/badge"
 	"github.com/jwaldrip/stoop/collector/internal/identity"
 	"github.com/jwaldrip/stoop/collector/internal/ingest"
 	"github.com/jwaldrip/stoop/collector/internal/limits"
@@ -94,22 +95,31 @@ func runFreshContract(t *testing.T, db store.Store) {
 	base := "/b/" + handle
 	check := func(h *Handler, jobs, checks, net int64) string {
 		t.Helper()
-		var all, badge totals.Response
+		var all totals.Response
 		if err := json.Unmarshal([]byte(get(h, "/v1/totals")), &all); err != nil {
-			t.Fatal(err)
-		}
-		if err := json.Unmarshal([]byte(get(h, base+".json")), &badge); err != nil {
 			t.Fatal(err)
 		}
 		if all.Last30.Projects == nil || *all.Last30.Projects != jobs || !all.Since.Complete {
 			t.Fatalf("wrong project count or missing history: %+v", all)
 		}
-		for _, w := range []totals.Window{all.Last30, all.Since.Window, badge.Last30} {
+		for _, w := range []totals.Window{all.Last30, all.Since.Window} {
 			if w.Jobs != jobs || w.JobsSkipping != jobs || w.Checks != checks || w.Skipped != checks || w.NetSavedMS != net {
 				t.Fatalf("want %d jobs, %d checks and %d ms net, got %+v", jobs, checks, net, w)
 			}
 		}
-		return get(h, base+".svg")
+		var value *int64
+		if jobs > 0 {
+			value = &net
+		}
+		want, err := badge.SVG("ci", value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := get(h, base+".svg")
+		if got != string(want) {
+			t.Fatalf("badge mismatch: got %q want %q", got, want)
+		}
+		return got
 	}
 	var report schema.Report
 	if err := json.Unmarshal(sample(schema.GitHubActions), &report); err != nil {
@@ -159,7 +169,11 @@ func runReadContract(t *testing.T, db store.Store) {
 	unknown := strings.Repeat("d", 26)
 	jobs := []store.Job{
 		{ID: "badge", PKey: a, Source: store.CI, Day: "2026-12-02", Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: schema.Counters{Checks: 1, Skipped: 1, SavedMS: 15_120_000, LargestSavedMS: 15_120_000}},
-		{ID: "fold", PKey: b, Source: store.CI, Day: "2026-11-27", Established: true, Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: schema.Counters{Checks: 2, Skipped: 1, SavedMS: 120_000, OverheadMS: 30_000, LargestSavedMS: 120_000, LongestUnchangedS: 5, InputsChecked: 3}},
+		{
+			ID: "fold", PKey: b, Source: store.CI, Day: "2026-11-27", Established: true, Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35),
+			Counters: schema.Counters{Checks: 2, Skipped: 1, SavedMS: 120_000, OverheadMS: 30_000, LargestSavedMS: 120_000, LongestUnchangedS: 5, InputsChecked: 3},
+			Timed:    &store.Timed{Jobs: 1, Checks: 2, SavedMS: 120_000, OverheadMS: 30_000, BaselineMS: 360_000},
+		},
 		{ID: "live", PKey: b, Source: store.CI, Day: "2026-12-01", Established: true, Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: schema.Counters{Checks: 1, Skipped: 1, SavedMS: 60_000, OverheadMS: 20_000, LargestSavedMS: 60_000, LongestUnchangedS: 3, InputsChecked: 2}},
 		{ID: "dev", PKey: a, Source: store.Developer, Day: "2026-12-01", Established: true, Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: schema.Counters{Checks: 3, Skipped: 2, SavedMS: 90_000, OverheadMS: 10_000, LargestSavedMS: 90_000, LongestUnchangedS: 17, InputsChecked: 7}},
 	}
@@ -210,8 +224,8 @@ func runReadContract(t *testing.T, db store.Store) {
 		t.Fatal("empty SVG differs")
 	}
 	j1, j2 := get("/b/"+empty+".json"), get("/b/"+unknown+".json")
-	if j1.Code != 200 || j1.Body.String() != j2.Body.String() {
-		t.Fatal("empty JSON differs")
+	if j1.Code != http.StatusGone || j2.Code != http.StatusGone || j1.Body.Len() != 0 || j2.Body.Len() != 0 {
+		t.Fatal("retired JSON responses differ")
 	}
 	if got := get("/b/invalid.svg"); got.Code != 404 {
 		t.Fatalf("invalid badge=%d", got.Code)
@@ -220,7 +234,11 @@ func runReadContract(t *testing.T, db store.Store) {
 	if totalsBody.Code != 200 {
 		t.Fatalf("totals status=%d", totalsBody.Code)
 	}
-	want := `{"v":1,"as_of":"2026-12-02T12:00:00Z","last_30_days":{"from":"2026-11-03","to":"2026-12-02","projects":2,"jobs":3,"jobs_skipping":3,"checks":4,"skipped":3,"skipped_unknown":0,"saved_ms":15300000,"overhead_ms":50000,"net_saved_ms":15250000,"largest_saved_ms":15120000,"longest_unchanged_s":5,"inputs_checked":5,"developer":{"checks":3,"skipped":2,"skipped_unknown":0,"saved_ms":90000,"overhead_ms":10000,"net_saved_ms":80000,"largest_saved_ms":90000,"longest_unchanged_s":17,"inputs_checked":7}},"since_launch":{"from":"2026-11-27","to":"2026-12-02","jobs":3,"jobs_skipping":3,"checks":4,"skipped":3,"skipped_unknown":0,"saved_ms":15300000,"overhead_ms":50000,"net_saved_ms":15250000,"largest_saved_ms":15120000,"longest_unchanged_s":5,"inputs_checked":5,"developer":{"checks":3,"skipped":2,"skipped_unknown":0,"saved_ms":90000,"overhead_ms":10000,"net_saved_ms":80000,"largest_saved_ms":90000,"longest_unchanged_s":17,"inputs_checked":7},"complete":true,"complete_from":"2026-11-27","unverified_days":0,"pending_days":0}}`
+	const counts = `"jobs":3,"jobs_skipping":3,"checks":4,"skipped":3,"skipped_unknown":0,"saved_ms":15300000,"overhead_ms":50000,"net_saved_ms":15250000,"largest_saved_ms":15120000,"longest_unchanged_s":5,"inputs_checked":5,` +
+		`"developer":{"checks":3,"skipped":2,"skipped_unknown":0,"saved_ms":90000,"overhead_ms":10000,"net_saved_ms":80000,"largest_saved_ms":90000,"longest_unchanged_s":17,"inputs_checked":7},` +
+		`"timed":{"jobs":1,"checks":2,"saved_ms":120000,"overhead_ms":30000,"net_saved_ms":90000,"baseline_ms":360000},"work":{"jobs":0,"baseline_ms":0,"work_ms":0}`
+	want := `{"v":1,"as_of":"2026-12-02T12:00:00Z","last_30_days":{"from":"2026-11-03","to":"2026-12-02","projects":2,` + counts +
+		`},"since_launch":{"from":"2026-11-27","to":"2026-12-02",` + counts + `,"complete":true,"complete_from":"2026-11-27","unverified_days":0,"pending_days":0}}`
 	if totalsBody.Body.String() != want {
 		t.Fatalf("totals mismatch:\n%s", totalsBody.Body.String())
 	}
@@ -329,7 +347,7 @@ func TestHTTPReadSwitchTakesEffectAfterSuccessfulReads(t *testing.T) {
 	if db.launches.Load() != 0 || db.aggregates.Load() != 0 || db.lookups.Load() != 0 {
 		t.Fatal("disabled cold reads reached backend")
 	}
-	for _, path := range []string{"/v1/totals", badge + ".svg", badge + ".json"} {
+	for _, path := range []string{"/v1/totals", badge + ".svg"} {
 		got := request(enabled, http.MethodGet, path)
 		if got.status != http.StatusOK || got.header.Get("Cache-Control") != "no-store" || len(got.body) == 0 {
 			t.Fatalf("enabled %s: status=%d cache=%q", path, got.status, got.header.Get("Cache-Control"))
@@ -361,7 +379,7 @@ func TestHTTPReadSwitchTakesEffectAfterSuccessfulReads(t *testing.T) {
 func TestPublicReadCORS(t *testing.T) {
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	badge := "/b/" + strings.Repeat("a", 26)
-	paths := []string{"/v1/totals", badge + ".svg", badge + ".json"}
+	paths := []string{"/v1/totals", badge + ".svg"}
 	for _, tc := range []struct {
 		name   string
 		status int
@@ -410,7 +428,7 @@ func TestPublicReadCORS(t *testing.T) {
 
 func TestTotalsAndBadgesHaveSeparateSwitches(t *testing.T) {
 	h := &Handler{Reads: totals.New(memory.New(), nil, nil), ReadsAccepted: true, BadgeReadsAccepted: false, Limits: limits.New(nil), Logs: &logx.Counters{}}
-	for path, want := range map[string]int{"/v1/totals": http.StatusOK, "/b/" + strings.Repeat("a", 26) + ".json": http.StatusGone} {
+	for path, want := range map[string]int{"/v1/totals": http.StatusOK, "/b/" + strings.Repeat("a", 26) + ".svg": http.StatusGone} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
 		if w.Code != want {
@@ -429,7 +447,7 @@ func TestBadgeRefreshQuotaDoesNotDrainTotals(t *testing.T) {
 	}
 	h := &Handler{Reads: totals.New(memory.New(), func() time.Time { return now }, nil), ReadsAccepted: true, BadgeReadsAccepted: true, Limits: limiter, Logs: &logx.Counters{}}
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/b/"+strings.Repeat("a", 26)+".json", nil))
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/b/"+strings.Repeat("a", 26)+".svg", nil))
 	if w.Code != http.StatusTooManyRequests {
 		t.Fatalf("badge status=%d", w.Code)
 	}

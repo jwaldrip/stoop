@@ -41,6 +41,9 @@ func TestSchemaParity(t *testing.T) {
 		Fields []struct {
 			Name string `json:"name"`
 		} `json:"fields"`
+		OptionalFields []struct {
+			Name string `json:"name"`
+		} `json:"optional_fields"`
 	}
 	if err = json.Unmarshal(bytes, &spec); err != nil {
 		t.Fatal(err)
@@ -58,13 +61,15 @@ func TestSchemaParity(t *testing.T) {
 		}
 	}
 	fields(reflect.TypeOf(Report{}))
-	if len(got) != len(spec.Fields) {
-		t.Fatalf("field count %d != %d", len(got), len(spec.Fields))
+	var want []string
+	for _, field := range spec.Fields {
+		want = append(want, field.Name)
 	}
-	for i, name := range got {
-		if name != spec.Fields[i].Name {
-			t.Fatalf("field %d: %s != %s", i, name, spec.Fields[i].Name)
-		}
+	for _, field := range spec.OptionalFields {
+		want = append(want, field.Name)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("report fields %v != %v", got, want)
 	}
 }
 
@@ -98,6 +103,17 @@ func TestBoundsAndRules(t *testing.T) {
 		{"inputs-low", func(r *Report) { r.InputsChecked = -1 }},
 		{"inputs-high", func(r *Report) { r.InputsChecked = 10_000_000_001 }},
 		{"saved-unknown", func(r *Report) { r.SkippedUnknown = 1 }},
+		{"baseline-negative", func(r *Report) { n := int64(-1); r.BaselineMS = &n }},
+		{"baseline-below-saved", func(r *Report) { n := int64(9); r.BaselineMS = &n }},
+		{"baseline-high", func(r *Report) { n := int64(1_209_600_001); r.BaselineMS = &n }},
+		{"baseline-unknown", func(r *Report) {
+			n := int64(10)
+			r.BaselineMS = &n
+			r.SkippedUnknown = 1
+			r.SavedMS = 0
+			r.LargestSavedMS = 0
+		}},
+		{"developer-baseline", func(r *Report) { n := int64(10); r.BaselineMS = &n; r.Source = Developer }},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -127,10 +143,24 @@ func TestCanonicalWire(t *testing.T) {
 		strings.Replace(s, `"v":1`, `"v":1.0`, 1),
 		strings.Replace(s, `"seq":1`, `"seq":-0`, 1),
 		strings.Replace(s, `"v":1,"source":"github-actions"`, `"source":"github-actions","v":1`, 1),
+		strings.TrimSuffix(s, "}") + `,"baseline_ms":null}`,
+		strings.Replace(s, `"v":1`, `"v":1,"baseline_ms":10`, 1),
 	}
 	for _, v := range variants {
 		if _, err := Decode([]byte(v)); err == nil {
 			t.Fatalf("accepted noncanonical %s", v)
+		}
+	}
+}
+
+func TestBaselineZeroAndUpperBound(t *testing.T) {
+	for _, n := range []int64{0, 1_209_600_000} {
+		r := validReport()
+		r.SavedMS, r.LargestSavedMS = 0, 0
+		r.BaselineMS = &n
+		b, _ := json.Marshal(r)
+		if _, err := Decode(b); err != nil {
+			t.Fatalf("baseline %d: %v", n, err)
 		}
 	}
 }

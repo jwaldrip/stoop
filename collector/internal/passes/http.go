@@ -7,30 +7,37 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/jwaldrip/stoop/collector/internal/ciauth"
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
 )
 
 var (
-	keyPattern     = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,250}$`)
-	hashPattern    = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	sigPattern     = regexp.MustCompile(`^s-[0-9a-f]{64}$`)
-	pathsetPattern = regexp.MustCompile(`^ps-[0-9a-f]{64}$`)
-	contentPattern = regexp.MustCompile(`^c-[0-9a-f]{64}$`)
+	keyPattern       = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,250}$`)
+	sealedKeyPattern = regexp.MustCompile(`^sk1-[0-9a-f]{64}$`)
+	hashPattern      = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	sigPattern       = regexp.MustCompile(`^s-[0-9a-f]{64}$`)
+	pathsetPattern   = regexp.MustCompile(`^ps-[0-9a-f]{64}$`)
+	contentPattern   = regexp.MustCompile(`^c-[0-9a-f]{64}$`)
 )
 
 // Handler exposes only data belonging to the verified token's repository ID.
 type Handler struct {
 	Enabled    bool
+	Sealed     bool
+	Idle       time.Duration
 	Verifier   Verifier
 	Index      Index
 	Blobs      Blobs
 	Allowlist  map[string]int64
 	Now        func() time.Time
+	pause      func(context.Context, time.Duration) error
 	mu         sync.Mutex
+	waiters    int
 	proofSlots chan struct{}
 }
 
@@ -52,6 +59,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.Verifier == nil || h.Index == nil || h.Blobs == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if blobs, ok := h.Blobs.(*GCS); ok && blobs.Sealed != h.Sealed {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
@@ -85,37 +96,254 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	allowed, err := h.Index.Allow(ctx, id.Tenant, now)
-	if err != nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
+	// Invalid requests still spend the normal budget, but must not take
+	// the extra reservation capacity reserved for a valid contradiction.
+	var veto struct {
+		Key       string `json:"key"`
+		Signature string `json:"signature"`
 	}
-	if !allowed {
-		w.WriteHeader(http.StatusTooManyRequests)
+	isVeto := r.Method == http.MethodPost && r.URL.Path == "/v1/contradictions"
+	if isVeto {
+		status := decodeStatus(w, r, &veto)
+		if status == 0 && (!h.validKey(veto.Key) || !sigPattern.MatchString(veto.Signature)) {
+			status = http.StatusBadRequest
+		}
+		now = h.now()
+		if id.ExpiresAt <= now.Unix() {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if status != 0 {
+			if code := admissionStatus(h.Index.Allow(ctx, id.Tenant, now)); code != 0 {
+				status = code
+			}
+			w.WriteHeader(status)
+			return
+		}
+	}
+	now, code := h.admit(ctx, r, id, now)
+	if code != 0 {
+		w.WriteHeader(code)
 		return
 	}
 	origin := Origin{RepositoryID: id.Tenant, RunID: id.RunID, RunAttempt: id.RunAttempt, Provider: id.Provider, Issuer: id.Issuer, JobID: id.JobID, ConfigRef: id.Config, JobWorkflowRef: id.JobWorkflowRef, WorkflowSHA: id.WorkflowSHA, Event: id.Event, Ref: id.Ref, SHA: id.SHA, Actor: id.Actor}
+	if isVeto {
+		if err := h.Index.Contradict(ctx, id.Tenant, veto.Key, veto.Signature, origin, now); err != nil {
+			replyError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	h.route(ctx, w, r, id.Tenant, quota, origin, now)
 }
 
+// All normal operations compete for the same refills. Giving only candidate
+// reads a queue would let them starve publication. A veto may wait behind
+// an already full ordinary queue without borrowing any extra tokens.
+const (
+	ordinaryWait = time.Second
+	vetoWait     = 2 * time.Second
+	// The managed instance has ten request slots. Keep one for vetoes
+	// and one for requests such as skip notices that never queue.
+	ordinarySlots = 8
+)
+
+type rateReservations interface {
+	reserveRate(context.Context, string, time.Time, time.Duration, func() bool) (time.Time, bool, error)
+}
+
+func queueLimit(r *http.Request) time.Duration {
+	if r.Method == http.MethodPut && r.URL.Path == "/v1/passes" {
+		return ordinaryWait
+	}
+	if r.Method == http.MethodPost {
+		switch r.URL.Path {
+		case "/v1/contradictions":
+			return vetoWait
+		case "/v1/pathsets", "/v1/passes:candidates", "/v1/passes:find",
+			"/v1/blobs:missing", "/v1/blobs:finalize", "/v1/blobs:get":
+			return ordinaryWait
+		}
+	}
+	return 0
+}
+
+func (h *Handler) admit(ctx context.Context, r *http.Request, id ciauth.Identity, now time.Time) (time.Time, int) {
+	if r.URL.Path == "/v1/passes:use" {
+		return now, admissionStatus(h.Index.AllowUse(ctx, id.Tenant, now))
+	}
+	index, supportsWait := h.Index.(rateReservations)
+	limit := queueLimit(r)
+	slots := ordinarySlots
+	if limit == vetoWait {
+		slots++
+	}
+	limit = min(limit, time.Unix(id.ExpiresAt, 0).Sub(now)-time.Nanosecond)
+	if deadline, ok := ctx.Deadline(); ok {
+		limit = min(limit, time.Until(deadline))
+	}
+	if !supportsWait || limit <= 0 {
+		return now, admissionStatus(h.Index.Allow(ctx, id.Tenant, now))
+	}
+	// Immediate admissions never occupy a wait slot. A transaction retry
+	// for this request reuses the same slot, including on an aborted write.
+	held := false
+	claim := func() bool {
+		if !held {
+			held = h.tryWaiter(slots)
+		}
+		return held
+	}
+	defer func() {
+		if held {
+			h.mu.Lock()
+			h.waiters--
+			h.mu.Unlock()
+		}
+	}()
+
+	start, allowed, err := index.reserveRate(ctx, id.Tenant, now, limit, claim)
+	if code := admissionStatus(allowed, err); code != 0 {
+		return now, code
+	}
+	// The transaction is over. Wait only the remaining time, without
+	// holding a lock. A canceled client forfeits its reserved slot.
+	if delay := start.Sub(h.now()); delay > 0 {
+		if h.pause != nil {
+			err = h.pause(ctx, delay)
+		} else {
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+			}
+		}
+	}
+	now = h.now()
+	if err != nil || ctx.Err() != nil || now.Before(start) {
+		return now, http.StatusServiceUnavailable
+	}
+	if id.ExpiresAt <= now.Unix() {
+		return now, http.StatusUnauthorized
+	}
+	return now, 0
+}
+
+func (h *Handler) tryWaiter(slots int) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.waiters >= slots {
+		return false
+	}
+	h.waiters++
+	return true
+}
+
+func admissionStatus(allowed bool, err error) int {
+	if err != nil {
+		return http.StatusServiceUnavailable
+	}
+	if !allowed {
+		return http.StatusTooManyRequests
+	}
+	return 0
+}
+
 func decode(w http.ResponseWriter, r *http.Request, target any) bool {
+	if status := decodeStatus(w, r, target); status != 0 {
+		w.WriteHeader(status)
+		return false
+	}
+	return true
+}
+
+func decodeStatus(w http.ResponseWriter, r *http.Request, target any) int {
 	r.Body = http.MaxBytesReader(w, r.Body, MaxBodySize)
 	d := json.NewDecoder(r.Body)
 	d.DisallowUnknownFields()
 	if err := d.Decode(target); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			w.WriteHeader(http.StatusRequestEntityTooLarge)
-		} else {
-			w.WriteHeader(http.StatusBadRequest)
+			return http.StatusRequestEntityTooLarge
 		}
-		return false
+		return http.StatusBadRequest
 	}
 	if err := d.Decode(new(any)); err != io.EOF {
-		w.WriteHeader(http.StatusBadRequest)
-		return false
+		return http.StatusBadRequest
 	}
-	return true
+	return 0
+}
+
+// candidateCheckout is a response-only projection of verified producer claims.
+// It is never persisted or included in find responses.
+type candidateCheckout struct {
+	SHA   string `json:"sha"`
+	JobID string `json:"job_id"`
+}
+
+type candidateProducerResponse struct {
+	Producer
+	PRCheckout *candidateCheckout `json:"pr_checkout,omitempty"`
+}
+
+type candidateResponse struct {
+	Pass
+	Pathset    Pathset                     `json:"pathset"`
+	Content    string                      `json:"content"`
+	Producers  []candidateProducerResponse `json:"producers,omitempty"`
+	PRCheckout *candidateCheckout          `json:"pr_checkout,omitempty"`
+}
+
+type candidatePageResponse struct {
+	Candidates []candidateResponse `json:"candidates"`
+	NextCursor *string             `json:"next_cursor"`
+}
+
+var (
+	prMergeRefPattern = regexp.MustCompile(`^refs/pull/[1-9][0-9]*/merge$`)
+	prWorkflowPattern = regexp.MustCompile(`^[^/@]+/[^/@]+/\.github/workflows/[^/@]+\.ya?ml$`)
+	prActorPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*(\[bot\])?$`)
+	prSHAPattern      = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	positiveIDPattern = regexp.MustCompile(`^[1-9][0-9]*$`)
+)
+
+func checkoutForOrigin(origin Origin, tenant string) *candidateCheckout {
+	if origin.Provider != ciauth.GitHub || origin.Issuer != "https://token.actions.githubusercontent.com" ||
+		origin.RepositoryID != tenant || origin.Event != "pull_request" ||
+		!prActorPattern.MatchString(origin.Actor) || strings.EqualFold(origin.Actor, "dependabot[bot]") ||
+		!prMergeRefPattern.MatchString(origin.Ref) || !prSHAPattern.MatchString(origin.SHA) ||
+		origin.SHA != origin.WorkflowSHA || !positiveIDPattern.MatchString(origin.JobID) {
+		return nil
+	}
+	if _, err := strconv.ParseUint(origin.JobID, 10, 64); err != nil {
+		return nil
+	}
+	workflow, ref, ok := strings.Cut(origin.ConfigRef, "@")
+	if !ok || ref != origin.Ref || !prWorkflowPattern.MatchString(workflow) ||
+		(origin.JobWorkflowRef != "" && origin.JobWorkflowRef != origin.ConfigRef) {
+		return nil
+	}
+	return &candidateCheckout{SHA: origin.SHA, JobID: origin.JobID}
+}
+
+func sealedCandidatePage(page CandidatePage, tenant string) candidatePageResponse {
+	result := candidatePageResponse{NextCursor: page.NextCursor}
+	if page.Candidates != nil {
+		result.Candidates = make([]candidateResponse, 0, len(page.Candidates))
+	}
+	for _, candidate := range page.Candidates {
+		row := candidateResponse{
+			Pass: candidate.Pass, Pathset: candidate.Pathset, Content: candidate.Content,
+			PRCheckout: checkoutForOrigin(candidate.Origin, tenant),
+		}
+		for _, producer := range candidate.Producers {
+			row.Producers = append(row.Producers, candidateProducerResponse{
+				Producer: producer, PRCheckout: checkoutForOrigin(producer.Origin, tenant),
+			})
+		}
+		result.Candidates = append(result.Candidates, row)
+	}
+	return result
 }
 
 func respond(w http.ResponseWriter, value any, err error) {
@@ -148,6 +376,23 @@ func replyError(w http.ResponseWriter, err error) {
 }
 func bad(w http.ResponseWriter) { w.WriteHeader(http.StatusBadRequest) }
 func validKey(key string) bool  { return key != "." && key != ".." && keyPattern.MatchString(key) }
+func (h *Handler) validKey(key string) bool {
+	if h.Sealed {
+		return sealedKeyPattern.MatchString(key)
+	}
+	return validKey(key)
+}
+
+// The marker is mandatory in sealed mode and forbidden in plain mode, even
+// when supplied as false or null.
+func (h *Handler) validBlobMode(marker json.RawMessage) bool {
+	if !h.Sealed {
+		return marker == nil
+	}
+	var sealed bool
+	return marker != nil && json.Unmarshal(marker, &sealed) == nil && sealed
+}
+
 func validPathset(p Pathset) bool {
 	return hashPattern.MatchString(p.BlobHash) && p.ID == "ps-"+p.BlobHash
 }
@@ -166,13 +411,6 @@ func (h *Handler) verifyProof(ctx context.Context, repo string, env *Envelope) e
 		defer func() { <-slots }()
 	case <-ctx.Done():
 		return ctx.Err()
-	}
-	exists, err := h.Blobs.Exists(ctx, repo, env.Pathset.BlobHash)
-	if err != nil {
-		return err
-	}
-	if !exists {
-		return ErrNotFound
 	}
 	proof, err := h.Blobs.Read(ctx, repo, env.ProofHash, MaxBlobSize)
 	if err != nil {
@@ -238,7 +476,7 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		if !decode(w, r, &req) {
 			return
 		}
-		if !validKey(req.Key) || (req.Cursor != "" && !pathsetPattern.MatchString(req.Cursor)) {
+		if !h.validKey(req.Key) || (req.Cursor != "" && !pathsetPattern.MatchString(req.Cursor)) {
 			bad(w)
 			return
 		}
@@ -256,7 +494,7 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		if !decode(w, r, &req) {
 			return
 		}
-		if !validKey(req.Key) || (req.Cursor != nil && !sigPattern.MatchString(*req.Cursor)) {
+		if !h.validKey(req.Key) || (req.Cursor != nil && !sigPattern.MatchString(*req.Cursor)) {
 			bad(w)
 			return
 		}
@@ -265,7 +503,11 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			cursor = *req.Cursor
 		}
 		page, err := h.Index.Candidates(ctx, repo, req.Key, cursor, now)
-		respond(w, page, err)
+		if h.Sealed && err == nil {
+			respond(w, sealedCandidatePage(page, repo), nil)
+		} else {
+			respond(w, page, err)
+		}
 	case "/v1/passes:find":
 		var req struct {
 			Key    string  `json:"key"`
@@ -274,7 +516,7 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		if !decode(w, r, &req) {
 			return
 		}
-		if !validKey(req.Key) || len(req.Probes) > 16 {
+		if !h.validKey(req.Key) || len(req.Probes) > 16 {
 			bad(w)
 			return
 		}
@@ -291,16 +533,72 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		respond(w, struct {
 			Passes []Pass `json:"passes"`
 		}{found}, err)
-	case "/v1/passes":
-		var env Envelope
-		if !decode(w, r, &env) {
+	case "/v1/passes:use":
+		var req Usage
+		if !decode(w, r, &req) {
 			return
 		}
-		if !validKey(env.Key) || !sigPattern.MatchString(env.Signature) || !validPathset(env.Pathset) || !contentPattern.MatchString(env.Content) || !hashPattern.MatchString(env.ProofHash) || env.Created > uint64(now.Unix()+600) || env.Created < uint64(now.Unix()-600) || (env.DurationMS != nil && *env.DurationMS > 1<<63-1) {
+		if !h.validKey(req.Key) || !sigPattern.MatchString(req.Signature) || !hashPattern.MatchString(req.ProofHash) {
 			bad(w)
 			return
 		}
-		if err := h.verifyProof(ctx, repo, &env); err != nil {
+		req.idle, req.now = idleWindow(h.Idle), h.now
+		err := h.Index.Use(ctx, repo, req, func(hashes map[string]struct{}, until time.Time) error {
+			return h.retainAll(ctx, repo, hashes, until)
+		})
+		if err != nil {
+			replyError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	case "/v1/passes":
+		var wire struct {
+			Envelope
+			Blobs         json.RawMessage `json:"blobs"`
+			RepairLogless json.RawMessage `json:"repair_logless"`
+			SealedProof   json.RawMessage `json:"sealed_proof"`
+			SealedPathset json.RawMessage `json:"sealed_pathset"`
+		}
+		if !decode(w, r, &wire) {
+			return
+		}
+		env := wire.Envelope
+		env.sealed, env.idle = h.Sealed, idleWindow(h.Idle)
+		var proof, pathset string
+		if h.Sealed {
+			if wire.RepairLogless != nil || json.Unmarshal(wire.SealedProof, &proof) != nil || json.Unmarshal(wire.SealedPathset, &pathset) != nil || !hashPattern.MatchString(proof) || !hashPattern.MatchString(pathset) {
+				bad(w)
+				return
+			}
+		} else {
+			proof, pathset = env.ProofHash, env.Pathset.BlobHash
+			if wire.SealedProof != nil || wire.SealedPathset != nil || (wire.RepairLogless != nil && json.Unmarshal(wire.RepairLogless, &env.RepairLogless) != nil) {
+				bad(w)
+				return
+			}
+		}
+		if !h.validKey(env.Key) || !sigPattern.MatchString(env.Signature) || !validPathset(env.Pathset) || !contentPattern.MatchString(env.Content) || !hashPattern.MatchString(env.ProofHash) || env.Created > uint64(now.Unix()+600) || env.Created < uint64(now.Unix()-600) || (env.DurationMS != nil && *env.DurationMS > 1<<63-1) {
+			bad(w)
+			return
+		}
+		hashes := env.trackBlobs(wire.Blobs, proof, pathset)
+		if hashes == nil {
+			bad(w)
+			return
+		}
+		if !h.Sealed {
+			if err := h.verifyProof(ctx, repo, &env); err != nil {
+				replyError(w, err)
+				return
+			}
+		}
+		// Probes only bridge the upload. Protect this publication even if
+		// the upload ran on another revision or crossed a UTC boundary.
+		env.protected = now.Add(env.idle)
+		if len(hashes) > maxRenewableBlobs {
+			env.protected = now.Add(Retention)
+		}
+		if err := h.retainAll(ctx, repo, hashes, env.protected); err != nil {
 			replyError(w, err)
 			return
 		}
@@ -309,32 +607,16 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
-	case "/v1/contradictions":
-		var req struct {
-			Key       string `json:"key"`
-			Signature string `json:"signature"`
-		}
-		if !decode(w, r, &req) {
-			return
-		}
-		if !validKey(req.Key) || !sigPattern.MatchString(req.Signature) {
-			bad(w)
-			return
-		}
-		if err := h.Index.Contradict(ctx, repo, req.Key, req.Signature, origin, now); err != nil {
-			replyError(w, err)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
 	case "/v1/blobs:missing":
 		var req struct {
-			Hash string `json:"hash"`
-			Size int64  `json:"size"`
+			Hash   string          `json:"hash"`
+			Size   int64           `json:"size"`
+			Sealed json.RawMessage `json:"sealed"`
 		}
 		if !decode(w, r, &req) {
 			return
 		}
-		if !hashPattern.MatchString(req.Hash) || req.Size < 0 {
+		if !h.validBlobMode(req.Sealed) || !hashPattern.MatchString(req.Hash) || req.Size < 0 || (h.Sealed && req.Size < 40) {
 			bad(w)
 			return
 		}
@@ -342,7 +624,7 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			w.WriteHeader(http.StatusRequestEntityTooLarge)
 			return
 		}
-		exists, err := h.Blobs.Exists(ctx, repo, req.Hash)
+		exists, err := h.Blobs.Retain(ctx, repo, req.Hash, now.Add(uploadBridge))
 		if err != nil {
 			replyError(w, err)
 			return
@@ -360,21 +642,41 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		respond(w, result, err)
 	case "/v1/blobs:finalize":
 		var req struct {
-			Hash string `json:"hash"`
+			Hash   string          `json:"hash"`
+			Sealed json.RawMessage `json:"sealed"`
+			Digest json.RawMessage `json:"digest"`
 		}
 		if !decode(w, r, &req) {
 			return
 		}
-		if !hashPattern.MatchString(req.Hash) {
+		var digest string
+		if !h.validBlobMode(req.Sealed) || !hashPattern.MatchString(req.Hash) ||
+			(h.Sealed && (json.Unmarshal(req.Digest, &digest) != nil || !hashPattern.MatchString(digest))) ||
+			(!h.Sealed && req.Digest != nil) {
 			bad(w)
 			return
 		}
 		size, err := h.Index.Reservation(ctx, repo, req.Hash, now)
 		if errors.Is(err, ErrNotFound) {
 			// A promoted object stays idempotent after its reservation expires.
-			_, err = h.Blobs.Get(ctx, repo, req.Hash)
+			var exists bool
+			exists, err = h.Blobs.Retain(ctx, repo, req.Hash, now.Add(uploadBridge))
+			if err == nil && !exists {
+				err = ErrNotFound
+			}
 		} else if err == nil {
-			err = h.Blobs.Finalize(ctx, repo, req.Hash, size)
+			if h.Sealed {
+				finalizer, ok := h.Blobs.(interface {
+					FinalizeSealed(context.Context, string, string, string, UploadReservation) error
+				})
+				if !ok {
+					err = errors.New("sealed finalizer unavailable")
+				} else {
+					err = finalizer.FinalizeSealed(ctx, repo, req.Hash, digest, size)
+				}
+			} else {
+				err = h.Blobs.Finalize(ctx, repo, req.Hash, size)
+			}
 		}
 		if err != nil {
 			replyError(w, err)
@@ -383,12 +685,13 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		w.WriteHeader(http.StatusNoContent)
 	case "/v1/blobs:get":
 		var req struct {
-			Hash string `json:"hash"`
+			Hash   string          `json:"hash"`
+			Sealed json.RawMessage `json:"sealed"`
 		}
 		if !decode(w, r, &req) {
 			return
 		}
-		if !hashPattern.MatchString(req.Hash) {
+		if !h.validBlobMode(req.Sealed) || !hashPattern.MatchString(req.Hash) {
 			bad(w)
 			return
 		}

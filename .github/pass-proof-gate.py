@@ -139,6 +139,51 @@ def evidence(read):
     raise EvidenceError("cannot read deployment evidence")
 
 
+def wait_for_release(sha):
+    # Release and its consumers start independently. Only observe the
+    # main-branch release for this commit, never a PR or an older build.
+    path = f"repos/{REPOSITORY}/actions/workflows/release.yml/runs?event=push&branch=main&head_sha={sha}&per_page=2"
+    deadline = time.monotonic() + 1500
+    run_id = None
+    while True:
+        listing = json.loads(api(path))
+        runs = listing.get("workflow_runs")
+        if run_id is None and runs == [] and listing.get("total_count") == 0:
+            return  # A collector-only change still checks the published client in route.
+        if not isinstance(runs, list) or len(runs) != 1 or listing.get("total_count") != 1:
+            raise EvidenceError("incomplete or ambiguous release history")
+        run = runs[0]
+        if (run.get("head_sha") != sha or run.get("head_branch") != "main" or run.get("event") != "push"
+                or type(run.get("id")) is not int or run["id"] <= 0 or run_id not in (None, run["id"])):
+            raise EvidenceError("mismatched release identity")
+        run_id = run["id"]
+        if run.get("status") == "completed":
+            if run.get("conclusion") != "success":
+                raise EvidenceError(f"Release run {run_id} did not succeed")
+            return
+        if run.get("status") not in {"queued", "in_progress", "requested", "waiting", "pending"}:
+            raise EvidenceError("unknown release state")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise EvidenceError(f"Release run {run_id} is still pending; client read not verified")
+        time.sleep(min(30, remaining))
+
+
+def check_pages_release(sha, version):
+    if not SHA.fullmatch(sha) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise EvidenceError("invalid commit or documented version")
+
+    def published():
+        latest = json.loads(api(f"repos/{REPOSITORY}/releases/latest"))
+        return latest.get("tag_name") == f"v{version}" and latest.get("draft") is False and latest.get("prerelease") is False
+
+    if published():
+        return
+    wait_for_release(sha)
+    if not published():
+        raise EvidenceError(f"documentation requires published v{version}")
+
+
 def output(deploy, reason, sha=None, mode=None):
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
         print(("Deploy admitted: " if deploy else "Not a deploy: ") + reason, file=summary)
@@ -172,6 +217,10 @@ def main():
             output(False, f"{source}: commit is not on refs/heads/main")
             return 0
         mode = evidence(lambda: mode_from_log(api(f"repos/{REPOSITORY}/actions/jobs/{job_id}/logs", log=True)))
+        if mode == "on":
+            wait_for_release(sha)
+            if evidence(lambda: current_attempt(run_id)) != attempt:
+                raise EvidenceError("Collector attempt changed during publication")
         output(True, source, sha, mode)
         return 0
     except Exception as error:
@@ -183,4 +232,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if sys.argv[1:2] == ["--pages"]:
+        check_pages_release(os.environ["GITHUB_SHA"], sys.argv[2])
+    else:
+        sys.exit(main())

@@ -7,6 +7,8 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 pub(crate) const MAX_FRAME: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_BLOB_CHUNK: usize = 2 * 1024 * 1024;
@@ -114,11 +116,80 @@ impl Pass {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PrCheckout {
+    pub sha: String,
+    pub job_id: String,
+}
+
+#[cfg(unix)]
+impl PrCheckout {
+    fn valid(&self) -> bool {
+        self.sha.len() == 40
+            && self
+                .sha
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            && !self.job_id.starts_with('0')
+            && self.job_id.bytes().all(|byte| byte.is_ascii_digit())
+            && self.job_id.parse::<u64>().is_ok_and(|id| id > 0)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct Producer {
+    origin: Origin,
+    proof_hash: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
+    pr_checkout: Option<PrCheckout>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Candidate {
     #[serde(flatten)]
     pub pass: Pass,
     pub pathset: PathsetRef,
     pub content: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
+    pub pr_checkout: Option<PrCheckout>,
+    // A planner receipt must match the producer, even when it finished after
+    // another runner published the same signature. All share the same veto.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub producers: Vec<Producer>,
+}
+
+#[cfg(unix)]
+impl Candidate {
+    pub(crate) fn evidence_for<'a>(
+        &'a self,
+        run_id: &'a str,
+        run_attempt: u64,
+    ) -> impl Iterator<Item = (&'a str, Option<&'a PrCheckout>)> {
+        std::iter::once((
+            &self.pass.origin,
+            self.pass.proof_hash.as_str(),
+            self.pr_checkout.as_ref(),
+        ))
+        .chain(
+            self.producers
+                .iter()
+                .map(|p| (&p.origin, p.proof_hash.as_str(), p.pr_checkout.as_ref())),
+        )
+        .filter_map(move |(origin, hash, checkout)| {
+            (self.pass.contested_by.is_none()
+                && origin.run_id == run_id
+                && origin.run_attempt == run_attempt)
+                .then_some((hash, checkout))
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -126,6 +197,14 @@ pub(crate) struct CandidatePage {
     pub candidates: Vec<Candidate>,
     #[serde(deserialize_with = "deserialize_required_option")]
     pub next_cursor: Option<String>,
+}
+
+fn deserialize_present_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 fn deserialize_required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -151,6 +230,13 @@ pub(crate) fn valid_candidate_page(
         && cursor.is_none_or(valid_candidate_cursor)
         && candidates.iter().all(|candidate| {
             candidate.pass.valid()
+                && candidate.pr_checkout.as_ref().is_none_or(PrCheckout::valid)
+                && candidate.producers.len() <= 7
+                && candidate.producers.iter().all(|p| {
+                    p.origin.valid()
+                        && valid_hash(&p.proof_hash)
+                        && p.pr_checkout.as_ref().is_none_or(PrCheckout::valid)
+                })
                 && candidate.pathset.valid()
                 && candidate.content.strip_prefix("c-").is_some_and(valid_hash)
                 && cursor.is_none_or(|before| candidate.pass.signature.as_str() > before)
@@ -237,6 +323,11 @@ pub(crate) enum Request {
     Find {
         key: String,
         probes: Vec<Probe>,
+    },
+    Use {
+        key: String,
+        signature: String,
+        proof_hash: String,
     },
     Publish {
         publication_id: String,
@@ -421,6 +512,65 @@ impl From<io::Error> for CallError {
 }
 
 #[cfg(unix)]
+const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum CandidateRead {
+    Lookup,
+    #[cfg(any(target_os = "linux", test))]
+    Watch,
+}
+
+#[cfg(unix)]
+impl CandidateRead {
+    fn page(
+        self,
+        overall: Option<Instant>,
+        mut read: impl FnMut(Instant) -> Result<CandidatePage, CallError>,
+    ) -> Result<CandidatePage, CallError> {
+        use ring::rand::SecureRandom;
+
+        let start = Instant::now();
+        let end = overall.map_or(start + CALL_TIMEOUT, |d| d.min(start + CALL_TIMEOUT));
+        let mut refused = match read(end) {
+            Err(err) if matches!(self, Self::Lookup) && err.code == "rate_limited" => err,
+            result => return result,
+        };
+
+        // The service refills one token per 100 ms. Spread competing jobs
+        // across the next second, leaving room for another round trip.
+        let mut bytes = [0; 4];
+        if ring::rand::SystemRandom::new().fill(&mut bytes).is_err() {
+            return Err(refused);
+        }
+        let wait = Duration::from_micros(100_000 + u64::from(u32::from_ne_bytes(bytes)) % 900_000);
+        let now = Instant::now();
+        if end.saturating_duration_since(now) <= wait + now.duration_since(start) {
+            return Err(refused);
+        }
+        std::thread::sleep(wait);
+        if Instant::now() >= end {
+            return Err(refused);
+        }
+        match read(end) {
+            // An authentication failure must still prevent publication.
+            Err(err) if err.code == "unauthenticated" => Err(err),
+            Err(err) => {
+                // Preserve the throttle for the planner's circuit breaker.
+                refused.message = if err.code == "rate_limited" {
+                    "pass service rate limit exceeded after one retry".into()
+                } else {
+                    "pass service rate limit exceeded; retry failed".into()
+                };
+                Err(refused)
+            }
+            ok => ok,
+        }
+    }
+}
+
+#[cfg(unix)]
 impl Client {
     pub(crate) fn configured() -> Option<Self> {
         if std::env::var("STOOP_PASS_MODE").as_deref() != Ok("on") {
@@ -443,8 +593,15 @@ impl Client {
         request: &T,
         overall: Option<std::time::Instant>,
     ) -> Result<Response, CallError> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let deadline = overall.map_or(deadline, |end| end.min(deadline));
+        let deadline = Instant::now() + CALL_TIMEOUT;
+        self.call_until(request, overall.map_or(deadline, |end| end.min(deadline)))
+    }
+
+    fn call_until<T: Serialize>(
+        &self,
+        request: &T,
+        deadline: Instant,
+    ) -> Result<Response, CallError> {
         let response = exchange(&self.socket, request, deadline)?;
         match response {
             Response::Error { code, message } => Err(CallError { code, message }),
@@ -456,7 +613,7 @@ impl Client {
         &self,
         key: &str,
         cursor: Option<&str>,
-        deadline: Option<std::time::Instant>,
+        deadline: Instant,
     ) -> Result<CandidatePage, CallError> {
         #[derive(Serialize)]
         struct CandidateRequest<'a> {
@@ -465,7 +622,7 @@ impl Client {
             #[serde(skip_serializing_if = "Option::is_none")]
             cursor: Option<&'a str>,
         }
-        let response = self.call(
+        let response = self.call_until(
             &CandidateRequest {
                 op: "candidates",
                 key,
@@ -495,19 +652,42 @@ impl Client {
         key: &str,
         deadline: Option<std::time::Instant>,
     ) -> Result<(), CallError> {
-        self.candidate_page(key, None, deadline).map(|_| ())
+        CandidateRead::Lookup
+            .page(deadline, |end| self.candidate_page(key, None, end))
+            .map(|_| ())
     }
 
     #[allow(dead_code)] // Used by the shared-pass consumer in the companion core change.
     pub(crate) fn candidates(
         &self,
         key: &str,
-        deadline: Option<std::time::Instant>,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<Candidate>, CallError> {
+        self.scan_candidates(key, deadline, CandidateRead::Lookup)
+    }
+
+    // The watcher already polls. A throttle should shed this poll's work.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn watch_candidates(
+        &self,
+        key: &str,
+        deadline: Instant,
+    ) -> Result<Vec<Candidate>, CallError> {
+        self.scan_candidates(key, Some(deadline), CandidateRead::Watch)
+    }
+
+    fn scan_candidates(
+        &self,
+        key: &str,
+        deadline: Option<Instant>,
+        read: CandidateRead,
     ) -> Result<Vec<Candidate>, CallError> {
         let mut cursor: Option<String> = None;
         let mut all = Vec::new();
         for _ in 0..MAX_CANDIDATE_PAGES {
-            let page = self.candidate_page(key, cursor.as_deref(), deadline)?;
+            let page = read.page(deadline, |end| {
+                self.candidate_page(key, cursor.as_deref(), end)
+            })?;
             all.extend(page.candidates);
             let Some(next) = page.next_cursor else {
                 return Ok(all);
@@ -621,6 +801,28 @@ impl Client {
             }
         }
         Err(invalid_response())
+    }
+
+    /// Best effort: only wait for the local relay to accept the notice.
+    pub(crate) fn record_use(
+        &self,
+        key: &str,
+        signature: &str,
+        proof_hash: &str,
+    ) -> Result<(), CallError> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        match self.call(
+            &Request::Use {
+                key: key.into(),
+                signature: signature.into(),
+                proof_hash: proof_hash.into(),
+            },
+            Some(deadline),
+        )? {
+            Response::Ok => Ok(()),
+            Response::Queued { instance_id } if valid_instance(&instance_id) => Ok(()),
+            _ => Err(invalid_response()),
+        }
     }
 
     pub(crate) fn contradict(&self, key: &str, signature: &str) -> Result<(), CallError> {
@@ -1079,6 +1281,121 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn receipt_selects_only_its_own_producers_under_one_contest() {
+        let mut value = candidate_json(1);
+        let hash = "b".repeat(64);
+        value["pr_checkout"] = serde_json::json!({"sha":"a".repeat(40),"job_id":"1"});
+        value["producers"] = serde_json::json!([
+            {"origin":{"run_id":"43","run_attempt":2},"proof_hash":hash,
+             "pr_checkout":{"sha":"b".repeat(40),"job_id":"2"}},
+            {"origin":{"run_id":"43","run_attempt":2},"proof_hash":hash}
+        ]);
+        let mut row: Candidate = serde_json::from_value(value).unwrap();
+        let valid = |row: &Candidate| valid_candidate_page(std::slice::from_ref(row), None, None);
+        assert!(valid(&row));
+        let primary = row.evidence_for("42", 1).next().unwrap();
+        assert_eq!(primary.0, row.pass.proof_hash);
+        assert_eq!(primary.1.unwrap().sha, "a".repeat(40));
+        let alternate: Vec<_> = row.evidence_for("43", 2).collect();
+        assert_eq!(alternate.len(), 2);
+        assert_eq!(alternate[0].0, hash);
+        assert_eq!(alternate[0].1.unwrap().job_id, "2");
+        assert_eq!(alternate[1], (hash.as_str(), None));
+        assert_eq!(row.evidence_for("43", 1).next(), None);
+        row.pass.contested_by = Some(row.pass.origin.clone());
+        assert_eq!(row.evidence_for("42", 1).next(), None);
+        assert_eq!(row.evidence_for("43", 2).next(), None);
+        row.producers[0].origin.run_attempt = 0;
+        assert!(!valid(&row));
+        row.producers[0].origin.run_attempt = 2;
+        row.producers = vec![row.producers[0].clone(); 8];
+        assert!(!valid(&row));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkout_metadata_requires_canonical_sha_and_job_id_on_each_producer() {
+        let checkout = serde_json::json!({"sha":"a".repeat(40),"job_id":"18446744073709551615"});
+        let mut row = candidate_json(1);
+        row["pr_checkout"] = checkout.clone();
+        row["producers"] = serde_json::json!([
+            {"origin":{"run_id":"43","run_attempt":2},"proof_hash":"b".repeat(64),"pr_checkout":checkout}
+        ]);
+        let parse = |value| serde_json::from_value::<Candidate>(value);
+        let candidate = parse(row.clone()).unwrap();
+        assert!(valid_candidate_page(
+            std::slice::from_ref(&candidate),
+            None,
+            None
+        ));
+        assert_eq!(serde_json::to_value(candidate).unwrap(), row);
+
+        for invalid in [
+            serde_json::json!(null),
+            serde_json::json!({}),
+            serde_json::json!({"sha":"A".repeat(40),"job_id":"1"}),
+            serde_json::json!({"sha":"a".repeat(39),"job_id":"1"}),
+            serde_json::json!({"sha":"g".repeat(40),"job_id":"1"}),
+            serde_json::json!({"sha":"a".repeat(40),"job_id":1}),
+            serde_json::json!({"sha":"a".repeat(40),"job_id":""}),
+            serde_json::json!({"sha":"a".repeat(40),"job_id":"0"}),
+            serde_json::json!({"sha":"a".repeat(40),"job_id":"01"}),
+            serde_json::json!({"sha":"a".repeat(40),"job_id":"+1"}),
+            serde_json::json!({"sha":"a".repeat(40),"job_id":"18446744073709551616"}),
+        ] {
+            for alternate in [false, true] {
+                let mut value = row.clone();
+                if alternate {
+                    value["producers"][0]["pr_checkout"] = invalid.clone();
+                } else {
+                    value["pr_checkout"] = invalid.clone();
+                }
+                assert!(
+                    parse(value).map_or(true, |candidate| !valid_candidate_page(
+                        &[candidate],
+                        None,
+                        None
+                    )),
+                    "accepted {invalid} on alternate={alternate}"
+                );
+            }
+        }
+        let legacy = parse(candidate_json(1)).unwrap();
+        assert!(valid_candidate_page(
+            std::slice::from_ref(&legacy),
+            None,
+            None
+        ));
+        assert_eq!(legacy.evidence_for("42", 1).next().unwrap().1, None);
+        assert!(serde_json::to_value(legacy)
+            .unwrap()
+            .get("pr_checkout")
+            .is_none());
+    }
+
+    #[test]
+    fn publish_request_does_not_carry_client_checkout_metadata() {
+        let checkout = serde_json::json!({"sha":"a".repeat(40),"job_id":"1"});
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "op":"publish",
+            "publication_id":"id",
+            "envelope":{
+                "key":"key", "signature":"signature",
+                "pathset":{"id":"id","blob_hash":"hash"},
+                "content":"content", "proof_hash":"proof", "created":1,
+                "duration_ms":null, "pr_checkout":checkout
+            },
+            "offset":0, "total":0, "required_blobs":[],
+            "pr_checkout":checkout
+        }))
+        .unwrap();
+        let serialized = serde_json::to_value(request).unwrap();
+        assert!(serialized.get("pr_checkout").is_none());
+        assert!(serialized["envelope"].get("pr_checkout").is_none());
+    }
+
+    #[cfg(unix)]
     fn candidate_page_server(
         name: &str,
         pages: Vec<serde_json::Value>,
@@ -1197,6 +1514,123 @@ mod tests {
             assert_eq!(server.join().unwrap().len(), 1);
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_foreground_throttle_can_retry_within_the_original_deadline() {
+        let refused = |code: &str| CallError {
+            code: code.into(),
+            message: "denied".into(),
+        };
+        for (kind, code, remaining) in [
+            (
+                CandidateRead::Lookup,
+                "rate_limited",
+                Duration::from_millis(50),
+            ),
+            (CandidateRead::Watch, "rate_limited", CALL_TIMEOUT),
+            (CandidateRead::Lookup, "unauthenticated", CALL_TIMEOUT),
+            (CandidateRead::Lookup, "invalid", CALL_TIMEOUT),
+            (CandidateRead::Lookup, "too_large", CALL_TIMEOUT),
+            (CandidateRead::Lookup, "unavailable", CALL_TIMEOUT),
+        ] {
+            let mut calls = 0;
+            let Err(err) = kind.page(Some(Instant::now() + remaining), |_| {
+                calls += 1;
+                Err(refused(code))
+            }) else {
+                panic!("unexpected successful page")
+            };
+            assert_eq!((err.code.as_str(), calls), (code, 1));
+        }
+
+        for next in ["rate_limited", "unavailable", "unauthenticated"] {
+            let mut deadlines = Vec::new();
+            let start = Instant::now();
+            let Err(err) = CandidateRead::Lookup.page(None, |end| {
+                deadlines.push(end);
+                assert!(deadlines.len() <= 2);
+                Err(refused(if deadlines.len() == 1 {
+                    "rate_limited"
+                } else {
+                    next
+                }))
+            }) else {
+                panic!("unexpected successful retry")
+            };
+            assert_eq!(deadlines.len(), 2);
+            assert_eq!(deadlines[0], deadlines[1]);
+            assert!(start.elapsed() >= Duration::from_millis(100));
+            assert_eq!(
+                err.code,
+                if next == "unauthenticated" {
+                    next
+                } else {
+                    "rate_limited"
+                }
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn throttled_candidate_reads_resume_at_the_same_cursor() {
+        let cursor = format!("s-{:064x}", 1);
+        let limited =
+            serde_json::json!({"type":"error","code":"rate_limited","message":"slow down"});
+        let (client, server, root) = candidate_page_server(
+            "retry",
+            vec![
+                limited.clone(),
+                serde_json::json!({"type":"candidates","candidates":[],"next_cursor":null}),
+                serde_json::json!({"type":"candidates","candidates":[candidate_json(1)],"next_cursor":cursor}),
+                limited,
+                serde_json::json!({"type":"candidates","candidates":[candidate_json(2)],"next_cursor":null}),
+            ],
+        );
+        client.preflight("command-key", None).unwrap();
+        let found = client.candidates("command-key", None).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].pass.signature, cursor);
+        assert_eq!(found[1].pass.signature, format!("s-{:064x}", 2));
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests,
+            [None, None, None, Some(cursor.clone()), Some(cursor)].map(|cursor| {
+                Request::Candidates {
+                    key: "command-key".into(),
+                    cursor,
+                }
+            })
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watcher_defers_a_throttled_page_until_its_next_poll() {
+        let (client, server, root) = candidate_page_server(
+            "watch",
+            vec![
+                serde_json::json!({"type":"error","code":"rate_limited","message":"slow down"}),
+                serde_json::json!({"type":"candidates","candidates":[],"next_cursor":null}),
+            ],
+        );
+        let end = Instant::now() + CALL_TIMEOUT;
+        assert_eq!(
+            client
+                .watch_candidates("command-key", end)
+                .unwrap_err()
+                .code,
+            "rate_limited"
+        );
+        assert!(client
+            .watch_candidates("command-key", end)
+            .unwrap()
+            .is_empty());
+        server.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

@@ -27,7 +27,8 @@ import (
 
 type config struct {
 	project, database, bucket, origin, account, port string
-	enabled                                          bool
+	enabled, sealed                                  bool
+	idle                                             time.Duration
 	repositories                                     map[string]int64
 	providers                                        ciauth.Config
 }
@@ -104,6 +105,20 @@ func readConfig() (config, error) {
 	if err != nil {
 		return config{}, errors.New("invalid pass switch")
 	}
+	if raw, ok := os.LookupEnv("PASSES_SEALED"); ok {
+		c.sealed, err = strconv.ParseBool(raw)
+		if err != nil {
+			return config{}, errors.New("invalid sealed switch")
+		}
+	}
+	c.idle = passes.Retention
+	if raw, ok := os.LookupEnv("PASSES_IDLE_DAYS"); ok {
+		days, err := strconv.Atoi(raw)
+		if err != nil || days < 1 || days > int(passes.Retention/(24*time.Hour)) {
+			return config{}, errors.New("invalid pass idle window")
+		}
+		c.idle = time.Duration(days) * 24 * time.Hour
+	}
 	parsed, err := url.Parse(c.origin)
 	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return config{}, errors.New("invalid pass origin")
@@ -152,7 +167,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	handler := &passes.Handler{Enabled: cfg.enabled, Verifier: verifier, Index: &passes.Firestore{Client: db}, Blobs: &passes.GCS{Client: objects, Bucket: cfg.bucket, ServiceAccount: cfg.account, IAM: iam}, Allowlist: cfg.repositories}
+	handler := &passes.Handler{
+		Enabled: cfg.enabled, Sealed: cfg.sealed, Idle: cfg.idle, Verifier: verifier,
+		Index: &passes.Firestore{Client: db}, Allowlist: cfg.repositories,
+		Blobs: &passes.GCS{Client: objects, Bucket: cfg.bucket, ServiceAccount: cfg.account, IAM: iam, Sealed: cfg.sealed, Idle: cfg.idle},
+	}
 	server := &http.Server{Addr: net.JoinHostPort("", cfg.port), Handler: handler, ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10, ErrorLog: log.New(io.Discard, "", 0), DisableGeneralOptionsHandler: true}
 	done := make(chan error, 1)
 	go func() { done <- server.ListenAndServe() }()

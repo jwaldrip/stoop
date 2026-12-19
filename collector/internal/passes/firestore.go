@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"math"
 	"strconv"
 	"time"
 
@@ -22,12 +23,23 @@ type (
 )
 
 type storedPass struct {
-	Pass        Pass      `firestore:"pass"`
-	Pathset     string    `firestore:"pathset"`
-	Content     string    `firestore:"content"`
-	DurationMS  *int64    `firestore:"duration_ms"`
+	Pass        Pass       `firestore:"pass"`
+	Pathset     string     `firestore:"pathset"`
+	Content     string     `firestore:"content"`
+	DurationMS  *int64     `firestore:"duration_ms"`
+	ExpireAt    time.Time  `firestore:"expire_at"`
+	RetainUntil *time.Time `firestore:"retain_until,omitempty"`
+	Manifest    string     `firestore:"manifest,omitempty"`
+	LogVerified *bool      `firestore:"log_verified,omitempty"`
+	Producers   []Producer `firestore:"producers,omitempty"`
+}
+
+// A veto occupies the same document as the eventual pass so Firestore retries
+// concurrent publish and contradict transactions against the same version.
+type storedVeto struct {
+	VetoOnly    bool      `firestore:"veto_only"`
+	ContestedBy Origin    `firestore:"contested_by"`
 	ExpireAt    time.Time `firestore:"expire_at"`
-	LogVerified *bool     `firestore:"log_verified,omitempty"`
 }
 type quota struct {
 	Days map[string]int64 `firestore:"days"`
@@ -41,18 +53,37 @@ func (s *Firestore) key(repo, key string) *firestore.DocumentRef {
 	return s.repo(repo).Collection("keys").Doc(key)
 }
 
-// Allow uses a shared token bucket, so overlapping Cloud Run revisions and
-// cold starts do not each reset the repository's request budget.
 func (s *Firestore) Allow(ctx context.Context, repo string, now time.Time) (bool, error) {
-	ref := s.repo(repo).Collection("quota").Doc("rate")
+	_, ok, err := s.reserveRate(ctx, repo, now, 0, nil)
+	return ok, err
+}
+
+// AllowUse cannot spend tokens needed by reads, publications or vetoes.
+func (s *Firestore) AllowUse(ctx context.Context, repo string, now time.Time) (bool, error) {
+	_, ok, err := s.take(ctx, repo, "use_rate", now, 0, nil)
+	return ok, err
+}
+
+func (s *Firestore) reserveRate(ctx context.Context, repo string, now time.Time, limit time.Duration, claim func() bool) (time.Time, bool, error) {
+	return s.take(ctx, repo, "rate", now, limit, claim)
+}
+
+// A future Last with zero tokens reserves all refills through Last. Older
+// revisions already treat this state as empty and cannot spend those slots.
+func (s *Firestore) take(ctx context.Context, repo, bucketID string, now time.Time, limit time.Duration, claim func() bool) (time.Time, bool, error) {
+	const burst, interval = 60, time.Second / 10
+	ref := s.repo(repo).Collection("quota").Doc(bucketID)
 	type bucket struct {
 		Tokens float64   `firestore:"tokens"`
 		Last   time.Time `firestore:"last"`
 	}
-	allowed := false
+	var start time.Time
+	var allowed bool
 	err := s.Client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		// Only the transaction attempt that commits can grant admission.
+		start, allowed = now, false
 		snap, err := tx.Get(ref)
-		b := bucket{Tokens: 60, Last: now}
+		b := bucket{Tokens: burst, Last: now}
 		if err != nil && !notFound(err) {
 			return err
 		}
@@ -60,26 +91,33 @@ func (s *Firestore) Allow(ctx context.Context, repo string, now time.Time) (bool
 			if err := snap.DataTo(&b); err != nil {
 				return err
 			}
-			if b.Tokens < 0 || b.Tokens > 60 || b.Last.IsZero() {
+			if !(b.Tokens >= 0 && b.Tokens <= burst) || b.Last.IsZero() {
 				return ErrInvalid
 			}
-			if elapsed := now.Sub(b.Last).Seconds(); elapsed > 0 {
-				b.Tokens += elapsed * 10
-				if b.Tokens > 60 {
-					b.Tokens = 60
-				}
+			if elapsed := now.Sub(b.Last); elapsed > 0 {
+				b.Tokens = min(burst, b.Tokens+float64(elapsed)/float64(interval))
 				b.Last = now
 			}
 		}
-		if b.Tokens < 1 {
-			allowed = false
-			return nil
+		if b.Tokens >= 1 {
+			b.Tokens--
+		} else {
+			if limit <= 0 {
+				return nil
+			}
+			// Firestore timestamps have microsecond precision. Never round
+			// down a partial refill and let another request spend it early.
+			next := b.Last.Add(time.Duration(math.Ceil((1 - b.Tokens) * float64(interval))))
+			next = next.Add(time.Microsecond - 1).Truncate(time.Microsecond)
+			if next.Sub(now) > limit || (claim != nil && !claim()) {
+				return nil
+			}
+			start, b = next, bucket{Last: next}
 		}
-		b.Tokens--
 		allowed = true
 		return tx.Set(ref, b)
 	})
-	return allowed, err
+	return start, allowed && err == nil, err
 }
 
 func (s *Firestore) Pathsets(ctx context.Context, repo, key, cursor string, now time.Time) (PathsetPage, error) {
@@ -118,6 +156,7 @@ func (s *Firestore) Pathsets(ctx context.Context, repo, key, cursor string, now 
 // Expired records still advance the cursor until Firestore's TTL removes them.
 func (s *Firestore) Candidates(ctx context.Context, repo, key, cursor string, now time.Time) (CandidatePage, error) {
 	const pageSize = 16
+	// Cap reads, not results. A filtered page can be empty and still have a cursor.
 	query := s.key(repo, key).Collection("passes").OrderBy(firestore.DocumentID, firestore.Asc).Limit(pageSize + 1)
 	if cursor != "" {
 		query = query.StartAfter(cursor)
@@ -139,6 +178,16 @@ func (s *Firestore) Candidates(ctx context.Context, repo, key, cursor string, no
 			return page, nil
 		}
 		last = doc.Ref.ID
+		veto, err := storedVetoOnly(doc.Data())
+		if err != nil {
+			return CandidatePage{}, err
+		}
+		if veto {
+			if !sigPattern.MatchString(doc.Ref.ID) {
+				return CandidatePage{}, ErrInvalid
+			}
+			continue
+		}
 		var item storedPass
 		if err := doc.DataTo(&item); err != nil {
 			return CandidatePage{}, err
@@ -149,18 +198,78 @@ func (s *Firestore) Candidates(ctx context.Context, repo, key, cursor string, no
 		if !item.ExpireAt.After(now) {
 			continue
 		}
-		if !sigPattern.MatchString(last) || item.Pass.Signature != last ||
-			!hashPattern.MatchString(item.Pass.ProofHash) || !pathsetPattern.MatchString(item.Pathset) ||
-			!contentPattern.MatchString(item.Content) || item.Pass.Origin.RunID == "" || item.Pass.Origin.RunAttempt <= 0 ||
-			(item.Pass.ContestedBy != nil && (item.Pass.ContestedBy.RunID == "" || item.Pass.ContestedBy.RunAttempt <= 0)) {
-			return CandidatePage{}, ErrInvalid
+		candidate, err := candidateFromStored(last, item)
+		if err != nil {
+			return CandidatePage{}, err
 		}
-		page.Candidates = append(page.Candidates, Candidate{
-			Pass:    item.Pass,
-			Pathset: Pathset{ID: item.Pathset, BlobHash: item.Pathset[3:]},
-			Content: item.Content,
-		})
+		page.Candidates = append(page.Candidates, candidate)
 	}
+}
+
+func candidateFromStored(signature string, item storedPass) (Candidate, error) {
+	if !sigPattern.MatchString(signature) || item.Pass.Signature != signature ||
+		!hashPattern.MatchString(item.Pass.ProofHash) || !pathsetPattern.MatchString(item.Pathset) ||
+		!contentPattern.MatchString(item.Content) || item.Pass.Origin.RunID == "" || item.Pass.Origin.RunAttempt <= 0 ||
+		(item.Pass.ContestedBy != nil && (item.Pass.ContestedBy.RunID == "" || item.Pass.ContestedBy.RunAttempt <= 0)) ||
+		!validProducers(item) {
+		return Candidate{}, ErrInvalid
+	}
+	return Candidate{
+		Pass:      item.Pass,
+		Pathset:   Pathset{ID: item.Pathset, BlobHash: item.Pathset[3:]},
+		Content:   item.Content,
+		Producers: item.Producers,
+	}, nil
+}
+
+func sameProducer(a, b Producer) bool {
+	return a.ProofHash == b.ProofHash && a.Origin.RunID == b.Origin.RunID && a.Origin.RunAttempt == b.Origin.RunAttempt
+}
+
+func validProducers(item storedPass) bool {
+	if len(item.Producers) > 7 {
+		return false
+	}
+	primary := Producer{Origin: item.Pass.Origin, ProofHash: item.Pass.ProofHash}
+	for i, producer := range item.Producers {
+		if producer.Origin.RunID == "" || producer.Origin.RunAttempt <= 0 || !hashPattern.MatchString(producer.ProofHash) || sameProducer(producer, primary) {
+			return false
+		}
+		for _, prior := range item.Producers[:i] {
+			if sameProducer(producer, prior) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// mergeProducers leaves the first winner and its expiration untouched.
+func mergeProducers(old storedPass, env Envelope, origin Origin) ([]Producer, bool, error) {
+	if !validProducers(old) {
+		return nil, false, ErrInvalid
+	}
+	if old.Pass.ContestedBy != nil || old.Pathset != env.Pathset.ID || old.Content != env.Content {
+		return nil, false, nil
+	}
+	next := Producer{Origin: origin, ProofHash: env.ProofHash, Manifest: env.manifest}
+	if sameProducer(next, Producer{Origin: old.Pass.Origin, ProofHash: old.Pass.ProofHash}) {
+		return nil, false, nil
+	}
+	for _, prior := range old.Producers {
+		if sameProducer(next, prior) {
+			return nil, false, nil
+		}
+	}
+	producers := make([]Producer, 1, 7)
+	producers[0] = next
+	for _, prior := range old.Producers {
+		if len(producers) == 7 {
+			break
+		}
+		producers = append(producers, prior)
+	}
+	return producers, true, nil
 }
 
 func (s *Firestore) Find(ctx context.Context, repo, key string, probes []Probe, now time.Time) ([]Pass, error) {
@@ -210,13 +319,48 @@ func (s *Firestore) Find(ctx context.Context, repo, key string, probes []Probe, 
 	return out, nil
 }
 
+// storedVetoOnly recognizes only the complete reserved row shape. A damaged
+// pass must never be mistaken for an absent candidate.
+func storedVetoOnly(data map[string]interface{}) (bool, error) {
+	marker, exists := data["veto_only"]
+	if !exists {
+		return false, nil
+	}
+	if marker != true || len(data) != 3 {
+		return false, ErrInvalid
+	}
+	expiry, ok := data["expire_at"].(time.Time)
+	if !ok || expiry.IsZero() {
+		return false, ErrInvalid
+	}
+	origin, ok := data["contested_by"].(map[string]interface{})
+	if !ok {
+		return false, ErrInvalid
+	}
+	run, ok := origin["run_id"].(string)
+	if !ok || run == "" {
+		return false, ErrInvalid
+	}
+	attempt, ok := origin["run_attempt"].(int64)
+	if !ok || attempt <= 0 {
+		return false, ErrInvalid
+	}
+	return true, nil
+}
+
 // requireStoredFields refuses a pass row whose expiry or contest field is absent. DataTo leaves an absent field at its Go zero value, so
 // a veto missing expire_at would read as expired and drop out, and a row missing pass.contested_by would read as explicitly uncontested.
 // Publish always writes both (contested_by as null, inside the pass map), so an absent one means the row was damaged or written by
 // something else.
 func requireStoredFields(data map[string]interface{}) error {
-	if expires, ok := data["expire_at"].(time.Time); !ok || expires.IsZero() {
+	expires, ok := data["expire_at"].(time.Time)
+	if !ok || expires.IsZero() {
 		return ErrInvalid
+	}
+	if raw, exists := data["retain_until"]; exists {
+		if ceiling, ok := raw.(time.Time); !ok || ceiling.Before(expires) {
+			return ErrInvalid
+		}
 	}
 	pass, ok := data["pass"].(map[string]interface{})
 	if !ok {
@@ -230,18 +374,69 @@ func requireStoredFields(data map[string]interface{}) error {
 
 func notFound(err error) bool { return status.Code(err) == codes.NotFound }
 
-// duplicateUpdates may upgrade a legacy record only after the handler verified
-// the replacement log. Expiry, pathset, content, and any veto are unchanged.
-func duplicateUpdates(old storedPass, env Envelope, origin Origin, duration *int64) []firestore.Update {
+// A duplicate can add a sealed producer or repair a verified legacy log. Only
+// an accepted proof gets a manifest; neither operation resets the deadline.
+func publishDuplicateUpdates(old storedPass, env Envelope, origin Origin, duration *int64) ([]firestore.Update, bool, error) {
 	updates := []firestore.Update{{Path: "duration_ms", Value: duration}}
+	// A duplicate can come from a revision with a shorter idle window.
+	// Its files must cover the current pass before we advertise them.
+	if env.protected.Before(old.ExpireAt) {
+		return updates, false, nil
+	}
+	if old.RetainUntil == nil {
+		env.manifest = ""
+	}
+	if env.sealed {
+		producers, changed, err := mergeProducers(old, env, origin)
+		if err != nil {
+			return nil, false, err
+		}
+		if !changed {
+			return updates, false, nil
+		}
+		updates = append(updates, firestore.Update{Path: "producers", Value: producers})
+		// Multiple runs can share one manifest. Replacing it would lose
+		// protection already recorded by an earlier skip.
+		for _, prior := range old.Producers {
+			if prior.Manifest == env.manifest {
+				return updates, false, nil
+			}
+		}
+		return updates, env.manifest != "" && env.manifest != old.Manifest, nil
+	}
 	if env.RepairLogless && env.logConfirmed && old.LogVerified == nil && old.Pass.ContestedBy == nil &&
 		old.Pathset == env.Pathset.ID && old.Content == env.Content {
 		updates = append(updates,
 			firestore.Update{Path: "pass.proof_hash", Value: env.ProofHash},
 			firestore.Update{Path: "pass.origin", Value: origin},
 			firestore.Update{Path: "log_verified", Value: true})
+		if old.Manifest != env.manifest {
+			updates = append(updates, firestore.Update{Path: "manifest", Value: env.manifest})
+		}
+		return updates, env.manifest != "" && env.manifest != old.Manifest, nil
 	}
-	return updates
+	return updates, false, nil
+}
+
+// The same pathset can serve several signatures with different deadlines.
+func keepPathset(tx *firestore.Transaction, key *firestore.DocumentRef, pathset Pathset, now, until time.Time) error {
+	ref := key.Collection("pathsets").Doc(pathset.ID)
+	doc, err := tx.Get(ref)
+	if err == nil {
+		var old storedPathset
+		if err := doc.DataTo(&old); err != nil {
+			return err
+		}
+		if old.ExpireAt.After(now) && old.Pathset != pathset {
+			return ErrConflict
+		}
+		if !old.ExpireAt.Before(until) {
+			return nil
+		}
+	} else if !notFound(err) {
+		return err
+	}
+	return tx.Set(ref, storedPathset{Pathset: pathset, ExpireAt: until})
 }
 
 func (s *Firestore) Publish(ctx context.Context, repo string, env Envelope, origin Origin, now time.Time) error {
@@ -252,42 +447,69 @@ func (s *Firestore) Publish(ctx context.Context, repo string, env Envelope, orig
 	}
 	key := s.key(repo, env.Key)
 	passRef := key.Collection("passes").Doc(env.Signature)
-	setRef := key.Collection("pathsets").Doc(env.Pathset.ID)
 	return s.Client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		passSnap, passErr := tx.Get(passRef)
 		if passErr != nil && !notFound(passErr) {
 			return passErr
 		}
-		setSnap, setErr := tx.Get(setRef)
-		if setErr != nil && !notFound(setErr) {
-			return setErr
-		}
+		ceiling := now.Add(Retention)
+		var contestedBy *Origin
 		if passErr == nil {
-			var old storedPass
-			if err := passSnap.DataTo(&old); err != nil {
+			veto, err := storedVetoOnly(passSnap.Data())
+			if err != nil {
 				return err
 			}
-			if old.ExpireAt.After(now) {
+			if veto {
+				var old storedVeto
+				if err := passSnap.DataTo(&old); err != nil {
+					return err
+				}
+				if old.ExpireAt.After(now) {
+					contestedBy = &old.ContestedBy
+					if old.ExpireAt.After(ceiling) {
+						ceiling = old.ExpireAt
+					}
+				}
+			} else {
 				if err := requireStoredFields(passSnap.Data()); err != nil {
 					return err
 				}
-				return tx.Update(passRef, duplicateUpdates(old, env, origin, duration))
+				var old storedPass
+				if err := passSnap.DataTo(&old); err != nil {
+					return err
+				}
+				if old.ExpireAt.After(now) {
+					updates, attach, err := publishDuplicateUpdates(old, env, origin, duration)
+					if err != nil {
+						return err
+					}
+					if attach {
+						if err := env.saveManifest(tx, passRef, old); err != nil {
+							return err
+						}
+					}
+					return tx.Update(passRef, updates)
+				}
 			}
 		}
-		if setErr == nil {
-			var old storedPathset
-			if err := setSnap.DataTo(&old); err != nil {
-				return err
-			}
-			if old.ExpireAt.After(now) && old.Pathset != env.Pathset {
-				return ErrConflict
-			}
+		item := storedPass{
+			Pass:    Pass{Signature: env.Signature, ProofHash: env.ProofHash, Origin: origin, ContestedBy: contestedBy},
+			Pathset: env.Pathset.ID, Content: env.Content, DurationMS: duration, LogVerified: &env.logConfirmed,
+			ExpireAt: now.Add(idleWindow(env.idle)), RetainUntil: &ceiling, Manifest: env.manifest,
 		}
-		if err := tx.Set(setRef, storedPathset{Pathset: env.Pathset, ExpireAt: now.Add(Retention)}); err != nil {
+		if contestedBy != nil {
+			item.ExpireAt = ceiling
+			item.Manifest = ""
+		}
+		if err := keepPathset(tx, key, env.Pathset, now, item.ExpireAt); err != nil {
 			return err
 		}
-		confirmed := env.logConfirmed
-		return tx.Set(passRef, storedPass{Pass: Pass{Signature: env.Signature, ProofHash: env.ProofHash, Origin: origin}, Pathset: env.Pathset.ID, Content: env.Content, DurationMS: duration, ExpireAt: now.Add(Retention), LogVerified: &confirmed})
+		if item.Manifest != "" {
+			if err := env.saveManifest(tx, passRef, item); err != nil {
+				return err
+			}
+		}
+		return tx.Set(passRef, item)
 	})
 }
 
@@ -296,9 +518,29 @@ func (s *Firestore) Contradict(ctx context.Context, repo, key, signature string,
 	return s.Client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		doc, err := tx.Get(ref)
 		if notFound(err) {
-			return ErrNotFound
+			return tx.Set(ref, storedVeto{VetoOnly: true, ContestedBy: origin, ExpireAt: now.Add(Retention)})
 		}
 		if err != nil {
+			return err
+		}
+		veto, err := storedVetoOnly(doc.Data())
+		if err != nil {
+			return err
+		}
+		if veto {
+			var item storedVeto
+			if err := doc.DataTo(&item); err != nil {
+				return err
+			}
+			if item.ExpireAt.After(now) {
+				if item.ExpireAt.Before(now.Add(Retention)) {
+					return tx.Update(ref, []firestore.Update{{Path: "expire_at", Value: now.Add(Retention)}})
+				}
+				return nil
+			}
+			return tx.Set(ref, storedVeto{VetoOnly: true, ContestedBy: origin, ExpireAt: now.Add(Retention)})
+		}
+		if err := requireStoredFields(doc.Data()); err != nil {
 			return err
 		}
 		var item storedPass
@@ -306,12 +548,28 @@ func (s *Firestore) Contradict(ctx context.Context, repo, key, signature string,
 			return err
 		}
 		if !item.ExpireAt.After(now) {
-			return ErrNotFound
+			return tx.Set(ref, storedVeto{VetoOnly: true, ContestedBy: origin, ExpireAt: now.Add(Retention)})
 		}
-		if item.Pass.ContestedBy != nil {
+		// A veto must survive through the original freshness limit even
+		// though a contested pass can never be refreshed by a skip.
+		var updates []firestore.Update
+		if item.Pass.ContestedBy == nil {
+			updates = append(updates, firestore.Update{Path: "pass.contested_by", Value: origin})
+		}
+		if item.RetainUntil != nil && item.RetainUntil.After(item.ExpireAt) {
+			if !pathsetPattern.MatchString(item.Pathset) {
+				return ErrInvalid
+			}
+			pathset := Pathset{ID: item.Pathset, BlobHash: item.Pathset[3:]}
+			if err := keepPathset(tx, s.key(repo, key), pathset, now, *item.RetainUntil); err != nil {
+				return err
+			}
+			updates = append(updates, firestore.Update{Path: "expire_at", Value: *item.RetainUntil})
+		}
+		if len(updates) == 0 {
 			return nil
 		}
-		return tx.Update(ref, []firestore.Update{{Path: "pass.contested_by", Value: origin}})
+		return tx.Update(ref, updates)
 	})
 }
 

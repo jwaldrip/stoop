@@ -585,6 +585,7 @@ pub(crate) fn internal_setting(name: &str) -> bool {
                     | "STOOP_SYNC_WRITE"
                     | "STOOP_PASS"
                     | "STOOP_PASS_MODE"
+                    | "STOOP_PASS_SEALED"
                     | "STOOP_REPORT"
                     | "STOOP_LEARN_VOLATILE"
                     | "STOOP_ENV_SALT"
@@ -1017,7 +1018,7 @@ mod tests {
 
         assert!(count_all());
         let fixture = Fixture::new();
-        for name in ["STOOP_PASS", "STOOP_PASS_MODE"] {
+        for name in ["STOOP_PASS", "STOOP_PASS_MODE", "STOOP_PASS_SEALED"] {
             let candidates = names(&[name]);
             let unnamed = fixture.file("unnamed", b"ordinary input");
             let proof = record(&fixture.0, &[unnamed], &candidates, "run", &[]);

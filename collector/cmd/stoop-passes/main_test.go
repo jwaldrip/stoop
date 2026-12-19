@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"testing"
+	"time"
 
 	"github.com/jwaldrip/stoop/collector/internal/ciauth"
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
@@ -26,7 +27,7 @@ func TestRepositoryQuotas(t *testing.T) {
 }
 
 func TestReadConfigLoadsRepositoryAllowances(t *testing.T) {
-	for _, name := range []string{"FIRESTORE_EMULATOR_HOST", "STORAGE_EMULATOR_HOST"} {
+	for _, name := range []string{"FIRESTORE_EMULATOR_HOST", "STORAGE_EMULATOR_HOST", "PASSES_IDLE_DAYS"} {
 		if original, ok := os.LookupEnv(name); ok {
 			if err := os.Unsetenv(name); err != nil {
 				t.Fatal(err)
@@ -42,9 +43,31 @@ func TestReadConfigLoadsRepositoryAllowances(t *testing.T) {
 	} {
 		t.Setenv(name, value)
 	}
+	t.Setenv("PASSES_SEALED", "true")
 	cfg, err := readConfig()
-	if err != nil || !cfg.enabled || cfg.repositories["1278135054"] != passes.RepoQuota || cfg.repositories["1461965814"] != 2147483648 {
+	if err != nil || !cfg.enabled || !cfg.sealed || cfg.repositories["1278135054"] != passes.RepoQuota || cfg.repositories["1461965814"] != 2147483648 {
 		t.Fatalf("config=%+v err=%v", cfg, err)
+	}
+	if cfg.idle != 7*24*time.Hour {
+		t.Fatalf("default idle window: %v", cfg.idle)
+	}
+	for _, days := range []string{"", "0", "-1", "8", "1.5", "five", "999999999999999999"} {
+		t.Setenv("PASSES_IDLE_DAYS", days)
+		if _, err := readConfig(); err == nil {
+			t.Errorf("accepted idle days %q", days)
+		}
+	}
+	t.Setenv("PASSES_IDLE_DAYS", "5")
+	if cfg, err := readConfig(); err != nil || cfg.idle != 5*24*time.Hour {
+		t.Fatalf("configured idle window: %v err=%v", cfg.idle, err)
+	}
+	t.Setenv("PASSES_SEALED", "invalid")
+	if _, err := readConfig(); err == nil {
+		t.Fatal("accepted an invalid sealed switch")
+	}
+	t.Setenv("PASSES_SEALED", "false")
+	if cfg, err := readConfig(); err != nil || cfg.sealed {
+		t.Fatalf("plain mode rejected: %v", err)
 	}
 	t.Setenv("PASSES_REPOSITORIES", `{"1278135054":0}`)
 	if _, err := readConfig(); err == nil {

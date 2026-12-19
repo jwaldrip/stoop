@@ -166,6 +166,7 @@ pub const ID_TOKEN_VARS: [&str; 2] = [
 ];
 static ID_TOKEN_ENV: OnceLock<[Option<OsString>; 2]> = OnceLock::new();
 static PASS_TOKEN_ENV: OnceLock<Option<OsString>> = OnceLock::new();
+static SECRET_KEY_ENV: OnceLock<Option<OsString>> = OnceLock::new();
 
 /// Called before any thread or child exists. The journal retains the values,
 /// but every subprocess inherits an environment without them.
@@ -173,7 +174,11 @@ pub fn capture_id_token_env() {
     let values = ID_TOKEN_VARS.map(std::env::var_os);
     let _ = ID_TOKEN_ENV.set(values);
     let _ = PASS_TOKEN_ENV.set(std::env::var_os("STOOP_PASS_TOKEN"));
+    let _ = SECRET_KEY_ENV.set(std::env::var_os("STOOP_SECRET_KEY"));
     std::env::remove_var("STOOP_PASS_TOKEN");
+    while std::env::var_os("STOOP_SECRET_KEY").is_some() {
+        std::env::remove_var("STOOP_SECRET_KEY");
+    }
     for name in ID_TOKEN_VARS {
         while std::env::var_os(name).is_some() {
             std::env::remove_var(name);
@@ -188,6 +193,14 @@ pub fn id_token_value(name: &str) -> Option<OsString> {
     match ID_TOKEN_ENV.get() {
         Some(values) => values[index].clone(),
         None => std::env::var_os(name),
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn secret_key_value() -> Option<OsString> {
+    match SECRET_KEY_ENV.get() {
+        Some(value) => value.clone(),
+        None => std::env::var_os("STOOP_SECRET_KEY"),
     }
 }
 
@@ -2043,6 +2056,9 @@ struct Runtime {
     matched_proof: bool,
     matched: Option<u64>,
     matched_signature: Option<String>,
+    matched_shared_hash: Option<String>,
+    failure_signature: Option<String>,
+    hook_mode: bool,
     pass_unauthenticated: bool,
     #[cfg(unix)]
     pass_preflight: PassPreflight,
@@ -2467,12 +2483,11 @@ pub(crate) struct Lookup {
     t0: Instant,
 }
 
-fn initialize_runtime(o: &Opts, record: bool, shadow: bool, full: bool) {
+fn initialize_runtime(o: &Opts, record: bool, full: bool) {
     RUNTIME.with(|runtime| {
         *runtime.borrow_mut() = Runtime {
             report: Report {
                 record,
-                shadow,
                 full,
                 ..Report::default()
             },
@@ -2507,21 +2522,38 @@ fn drop_failed_proofs_locked(store: &Store, key: &str) -> Result<usize, String> 
     }
 }
 
+fn invalidate_failure_locked(
+    store: &Store,
+    key: &str,
+    signature: Option<&str>,
+    hard_purge: bool,
+) -> Result<usize, String> {
+    if hard_purge {
+        return drop_failed_proofs_locked(store, key);
+    }
+    match signature {
+        Some(signature) => store
+            .forget_signature_locked(key, signature)
+            .map_err(|error| error.to_string()),
+        None => Ok(0),
+    }
+}
+
 fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     o.no_record |= env_switch("STOOP_NO_RECORD", true) || o.identity_error.is_some();
     let off = env_switch("STOOP_OFF", true) && !explain;
     let record = !o.no_record;
-    let shadow = env_switch("STOOP_SHADOW", true);
-    let full = env_switch("STOOP_FULL", true);
+    let full = env_switch("STOOP_FULL", true) || env_switch("STOOP_SHADOW", true);
     let drop_on_failure = env_switch("STOOP_DROP_ON_FAILURE", true);
-    let sync_configured = o.sync.is_some() || env_str("STOOP_SYNC").is_some();
+    let sync_configured = std::env::var("STOOP_PASS_SEALED").as_deref() != Ok("1")
+        && (o.sync.is_some() || env_str("STOOP_SYNC").is_some());
     #[cfg(unix)]
     let shareable_key = o.key.is_none() || o.shell_key;
     let may_record = record && !off && o.pass_env.is_empty() && !explain;
     let always = o.always && !off && !explain;
     let measure_allowed = !env_switch("STOOP_OFF", true) && (o.pass_env.is_empty() || always);
     let caller_skips = o.caller_skips;
-    initialize_runtime(&o, record, shadow, full);
+    initialize_runtime(&o, record, full);
     #[cfg(unix)]
     let quiet = o.quiet;
     let mut outcome = run_core(o, explain, enable_hooks);
@@ -2551,32 +2583,51 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
             eprintln!("::warning title=stoop would-skip-failed::{message}");
         }
     }
-    #[cfg(unix)]
-    if may_record
-        && !runtime.pass_unauthenticated
-        && shareable_key
-        && runtime.launched
+    let failure_signature = if runtime.launched
         && outcome.status != 0
         && runtime.exit_kind == trace::ExitKind::Exited
     {
-        if let (Some(client), Some(signature)) = (
-            crate::pass::Client::configured(),
-            runtime.matched_signature.as_deref(),
-        ) {
-            if let Err(error) = client.contradict(&outcome.key, signature) {
+        runtime
+            .matched_signature
+            .as_deref()
+            .or(runtime.failure_signature.as_deref())
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    if may_record && !runtime.pass_unauthenticated && shareable_key && (!runtime.hook_mode || full)
+    {
+        if let Some(signature) = failure_signature {
+            // Only generated shell keys may be exposed in a CI receipt.
+            if env_switch("GITHUB_ACTIONS", true)
+                && outcome.key.strip_prefix("sh-").is_some_and(|hex| {
+                    hex.len() == 20
+                        && hex
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+            {
                 eprintln!(
-                    "stoop: could not publish contradiction: {}; continuing",
-                    safe(&error.to_string())
+                    "stoop: ci-fail-v1 {}",
+                    serde_json::json!({"key": outcome.key, "signature": signature})
                 );
+            }
+            if let Some(client) = crate::pass::Client::configured() {
+                if let Err(error) = client.contradict(&outcome.key, signature) {
+                    eprintln!(
+                        "stoop: could not publish contradiction: {}; continuing",
+                        safe(&error.to_string())
+                    );
+                }
             }
         }
     }
-    let matched_failure = runtime.matched_proof && (full || shadow);
+    let matched_failure = runtime.matched_proof && full;
     if may_record
         && !runtime.pass_unauthenticated
         && runtime.launched
-        && ((outcome.status != 0 && (drop_on_failure || matched_failure || full))
-            || (full && runtime.lookup_timed_out))
+        && (!runtime.hook_mode || full || drop_on_failure)
+        && (outcome.status != 0 || (full && runtime.lookup_timed_out))
     {
         if let Some(path) = runtime.store.take() {
             let store = Store::new(path);
@@ -2595,7 +2646,16 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
                         store.lock_key(&outcome.key)
                     };
                     match guard {
-                        Ok(_guard) => drop_failed_proofs_locked(&store, &outcome.key),
+                        // A forced run with an unreadable restore or incomplete
+                        // lookup cannot safely identify which variant it refuted.
+                        Ok(_guard) => invalidate_failure_locked(
+                            &store,
+                            &outcome.key,
+                            failure_signature,
+                            drop_on_failure
+                                || (full
+                                    && (runtime.lookup_timed_out || failure_signature.is_none())),
+                        ),
                         Err(error) => Err(error.to_string()),
                     }
                 }
@@ -2652,35 +2712,48 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
         }
     }
     if !explain {
-        runtime.report.decision =
-            if runtime.matched.is_some() && (!full || shadow || outcome.status != 0) {
-                if outcome.status != 0 {
-                    Some(Decision::WouldSkipFailed)
-                } else {
-                    Some(Decision::WouldSkip)
-                }
-            } else if off && runtime.launched {
-                Some(Decision::Off)
-            } else if runtime.launched && !record && matches!(outcome.how, How::Untraced) {
-                Some(Decision::Ran)
-            } else if runtime.launched && outcome.status != 0 {
-                Some(Decision::Failed)
+        runtime.report.decision = if runtime.matched.is_some() && (!full || outcome.status != 0) {
+            if outcome.status != 0 {
+                Some(Decision::WouldSkipFailed)
             } else {
-                match &outcome.how {
-                    How::Skipped { .. } if runtime.peer_stopped => Some(Decision::ExitedEarly),
-                    How::Skipped { .. } => Some(Decision::Skipped),
-                    How::Recorded { .. } => Some(Decision::Recorded),
-                    How::Unrecorded(_) if !runtime.launched => None,
-                    How::Unrecorded(_) if !record => Some(Decision::Ran),
-                    How::Unrecorded(reason) if reason == "OIDC request credentials passed" => {
-                        Some(Decision::Plain)
-                    }
-                    How::Unrecorded(_) => Some(Decision::Unrecorded),
-                    How::Failed => Some(Decision::Failed),
-                    How::Untraced if runtime.launched => Some(Decision::Untraced),
-                    How::Untraced => None,
+                Some(Decision::WouldSkip)
+            }
+        } else if off && runtime.launched {
+            Some(Decision::Off)
+        } else if runtime.launched && !record && matches!(outcome.how, How::Untraced) {
+            Some(Decision::Ran)
+        } else if runtime.launched && outcome.status != 0 {
+            Some(Decision::Failed)
+        } else {
+            match &outcome.how {
+                How::Skipped { .. } if runtime.peer_stopped => Some(Decision::ExitedEarly),
+                How::Skipped { .. } => Some(Decision::Skipped),
+                How::Recorded { .. } => Some(Decision::Recorded),
+                How::Unrecorded(_) if !runtime.launched => None,
+                How::Unrecorded(_) if !record => Some(Decision::Ran),
+                How::Unrecorded(reason) if reason == "OIDC request credentials passed" => {
+                    Some(Decision::Plain)
                 }
-            };
+                How::Unrecorded(_) => Some(Decision::Unrecorded),
+                How::Failed => Some(Decision::Failed),
+                How::Untraced if runtime.launched => Some(Decision::Untraced),
+                How::Untraced => None,
+            }
+        };
+    }
+    #[cfg(unix)]
+    if runtime.report.decision == Some(Decision::Skipped)
+        && outcome.status == 0
+        && runtime.report.origin.is_some()
+        && !runtime.pass_unauthenticated
+    {
+        if let (Some(signature), Some(hash), Some(client)) = (
+            runtime.matched_signature.as_deref(),
+            runtime.matched_shared_hash.as_deref(),
+            crate::pass::Client::configured(),
+        ) {
+            let _ = client.record_use(&outcome.key, signature, hash);
+        }
     }
     if runtime.launched || matches!(runtime.report.decision, Some(Decision::Skipped)) {
         set_launch_state(LaunchState::Finished {
@@ -2689,7 +2762,8 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     } else {
         set_launch_state(LaunchState::Idle);
     }
-    if measure_allowed && (runtime.compared || always) {
+    // A failed relay preflight still runs the command, before comparison.
+    if measure_allowed && (runtime.compared || always || runtime.pass_unauthenticated) {
         outcome.measure = if explain && !caller_skips {
             Measure::Overhead
         } else {
@@ -3291,6 +3365,7 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
         runtime.key.clone_from(&key);
         runtime.plain_argv.clone_from(&o.argv);
         runtime.store = Some(store_path.clone());
+        runtime.hook_mode = hook.is_some();
     });
     set_launch_state(LaunchState::Deciding {
         plain_argv: o.argv.clone(),
@@ -3605,10 +3680,9 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
         env_learned
     };
 
-    let remote = o
-        .sync
-        .clone()
-        .or_else(|| env_str("STOOP_SYNC"))
+    let remote = (std::env::var("STOOP_PASS_SEALED").as_deref() != Ok("1"))
+        .then(|| o.sync.clone().or_else(|| env_str("STOOP_SYNC")))
+        .flatten()
         .and_then(|spec| {
             let write = o.sync_write || env_flag("STOOP_SYNC_WRITE");
             match Remote::from_spec(&spec, &root, write) {
@@ -4339,6 +4413,7 @@ impl LookupControl {
 struct SharedSource {
     origin: crate::pass::Origin,
     proof_hash: String,
+    output_packs: Option<crate::outputs::OutputPacks>,
 }
 
 struct LookupResult {
@@ -4624,7 +4699,9 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
         let env_excluded = cx.env_excluded.clone();
         let env_learned = cx.env_learned.clone();
         let salt = cx.salt.clone();
-        let remote_spec = o.sync.clone().or_else(|| env_str("STOOP_SYNC"));
+        let remote_spec = (std::env::var("STOOP_PASS_SEALED").as_deref() != Ok("1"))
+            .then(|| o.sync.clone().or_else(|| env_str("STOOP_SYNC")))
+            .flatten();
         let remote_write = o.sync_write || env_flag("STOOP_SYNC_WRITE");
         let key_owned = key.to_string();
         let ignored = rejected.clone();
@@ -4739,48 +4816,47 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
         if let Some(proof) = result.pending_restore.take() {
             let plan = restore_candidate(cx, key, &proof, deadline);
             #[cfg(unix)]
-            let plan = match plan {
-                Err(crate::outputs::RestoreError::MissingCas(_))
-                    if result.shared_origins.contains_key(&proof.digest()) =>
-                {
-                    (|| {
-                        let client = crate::pass::Client::configured().ok_or_else(|| {
-                            crate::outputs::RestoreError::Invalid("pass store unavailable".into())
-                        })?;
-                        let output_store =
-                            cx.o.resolved_outputs
-                                .as_ref()
-                                .expect("restore paths selected");
-                        crate::outputs::transfer_shared(
-                            crate::outputs::RestoreRequest {
-                                root: cx.root,
-                                proof_store: cx.store.path(),
-                                outputs: &output_store.read_path,
-                                explicit: output_store.explicit,
-                                key,
-                                proof: &proof,
-                            },
-                            &client,
-                            false,
-                            deadline,
-                        )
-                        .map_err(|error| match error {
-                            crate::outputs::SharedTransferError::Expired => {
-                                crate::outputs::RestoreError::Expired
-                            }
-                            other => crate::outputs::RestoreError::Invalid(other.to_string()),
-                        })?;
-                        restore_candidate(cx, key, &proof, deadline)
-                    })()
-                }
-                Err(crate::outputs::RestoreError::MissingCas(message)) if !cx.explain => {
+            let source = result.shared_origins.get(&proof.digest());
+            #[cfg(unix)]
+            let plan = match (plan, source) {
+                (Err(crate::outputs::RestoreError::MissingCas(_)), Some(source)) => (|| {
+                    let client = crate::pass::Client::configured().ok_or_else(|| {
+                        crate::outputs::RestoreError::Invalid("pass store unavailable".into())
+                    })?;
+                    let output_store =
+                        cx.o.resolved_outputs
+                            .as_ref()
+                            .expect("restore paths selected");
+                    crate::outputs::transfer_shared(
+                        crate::outputs::RestoreRequest {
+                            root: cx.root,
+                            proof_store: cx.store.path(),
+                            outputs: &output_store.read_path,
+                            explicit: output_store.explicit,
+                            key,
+                            proof: &proof,
+                        },
+                        &client,
+                        crate::outputs::SharedTransfer::Download(source.output_packs.as_ref()),
+                        deadline,
+                    )
+                    .map_err(|error| match error {
+                        crate::outputs::SharedTransferError::Expired => {
+                            crate::outputs::RestoreError::Expired
+                        }
+                        other => crate::outputs::RestoreError::Invalid(other.to_string()),
+                    })?;
+                    restore_candidate(cx, key, &proof, deadline)
+                })(
+                ),
+                (Err(crate::outputs::RestoreError::MissingCas(message)), None) if !cx.explain => {
                     match crate::outputs_relay::Client::configured() {
                         Some(relay) => fetch_outputs_bundle(cx, key, &proof, &relay, deadline)
                             .and_then(|()| restore_candidate(cx, key, &proof, deadline)),
                         None => Err(crate::outputs::RestoreError::MissingCas(message)),
                     }
                 }
-                other => other,
+                (other, _) => other,
             };
             if deadline.is_some_and(|end| Instant::now() >= end) {
                 return None;
@@ -4900,10 +4976,11 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
             runtime.report.contested |= !result.contested_signatures.is_empty();
             if let Some(index) = result.lookup.hit_idx {
                 let proof = &result.lookup.proofs[index];
-                runtime.report.origin = result
-                    .shared_origins
-                    .get(&proof.digest())
-                    .map(|source| source.origin.clone());
+                // Retain the exact blob we verified, not the local proof digest.
+                let source = result.shared_origins.remove(&proof.digest());
+                (runtime.report.origin, runtime.matched_shared_hash) = source
+                    .map(|source| (source.origin, source.proof_hash))
+                    .unzip();
                 runtime.matched_signature = Some(proof.signature(key));
             }
         });
@@ -5043,17 +5120,28 @@ fn publish_shared(
     let (pathset, content) = proof
         .shared_index()
         .ok_or_else(|| SharedPublishError::LocalOnly("proof has an unshareable pathset".into()))?;
-    let bytes = proof.shared_bytes(&cx.o.argv);
     let paths = serde_json::to_vec(&pathset.paths)
         .map_err(|error| SharedPublishError::LocalOnly(error.to_string()))?;
-    if bytes.len() as u64 > crate::pass::MAX_BLOB_SIZE
-        || paths.len() as u64 > crate::pass::MAX_BLOB_SIZE
-    {
-        return Err(SharedPublishError::LocalOnly(
-            "shared object exceeds 64 MiB and is not shared yet".into(),
-        ));
+    let too_large = || {
+        SharedPublishError::LocalOnly("shared object exceeds 64 MiB and is not shared yet".into())
+    };
+    let limit = if env_str("STOOP_PASS_SEALED").as_deref() == Some("1") {
+        crate::pass::MAX_BLOB_SIZE - crate::seal::OVERHEAD
+    } else {
+        crate::pass::MAX_BLOB_SIZE
+    };
+    if paths.len() as u64 > limit {
+        return Err(too_large());
     }
-    let mut required_blobs = if proof.restore.is_some() {
+    let mut bytes = proof.shared_bytes(&cx.o.argv, None);
+    let index_budget = proof
+        .restore
+        .as_ref()
+        .map_or(0, crate::outputs::pack_index_budget);
+    if bytes.len() as u64 + index_budget > limit {
+        return Err(too_large());
+    }
+    let outputs = if proof.restore.is_some() {
         let output_store =
             cx.o.resolved_outputs
                 .as_ref()
@@ -5068,7 +5156,7 @@ fn publish_shared(
                 proof,
             },
             client,
-            true,
+            crate::outputs::SharedTransfer::Upload,
             deadline,
         )
         .map_err(|error| match error {
@@ -5078,8 +5166,16 @@ fn publish_shared(
             other => SharedPublishError::Failed(other.to_string()),
         })?
     } else {
-        Vec::new()
+        crate::outputs::SharedUpload::default()
     };
+    if let Some(packs) = outputs.packs {
+        drop(bytes);
+        bytes = proof.shared_bytes(&cx.o.argv, Some(packs));
+        if bytes.len() as u64 > limit {
+            return Err(too_large());
+        }
+    }
+    let mut required_blobs = outputs.required;
     if let Some(reference) = proof.log.as_ref() {
         let output_store =
             cx.o.resolved_outputs
@@ -5206,13 +5302,14 @@ fn shared_candidates(
             remaining: &mut remaining,
         };
         client.get_blob(&pass.proof_hash, &mut blob, deadline)?;
-        let Some((proof, encoded_argv)) = Proof::from_shared(&blob.bytes) else {
+        let Some(recording) = Proof::from_shared(&blob.bytes) else {
             continue;
         };
+        let proof = recording.proof;
         if proof.created > now().saturating_add(600) {
             continue;
         }
-        let Some(argv) = decode_shared_argv(&proof, encoded_argv) else {
+        let Some(argv) = decode_shared_argv(&proof, recording.encoded_argv) else {
             continue;
         };
         if !shared_invocation_matches(o, key, &proof, &argv)
@@ -5234,6 +5331,7 @@ fn shared_candidates(
             SharedSource {
                 origin: pass.origin,
                 proof_hash: pass.proof_hash,
+                output_packs: recording.output_packs,
             },
         );
         shared.proofs.push(proof);
@@ -6088,21 +6186,10 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             RUNTIME.with(|runtime| {
                 let mut runtime = runtime.borrow_mut();
                 runtime.matched_proof = true;
-                if env_switch("STOOP_FULL", true) {
+                if env_switch("STOOP_FULL", true) && !env_switch("STOOP_SHADOW", true) {
                     runtime.matched = Some(p.created);
                 }
             });
-        }
-        if env_switch("STOOP_SHADOW", true) && !explain {
-            if !o.quiet {
-                eprintln!(
-                    "stoop: would skip {key}: {} inputs unchanged since {} ({}ms)",
-                    p.inputs.len(),
-                    ago(p.created),
-                    t0.elapsed().as_millis()
-                );
-            }
-            RUNTIME.with(|runtime| runtime.borrow_mut().matched = Some(p.created));
         }
         if full_reason.is_none() {
             let mut restored = None;
@@ -6179,12 +6266,16 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                                 ago(p.log.as_ref().map_or(p.created, |log| log.created))
                             );
                         }
-                        // A closed pipe or a full disk must not fail a skip that already succeeded.
-                        let _ = crate::log::replay::replay(
+                        // A failed replay leaves the skip intact but must not renew the pass.
+                        if crate::log::replay::replay(
                             &body,
                             &mut std::io::stdout().lock(),
                             &mut std::io::stderr().lock(),
-                        );
+                        )
+                        .is_err()
+                        {
+                            RUNTIME.with(|runtime| runtime.borrow_mut().matched_shared_hash = None);
+                        }
                     }
                 }
                 return Outcome {
@@ -6367,15 +6458,6 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         return peer::race::finish(cx, key, &signature, &trace, &ignore, &real_root);
     }
     let status = trace.status;
-    if status != 0 {
-        return Outcome {
-            status,
-            key,
-            measure: Default::default(),
-            report: Report::default(),
-            how: How::Failed,
-        };
-    }
     #[cfg(unix)]
     if !peer::shell_unchanged(cx) {
         eprintln!("stoop: shell script changed during the run; not recorded or shared");
@@ -6602,6 +6684,56 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 restore: None,
                 log: None,
             };
+            if status != 0 {
+                // Failed work is never captured or saved. Use only a complete normal trace;
+                // output restoration changes the signature and cannot be inferred here.
+                let log_plannable = match &log {
+                    Some(Ok(body)) if !body.is_empty() => {
+                        if prepare_log(o, body).is_ok() {
+                            proof
+                                .unplannable
+                                .push(crate::log::LOG_UNPLANNABLE.to_owned());
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Some(Err(_)) => false,
+                    _ => true,
+                };
+                let no_output_capture = o.restore.is_empty()
+                    && (!o.derive_outputs
+                        || o.resolved_outputs.as_ref().is_some_and(|outputs_store| {
+                            let stores = [
+                                store.path(),
+                                outputs_store.path.as_path(),
+                                outputs_store.read_path.as_path(),
+                            ];
+                            crate::outputs::derive(&real_root, &trace, &stores, &ignore)
+                                .is_ok_and(|roots| roots.is_empty())
+                        }));
+                if trace.exit_kind == trace::ExitKind::Exited
+                    && hook.is_none()
+                    && log_plannable
+                    && no_output_capture
+                    && store.stats_checked(&key).is_ok_and(|previous| {
+                        stale_stat(&stats, &proof.inputs, &previous).is_none()
+                    })
+                    && serde_json::to_vec(&proof)
+                        .is_ok_and(|bytes| bytes.len() as u64 <= crate::pass::MAX_BLOB_SIZE)
+                {
+                    RUNTIME.with(|runtime| {
+                        runtime.borrow_mut().failure_signature = Some(proof.signature(&key));
+                    });
+                }
+                return Outcome {
+                    status,
+                    key,
+                    measure: Default::default(),
+                    report: Report::default(),
+                    how: How::Failed,
+                };
+            }
             // The log joins the proof before the outputs are captured: a captured set's manifest
             // binds the proof's identity, and the log's reason to be unplanned is part of it. The
             // object itself goes into the store after the capture, which holds the store until the
@@ -9361,9 +9493,10 @@ mod tests {
             "created": 1, "argv": [argv[0].to_string_lossy()], "cwd":"", "env": {}, "inputs":[]
         }))
         .unwrap();
-        let bytes = proof.shared_bytes(&argv);
-        let (decoded, encoded) = Proof::from_shared(&bytes).unwrap();
-        let recovered = decode_shared_argv(&decoded, encoded).unwrap();
+        let bytes = proof.shared_bytes(&argv, None);
+        let recording = Proof::from_shared(&bytes).unwrap();
+        let decoded = recording.proof;
+        let recovered = decode_shared_argv(&decoded, recording.encoded_argv).unwrap();
         assert_eq!(recovered, argv);
         assert!(shared_key_matches(&key, &decoded, &recovered));
         let mut opts = Opts {
@@ -9487,7 +9620,7 @@ mod tests {
                 shell_key: proof.shell_identity.is_some(),
                 ..Opts::default()
             };
-            let proof_bytes = proof.shared_bytes(&argv);
+            let proof_bytes = proof.shared_bytes(&argv, None);
             let proof_hash = blake3::hash(&proof_bytes).to_hex().to_string();
             let pass = crate::pass::Pass {
                 signature: proof.signature(key),
@@ -9504,6 +9637,8 @@ mod tests {
             let expected_key = key.to_owned();
             let candidate = crate::pass::Candidate {
                 pass,
+                pr_checkout: None,
+                producers: Vec::new(),
                 pathset: crate::pass::PathsetRef {
                     id: pathset.id,
                     blob_hash: path_hash,
@@ -10843,7 +10978,7 @@ mod restored_lookup_tests {
             .join(&hash[..2])
             .join(&hash[2..]);
         fs::write(&object, b"ho").unwrap();
-        initialize_runtime(&o, false, false, false);
+        initialize_runtime(&o, false, false);
         RUNTIME.with(|runtime| runtime.borrow_mut().matched_signature = Some("s-test".into()));
         let failed = legacy_finish(&cx, "k".into(), &mut hit);
         assert_eq!(failed.status, 0);
@@ -11007,7 +11142,7 @@ mod reason_override_tests {
             lookup.why
         );
         assert_eq!(lookup.reason_code, "no-proof");
-        initialize_runtime(&opts, false, false, true);
+        initialize_runtime(&opts, false, true);
         let outcome = legacy_finish(&cx, "k".into(), &mut lookup);
         assert_eq!(outcome.status, 0);
         assert!(matches!(outcome.how, How::Untraced));
@@ -11168,7 +11303,7 @@ mod launch_state_tests {
             argv: vec!["runner".into(), "{changed}".into()],
             ..Opts::default()
         };
-        initialize_runtime(&opts, true, false, false);
+        initialize_runtime(&opts, true, false);
         assert!(matches!(launch_state(), LaunchState::Idle));
         set_launch_state(LaunchState::Deciding {
             plain_argv: vec!["runner".into()],
@@ -11576,6 +11711,57 @@ mod lookup_deadline_tests {
             .write(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(path);
+    }
+
+    #[test]
+    fn failure_invalidation_scopes_known_and_leaves_unknown_unchanged() {
+        let root = std::env::temp_dir().join(format!("stoop-failure-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(root.clone());
+        let a: Proof = serde_json::from_value(serde_json::json!({
+            "created": 1, "argv": [], "env": {"ID": "a"}, "inputs": []
+        }))
+        .unwrap();
+        let b: Proof = serde_json::from_value(serde_json::json!({
+            "created": 1, "argv": [], "env": {"ID": "b"}, "inputs": []
+        }))
+        .unwrap();
+        store.save("k", a.clone()).unwrap();
+        store.save("sibling", b.clone()).unwrap();
+        let guard = store.lock_key("k").unwrap();
+        assert_eq!(
+            invalidate_failure_locked(&store, "k", Some(&b.signature("k")), false).unwrap(),
+            0
+        );
+        drop(guard);
+        assert_eq!(
+            store.load_checked("k").unwrap()[0].signature("k"),
+            a.signature("k")
+        );
+        let guard = store.lock_key("k").unwrap();
+        assert_eq!(
+            invalidate_failure_locked(&store, "k", Some(&a.signature("k")), false).unwrap(),
+            1
+        );
+        drop(guard);
+        assert!(store.load_checked("k").unwrap().is_empty());
+        assert_eq!(store.load_checked("sibling").unwrap().len(), 1);
+        store.save("k", a).unwrap();
+        let guard = store.lock_key("k").unwrap();
+        invalidate_failure_locked(&store, "k", None, false).unwrap();
+        drop(guard);
+        assert!(!store.is_refused("k").unwrap());
+        assert_eq!(store.load_checked("k").unwrap().len(), 1);
+        assert_eq!(store.load_checked("sibling").unwrap().len(), 1);
+
+        let guard = store.lock_key("sibling").unwrap();
+        assert_eq!(
+            invalidate_failure_locked(&store, "sibling", None, true).unwrap(),
+            1
+        );
+        drop(guard);
+        assert!(store.load_checked("sibling").unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

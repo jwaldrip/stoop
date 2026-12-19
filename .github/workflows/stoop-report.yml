@@ -9,9 +9,9 @@ permissions: {}
 
 jobs:
   history:
-    # Only the default branch's pinned reporter runs here. Never check out the source revision.
+    # Attach the report on GitHub even when hosted publication is off.
+    # Never check out or execute the source revision.
     if: >-
-      vars.STOOP_HISTORY_ENABLED == 'true' &&
       github.repository == 'jwaldrip/stoop' && github.repository_id == '1461965814' &&
       github.event.repository.private == false &&
       github.event.workflow_run.repository.id == github.event.repository.id &&
@@ -24,7 +24,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: jwaldrip/stoop/ci-report@b4a005e6529c01227ff5c541a949f2f7f0621429 # v0.19.0
+      - uses: jwaldrip/stoop/ci-report@v0
         with:
-          publish: public
+          publish: ${{ vars.STOOP_HISTORY_ENABLED == 'true' && 'public' || 'off' }}
           publish-commands: 'true'

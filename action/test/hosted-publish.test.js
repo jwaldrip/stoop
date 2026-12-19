@@ -50,6 +50,99 @@ test('projection counts actual execution, excludes private data and hashes comma
   assert.equal(hostedRecord({...args, includeCommands: false}).commands, null);
 });
 
+test('v2 publishes only sanitized cost and matches the shared wire vector', async () => {
+  const {metadata, document} = example();
+  const run = document.runs[0];
+  run.visibility = 'private';
+  Object.assign(run.jobs[0], {runner_class: 'github-linux-x64', labels: ['private-label'], runner_group: 'Default'});
+  run.savings.cost = {rates: 'stoop-rates/1', usd_micros: 60, priced_ms: 20, unpriced_ms: 5,
+    projected_usd_micros: 20, projected_priced_ms: 10, projected_unpriced_ms: 2, classes: [{name: 'private-class'}]};
+  run.comparison = {without_ms: 75, with_ms: 50, matched: 3, unmatched: 0};
+  Object.assign(run.jobs[0].commands[0], {without_ms: 50, with_ms: 50});
+  Object.assign(run.jobs[0].commands[1], {without_ms: 15, with_ms: 0});
+  const args = {document, metadata, repoId: 77, mode: 'private', includeCommands: true};
+  const record = hostedRecord(args);
+  const vector = JSON.parse(await readFile(new URL('../../collector/internal/hosted/testdata/run-v2.json', import.meta.url), 'utf8'));
+  assert.deepEqual(record, vector);
+  assert.doesNotMatch(JSON.stringify(record), /private-label|Default|private-class|github-linux-x64/);
+  const aggregateOnly = hostedRecord({...args, includeCommands: false});
+  assert.deepEqual(aggregateOnly.comparison, run.comparison);
+  assert.equal(aggregateOnly.commands, null);
+  assert.doesNotMatch(JSON.stringify(aggregateOnly), /compile|private-label|Default|private-class|github-linux-x64|"cmd"/);
+  for (const [key, value] of [['rates', 'stoop-rates/0'], ['priced_ms', 19], ['usd_micros', 201],
+    ['projected_usd_micros', 101], ['unpriced_ms', null], ['projected_priced_ms', -1]]) {
+    const original = run.savings.cost[key];
+    run.savings.cost[key] = value;
+    assert.throws(() => hostedRecord(args), undefined, key);
+    run.savings.cost[key] = original;
+  }
+  run.visibility = 'public';
+  assert.throws(() => hostedRecord(args), /visibility mismatch/);
+  run.visibility = null;
+  assert.equal(hostedRecord(args).v, 2);
+  run.savings.cost = null;
+  assert.throws(() => hostedRecord(args), /invalid hosted cost/);
+  delete run.savings.cost;
+  assert.throws(() => hostedRecord(args), /comparison requires hosted v2 cost/);
+  delete run.comparison;
+  for (const entry of run.jobs[0].commands) {
+    delete entry.without_ms;
+    delete entry.with_ms;
+  }
+  assert.equal(hostedRecord(args).v, 1);
+});
+
+test('v2 accepts older cost-only records and rejects invalid comparison pairs', () => {
+  const {metadata, document} = example();
+  const run = document.runs[0];
+  run.savings.cost = {rates: 'stoop-rates/1', usd_micros: 60, priced_ms: 20, unpriced_ms: 5,
+    projected_usd_micros: 20, projected_priced_ms: 10, projected_unpriced_ms: 2};
+  const args = {document, metadata, repoId: 77, mode: 'private', includeCommands: true};
+  assert.equal(hostedRecord(args).v, 2);
+  assert.equal(Object.hasOwn(hostedRecord(args), 'comparison'), false);
+  const entry = run.jobs[0].commands[0];
+  for (const comparison of [
+    null, {}, {without_ms: 0, with_ms: 0, matched: 0, unmatched: 0, label: 'private'},
+    {without_ms: 1, with_ms: 0, matched: 0, unmatched: 0},
+    {without_ms: 4320000000001, with_ms: 0, matched: 1, unmatched: 0},
+    {without_ms: 0, with_ms: 0, matched: 1000001, unmatched: 0},
+    {without_ms: 0, with_ms: 0, matched: 1, unmatched: -1},
+    {without_ms: 10, with_ms: 11, matched: 1, unmatched: 0},
+    {without_ms: 50, with_ms: 30, matched: 1, unmatched: 0},
+  ]) {
+    run.comparison = comparison;
+    assert.throws(() => hostedRecord(args));
+  }
+  delete run.comparison;
+  for (const pair of [
+    {without_ms: 1}, {with_ms: 1}, {without_ms: null, with_ms: 1},
+    {without_ms: 1, with_ms: -1}, {without_ms: 1, with_ms: 4320000000001},
+    {without_ms: 1, with_ms: 0}, {without_ms: 1, with_ms: 2},
+  ]) {
+    Object.assign(entry, pair);
+    assert.throws(() => hostedRecord(args));
+    assert.throws(() => hostedRecord({...args, includeCommands: false}));
+    delete entry.without_ms;
+    delete entry.with_ms;
+  }
+  run.comparison = {without_ms: 0, with_ms: 0, matched: 0, unmatched: 1};
+  assert.throws(() => hostedRecord(args), /inconsistent hosted comparison/);
+  run.savings.realized_ms = run.savings.planner_ms = run.savings.post_launch_ms = 0;
+  run.savings.cost.priced_ms = run.savings.cost.unpriced_ms = run.savings.cost.usd_micros = 0;
+  assert.deepEqual(hostedRecord(args).comparison, run.comparison);
+  entry.decision = 'skip';
+  Object.assign(entry, {without_ms: 10, with_ms: 2});
+  assert.throws(() => hostedRecord(args), /inconsistent command comparison/);
+  entry.decision = 'early';
+  Object.assign(entry, {without_ms: 10, with_ms: 5});
+  assert.equal(hostedRecord(args).commands[0].with_ms, 5);
+  entry.with_ms = 11;
+  assert.throws(() => hostedRecord(args), /inconsistent command comparison/);
+  entry.decision = 'unknown';
+  entry.with_ms = 0;
+  assert.throws(() => hostedRecord(args), /inconsistent command comparison/);
+});
+
 test('projection has the shared service vector shape and permitted enum values', async () => {
   const vector = JSON.parse(await readFile(new URL('../../collector/schema/hosted-run-vectors.json', import.meta.url), 'utf8'));
   const schema = JSON.parse(await readFile(new URL('../../collector/schema/hosted-run-v1.json', import.meta.url), 'utf8'));

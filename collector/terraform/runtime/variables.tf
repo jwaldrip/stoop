@@ -134,17 +134,18 @@ variable "reports_github_client_id" {
   }
 }
 
-variable "reports_repositories" {
-  description = "Two numeric repository IDs in public,private order for hosted reports."
+variable "reports_owners" {
+  description = "Comma-separated GitHub repository owner account IDs for hosted reports."
   type        = string
   sensitive   = true
   default     = ""
   validation {
-    condition = var.reports_repositories == "" || (
-      can(regex("^[1-9][0-9]*,[1-9][0-9]*$", var.reports_repositories)) &&
-      length(distinct(split(",", var.reports_repositories))) == 2
-    )
-    error_message = "Hosted reports requires two distinct positive numeric repository IDs."
+    condition = var.reports_provisioned ? (
+      length(split(",", var.reports_owners)) <= 100 &&
+      length(distinct(split(",", var.reports_owners))) == length(split(",", var.reports_owners)) &&
+      alltrue([for id in split(",", var.reports_owners) : can(regex("^[1-9][0-9]{0,15}$", id))])
+    ) : var.reports_owners == ""
+    error_message = "Provide 1 to 100 distinct positive GitHub owner IDs of up to 16 digits when reports are provisioned, otherwise leave the list empty."
   }
 }
 
@@ -160,15 +161,15 @@ variable "passes_enabled" {
   default     = false
 }
 
-# Add a repository here to allow it. Omit quota_bytes for the 1 GiB default,
-# or set a positive byte limit for that repository.
+# Each hosted repository gets 50 GB across ten UTC dates. Both the plan and
+# the serving revision must match the reviewed repository and quota map.
 variable "passes_repositories" {
   type = map(object({
     quota_bytes = optional(number)
   }))
   default = {
-    "1278135054" = {}
-    "1461965814" = {} # jwaldrip/stoop
+    "1278135054" = { quota_bytes = 50000000000 }
+    "1461965814" = { quota_bytes = 50000000000 } # jwaldrip/stoop
   }
   validation {
     condition = length(var.passes_repositories) > 0 && alltrue([

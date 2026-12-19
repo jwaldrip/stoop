@@ -14,10 +14,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jwaldrip/stoop/collector/badge"
+	"github.com/jwaldrip/stoop/collector/internal/reportentry"
 	"github.com/jwaldrip/stoop/collector/internal/schema"
 	"github.com/jwaldrip/stoop/collector/internal/totals"
 )
@@ -41,11 +44,15 @@ type (
 	}
 )
 
-type badgeDocument struct {
-	V      int           `json:"v"`
-	AsOf   string        `json:"as_of"`
-	Last30 totals.Window `json:"last_30_days"`
+type entryCapture struct {
+	headers http.Header
+	body    bytes.Buffer
+	status  int
 }
+
+func (c *entryCapture) Header() http.Header            { return c.headers }
+func (c *entryCapture) WriteHeader(status int)         { c.status = status }
+func (c *entryCapture) Write(body []byte) (int, error) { return c.body.Write(body) }
 
 func parseOrigin(value string) (*url.URL, error) {
 	u, err := url.Parse(value)
@@ -94,8 +101,12 @@ func (p runner) request(ctx context.Context, method, path, contentType, token st
 		return 0, nil, nil, errors.New("request failed")
 	}
 	defer resp.Body.Close()
-	result, err := io.ReadAll(io.LimitReader(resp.Body, 65537))
-	if err != nil || len(result) > 65536 {
+	maxBody := int64(65536)
+	if strings.HasPrefix(path, "/r/") {
+		maxBody = 262144
+	}
+	result, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	if err != nil || int64(len(result)) > maxBody {
 		return 0, nil, nil, errors.New("invalid response size")
 	}
 	return resp.StatusCode, resp.Header, result, nil
@@ -164,43 +175,77 @@ func validBadgeID(value string) bool {
 	return true
 }
 
-func validMetrics(m totals.Metrics) bool {
-	const max = int64(9_007_199_254_740_991)
-	values := []int64{m.Checks, m.Skipped, m.SkippedUnknown, m.SavedMS, m.OverheadMS, m.LargestSavedMS, m.LongestUnchangedS, m.InputsChecked}
-	for _, value := range values {
-		if value < 0 || value > max {
-			return false
+var badgeDuration = regexp.MustCompile(`<title>stoop: this project's GitHub Actions jobs saved (?:(\d+) hours? ?)?(?:(\d+) minutes?)? net in the last 30 days</title>`)
+
+func checkClaimedSVG(data []byte) (bool, error) {
+	empty, err := badge.SVG("ci", nil)
+	if err != nil {
+		return false, errors.New("claimed badge SVG: unexpected content")
+	}
+	if bytes.Equal(data, empty) {
+		return false, nil
+	}
+	var net int64
+	zero, _ := badge.SVG("ci", &net)
+	if bytes.Equal(data, zero) {
+		return true, nil
+	}
+	net = 1
+	underMinute, _ := badge.SVG("ci", &net)
+	if bytes.Equal(data, underMinute) {
+		return true, nil
+	}
+	match := badgeDuration.FindSubmatch(data)
+	if match == nil || (len(match[1]) == 0 && len(match[2]) == 0) {
+		return false, errors.New("claimed badge SVG: unexpected content")
+	}
+	var hours, minutes int64
+	if len(match[1]) != 0 {
+		hours, err = strconv.ParseInt(string(match[1]), 10, 64)
+		if err != nil {
+			return false, errors.New("claimed badge SVG: unexpected content")
 		}
 	}
-	return m.SkippedUnknown <= m.Skipped && m.Skipped <= m.Checks && m.LargestSavedMS <= m.SavedMS && m.NetSavedMS >= -max && m.NetSavedMS <= max
+	if len(match[2]) != 0 {
+		minutes, err = strconv.ParseInt(string(match[2]), 10, 64)
+		if err != nil {
+			return false, errors.New("claimed badge SVG: unexpected content")
+		}
+	}
+	const maxMinutes = int64(9_007_199_254_740_991 / 60_000)
+	if hours > maxMinutes/60 || minutes > 59 || hours*60+minutes > maxMinutes {
+		return false, errors.New("claimed badge SVG: unexpected content")
+	}
+	net = (hours*60 + minutes) * 60_000
+	expected, err := badge.SVG("ci", &net)
+	if err != nil || !bytes.Equal(data, expected) {
+		return false, errors.New("claimed badge SVG: unexpected content")
+	}
+	return true, nil
 }
 
-func (doc *badgeDocument) decodeChecked(body []byte, empty bool) error {
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(doc) != nil {
-		return errors.New("invalid badge JSON")
+func (p runner) legacyReads(ctx context.Context, id string) ([]byte, error) {
+	if _, err := p.check(ctx, "legacy badge JSON", http.MethodGet, "/b/"+id+".json", "", "", nil, 410, "no-store", ""); err != nil {
+		return nil, err
 	}
-	encoded, err := json.Marshal(doc)
-	if err != nil || !bytes.Equal(encoded, body) || doc.V != 1 || doc.Last30.Projects != nil {
-		return errors.New("invalid badge shape")
+	status, headers, body, err := p.request(ctx, http.MethodGet, "/r/"+id, "", "", nil)
+	expected := &entryCapture{headers: make(http.Header), status: http.StatusOK}
+	reportentry.Serve(expected, false)
+	hasStrictDefault := false
+	for _, directive := range strings.Split(headers.Get("Content-Security-Policy"), ";") {
+		if strings.TrimSpace(directive) == "default-src 'none'" {
+			hasStrictDefault = true
+		}
 	}
-	asof, err := time.Parse(time.RFC3339, doc.AsOf)
-	if err != nil {
-		return errors.New("invalid badge timestamp")
+	media, _, mediaErr := mime.ParseMediaType(headers.Get("Content-Type"))
+	if err != nil || status != http.StatusOK || expected.status != http.StatusOK || mediaErr != nil || media != "text/html" ||
+		headers.Get("Cache-Control") != "no-store" || headers.Get("X-Content-Type-Options") != "nosniff" ||
+		headers.Get("Referrer-Policy") != "no-referrer" || headers.Get("X-Robots-Tag") != "noindex, nofollow" ||
+		headers.Get("Location") != "" || !hasStrictDefault || headers.Get("Content-Security-Policy") != expected.headers.Get("Content-Security-Policy") ||
+		!bytes.Contains(body, []byte(`<main id="report-entry">`)) || !bytes.Equal(body, expected.body.Bytes()) {
+		return nil, errors.New("legacy report: unexpected response")
 	}
-	to := asof.UTC().Format("2006-01-02")
-	from := asof.UTC().AddDate(0, 0, -29).Format("2006-01-02")
-	if doc.Last30.To != to || doc.Last30.From != from {
-		return errors.New("invalid badge window")
-	}
-	if doc.Last30.Jobs < 0 || doc.Last30.Jobs > 9_007_199_254_740_991 || doc.Last30.JobsSkipping < 0 || doc.Last30.JobsSkipping > doc.Last30.Jobs || !validMetrics(doc.Last30.Metrics) || !validMetrics(doc.Last30.Developer) {
-		return errors.New("invalid badge totals")
-	}
-	if empty && (doc.Last30.Jobs != 0 || doc.Last30.JobsSkipping != 0 || doc.Last30.Metrics != (totals.Metrics{}) || doc.Last30.Developer != (totals.Metrics{})) {
-		return errors.New("unexpected badge data")
-	}
-	return nil
+	return body, nil
 }
 
 func (p runner) readTotals(ctx context.Context) (time.Time, error) {
@@ -220,6 +265,21 @@ func (p runner) readTotals(ctx context.Context) (time.Time, error) {
 	if err != nil || !bytes.Equal(canonical, body) || doc.V != 1 {
 		return time.Time{}, errors.New("invalid totals shape")
 	}
+	for _, w := range []totals.Window{doc.Last30, doc.Since.Window} {
+		t := w.Timed
+		if t == nil || t.Jobs < 0 || t.Jobs > w.Jobs || t.Checks < t.Jobs || t.Checks > w.Checks ||
+			t.SavedMS < 0 || t.SavedMS > w.SavedMS || t.OverheadMS < 0 || t.OverheadMS > w.OverheadMS ||
+			t.SavedMS > 9_007_199_254_740_991 || t.OverheadMS > 9_007_199_254_740_991 ||
+			t.BaselineMS < t.SavedMS || t.BaselineMS > 9_007_199_254_740_991 || t.NetSavedMS != t.SavedMS-t.OverheadMS ||
+			(t.Jobs == 0 && *t != (totals.Timed{})) {
+			return time.Time{}, errors.New("invalid timed totals")
+		}
+		if v := w.Work; v != nil && (v.Jobs < 0 || v.Jobs > t.Jobs || v.BaselineMS < 0 ||
+			v.BaselineMS > t.BaselineMS || v.WorkMS < 0 || v.WorkMS > v.BaselineMS ||
+			(v.Jobs == 0 && *v != (totals.Work{}))) {
+			return time.Time{}, errors.New("invalid work totals")
+		}
+	}
 	return checkedFreshTime(doc.AsOf, start, end)
 }
 
@@ -228,16 +288,6 @@ func (p runner) readTotals(ctx context.Context) (time.Time, error) {
 func checkedFreshTime(value string, start, end time.Time) (time.Time, error) {
 	asof, err := time.Parse(time.RFC3339, value)
 	if err != nil || asof.Before(start.Add(-time.Minute)) || asof.After(end.Add(time.Minute)) {
-		return time.Time{}, errors.New("stale response timestamp")
-	}
-	return asof, nil
-}
-
-// Badge snapshots can be cached at the collector for up to one minute, in
-// addition to the same one-minute clock skew allowed for totals.
-func checkedBadgeTime(value string, start, end time.Time) (time.Time, error) {
-	asof, err := time.Parse(time.RFC3339, value)
-	if err != nil || asof.Before(start.Add(-2*time.Minute)) || asof.After(end.Add(time.Minute)) {
 		return time.Time{}, errors.New("stale response timestamp")
 	}
 	return asof, nil
@@ -295,35 +345,43 @@ func (p runner) run(ctx context.Context, claim bool) error {
 		if err != nil || !bytes.Equal(svg, expected) {
 			return errors.New("empty badge SVG: unexpected content")
 		}
-		start := time.Now()
-		result, err := p.check(ctx, "empty badge JSON", http.MethodGet, "/b/"+id+".json", "", "", nil, 200, "no-store", "application/json")
-		end := time.Now()
-		if err != nil {
-			return err
-		}
-		var doc badgeDocument
-		if err = doc.decodeChecked(result, true); err != nil {
-			return err
-		}
-		if _, err = checkedBadgeTime(doc.AsOf, start, end); err != nil {
-			return fmt.Errorf("empty badge JSON: %w", err)
-		}
-	} else {
-		for _, ext := range []string{"svg", "json"} {
-			if _, err := p.check(ctx, "disabled badge "+ext, http.MethodGet, "/b/"+id+"."+ext, "", "", nil, 410, "no-store", ""); err != nil {
-				return err
-			}
-		}
+	} else if _, err := p.check(ctx, "disabled badge svg", http.MethodGet, "/b/"+id+".svg", "", "", nil, 410, "no-store", ""); err != nil {
+		return err
 	}
-	for _, x := range []struct{ label, path string }{{"invalid badge", "/b/A" + id[1:] + ".svg"}, {"unknown route", "/v1/not-a-route"}} {
+	unknownEntry, err := p.legacyReads(ctx, id)
+	if err != nil {
+		return err
+	}
+	for _, x := range []struct{ label, path string }{
+		{"invalid badge", "/b/A" + id[1:] + ".svg"},
+		{"invalid badge JSON", "/b/A" + id[1:] + ".json"},
+		{"invalid legacy report", "/r/A" + id[1:]},
+		{"unknown route", "/v1/not-a-route"},
+	} {
 		if _, err = p.check(ctx, x.label, http.MethodGet, x.path, "", "", nil, 404, "no-store", ""); err != nil {
 			return err
+		}
+	}
+	for _, path := range []string{"/b/" + id + ".json", "/r/" + id} {
+		status, headers, body, err := p.request(ctx, http.MethodPost, path, "", "", nil)
+		if err != nil || status != http.StatusMethodNotAllowed || headers.Get("Allow") != http.MethodGet ||
+			headers.Get("Cache-Control") != "no-store" || headers.Get("X-Content-Type-Options") != "nosniff" || len(body) != 0 {
+			return errors.New("legacy read method: unexpected response")
 		}
 	}
 	// The public run checks the ordinary cookie-free URL after the origin
 	// diagnostic. The other origins and disabled routes keep the fresh key.
 	visitor := p
 	visitor.canonical = claim
+	if claim {
+		visitorEntry, err := visitor.legacyReads(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(unknownEntry, visitorEntry) {
+			return errors.New("legacy report: inconsistent response")
+		}
+	}
 	if p.readsAccepted {
 		first, err := p.readTotals(ctx)
 		if err != nil {
@@ -497,53 +555,36 @@ func (p runner) run(ctx context.Context, claim bool) error {
 	if _, err = p.check(ctx, "claim audience", http.MethodPost, "/v1/claim", "", negative, nil, 401, "no-store", ""); err != nil {
 		return err
 	}
+	for _, reader := range []runner{p, visitor} {
+		claimedEntry, err := reader.legacyReads(ctx, previous)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(unknownEntry, claimedEntry) {
+			return errors.New("legacy report: inconsistent response")
+		}
+	}
 	if p.badgeReadsAccepted {
-		var claimed badgeDocument
-		var firstWindow totals.Window
-		var svg []byte
-		for i, reader := range []runner{p, visitor} {
-			if i > 0 {
-				svg, err = visitor.check(ctx, "claimed badge SVG", http.MethodGet, "/b/"+previous+".svg", "", "", nil, 200, "no-store", "image/svg+xml")
-				if err != nil {
-					return err
-				}
-			}
-			start := time.Now()
-			data, err := reader.check(ctx, "claimed badge", http.MethodGet, "/b/"+previous+".json", "", "", nil, 200, "no-store", "application/json")
-			end := time.Now()
+		var populated bool
+		for _, reader := range []runner{p, visitor} {
+			svg, err := reader.check(ctx, "claimed badge SVG", http.MethodGet, "/b/"+previous+".svg", "", "", nil, 200, "no-store", "image/svg+xml")
 			if err != nil {
 				return err
 			}
-			if err := claimed.decodeChecked(data, false); err != nil {
+			populated, err = checkClaimedSVG(svg)
+			if err != nil {
 				return err
 			}
-			if _, err := checkedBadgeTime(claimed.AsOf, start, end); err != nil {
-				return fmt.Errorf("claimed badge: %w", err)
-			}
-			if i == 0 {
-				firstWindow = claimed.Last30
-			}
 		}
-		// Reports can arrive between reads. Compare exact SVG bytes only if
-		// the JSON windows bracketing the image agree.
-		if firstWindow == claimed.Last30 {
-			var net *int64
-			if claimed.Last30.Jobs > 0 {
-				net = &claimed.Last30.NetSavedMS
-			}
-			expected, err := badge.SVG("ci", net)
-			if err != nil || !bytes.Equal(svg, expected) {
-				return errors.New("claimed badge SVG: unexpected content")
-			}
-		}
-		// A newly admitted project may have no reports yet. Separate reachability
-		// from evidence of intake without disclosing its handle or counts.
-		if claimed.Last30.Jobs > 0 && claimed.Last30.Checks > 0 {
-			fmt.Fprintln(p.out, "ok claimed badge includes CI reports")
+		if populated {
+			fmt.Fprintln(p.out, "ok claimed badge shows reported CI jobs")
 		} else {
 			fmt.Fprintln(p.out, "claimed badge empty: CI intake unverified")
 		}
 	} else {
+		if _, err := p.check(ctx, "disabled claimed badge svg", http.MethodGet, "/b/"+previous+".svg", "", "", nil, 410, "no-store", ""); err != nil {
+			return err
+		}
 		fmt.Fprintln(p.out, "ok claimed badge read skipped: reads disabled")
 	}
 	fmt.Fprintln(p.out, "ok claim checks")

@@ -35,6 +35,7 @@ type Job struct {
 	Seq         int64           `firestore:"seq"`
 	AcceptedAt  time.Time       `firestore:"accepted_at"`
 	Counters    schema.Counters `firestore:"-"`
+	Timed       *Timed          `firestore:"-"`
 	ExpireAt    time.Time       `firestore:"expire_at"`
 }
 
@@ -52,10 +53,20 @@ type Filter struct {
 	Source Source
 	Days   []string
 }
+type Work struct {
+	Jobs, BaselineMS, WorkMS int64
+}
+
+type Timed struct {
+	Jobs, Checks, SavedMS, OverheadMS, BaselineMS int64
+	Work                                          Work
+}
+
 type Agg struct {
 	Jobs         int64
 	JobsSkipping int64
 	Counters     schema.Counters
+	Timed        Timed
 }
 type Day struct {
 	Date string

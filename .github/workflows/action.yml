@@ -10,6 +10,7 @@ on:
       - 'ci-report/**'
       - 'collector/schema/hosted-run-vectors.json'
       - 'collector/schema/hosted-run-v1.json'
+      - 'collector/internal/hosted/testdata/run-v2.json'
       - '.github/package-release.py'
       - '.github/workflows/action.yml'
       - '.github/workflows/action-witness.yml'
@@ -41,7 +42,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       # Windows has no published stoop binary; its checks run without the action.
-      - uses: jwaldrip/stoop@b4a005e6529c01227ff5c541a949f2f7f0621429 # v0.19.0
+      - uses: jwaldrip/stoop@v0
         if: runner.os != 'Windows'
         with:
           scope: action-${{ runner.os }}
@@ -86,10 +87,40 @@ jobs:
         working-directory: action
         run: npm test
 
-  ci_report_roundtrip:
-    name: CI report artifact round trip
+  ci_report_upload:
+    name: Upload CI report
     needs: [action, e1_build, e1_prime, e1_check, e1_check_logs, e1_record, e1_scope_check, e1_verify, e1_report_line, e1_report_send, e1_report_check]
     if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    outputs:
+      artifact_id: ${{ steps.report.outputs.artifact-id }}
+      attempt: ${{ github.run_attempt }}
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.e1_build.outputs.binary_artifact }}
+          path: target/release
+      - run: chmod +x target/release/stoop
+      - name: Create current attempt report
+        id: report
+        uses: ./ci-report
+        with:
+          binary: ${{ github.workspace }}/target/release/stoop
+          retention-days: '1'
+
+  # The archive can return 404 inside the uploading job even after finalization.
+  # Pass its receipt to a separate reader, as we do for the binary above.
+  ci_report_roundtrip:
+    name: CI report artifact round trip
+    needs: [ci_report_upload, e1_build]
+    if: ${{ !cancelled() && needs.ci_report_upload.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -106,22 +137,18 @@ jobs:
       - run: |
           chmod +x target/release/stoop
           echo "$GITHUB_WORKSPACE/target/release" >> "$GITHUB_PATH"
-      - name: Create current attempt report
-        id: report
-        uses: ./ci-report
-        with:
-          binary: ${{ github.workspace }}/target/release/stoop
-          retention-days: '1'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: stoop-ci-report-${{ github.run_attempt }}
+          artifact-ids: ${{ needs.ci_report_upload.outputs.artifact_id }}
+          merge-multiple: true
           path: ${{ runner.temp }}/ci-report-roundtrip
       - name: Check downloaded report
-        # Each attempt must verify its own upload, even when the source tree is unchanged.
+        # A rerun of just this reader must still check the producer's attempt.
         shell: stoop sh --always {0}
         env:
           REPORT_DIR: ${{ runner.temp }}/ci-report-roundtrip
-          ARTIFACT_ID: ${{ steps.report.outputs.artifact-id }}
+          ARTIFACT_ID: ${{ needs.ci_report_upload.outputs.artifact_id }}
+          REPORT_ATTEMPT: ${{ needs.ci_report_upload.outputs.attempt }}
         run: |
           node --input-type=module -e '
             import {readFileSync, readdirSync} from "node:fs";
@@ -132,7 +159,7 @@ jobs:
             const report = JSON.parse(readFileSync(join(dir, "stoop-ci-report.json")));
             assert.equal(report.runs.length, 1);
             assert.equal(String(report.runs[0].id), process.env.GITHUB_RUN_ID);
-            assert.equal(String(report.runs[0].attempt), process.env.GITHUB_RUN_ATTEMPT);
+            assert.equal(String(report.runs[0].attempt), process.env.REPORT_ATTEMPT);
             assert.ok(report.runs[0].pending >= 1);
             const s = report.runs[0].savings;
             assert.equal(s.realized_ms, s.planner_ms + s.post_launch_ms);
@@ -476,6 +503,8 @@ jobs:
           binary: target/release/stoop
           scope: e1-report-line
       - run: stoop run --key report-line -- true
+        env:
+          STOOP_FULL: "1"
 
   e1_report_send:
     name: E1 report send
@@ -565,9 +594,17 @@ jobs:
             id=$(jq -r --arg name "$name" '.jobs[] | select(.name == $name) | .id' <<< "$jobs")
             gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" > "$RUNNER_TEMP/$name.log"
           done
-          test "$(grep -c 'stoop: metrics-v1 {' "$RUNNER_TEMP/E1 report line.log")" -eq 1
           project=$(printf 'stoop metrics project v1\ngithub.com/%s' "${GITHUB_REPOSITORY,,}" | sha256sum | cut -d' ' -f1)
-          grep 'stoop: metrics-v1 {' "$RUNNER_TEMP/E1 report line.log" | grep -F "\"project\":\"$project\""
-          grep -F 'a stoop-report workflow can send' "$RUNNER_TEMP/E1 report line.log"
-          grep -F 'stoop: metrics: sent to http://127.0.0.1:' "$RUNNER_TEMP/E1 report send.log"
-          ! grep -F 'stoop: metrics-v1 {' "$RUNNER_TEMP/E1 report send.log"
+          line="$RUNNER_TEMP/E1 report line.log"
+          base=$(sed -n 's/^[^ ]*Z stoop: metrics-v1 //p' "$line")
+          timed=$(sed -n 's/^[^ ]*Z stoop: metrics-v1-timed //p' "$line")
+          [[ -n "$base" && -n "$timed" && "$base$timed" != *$'\n'* ]]
+          jq -e -s --arg project "$project" '
+            length == 2 and .[0].project == $project and .[0].checks == 1 and
+            (.[1].baseline_ms | type == "number") and .[1].baseline_ms == .[1].work_ms and
+            (.[1] | del(.baseline_ms, .work_ms)) == .[0]
+          ' <<< "$base"$'\n'"$timed"
+          grep -F 'a stoop-report workflow can send' "$line"
+          sent="$RUNNER_TEMP/E1 report send.log"
+          grep -F 'stoop: metrics: sent to http://127.0.0.1:' "$sent"
+          if grep -E 'stoop: metrics-v1(-timed)? ' "$sent"; then exit 1; fi

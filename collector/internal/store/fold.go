@@ -11,6 +11,7 @@ func ValidDate(day string) bool {
 	d, err := time.Parse("2006-01-02", day)
 	return err == nil && d.Format("2006-01-02") == day
 }
+
 func ValidRange(from, to string) bool {
 	if !ValidDate(from) || !ValidDate(to) {
 		return false
@@ -19,6 +20,7 @@ func ValidRange(from, to string) bool {
 	b, _ := time.Parse("2006-01-02", to)
 	return !b.Before(a) && b.Sub(a) < 30*24*time.Hour
 }
+
 func next(day string) (string, error) {
 	if !ValidDate(day) {
 		return "", ErrBadDoc
@@ -26,6 +28,7 @@ func next(day string) (string, error) {
 	d, _ := time.Parse("2006-01-02", day)
 	return d.AddDate(0, 0, 1).Format("2006-01-02"), nil
 }
+
 func sum(a, b int64) (int64, error) {
 	const max = int64(^uint64(0) >> 1)
 	if a < 0 || b < 0 || a > max-b {
@@ -33,6 +36,7 @@ func sum(a, b int64) (int64, error) {
 	}
 	return a + b, nil
 }
+
 func addCounters(a *schema.Counters, b schema.Counters) error {
 	targets := []*int64{&a.Checks, &a.Skipped, &a.SkippedUnknown, &a.SavedMS, &a.OverheadMS, &a.InputsChecked}
 	values := []int64{b.Checks, b.Skipped, b.SkippedUnknown, b.SavedMS, b.OverheadMS, b.InputsChecked}
@@ -54,11 +58,37 @@ func addCounters(a *schema.Counters, b schema.Counters) error {
 	}
 	return nil
 }
+
 func validCounters(c schema.Counters) bool {
 	return c.Checks >= 0 && c.Skipped >= 0 && c.Skipped <= c.Checks && c.SkippedUnknown >= 0 && c.SkippedUnknown <= c.Skipped && c.SavedMS >= 0 && c.OverheadMS >= 0 && c.LargestSavedMS >= 0 && c.LargestSavedMS <= c.SavedMS && c.LongestUnchangedS >= 0 && c.InputsChecked >= 0 && (c.SavedMS == 0 || c.Skipped > c.SkippedUnknown)
 }
+
+func ValidTimed(t Timed, a Agg) bool {
+	return t.Jobs >= 0 && t.Jobs <= a.Jobs && t.Checks >= t.Jobs && t.Checks <= a.Counters.Checks &&
+		t.SavedMS >= 0 && t.SavedMS <= a.Counters.SavedMS && t.OverheadMS >= 0 && t.OverheadMS <= a.Counters.OverheadMS &&
+		t.BaselineMS >= t.SavedMS && (t.Jobs != 0 || t == (Timed{})) && ValidWork(t.Work, t)
+}
+
+func ValidWork(w Work, t Timed) bool {
+	return w.Jobs >= 0 && w.Jobs <= t.Jobs && w.BaselineMS >= 0 && w.BaselineMS <= t.BaselineMS &&
+		w.WorkMS >= 0 && w.WorkMS <= w.BaselineMS && (w.Jobs != 0 || w == (Work{}))
+}
+
+func AddTimed(a *Timed, b Timed) error {
+	targets := []*int64{&a.Jobs, &a.Checks, &a.SavedMS, &a.OverheadMS, &a.BaselineMS, &a.Work.Jobs, &a.Work.BaselineMS, &a.Work.WorkMS}
+	values := []int64{b.Jobs, b.Checks, b.SavedMS, b.OverheadMS, b.BaselineMS, b.Work.Jobs, b.Work.BaselineMS, b.Work.WorkMS}
+	for i := range targets {
+		n, err := sum(*targets[i], values[i])
+		if err != nil {
+			return err
+		}
+		*targets[i] = n
+	}
+	return nil
+}
+
 func validDay(d Day) bool {
-	return ValidDate(d.Date) && d.CI.Jobs >= 0 && d.CI.JobsSkipping >= 0 && d.CI.JobsSkipping <= d.CI.Jobs && validCounters(d.CI.Counters) && validCounters(d.Dev)
+	return ValidDate(d.Date) && d.CI.Jobs >= 0 && d.CI.JobsSkipping >= 0 && d.CI.JobsSkipping <= d.CI.Jobs && validCounters(d.CI.Counters) && validCounters(d.Dev) && ValidTimed(d.CI.Timed, d.CI)
 }
 
 const maxSafeInteger int64 = 9_007_199_254_740_991
@@ -124,6 +154,9 @@ func addDay(cp *Checkpoint, d Day) (err error) {
 		return err
 	}
 	if err = addCounters(&cp.CI.Counters, d.CI.Counters); err != nil {
+		return err
+	}
+	if err = AddTimed(&cp.CI.Timed, d.CI.Timed); err != nil {
 		return err
 	}
 	return addCounters(&cp.Dev, d.Dev)

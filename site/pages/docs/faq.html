@@ -1,6 +1,6 @@
 <!--meta {"title": "FAQ", "description": "Short answers about stoop: safety, speed, caches, monorepos, Node, macOS, and where the idea comes from.", "lede": "The questions people ask first, answered short.", "image": "07-dusk", "alt": "A lone peregrine high over a limestone escarpment at dusk."}-->
 <h2 id="safe">Can a skip hide a broken build?</h2>
-<p>A skip can miss dependencies outside the repository, including toolchains, files Git does not track, network services, the clock and randomness. A network-dependent run can be recorded and skipped. Use a probe for external state and <code>STOOP_FULL=1</code> for a full run. <a href="blind-spots.html">Blind spots</a> lists the limits.</p>
+<p>A skip can miss toolchains, files Git does not track, network services, the clock and randomness. The overlay can record and skip a network-dependent run; see <a href="blind-spots.html#network">network limits and probes</a>. Use a probe for external state and <code>STOOP_FULL=1</code> for a full run.</p>
 
 <h2 id="fast">How fast is a skip?</h2>
 <p>A skip compares the recorded inputs, including the contents of the tracked files the command observed. Its cost depends on what the command observed.</p>
@@ -9,10 +9,10 @@
 <p>Recording adds filesystem work through the overlay. See the <a href="https://github.com/jwaldrip/stoop/blob/main/docs/overlay-measurements.md">overlay measurements</a> for workload timings, or measure your own steps with <code>time</code> under <code>STOOP_OFF=1</code> and without.</p>
 
 <h2 id="vs-cache">How is this different from a build cache?</h2>
-<p>A build cache needs to be told what a task depends on, through declared inputs, globs, or a key you compose. stoop watches the command and finds out. Build caches also model task graphs, which stoop doesn't; stoop restores the outputs a command creates. They combine fine: wrap the cache's command in stoop and both do their job. The <a href="../index.html#compared">comparison on the home page</a> has sources.</p>
+<p>A build cache needs declared inputs, globs, or a key you compose; stoop watches the command and finds its inputs. Build caches also model task graphs, which stoop doesn't; stoop restores the outputs a command creates. Wrap the cache's command in stoop to use both, and see the <a href="../index.html#compared">comparison</a> for sources.</p>
 
 <h2 id="outputs">Why did a reverted change rebuild?</h2>
-<p>Because the build's earlier proof requires its outputs in place, and the build in between rewrote them. stoop keeps what a run created and puts it back when it is absent, and since 0.4.0 you can name the paths with <code>--restore</code> instead; an existing different path makes the build run. Steps with no outputs in the repository, like tests, lint and type checks, do skip after a revert.</p>
+<p>The earlier proof requires its outputs in place, and the build in between rewrote them. Stoop keeps what a run created and puts it back when it is absent; since 0.4.0 you can name paths with <code>--restore</code> instead, while an existing different path makes the build run. Steps with no repository outputs, like tests, lint and type checks, do skip after a revert.</p>
 
 <h2 id="replayed-log">Why did a skipped step print output?</h2>
 <p>On Unix with both streams non-terminal, stoop records an eligible run's log and replays it on a skip. A missing or refused log makes the command run instead. <code>--no-outputs</code> disables log capture; see <a href="cli.html#opt-log">recorded logs</a>.</p>
@@ -21,14 +21,15 @@
 <p>It works with programs rather than languages. The mount observes requests for tracked files and <a href="ci.html#relay">protected inputs</a> in the checkout. Ordinary untracked file contents and files outside the mount are blind spots.</p>
 
 <h2 id="monorepo">Monorepos?</h2>
-<p>Yes, and that's where it shines: wrap each package's step, and each one only runs when something it actually read changed. The key includes the working directory, so <code>npm test</code> in two packages gets two keys.</p>
+<p>Yes. Wrap each package's step, and each one only runs when something it actually read changed. The key includes the working directory, so <code>npm test</code> in two packages gets two keys.</p>
 
 <h2 id="macos">Does it work on macOS or Windows?</h2>
-<p>Linux uses FUSE or NFS, and macOS uses NFS. A process working in the macOS repository root can prevent recording; see the <a href="blind-spots.html#macos-busy">macOS limits</a>. Windows source builds use SMB on build 26100 or later; there is no Windows release binary yet (release archives cover Linux and macOS), and <a href="https://github.com/jwaldrip/stoop/issues/320">issue #320</a> tracks paths that can bypass the mapped drive. When a mount refuses cleanly before the command starts, the command runs once without a proof; if a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof.</p>
+<p>Linux uses FUSE or NFS, and macOS uses NFS; a process working in the macOS repository root can prevent recording, as described in the <a href="blind-spots.html#macos-busy">macOS limits</a>. Windows source builds use SMB on build 26100 or later; release archives cover Linux and macOS, and <a href="https://github.com/jwaldrip/stoop/issues/320">issue #320</a> tracks paths that can bypass the mapped drive.</p>
+<p>See <a href="how-it-works.html#trace">recording and fallback</a> for what happens if the overlay cannot start; if a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof.</p>
 
 <h2 id="untrusted">Is it safe on pull requests from forks?</h2>
-<p>The GitHub Action records in every job that can write the Actions cache, and a job that cannot only checks. A restored store is verified against its attestation before use, and a job that cannot write the cache runs cold without one. Give jobs <code>id-token: write</code> so they can attest what they save. A verified store may be up to seven days old, and any job in the repository with the permission can attest one. See <a href="ci.html#github-actions">the action's trust limits</a>.</p>
-<p>Manual cache restores have a different trust boundary: a pull request can save entries that its own later runs restore, even when your recipe saves only from main. Git sync trusts anyone able to push <code>refs/stoop/*</code>. See <a href="ci.html#github-cache">the manual cache warning</a> and <a href="ci.html#sync">git sync</a>.</p>
+<p>The GitHub Action records in jobs that can write the Actions cache; other jobs only check and run cold without an attested store. Restored stores are verified before use; give jobs <code>id-token: write</code> to attest what they save, noting that any job with that permission can attest a store and a verified store may be up to seven days old; see <a href="ci.html#github-actions">the action's trust limits</a>.</p>
+<p>Manual cache restores let a pull request save entries its own later runs restore, even when your recipe saves only from main; Git sync trusts anyone able to push <code>refs/stoop/*</code>; see <a href="ci.html#github-cache">the manual cache warning</a> and <a href="ci.html#sync">git sync</a>.</p>
 
 <h2 id="prior-art">Is watching file access new?</h2>
 <p>No. Build tools have watched file access before, among them <a href="https://github.com/kgaughan/memoize.py">memoize.py</a> with strace and <a href="https://gittup.org/tup/">tup</a>. stoop applies the idea to CI steps: any command, no build file, proofs shared between runs.</p>

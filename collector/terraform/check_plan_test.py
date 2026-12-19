@@ -617,7 +617,7 @@ class PassesPlanGuardTest(unittest.TestCase):
                                       passes_enabled={"value": False}, commit_sha={"value": "a"*40},
                                       image={"value": f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics@sha256:{DIGEST}"})
         candidate["variables"]["passes_repositories"] = {"value": {
-            "1278135054": {"quota_bytes": None}, "1461965814": {"quota_bytes": None},
+            "1278135054": {"quota_bytes": 50_000_000_000}, "1461965814": {"quota_bytes": 50_000_000_000},
         }}
         values = {
             "GOOGLE_CLOUD_PROJECT": PROJECT,
@@ -625,8 +625,10 @@ class PassesPlanGuardTest(unittest.TestCase):
             "PASSES_BUCKET": f"{PROJECT}-passes",
             "PASSES_ORIGIN": "https://stoop-passes-123456.us-central1.run.app",
             "PASSES_ACCOUNT": f"stoop-metrics-passes-run@{PROJECT}.iam.gserviceaccount.com",
-            "PASSES_REPOSITORIES": '{"1278135054":null,"1461965814":null}',
+            "PASSES_REPOSITORIES": '{"1278135054":50000000000,"1461965814":50000000000}',
+            "PASSES_IDLE_DAYS": "5",
             "PASSES_ENABLED": "false",
+            "PASSES_SEALED": "true",
         }
         candidate["resource_changes"].append(change("google_cloud_run_v2_service", {
             "project": PROJECT, "name": "stoop-passes", "location": "us-central1",
@@ -678,26 +680,44 @@ class PassesPlanGuardTest(unittest.TestCase):
             mutate(bad)
             self.assertNotEqual(check("runtime", bad).returncode, 0)
 
-    def test_hosted_deployment_never_enables_passes(self):
-        # A fully consistent enabled plan (variable, output and environment agree) is still refused.
-        for actions in (["create"], ["update"], ["no-op"]):
-            with self.subTest(actions=actions):
-                candidate = self.candidate()
-                candidate["variables"]["passes_enabled"]["value"] = True
-                candidate["variables"]["passes_repositories"]["value"]["1278135054"]["quota_bytes"] = 2147483648
-                change = candidate["resource_changes"][-1]["change"]
-                change["actions"] = actions
-                env = change["after"]["template"][0]["containers"][0]["env"]
-                next(item for item in env if item["name"] == "PASSES_ENABLED")["value"] = "true"
-                next(item for item in env if item["name"] == "PASSES_REPOSITORIES")["value"] = '{"1278135054":2147483648,"1461965814":null}'
-                result = check("runtime", candidate)
-                self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn("the hosted deployment never enables shared passes", result.stderr)
-        # The disabled service, with a specific quota, is still accepted.
+    def test_enabled_service_requires_approved_allowlist_and_sealing(self):
         candidate = self.candidate()
+        candidate["variables"]["passes_enabled"]["value"] = True
+        change = candidate["resource_changes"][-1]["change"]
+        env = change["after"]["template"][0]["containers"][0]["env"]
+        next(item for item in env if item["name"] == "PASSES_ENABLED")["value"] = "true"
+        for actions in (["update"], ["no-op"]):
+            change["actions"] = actions
+            self.assertEqual(check("runtime", candidate).returncode, 0)
+        change["actions"] = ["create"]
+        self.assertNotEqual(check("runtime", candidate).returncode, 0)
+        change["actions"] = ["update"]
+        for mutate in (
+            lambda c: c["variables"]["passes_repositories"]["value"]["1278135054"].update(quota_bytes=2147483648),
+            lambda c: c["variables"]["passes_repositories"]["value"].pop("1278135054"),
+            lambda c: c["variables"]["passes_repositories"]["value"].update({"123": {"quota_bytes": None}}),
+            lambda c: next(e for e in c["resource_changes"][-1]["change"]["after"]["template"][0]["containers"][0]["env"] if e["name"] == "PASSES_SEALED").update(value="false"),
+            lambda c: next(e for e in c["resource_changes"][-1]["change"]["after"]["template"][0]["containers"][0]["env"] if e["name"] == "PASSES_IDLE_DAYS").update(value="7"),
+        ):
+            bad = copy.deepcopy(candidate)
+            mutate(bad)
+            self.assertNotEqual(check("runtime", bad).returncode, 0)
+        # Even if the environment matches the inputs, a different limit needs review.
+        for quota in (None, 50_000_000_001):
+            bad = copy.deepcopy(candidate)
+            repos = bad["variables"]["passes_repositories"]["value"]
+            repos["1461965814"]["quota_bytes"] = quota
+            bad_env = bad["resource_changes"][-1]["change"]["after"]["template"][0]["containers"][0]["env"]
+            next(e for e in bad_env if e["name"] == "PASSES_REPOSITORIES")["value"] = json.dumps(
+                {k: v["quota_bytes"] for k, v in repos.items()}, sort_keys=True, separators=(",", ":"))
+            result = check("runtime", bad)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("approved repository allowlist and quotas", result.stderr)
+        # Rollback must remain available even if the configured quotas changed.
+        candidate["variables"]["passes_enabled"]["value"] = False
         candidate["variables"]["passes_repositories"]["value"]["1278135054"]["quota_bytes"] = 2147483648
-        env = candidate["resource_changes"][-1]["change"]["after"]["template"][0]["containers"][0]["env"]
-        next(item for item in env if item["name"] == "PASSES_REPOSITORIES")["value"] = '{"1278135054":2147483648,"1461965814":null}'
+        next(item for item in env if item["name"] == "PASSES_ENABLED")["value"] = "false"
+        next(item for item in env if item["name"] == "PASSES_REPOSITORIES")["value"] = '{"1278135054":2147483648,"1461965814":50000000000}'
         self.assertEqual(check("runtime", candidate).returncode, 0)
 
     def test_no_storage_resource_is_allowed_for_passes(self):
@@ -719,13 +739,13 @@ class PassesPlanGuardTest(unittest.TestCase):
 
 
 class HostedReportsPlanGuardTest(unittest.TestCase):
-    def candidate(self):
+    def candidate(self, owners="1,2"):
         candidate = plan("runtime", existing=True)
         image = f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics@sha256:{DIGEST}"
         values = {
             "reports_provisioned": True, "reports_publish_accepted": False,
             "reports_views_accepted": False, "reports_github_app_id": "123",
-            "reports_github_client_id": "Iv1.example", "reports_repositories": "1,2",
+            "reports_github_client_id": "Iv1.example", "reports_owners": owners,
             "commit_sha": "a" * 40, "image": image,
         }
         candidate["variables"].update({key: {"value": value} for key, value in values.items()})
@@ -734,7 +754,7 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
             "PUBLIC_ORIGIN": "https://reports.stoop.build",
             "PUBLISH_AUDIENCE": "https://reports.stoop.build/v1/runs",
             "PUBLISH_ACCEPTED": "false", "VIEWS_ACCEPTED": "false",
-            "GITHUB_APP_ID": "123", "GITHUB_CLIENT_ID": "Iv1.example", "REPORTS_REPOSITORIES": "1,2",
+            "GITHUB_APP_ID": "123", "GITHUB_CLIENT_ID": "Iv1.example", "REPORTS_OWNERS": owners,
         }
         env = [{"name": name, "value": value} for name, value in env_values.items()]
         for name, secret in (("APP_KEY", "stoop-reports-app-key"),
@@ -784,7 +804,7 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
 
     def test_denies_environment_and_isolation_drift(self):
         for name, value in (("FIRESTORE_DATABASE", "(default)"), ("PUBLISH_ACCEPTED", "true"),
-                            ("PUBLIC_ORIGIN", "https://metrics.stoop.build")):
+                            ("REPORTS_OWNERS", "1,3"), ("PUBLIC_ORIGIN", "https://metrics.stoop.build")):
             with self.subTest(name=name):
                 candidate = self.candidate()
                 env = candidate["resource_changes"][-3]["change"]["after"]["template"][0]["containers"][0]["env"]
@@ -873,12 +893,19 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
         metrics["image"] = f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics@sha256:{'b' * 64}"
         self.assertNotEqual(check("runtime", candidate).returncode, 0)
 
-    def test_invalid_allowlist_is_rejected(self):
-        for value in ("1", "1,1", "01,2", "1,2,3", ""):
+    def test_owner_allowlist_boundaries(self):
+        for value in ("9999999999999999", "1,2,3", ",".join(map(str, range(1, 101)))):
             with self.subTest(value=value):
-                candidate = self.candidate()
-                candidate["variables"]["reports_repositories"]["value"] = value
-                self.assertNotEqual(check("runtime", candidate).returncode, 0)
+                result = check("runtime", self.candidate(value))
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_invalid_allowlist_is_rejected(self):
+        for value in ("", "0", "1,2,1", "01,2", "1, 2", "1,2\n", "1,", ",1", "1,,2",
+                      "10000000000000000", ",".join(map(str, range(1, 102)))):
+            with self.subTest(value=value):
+                result = check("runtime", self.candidate(value))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("invalid reports owner allowlist", result.stderr)
 
     def test_existing_service_cannot_enable_until_logging_is_verified(self):
         for switch in ("reports_publish_accepted", "reports_views_accepted"):

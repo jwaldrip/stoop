@@ -126,6 +126,40 @@ func TestEstablishedIsSeparatePerSource(t *testing.T) {
 	}
 }
 
+func TestLatestAcceptedReportDeterminesTiming(t *testing.T) {
+	db := memory.New()
+	clock := &fakeClock{time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
+	s := New(db, make([]byte, 32), clock)
+	r := report(50, schema.GitHubActions)
+	baseline := int64(0)
+	r.BaselineMS = &baseline
+	accept(t, s, r, true)
+	if j := get(t, db, r.Report); j.Timed == nil || j.Timed.BaselineMS != 0 {
+		t.Fatalf("zero timing: %+v", j.Timed)
+	}
+	r.Seq, r.Checks, baseline = 2, 2, 100
+	r.Skipped, r.SavedMS, r.LargestSavedMS, r.OverheadMS = 1, 30, 30, 50
+	work := int64(40)
+	r.WorkMS = &work
+	accept(t, s, r, true)
+	older := r
+	older.Seq, older.BaselineMS, older.WorkMS = 1, nil, nil
+	accept(t, s, older, false)
+	if j := get(t, db, r.Report); j.Timed == nil || j.Timed.BaselineMS != 100 || j.Timed.Work != (store.Work{Jobs: 1, BaselineMS: 100, WorkMS: 40}) {
+		t.Fatalf("older changed timing: %+v", j.Timed)
+	}
+	r.Seq, r.Checks, r.WorkMS = 3, 3, nil
+	accept(t, s, r, true)
+	if j := get(t, db, r.Report); j.Timed == nil || j.Timed.Work != (store.Work{}) || j.Counters.SavedMS != 30 {
+		t.Fatalf("legacy update did not clear work or changed counters: %+v", j)
+	}
+	r.Seq, r.Checks, r.BaselineMS = 4, 4, nil
+	accept(t, s, r, true)
+	if j := get(t, db, r.Report); j.Timed != nil {
+		t.Fatalf("legacy latest kept timing: %+v", j.Timed)
+	}
+}
+
 func TestDeveloperSequentialCapIsExact(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	clock := &fakeClock{now}

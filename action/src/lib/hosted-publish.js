@@ -42,6 +42,18 @@ export function executions(t) {
   return known;
 }
 
+const comparisonKeys = ['without_ms', 'with_ms', 'matched', 'unmatched'];
+export function comparisonOf(report) {
+  if (!Object.hasOwn(report, 'comparison')) return undefined;
+  const pair = report.comparison;
+  if (pair === null || typeof pair !== 'object' || Array.isArray(pair) ||
+      Object.keys(pair).length !== comparisonKeys.length || !comparisonKeys.every((key) => Object.hasOwn(pair, key))) throw new Error('invalid hosted comparison');
+  for (const key of comparisonKeys) number(pair[key], key.endsWith('_ms') ? MAX_TIME : MAX_COUNT);
+  if ((pair.matched === 0 && (pair.without_ms !== 0 || pair.with_ms !== 0)) ||
+      pair.with_ms > pair.without_ms || pair.without_ms - pair.with_ms !== report.savings?.realized_ms) throw new Error('inconsistent hosted comparison');
+  return pair;
+}
+
 // Both ref namespaces must be readable; an error is not evidence that a ref is absent.
 export async function resolvePushRef(metadata, repo, api) {
   if (metadata.event !== 'push' || typeof metadata.head_branch !== 'string' ||
@@ -79,6 +91,7 @@ export function hostedRecord({document, metadata, repoId, mode, includeCommands,
   if (!['public', 'private'].includes(mode) || !Number.isSafeInteger(repoId) || repoId < 1 ||
       document?.schema !== 'stoop.ci.report/1' || !Array.isArray(document.runs) || document.runs.length !== 1) throw new Error('invalid hosted report');
   const report = document.runs[0];
+  if (report.visibility != null && report.visibility !== mode) throw new Error('visibility mismatch');
   const run = {
     id: positive(metadata.id), attempt: positive(metadata.run_attempt, 10000), workflow_id: positive(metadata.workflow_id),
     head_sha: metadata.head_sha, event: events.has(metadata.event) ? metadata.event : 'other', ref_kind: 'other', pr_number: null,
@@ -103,6 +116,7 @@ export function hostedRecord({document, metadata, repoId, mode, includeCommands,
   const coverage = {complete: 'tracked', partial: 'partial', unavailable: 'unavailable', untracked: 'untracked', 'not-run': 'not_run', pending: 'pending'};
   const commands = includeCommands ? [] : null;
   let truncated = false;
+  let hasPairs = false;
   for (const job of report.jobs) {
     if (!Object.hasOwn(coverage, job?.coverage)) throw new Error('invalid job coverage');
     totals[coverage[job.coverage]]++;
@@ -124,14 +138,28 @@ export function hostedRecord({document, metadata, repoId, mode, includeCommands,
         if (t[key] != null) totals[key] = add(totals[key], number(t[key], MAX_TIME), MAX_TIME);
       }
     }
-    if (commands && job.commands != null) {
+    if (job.commands != null) {
       if (!Array.isArray(job.commands)) throw new Error('invalid commands');
       for (const entry of job.commands) {
-        if (commands.length === 1024) { truncated = true; break; }
         if (typeof entry?.key !== 'string' || !/^[A-Za-z0-9_./-]{1,256}$/.test(entry.key)) throw new Error('invalid command key');
+        const hasWithout = Object.hasOwn(entry, 'without_ms');
+        const hasWith = Object.hasOwn(entry, 'with_ms');
+        if (hasWithout !== hasWith) throw new Error('incomplete command comparison');
+        let pair;
+        if (hasWithout) {
+          hasPairs = true;
+          pair = {without_ms: number(entry.without_ms, MAX_TIME), with_ms: number(entry.with_ms, MAX_TIME)};
+          if (pair.with_ms > pair.without_ms ||
+              (entry.decision === 'run' && pair.with_ms !== pair.without_ms) ||
+              (entry.decision === 'skip' && pair.with_ms !== 0) ||
+              !['run', 'skip', 'early'].includes(entry.decision)) throw new Error('inconsistent command comparison');
+        }
+        if (!commands) continue;
+        if (commands.length === 1024) { truncated = true; continue; }
         commands.push({cmd: createHash('sha256').update(`stoop hosted command v1\n${repoId}\n${entry.key}`).digest('hex').slice(0, 32),
           decision: decisions.has(entry.decision) ? entry.decision : 'unknown',
-          ms: nullableTime(entry.ms), lookup_ms: nullableTime(entry.lookup_ms), prior_ms: nullableTime(entry.prior_ms)});
+          ms: nullableTime(entry.ms), lookup_ms: nullableTime(entry.lookup_ms), prior_ms: nullableTime(entry.prior_ms),
+          ...pair});
       }
     }
   }
@@ -141,6 +169,23 @@ export function hostedRecord({document, metadata, repoId, mode, includeCommands,
   if (savings.realized_ms !== savings.planner_ms + savings.post_launch_ms) throw new Error('inconsistent savings');
   if (savings.post_launch_ms > 0 && totals.skipped + totals.exited_early === 0) throw new Error('unsubstantiated savings');
   const record = {v: 1, mode, run, totals, savings, commands, truncated};
+  if (Object.hasOwn(report.savings, 'cost')) {
+    const source = report.savings.cost;
+    if (source === null || typeof source !== 'object' || Array.isArray(source) ||
+        typeof source.rates !== 'string' || !/^stoop-rates\/[1-9][0-9]{0,5}$/.test(source.rates)) throw new Error('invalid hosted cost');
+    const cost = {rates: source.rates};
+    for (const key of ['usd_micros', 'priced_ms', 'unpriced_ms', 'projected_usd_micros', 'projected_priced_ms', 'projected_unpriced_ms']) {
+      cost[key] = number(source[key], key.endsWith('_ms') ? MAX_TIME : Number.MAX_SAFE_INTEGER);
+    }
+    if (cost.priced_ms + cost.unpriced_ms !== savings.realized_ms ||
+        cost.projected_priced_ms + cost.projected_unpriced_ms !== savings.projected_ms ||
+        cost.usd_micros > cost.priced_ms * 10 || cost.projected_usd_micros > cost.projected_priced_ms * 10) throw new Error('inconsistent hosted cost');
+    record.v = 2;
+    record.cost = cost;
+  }
+  const comparison = comparisonOf(report);
+  if (comparison) record.comparison = comparison;
+  if (record.v !== 2 && (record.comparison || hasPairs)) throw new Error('comparison requires hosted v2 cost');
   if (Buffer.byteLength(JSON.stringify(record)) > 256 * 1024) throw new Error('hosted record too large');
   return record;
 }

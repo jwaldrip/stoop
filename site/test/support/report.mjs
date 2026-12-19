@@ -250,6 +250,86 @@ export function savingsReport() {
   return { schema: "stoop.ci.report/1", repo: REPO, runs: [a, b] };
 }
 
+// The same two runs with the runner cost stoop now records. Every figure follows stoop's rule: a
+// class's estimate is floor(time saved x its rate in millionths of a dollar a minute / 60,000), and
+// a run's totals are the sums of its classes. The rates are the published ones in src/report/price.rs.
+// - PR run, private: the planner's 52,000 ms ran on Namespace 4x8 (4,000/min): 3,466. lint and
+//   build saved 5,300 + 900 ms on GitHub Linux x64 (6,000/min): 620. typecheck ran on arm64 and
+//   saved nothing. e2e saved 61,000 ms on a self-hosted runner: not priced.
+// - Queue run, private: all 157,740 ms on GitHub Linux x64: 15,774. The shadow projection on e2e
+//   ran on the self-hosted runner, so all 61,000 projected ms are unpriced.
+export const PRICED = {
+  "github-linux-x64": "GitHub-hosted Linux x64",
+  "github-linux-arm64": "GitHub-hosted Linux arm64",
+  "namespace-linux-amd64-4x8": "Namespace Linux amd64 4x8",
+};
+export const classRow = (id, rate, realized, projected = 0) => ({
+  class: id, name: PRICED[id], usd_micros_per_minute: rate, realized_ms: realized,
+  usd_micros: Math.floor((realized * rate) / 60000), projected_ms: projected, projected_usd_micros: Math.floor((projected * rate) / 60000),
+});
+export function costOf(classes, realized, projected) {
+  const priced = classes.reduce((a, c) => a + c.realized_ms, 0);
+  const projectedPriced = classes.reduce((a, c) => a + c.projected_ms, 0);
+  return {
+    rates: "stoop-rates/1",
+    usd_micros: classes.reduce((a, c) => a + c.usd_micros, 0), priced_ms: priced, unpriced_ms: realized - priced,
+    projected_usd_micros: classes.reduce((a, c) => a + c.projected_usd_micros, 0), projected_priced_ms: projectedPriced, projected_unpriced_ms: projected - projectedPriced,
+    classes,
+  };
+}
+export function pricedReport() {
+  const report = savingsReport();
+  const [a, b] = report.runs;
+  a.visibility = "private";
+  b.visibility = "private";
+  const aClass = { 101: "github-linux-x64", 102: "github-linux-x64", 103: "github-linux-arm64", 104: "github-linux-x64" };
+  a.jobs = a.jobs.map((j) => ({ ...j, runner_class: aClass[j.id] ?? null }));
+  a.plan.entries = a.plan.entries.map((e) => ({ ...e, runner_class: { "leg-5": "namespace-linux-amd64-4x8", "leg-b": "github-linux-x64" }[e.key] ?? null }));
+  a.savings.cost = costOf([classRow("github-linux-arm64", 5000, 0), classRow("github-linux-x64", 6000, 6200), classRow("namespace-linux-amd64-4x8", 4000, 52000)], a.savings.realized_ms, a.savings.projected_ms);
+  b.jobs = b.jobs.map((j) => ({ ...j, runner_class: j.name === "e2e" ? null : "github-linux-x64" }));
+  b.plan.entries = b.plan.entries.map((e) => ({ ...e, runner_class: e.key === "leg-e" ? null : "github-linux-x64" }));
+  b.savings.cost = costOf([classRow("github-linux-x64", 6000, 157740)], b.savings.realized_ms, b.savings.projected_ms);
+  return report;
+}
+// The priced runs with Full and Stooped command work, as stoop now records it (keys without_ms and
+// with_ms). A command that ran does the same work either way, (d, d); a skip with prior D is (D, 0);
+// an early exit is (max(D, p), p). Stoop's own lookup, restore and replay time is on neither side.
+// - PR run: lint skips key 1 (4,000, 0) and key 2 (1,534, 0); typecheck key 3 ran (812, 812);
+//   build key 4 ran (41,250, 41,250), key 5 skipped (900, 0), and key 6 exited late, after 2,500
+//   ms against a 1,800 ms prior, so (2,500, 2,500). The omitted leg leg-5 adds (31,000, 0) and
+//   (21,000, 0). Full 102,996, Stooped 44,562, 8 paired, 11 other known commands unpaired.
+//   Saved 58,434 = planner 52,000 + in-job 6,434, which the savings record and its cost carry:
+//   GitHub Linux x64 6,434 ms (643) and Namespace 4x8 52,000 ms (3,466), nothing unpriced.
+// - Queue run: command detail off, so only its totals: Full 170,940, Stooped 13,200, 9 of 17,
+//   Saved 157,740, its recorded savings.
+export const COMPARE_PAIRS = { 1: [4000, 0], 2: [1534, 0], 3: [812, 812], 4: [41250, 41250], 5: [900, 0], 6: [2500, 2500] };
+export function comparedReport() {
+  const report = pricedReport();
+  const [a, b] = report.runs;
+  Object.assign(a.savings, { realized_ms: 58434, planner_ms: 52000, post_launch_ms: 6434 });
+  a.savings.cost = costOf([classRow("github-linux-arm64", 5000, 0), classRow("github-linux-x64", 6000, 6434), classRow("namespace-linux-amd64-4x8", 4000, 52000)], a.savings.realized_ms, a.savings.projected_ms);
+  a.jobs = a.jobs.map((j) => ({
+    ...j,
+    commands: j.commands.map((c) => {
+      const p = COMPARE_PAIRS[parseInt(c.key.slice(3), 16)];
+      return p ? { ...c, without_ms: p[0], with_ms: p[1] } : c;
+    }),
+  }));
+  a.comparison = { without_ms: 102996, with_ms: 44562, matched: 8, unmatched: 11 };
+  b.comparison = { without_ms: 170940, with_ms: 13200, matched: 9, unmatched: 8 };
+  return report;
+}
+
+// One run of a public repository: GitHub-hosted standard runners are free there.
+export function publicReport() {
+  const report = pricedReport();
+  const a = report.runs[0];
+  report.runs = [a];
+  a.visibility = "public";
+  a.savings.cost = costOf([classRow("github-linux-arm64", 0, 0), classRow("github-linux-x64", 0, 6200), classRow("namespace-linux-amd64-4x8", 4000, 52000)], a.savings.realized_ms, a.savings.projected_ms);
+  return report;
+}
+
 // A run where most evidence is missing or malformed.
 export function missingReport() {
   return {

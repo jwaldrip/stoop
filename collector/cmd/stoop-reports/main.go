@@ -24,7 +24,7 @@ import (
 type config struct {
 	project, port, app, client, appKey, oauth string
 	key                                       []byte
-	repositories                              map[string]string
+	owners                                    map[string]struct{}
 	publish, views                            bool
 }
 
@@ -52,33 +52,22 @@ func readConfig() (config, error) {
 			}
 		}
 	}
-	rawRepos := os.Getenv("REPORTS_REPOSITORIES")
-	if rawRepos != "" {
-		parts := strings.Split(rawRepos, ",")
-		if len(parts) != 2 {
-			return config{}, errors.New("invalid reports repositories")
-		}
-		c.repositories = make(map[string]string, 2)
-		for index, id := range parts {
-			n, err := strconv.ParseInt(id, 10, 64)
-			if err != nil || n <= 0 || strconv.FormatInt(n, 10) != id {
-				return config{}, errors.New("invalid reports repositories")
+	rawOwners := os.Getenv("REPORTS_OWNERS")
+	if rawOwners != "" {
+		c.owners = make(map[string]struct{})
+		for id := range strings.SplitSeq(rawOwners, ",") {
+			_, duplicate := c.owners[id]
+			if _, err := strconv.ParseUint(id, 10, 64); err != nil || len(id) > 16 || id[0] == '0' || duplicate || len(c.owners) >= 100 {
+				return config{}, errors.New("invalid reports owners")
 			}
-			mode := "public"
-			if index == 1 {
-				mode = "private"
-			}
-			c.repositories[id] = mode
-		}
-		if len(c.repositories) != 2 {
-			return config{}, errors.New("invalid reports repositories")
+			c.owners[id] = struct{}{}
 		}
 	}
 	if !c.publish && !c.views {
 		return c, nil
 	}
-	if len(c.repositories) != 2 {
-		return config{}, errors.New("invalid reports repositories")
+	if len(c.owners) == 0 {
+		return config{}, errors.New("missing reports owners")
 	}
 	c.project = os.Getenv("GOOGLE_CLOUD_PROJECT")
 	c.app = os.Getenv("GITHUB_APP_ID")
@@ -120,7 +109,7 @@ func run() error {
 			return errors.New("cannot initialize datastore")
 		}
 		defer db.Close()
-		handler, e = hosted.NewHandler(hosted.NewStore(db), oidc.New("https://reports.stoop.build/v1/runs"), gh, cfg.key, cfg.client, cfg.repositories, cfg.publish, cfg.views)
+		handler, e = hosted.NewHandler(hosted.NewStore(db), oidc.New("https://reports.stoop.build/v1/runs"), gh, cfg.key, cfg.client, cfg.owners, cfg.publish, cfg.views)
 		if e != nil {
 			return errors.New("invalid session configuration")
 		}

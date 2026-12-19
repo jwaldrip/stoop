@@ -1,29 +1,46 @@
 <!--meta {"title": "CLI reference", "description": "Every stoop command, option, environment variable and exit code.", "lede": "Every command, option, environment variable and exit code. <code>stoop --help</code> prints the short form.", "image": "06-hood", "alt": "A leather falconry hood, glove, jesses and a brass bell on a wooden perch."}-->
 <h2 id="commands">Commands</h2>
 <p class="note">Captured outputs, output and local pruning, the CI ledger and summary, store attestation, and refusal markers need stoop 0.4.0 or later.</p>
+<h3 id="commands-run">Run and inspect</h3>
 <table>
   <thead><tr><th>Command</th><th>What it does</th></tr></thead>
   <tbody>
-    <tr><td><code>stoop run [options] -- &lt;command&gt; [args...]</code></td><td>Skip the command if a proof matches; otherwise run it through the overlay and record an eligible passing run. The default, so <code>stoop -- make test</code> works too.</td></tr>
+    <tr><td><code>stoop run [options] -- &lt;command&gt; [args...]</code></td><td>Skip on a match. Otherwise use the overlay and record an eligible pass. See <a href="how-it-works.html#fallback">Linux fallback</a>. The default command is <code>run</code>, so <code>stoop -- make test</code> works too.</td></tr>
     <tr><td><code>stoop explain [options] -- &lt;command&gt; [args...]</code></td><td>Say what would happen and why, without launching the command. Checks local proofs only and prints what differed; configured probes can run.</td></tr>
     <tr><td><code>stoop sh &lt;script&gt; [args...]</code></td><td>Shell mode for CI. Runs the script with <code>bash --noprofile --norc -eo pipefail</code>, keyed by the script's contents, arguments, working directory and any explicit <code>STOOP_MATRIX</code>. Made for <code>shell: stoop sh {0}</code>.</td></tr>
-    <tr><td><code>stoop doctor</code></td><td>Test the overlay on this host. Linux reports each mount tier; macOS gives a Network Volumes permission hint when its mount is refused; Windows reports its build number.</td></tr>
+    <tr><td><code>stoop doctor</code></td><td>Test the overlay on this host. Linux reports each mount tier; macOS gives a Network Volumes permission hint when refused; Windows reports its build number. The exit status reflects the overlay tiers.</td></tr>
+    <tr><td>Linux fallback diagnostic</td><td>On x86-64 and arm64, doctor also prints <code>stoop: ptrace fallback: available (probe content recorded)</code> or <code>stoop: ptrace fallback: unavailable (REASON)</code>.</td></tr>
     <tr><td><code>stoop stats [--json] [--store DIR]</code></td><td>Show local checks, skips, saved time and overhead for the last 1, 7 and 30 UTC days and all retained days. Use <code>--json</code> for versioned machine-readable output.</td></tr>
-    <tr><td><code>stoop ls [--store DIR] [--outputs-store DIR]</code></td><td>List keys, working directories, recorded platforms, proof count, inputs in the newest proof, when it was created (Unix seconds), and its recorded run time as <code>took D</code>. Older proofs without a duration show <code>took ?</code>; those without platform information are shown as unknown. A newest proof with captured outputs adds <code>restore N outputs B bytes</code>. One outputs store line shows its directory, manifest count, object count, and the total bytes in objects.</td></tr>
+    <tr><td><code>stoop ls [--store DIR] [--outputs-store DIR]</code></td><td>List keys, working directories, platforms, proof count, inputs in the newest proof, creation time (Unix seconds), and recorded run time as <code>took D</code>. Older proofs without duration show <code>took ?</code>; missing platform information is unknown.</td></tr>
+    <tr><td>Captured outputs</td><td>The newest proof adds <code>restore N outputs B bytes</code> when it has captured outputs. One outputs store line shows its directory, manifest count, object count, and total object bytes.</td></tr>
     <tr><td><code>stoop forget [--store DIR] &lt;key&gt;</code></td><td>Drop the key's local proofs and clear its refusal state.</td></tr>
     <tr><td><code>stoop forget --volatile [--store DIR] &lt;key&gt;</code></td><td>Forget the local volatility history for a key. Relevance decides which environment names count. See <a href="blind-spots.html#volatile">environment relevance</a>.</td></tr>
     <tr><td><code>stoop report ci --repo OWNER/REPO --run ID</code></td><td>Build a <a href="#ci-report">local CI report</a>. Add <code>--compare ID</code> for a second run.</td></tr>
-    <tr><td><code>stoop relay start --url ORIGIN</code></td><td>Start the job's relay for <a href="ci.html#shared-passes">your pass service</a>. Use the HTTPS origin as the OIDC audience.</td></tr>
+  </tbody>
+</table>
+<h3 id="commands-ci">CI and shared passes</h3>
+<table>
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>stoop relay start --url ORIGIN</code></td><td>Start the plaintext relay for a <a href="ci.html#shared-passes">customer-operated pass service</a>. Use its HTTPS origin as the OIDC audience. Stoop-operated origins are refused.</td></tr>
+    <tr><td><code>stoop relay start --managed</code></td><td>Start the encrypted relay for the <a href="ci.html#managed-passes">closed managed pilot</a>. Requires the release's configured origin and a valid <code>STOOP_SECRET_KEY</code>; there is no plaintext fallback.</td></tr>
     <tr><td><code>stoop relay flush [--deadline-ms N]</code></td><td>Wait for queued passes and report the confirmed count. The default is 30,000 ms. A timeout or delivery failure returns nonzero.</td></tr>
     <tr><td><code>stoop relay stop</code></td><td>Stop the relay. Flush first if you want confirmation of pending uploads.</td></tr>
     <tr><td><code>stoop pull [--sync git[:remote]]</code></td><td>Fetch proof refs from a <a href="ci.html#sync">Git-backed store</a>. The pass service does not use this command.</td></tr>
-    <tr><td><code>stoop ci setup</code></td><td>Preview proposed GitHub Actions changes and command keys. Use <code>--write</code> to apply them or <code>--check</code> to detect drift. See <a href="ci.html#ci-setup">CI setup</a>.</td></tr>
-    <tr><td><code>stoop plan --ci</code></td><td>Check prior Actions jobs against command proofs. <code>--what-if</code> keeps every job. Experimental, on Unix only.</td></tr>
+    <tr><td><code>stoop ci setup</code></td><td>Preview proposed GitHub Actions changes and command keys. Use <code>--write</code> to apply them or <code>--check</code> to detect drift. <code>--shared-passes managed</code> selects the closed managed pilot. See <a href="ci.html#ci-setup">CI setup</a>.</td></tr>
+    <tr><td><code>stoop plan --ci</code></td><td>Plan Actions jobs against prior command proofs. On Unix only.</td></tr>
     <tr><td><code>stoop ci verify --needs FILE</code></td><td>Check the plan, matrix outputs and dependency results against the original <a href="ci.html#dynamic-planning">inventory</a>. Repeat <code>--matrix JOB=FILE</code> for each generated matrix. <code>--format json</code> lists the omitted checks and their source logs.</td></tr>
     <tr><td><code>stoop plan [options]</code></td><td>Evaluate experimental GitHub Actions job skips. See <a href="ci.html#experimental-planning">the planner contract</a>.</td></tr>
     <tr><td><code>stoop mcp [--allow-run] [--root DIR]</code></td><td>Serve the MCP tools to an agent. See <a href="mcp.html">the MCP reference</a>.</td></tr>
+  </tbody>
+</table>
+<h3 id="commands-store">Store and outputs</h3>
+<table>
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
     <tr><td><code>stoop prune [--sync git[:remote]] [--max-age DUR]</code></td><td>Delete published proofs older than <code>--max-age</code> (default 7d). Needs write access.</td></tr>
-    <tr><td><code>stoop prune --local [--store DIR] [--root DIR] [--max-age DUR] [--max-size SIZE]</code></td><td>Prune expired proofs and then whole keys until the local store fits, oldest newest-proof first. Defaults are <code>7d</code> and <code>256M</code>. Locked keys and unrecognized data stay; the store may remain above its limit. No remote is needed. On Windows, deletes nothing and exits 2.</td></tr>
+    <tr><td><code>stoop prune --local [--store DIR] [--root DIR] [--max-age DUR] [--max-size SIZE]</code></td><td>Remove expired proofs, then whole keys in order of their most recent proof, oldest first. Defaults: <code>7d</code> and <code>256M</code>. No remote needed.</td></tr>
+    <tr><td>Local prune limits</td><td>Locked keys and unrecognized data stay, so the store can exceed the limit. On Windows the command exits 2 without deleting anything.</td></tr>
     <tr><td><code>stoop prune --shims</code></td><td>Removed with the runtime shims. Exits 2 with a removal message.</td></tr>
     <tr><td><code>stoop summary</code></td><td>Print <code>stoop: totals</code> as JSON and append a job summary when <code>GITHUB_STEP_SUMMARY</code> is set. Reads the local CI ledger. Unavailable on Windows.</td></tr>
     <tr><td><code>stoop store pack --store DIR --into NEW_DIR [--key KEY --proof DIGEST] [--outputs-store DIR] [--max-bytes N] [--min-seconds N]</code></td><td>Pack proofs of any duration. Select a key and digest together to require one proof and all its named bundles. Only an explicit minimum filters short runs.</td></tr>
@@ -31,102 +48,132 @@
     <tr><td><code>stoop store attest [--store DIR] --scope SCOPE</code></td><td>Hash the selected local store and scope, then request a GitHub OIDC attestation. It prints whether attestation succeeded. The scope is required.</td></tr>
     <tr><td><code>stoop store verify [--store DIR] --scope SCOPE</code></td><td>Verify the store digest, scope and GitHub attestation against the current repository. It prints the run and commit that issued the attestation. It exits 0 on a trusted store, 1 on refusal. The scope is required.</td></tr>
     <tr><td><code>stoop prune --outputs [--grace DUR] [--store DIR] [--outputs-store DIR]</code></td><td>Delete local manifests no proof names, then objects no remaining manifest names. Files modified within the grace period are kept. The default is <code>1h</code>; <code>0</code> removes the grace period. No remote is needed.</td></tr>
-    <tr><td><code>stoop outputs list [--store DIR] [--outputs-store DIR] [--root DIR]</code></td><td>Print one line for each set of outputs that a stored proof names and the outputs store holds in full: the content digest of the outputs, the number of objects and their total bytes, separated by tabs. Proofs that recorded the same outputs share one line. Outputs with a missing or damaged member are left out, because a bundle of them could not restore. Prints nothing when there is nothing to publish. The Action uses it to decide which bundles to save.</td></tr>
-    <tr><td><code>stoop outputs bundle DIGEST --into DIR [--store DIR] [--outputs-store DIR] [--root DIR]</code></td><td>Copy one manifest that records the outputs with that content digest, and every object it names, into <code>DIR</code>, in the layout of the outputs store (<code>manifests/</code> and <code>objects/</code>), hashing each file as it is copied. <code>DIR</code> must exist, be empty, and be private to the current user. <code>DIGEST</code> is the first column of <code>stoop outputs list</code> and may carry its <code>o-</code> prefix. A missing or damaged member exits 1 and leaves the partial copy for the caller to remove, so a damaged file is never published under a name it does not have.</td></tr>
-    <tr><td>Outputs pruning refusals</td><td>When the outputs store contains members, pruning refuses if the proof store or its <code>proofs/</code> directory is missing or unsafe, a proof file is unreadable, malformed, newer than this version of stoop, or larger than 1 GiB, or a manifest or store listing exceeds its limit. A well-formed proof file from an older version adds no marks. The private-root rule checks permission bits only, not extended ACLs. Do not share a pruned store between stoop versions with different proof formats.</td></tr>
+    <tr><td><code>stoop outputs list [--store DIR] [--outputs-store DIR] [--root DIR]</code></td><td>Print a tab-separated content digest, object count and byte total for each output set named by a proof and held in full by the outputs store. Proofs that recorded the same outputs share one line.</td></tr>
+    <tr><td>Output list limits</td><td>Missing or damaged members are left out because their bundle could not restore. Prints nothing when there is nothing to publish. The Action uses it to decide which bundles to save.</td></tr>
+    <tr><td><code>stoop outputs bundle DIGEST --into DIR [--store DIR] [--outputs-store DIR] [--root DIR]</code></td><td>Copy one manifest and its objects into <code>DIR</code> in the outputs store layout (<code>manifests/</code> and <code>objects/</code>), hashing each file as it is copied. <code>DIR</code> must exist, be empty, and be private to the current user.</td></tr>
+    <tr><td>Bundle limits</td><td>Take <code>DIGEST</code> from <code>stoop outputs list</code>, column one, with or without <code>o-</code>. Missing or damaged members stop publication (exit 1). Remove the partial copy.</td></tr>
+    <tr><td>When output pruning stops</td><td>For a nonempty output store, Stoop requires a safe proof store and <code>proofs/</code> directory. Each manifest and store listing must fit its limit.</td></tr>
+    <tr><td>Proof files</td><td>Pruning a nonempty output store also stops if a proof is unreadable, malformed, newer than this version of Stoop or larger than 1 GiB.</td></tr>
+    <tr><td>Pruning compatibility</td><td>A well-formed proof file from an older version adds no marks. The private-root rule checks permission bits only, not extended ACLs. Do not share a pruned store between stoop versions with different proof formats.</td></tr>
     <tr><td>Imported proofs and pruning</td><td>A proof pulled or imported during or after a prune can name outputs that the prune removed; the next run cannot restore them and runs the command.</td></tr>
     <tr><td><code>stoop --help</code>, <code>stoop --version</code></td><td>Help text and version.</td></tr>
   </tbody>
 </table>
-<p>Local statistics live in <code>&lt;store&gt;/metrics/v1/days.json</code>. A skip saves the recorded command duration less the skipping invocation's time, floored at zero; a skip without a recorded duration has unknown savings. Net savings subtract all measured overhead and can be negative. Run durations include observation overhead. Days older than 400 are removed on a write. Runs with <code>STOOP_OFF</code> add nothing. The action excludes the top-level metrics directory from its cache; a user-managed copy or cache of the whole store still includes it.</p>
+<h3 id="command-statistics">Local statistics</h3>
+<p>Local statistics live in <code>&lt;store&gt;/metrics/v1/days.json</code>. A skip saves the recorded command duration less the skipping invocation's time, floored at zero; a skip without a recorded duration has unknown savings. Net savings subtract all measured overhead and can be negative. Run durations include observation overhead.</p>
+<p>Days older than 400 are removed on a write. Runs with <code>STOOP_OFF</code> add nothing. The action excludes the top-level metrics directory from its cache; a user-managed copy or cache of the whole store still includes it.</p>
+<h3 id="command-store-safety">Store safety</h3>
 <p>When an explicitly selected proof store does not exist yet and the outputs store is elsewhere, capture does not create <code>proofs/</code> before the first proof save. An interrupted first capture can leave outputs that prune refuses to remove until a later save creates the directory and the proof store passes its safety checks.</p>
-<p>When stoop launches a command, it appends Git configuration entries setting <code>maintenance.auto=false</code> and <code>gc.auto=0</code>, after any existing <code>GIT_CONFIG_KEY_N</code> and <code>GIT_CONFIG_VALUE_N</code> entries. It also appends the settings to an existing <code>GIT_CONFIG_PARAMETERS</code>, which Git applies after numbered entries. This applies when <code>STOOP_OFF</code> runs the command plainly. The caller's configuration entries remain inputs. An appended entry counts when forced, named by the command or an input, or when its scan is incomplete. It also counts for an environment dump or changed-unit hook unless explicitly ignored. An invalid or overflowing <code>GIT_CONFIG_COUNT</code> is left unchanged.</p>
 <p>The store root, including an implicit <code>.stoop</code> directory, and every directory on its path are trusted and must not be replaced while stoop runs.</p>
+<h3 id="command-git-config">Git configuration</h3>
+<p>When stoop launches a command, it appends Git configuration entries setting <code>maintenance.auto=false</code> and <code>gc.auto=0</code>, after any existing <code>GIT_CONFIG_KEY_N</code> and <code>GIT_CONFIG_VALUE_N</code> entries. It also appends the settings to an existing <code>GIT_CONFIG_PARAMETERS</code>, which Git applies after numbered entries. This applies when <code>STOOP_OFF</code> runs the command plainly.</p>
+<p>The caller's configuration entries remain inputs. An appended entry counts when forced, named by the command or an input, or when its scan is incomplete. It also counts for an environment dump or changed-unit hook unless explicitly ignored. An invalid or overflowing <code>GIT_CONFIG_COUNT</code> is left unchanged.</p>
 
+<h3 id="command-ci-totals">CI totals</h3>
+<p>For <a href="privacy.html#totals">CI totals</a>, GitHub Actions jobs can send <code>baseline_ms</code> (Full) and <code>work_ms</code> (Stooped) directly or through the <a href="ci.html#report-action">reporter workflow</a>. If a skip has no recorded duration, the job still contributes its counts but stays out of the comparison. Use <code>stoop report --dry-run</code> to inspect the pending report.</p>
 <h2 id="ci-report">Read a CI run</h2>
 <p>Available in Stoop 0.19.0 and later. The source runs may use older versions. Their logs determine which measurements the report can show.</p>
 <p>Use <code>stoop report ci</code> to see which jobs started, which commands ran and which proofs Stoop reused. Give it the first GitHub Actions run ID and, optionally, a later run from the same repository. Append <code>:ATTEMPT</code> to select an attempt. The command reads GitHub with <code>gh</code> and never reruns the checks.</p>
 <pre><code>stoop report ci --repo "$REPO" --run "$PR_RUN" --compare "$QUEUE_RUN" --output ci.html</code></pre>
-<p>Open the file in a browser. It works offline. Jobs that started and then skipped every command still used a runner. The plan view separates those from decisions made before startup. Missing logs can leave individual timings or decisions unknown. The sum of parallel job times is not elapsed workflow time.</p>
-<p>Time saved is an estimate from prior command durations. A verified omission contributes its recorded command time only if the check never ran. A skip inside a job contributes the earlier duration less the cost of the skip. If both appear, Stoop counts the work once. An ambiguous match or incomplete rerun gets no planner credit. The dashed shadow projection stays out of the total. Setup and time waiting for runners are excluded.</p>
+<ul>
+  <li>With two attempts, the report shows their combined savings and a bar for each attempt in start order. Select <strong>Explore this run</strong> to inspect it. If you supply the same attempt twice, only the last collection counts.</li>
+  <li>Elapsed time is wall clock time. Runner time adds job durations, including setup and teardown but excluding queue time.</li>
+  <li>Matching command scope and key across runs shows the same command identity, not which pass was used. Different durations do not establish a speedup.</li>
+  <li>Coverage is partial or unavailable when totals or command lines are missing. A job still running counts as started, but its work is not counted yet.</li>
+</ul>
+<p>Open the file in a browser. It works offline. The bars compare the same commands on both sides:</p>
+<ul>
+  <li><strong>Full</strong> estimates the work if every command ran. It uses the recorded runtime for a skip and the command's own duration for a full run.</li>
+  <li><strong>Stooped</strong> counts the work that ran. A skip counts as zero. If another runner finishes first, the interrupted command counts only the work it did.</li>
+  <li><strong>Saved</strong> is Full minus Stooped. Neither side counts lookup, restore or replay time.</li>
+</ul>
+<p>A 12-second test that runs in full saves nothing. Skipping it saves 12 seconds. Stopping it after 2 seconds saves 10. A missing timing leaves the command out of both bars.</p>
+<p>Parallel commands add up independently. The bars exclude runner setup and queue time. The planner gets credit only for work that never ran, so the same skip cannot count twice.</p>
+<h3 id="ci-report-offline">Save the evidence</h3>
 <p>To save evidence and render it again without contacting GitHub:</p>
 <pre><code>stoop report ci --repo "$REPO" --run "$RUN" --format json --output ci.json
 stoop report ci --input ci.json --output run.html</code></pre>
 <p>Omit <code>--output</code> to write to standard output. Use a new filename each time. Reports include repository and job names and links to Actions. Share them only with people who should see those details. Unlike <code>stoop report</code>, this subcommand does not submit metrics.</p>
 
 <h2 id="ci-ledger">CI ledger, attestation and local pruning</h2>
-<p>On Unix, when <code>GITHUB_ACTIONS</code> is on and <code>RUNNER_TEMP</code> is set, stoop appends decision rows to <code>$RUNNER_TEMP/stoop/ledger-v1.jsonl</code>. A row includes the decision, exit status, key, working directory, command, reason, timing and role switches. <code>stoop summary</code> prints a <code>stoop: totals</code> JSON line and, when available, writes a table to <code>GITHUB_STEP_SUMMARY</code>. Invalid rows and ledger errors are reported without failing the command. Counts use the row's status for failures; rows and totals are advisory because another process running as the same user can change them.</p>
-<p>When the path guard keeps a command's shared pass out of the relay, the same ledger gets one <code>guard-refusal</code> row with the scope and counts of protected names by observation and rule category, and nothing else. <code>stoop summary</code> then adds <code>guard_refused</code> and <code>guard_refused_commands</code> to <code>stoop: totals</code>, a <code>stoop: guard-refusals</code> JSON line grouped by scope, and a sentence in the job summary. Rows whose counts use any word outside the fixed lists are reported as invalid and ignored. See <a href="ci.html#guard-diagnostics">why the path guard kept a pass out</a>.</p>
-<p>The ledger, local statistics and job report use the same <code>saved_ms</code> for a skip. Stoop measures from startup through the last restored output and replayed log byte, before writing the records. It subtracts that time once from the recorded command duration. If the skip took longer, savings are zero and only the excess counts as overhead. If the recorded duration is unknown, savings are zero and the whole skip counts as overhead.</p>
+<p>Inspect decision records, attest the store and manage its size.</p>
+<h3 id="ledger-decisions">Decision records</h3>
+<p>On Unix, when <code>GITHUB_ACTIONS</code> is on and <code>RUNNER_TEMP</code> is set, stoop appends decision rows to <code>$RUNNER_TEMP/stoop/ledger-v1.jsonl</code>. Each row includes the decision, exit status, key, working directory, command, reason, timing and role switches.</p>
+<p><code>stoop summary</code> prints a <code>stoop: totals</code> JSON line and, when available, writes a table to <code>GITHUB_STEP_SUMMARY</code>. Invalid rows and ledger errors are reported without failing the command. Counts use the row's status for failures; rows and totals are advisory because another process running as the same user can change them.</p>
+<h3 id="ledger-guard">Guard refusals</h3>
+<p>When the path guard keeps a command's shared pass out of the relay, the ledger gets one <code>guard-refusal</code> row with the scope and counts of protected names by observation and rule category, and nothing else.</p>
+<p><code>stoop summary</code> adds <code>guard_refused</code> and <code>guard_refused_commands</code> to <code>stoop: totals</code>, a <code>stoop: guard-refusals</code> JSON line grouped by scope, and a sentence in the job summary. Rows whose counts use words outside the fixed lists are reported as invalid and ignored. See <a href="ci.html#guard-diagnostics">why the path guard kept a pass out</a>.</p>
+<h3 id="ledger-timing">Timing and platforms</h3>
+<p>The ledger, local statistics and job report use the same <code>saved_ms</code> for a skip. Stoop measures from startup through the last restored output and replayed log byte, before writing the records. It subtracts that time once from the recorded command duration.</p>
+<p>If the skip took longer, savings are zero and only the excess counts as overhead. If the recorded duration is unknown, savings are zero and the whole skip counts as overhead.</p>
 <p>Totals sum those values and include <code>scope</code> from <code>STOOP_SCOPE</code> and <code>event</code> from <code>GITHUB_EVENT_NAME</code>; either is an empty string when unset. Rows from older ledgers without <code>saved_ms</code> contribute zero.</p>
-<p>The ledger and summary trust the runner-supplied <code>RUNNER_TEMP</code> route. On macOS, inherited extended ACLs can widen read access despite private mode bits. On Windows the ledger is a silent no-op, <code>stoop summary</code> exits 2 without writing a job summary, and <code>stoop prune --local</code> exits 2 without deleting anything. A Windows <code>stoop sh</code> runs its command but opens no job journal and publishes no job record. The planner runs a job without a usable record.</p>
-<p>Store attestations bind the scope and store contents. Scope must be 1 to 128 ASCII letters, digits, underscores or hyphens and must match at attest and verify time. <code>attest</code> prints an explanatory line and exits 0 even when it could not attest; inspect that line. <code>verify</code> exits 1 when verification refuses the store. Both return 2 for a usage error. Verification accepts an attestation issued for the same repository on any ref and event, not a specific issuing job; its seven-day window and issuer permissions are described in <a href="ci.html#github-actions">the action's trust limits</a>.</p>
+<h3 id="ledger-platform-limits">Platform limits</h3>
+<p>The ledger and summary trust the runner-supplied <code>RUNNER_TEMP</code> route. On macOS, inherited extended ACLs can widen read access despite private mode bits.</p>
+<p>On Windows the ledger is a silent no-op, <code>stoop summary</code> exits 2 without writing a job summary, and <code>stoop prune --local</code> exits 2 without deleting anything. A Windows <code>stoop sh</code> runs its command but opens no job journal and publishes no job record. The planner runs a job without a usable record.</p>
+<h3 id="ledger-attestation">Attestation</h3>
+<p>Store attestations bind the scope and store contents. Scope must be 1 to 128 ASCII letters, digits, underscores or hyphens and must match at attest and verify time. <code>attest</code> prints an explanatory line and exits 0 even when it could not attest; inspect that line. <code>verify</code> exits 1 when verification refuses the store. Both return 2 for a usage error.</p>
+<p>Verification accepts an attestation issued for the same repository on any ref and event, not a specific issuing job. Its seven-day window and issuer permissions are described in <a href="ci.html#github-actions">the action's trust limits</a>.</p>
 <p>The store digest excludes a real top-level <code>metrics/</code> directory. A file named <code>metrics</code> and a nested directory with that name remain covered; a symlink is refused. Version 0.4.0 hashes files inside a metrics directory. When those files are present, it refuses a store attested by this version and runs cold.</p>
-<p><code>prune --local</code> removes expired proof versions first, then whole proof keys in order of their newest proof until the store is at or below the size limit. <code>--max-age 0</code> disables age eviction, not size eviction. Sizes accept bytes or <code>K</code>, <code>M</code>, and <code>G</code> suffixes in powers of 1024. Locked keys, unsupported proof formats, mismatched stats sidecars and unrecognized files are kept; their bytes still count. A remaining excess is reported and exits 0.</p>
-<p>Prune pins directories relative to their parents, refuses substituted links, and deletes recognized proof and stats entries relative to pinned descriptors. A concurrent same-user rename of an already pinned directory can also cause prune to create its lock directory, key-lock file or exclusive temporary file there, or delete a recognized proof or stats file there. Substituted links cannot redirect an operation into another inode. Bind mounts and other mounts with the store's device number are treated as part of the store.</p>
-<p>A GitHub Actions publishing shell's job journal is separate from the advisory ledger. Its lock, blocked marker and limits are described in <a href="ci.html#sync">git sync and job records</a>. A hook that clears <code>STOOP_OFF</code> from a helper started while the journal is locked can reenter it and deadlock. Stock release binaries exclude fault injection; custom release builds with debug assertions can enable it. A test-only injected panic can occur before the restore veto.</p>
+<h3 id="ledger-pruning">Local pruning</h3>
+<p><code>prune --local</code> removes expired proof versions first, then whole proof keys in order of their newest proof until the store is at or below the size limit. <code>--max-age 0</code> disables age eviction, not size eviction. Sizes accept bytes or <code>K</code>, <code>M</code>, and <code>G</code> suffixes in powers of 1024.</p>
+<p>Locked keys, unsupported proof formats, mismatched stats sidecars and unrecognized files are kept; their bytes still count. A remaining excess is reported and exits 0.</p>
+<h3 id="pruning-mounts">Pruning and mounts</h3>
+<p>Prune pins directories relative to their parents, refuses substituted links, and deletes recognized proof and stats entries relative to pinned descriptors. A concurrent same-user rename of an already pinned directory can also cause prune to create its lock directory, key-lock file or exclusive temporary file there, or delete a recognized proof or stats file there.</p>
+<p>Substituted links cannot redirect an operation into another inode. Bind mounts and other mounts with the store's device number are treated as part of the store.</p>
+<h3 id="ledger-journal">Publishing journal</h3>
+<p>A GitHub Actions publishing shell's job journal is separate from the advisory ledger. Its lock, blocked marker and limits are described in <a href="ci.html#sync">git sync and job records</a>. A hook that clears <code>STOOP_OFF</code> from a helper started while the journal is locked can reenter it and deadlock.</p>
+<p>Stock release binaries exclude fault injection; custom release builds with debug assertions can enable it. A test-only injected panic can occur before the restore veto.</p>
 
 
-<h2 id="changed-hook">Changed-unit hook</h2>
-<p>Existing commands can still pass a quoted <code>'{changed}'</code> placeholder or <code>'$STOOP_CHANGED'</code>. On a miss, stoop removes the placeholder and its owning option before running the full command. It prints the removed arguments; a whole-command proof can still skip an unchanged run. <code>--literal</code> passes the placeholder unchanged.</p>
-<p>Unit mode was removed in 0.8.0. Legacy <code>.stoop.toml</code> unit settings produce a warning, while matching option arity declarations still guide placeholder removal.</p>
-<p>Stoop detects common quoting mistakes and exits 2 before anything runs: a comma inside braces, a <code>|</code> or <code>;</code> outside quotes, a cut-off placeholder, a brace-expanded word such as <code>changed:*.t</code>, or a placeholder in shell code or a shell command's <code>$0</code>. An undeclared option with an ambiguous value extent is refused. Attach the placeholder, put it immediately after its option or after <code>--</code>, or declare the option in <code>.stoop.toml</code>.</p>
-<p>On the first run of a placeholder argv, stoop records that argv before running it, whatever the result. The record is not a proof and never causes a skip. If a later invocation has the placeholder removed or emptied, stoop recovers its full form only when the recorded form and configuration still agree. Changed configuration and conflicting configured forms are refused with exit 2. To refresh a stale record after changing configuration, run the same command again with the placeholder quoted. Multiple unconfigured legacy matches run as typed without a skip.</p>
-<h3 id="quoting">Quoting</h3>
-<p>Each row is what the shell does before stoop starts. Stoop's Linux CI covers every row.</p>
-<table>
-  <thead>
-    <tr><th>Shell or context</th><th>Write</th><th>What stoop receives</th></tr>
-  </thead>
-  <tbody>
-    <tr><td>bash, dash, zsh, fish</td><td><code>'{changed:*.t}'</code></td><td>The placeholder, unchanged.</td></tr>
-    <tr><td>bash, dash, zsh, fish</td><td><code>'$STOOP_CHANGED'</code></td><td>The environment spelling, unchanged.</td></tr>
-    <tr><td>zsh, fish</td><td><code>{changed:*.t}</code>, unquoted</td><td>Nothing: the shell refuses the wildcard before stoop starts.</td></tr>
-    <tr><td>bash</td><td><code>{changed:*.t,*.u}</code>, unquoted</td><td>Brace expansion splits it into words without braces; stoop refuses that shape before it launches anything.</td></tr>
-    <tr><td>dash</td><td><code>{changed:*.t|*.u}</code>, unquoted</td><td>The pipe splits the command; stoop receives a cut-off word and refuses it.</td></tr>
-    <tr><td>Makefile recipe</td><td><code>'$$STOOP_CHANGED'</code></td><td>The environment spelling as <code>'$STOOP_CHANGED'</code>, because make turns <code>$$</code> into <code>$</code>.</td></tr>
-    <tr><td>GitHub Actions <code>run:</code></td><td><code>'{changed:*.t}'</code> or <code>'$STOOP_CHANGED'</code></td><td>The placeholder or environment spelling, unchanged, under the step's bash.</td></tr>
-  </tbody>
-</table>
-
-<h2 id="configuration">Hook configuration</h2>
-<p>An existing <code>.stoop.toml</code> at the selected root can declare option arity for legacy placeholders. The file must be a regular file no larger than 8 MiB. Unit settings are ignored and produce a warning. Invalid declarations or multiple matching suites produce a warning; an ambiguous option still needs a valid declaration or an unambiguous argv.</p>
-<pre><code>[[units.suite]]
-id = "tests"
-cwd = "."
-match = ["./test", "--files", "base", "more", "{changed}"]
-options = [{ names = ["--files", "-f"], values = "many" }]</code></pre>
-<p>A suite's required <code>id</code> is unique, and its nonempty <code>match</code> array matches the typed argv exactly. A token <code>*</code> matches one argument. Placeholder aliases normalize to the same spelling, but filters and modifiers remain part of the match. <code>cwd</code> is root-relative, with <code>.</code> for the root; omitting it matches any directory.</p>
-<p>Each option declaration lists aliases and uses <code>values = 0</code>, <code>1</code>, or <code>"many"</code>. Declarations match exact option words and long <code>--name=value</code> forms. Attached short values or partial placeholder values touching a declared name are refused. Without a declaration, the v0.2.0 adjacent-option and attached-carrier rules remain, and ambiguous value extents refuse with exit 2. After <code>--</code> all words are positional. Zero leaves a following placeholder positional; one consumes one value; many consumes values through the next option or <code>--</code>. Repeated aliases of a selected declared option are removed too.</p>
-<p>For a declared <code>many</code> option, <code>-foo{changed} tail</code> and <code>--files=base{changed} tail</code> are refused. Without a declaration, those forms keep their v0.2.0 behavior.</p>
-<p>Two delimiter cases changed from v0.2.0 to preserve positional words. <code>./runner --files '{changed}' -- --files positional</code> now runs <code>./runner -- --files positional</code> instead of <code>./runner</code>. <code>./runner -- --files '{changed}'</code> now runs <code>./runner -- --files</code> instead of <code>./runner</code>.</p>
 <h2 id="options">Options</h2>
 <p>Options go before <code>--</code>. Everything after it is the command.</p>
+<h3 id="option-identity">Identity and stores</h3>
 <dl>
   <dt id="opt-key">--key NAME</dt>
   <dd>Name the proof yourself. The default is the program name plus a hash of the arguments and the working directory, like <code>cargo-46fcb2881638d3cc</code>. A named proof must still match the working directory and repository identity.</dd>
   <dt id="opt-root">--root DIR</dt>
   <dd>The repository root. Defaults to the nearest directory containing a <code>.git</code> directory or file; a nested repository uses the inner root. Without <code>.git</code>, the working directory is the root. Paths inside the root are stored relative to it, and only reads inside it can be recorded as absent.</dd>
   <dt id="opt-store">--store DIR</dt>
-  <dd>Where proofs live. Defaults to <code>&lt;root&gt;/.stoop</code>, or <code>$STOOP_STORE</code>. An external store scopes automatic keys by Git origin, or by the physical root path if there is no origin. See <a href="how-it-works.html#keys">keys</a>. Proof and stats files must be regular files. On Unix, the final file is opened nonblocking and without following a link. Links at the internal <code>proofs/</code> or <code>stats/</code> directories are followed, so those directories remain part of the trusted store. A refused file read cannot authorize a skip, recording, or proof deletion; a restore usage error still refuses the command. A same-user process that ignores the key lock can replace a file between validation and removal.</dd>
+  <dd>Where proofs live. Defaults to <code>&lt;root&gt;/.stoop</code>, or <code>$STOOP_STORE</code>. An external store scopes automatic keys by Git origin, or by the physical root path if there is no origin. See <a href="how-it-works.html#keys">keys</a>.</dd>
+  <dd>Proof and stats files must be regular files. On Unix, the final file is opened nonblocking and without following a link. Links at the internal <code>proofs/</code> or <code>stats/</code> directories are followed, so those directories remain part of the trusted store.</dd>
+  <dd>A refused file read cannot authorize a skip, recording, or proof deletion; a restore usage error still refuses the command. A same-user process that ignores the key lock can replace a file between validation and removal.</dd>
+</dl>
+<h3 id="option-outputs">Outputs and logs</h3>
+<dl>
   <dt id="opt-outputs">Outputs by default</dt>
-  <dd>With no <code>--restore</code> and no <code>STOOP_RESTORE</code>, a successful observed run keeps what it created. A directory the run made is one root, whatever is under it. A file the run made in a directory that was already there is a root of its own. A file the run only changed is not a root: a fresh checkout holds the old version, and a restore never replaces what is in place. Left out are links, anything gone by the end of the run, <code>.git</code>, <code>.stoop</code>, <code>.stoopignore</code>, <code>.stoop.toml</code>, paths the ignore rules name, the stoop stores, and names stoop would spell differently. More than 256 separate roots keeps nothing and prints <code>not restorable</code>; name what to keep with <code>--restore</code>. So does more than 512 MiB of created outputs, the most one Actions cache bundle holds; stoop adds up file sizes first and reads nothing. The limits, the plaintext storage and the <a href="#opt-secret-guard">secret guard</a> are those of <code>--restore</code>. The proof records whether stoop chose its roots: a run that names roots accepts only a proof for those roots, and a run that names none accepts only a proof stoop chose. A store that cannot be used costs the outputs, never the run. Windows keeps nothing.</dd>
+  <dd>With no <code>--restore</code> and no <code>STOOP_RESTORE</code>, a successful observed run keeps what it created. A directory the run made is one root, whatever is under it. A file made in an existing directory is a root of its own. A changed file is not a root: a fresh checkout holds the old version, and restore never replaces what is in place.</dd>
+  <dd>Excluded: links, anything gone by the end of the run, <code>.git</code>, <code>.stoop</code>, <code>.stoopignore</code>, <code>.stoop.toml</code>, ignored paths, stoop stores, and names stoop would spell differently.</dd>
+  <dd>More than 256 roots or 512 MiB of created outputs keeps nothing and prints <code>not restorable</code>. The latter is the maximum one Actions cache bundle holds; stoop adds up file sizes first and reads nothing. Name roots with <code>--restore</code> to choose what to keep.</dd>
+  <dd>The limits, plaintext storage and <a href="#opt-secret-guard">secret guard</a> are those of <code>--restore</code>. The proof records whether stoop chose its roots: a run that names roots accepts only a proof for those roots, and a run that names none accepts only a proof stoop chose. An unusable store costs the outputs, never the run. Windows keeps nothing.</dd>
   <dt id="opt-no-outputs">--no-outputs</dt>
   <dd>Disable automatic file capture and log capture, so a skip needs the files the run created to be in place. <code>STOOP_NO_OUTPUTS=1</code> does the same. Roots named with <code>--restore</code> are still captured.</dd>
   <dt id="opt-log">Recorded log</dt>
-  <dd>On Unix, when neither stdout nor stderr is a terminal and outputs are enabled, stoop records the log of an eligible successful run as a required output. A skip replays it; a missing, evicted, unreachable or refused log makes the command run again. Proofs recorded before log capture, in a terminal or with <code>--no-outputs</code> have no log, so the first capturing CI run after upgrading reruns each step. Windows neither captures nor requires logs.</dd>
-  <dd>The log is compressed plaintext, stored separately from captured file bundles. stoop retains the first 1 MiB and last 3 MiB, and reports omitted bytes on replay. The guard checks kept bytes for secret-named environment values and common credential shapes; <code>STOOP_CAPTURE_ALLOW</code> can allow <code>stoop:log</code>. A NUL byte or an add-mask command anywhere in the log also prevents storage, as does a detected secret, a child holding a stream open beyond two seconds, or a reader closing early. Each refusal prints <code>stoop: log not stored: REASON</code>; subsequent runs requiring the log run again.</dd>
-  <dd>Replay writes recorded chunks to stdout and stderr in recorded order. Separate pipes make interleaving approximate; a shared pipe preserves it. Lines beginning with <code>::</code> after leading whitespace become <code>: :</code>, and every <code>##[</code> becomes <code># #[</code>. Control characters and escape sequences other than SGR color are removed, so annotations and groups are not recreated. During capture the command sees pipes even when its original destination was a file or <code>/dev/null</code>; <code>isatty</code> still reports false. Debug lines printed during capture are included.</dd>
+  <dd>On Unix, when neither stdout nor stderr is a terminal and outputs are enabled, stoop records the log of an eligible successful run as a required output. A skip replays it; a missing, evicted, unreachable or refused log makes the command run again.</dd>
+  <dd>Proofs recorded before log capture, in a terminal or with <code>--no-outputs</code> have no log, so a capturing CI run reruns the step. Windows neither captures nor requires logs.</dd>
+  <dd>The log is compressed plaintext, stored separately from captured file bundles. Stoop retains the first 1 MiB and last 3 MiB, and reports omitted bytes on replay. The guard checks kept bytes for secret-named environment values and common credential shapes; <code>STOOP_CAPTURE_ALLOW</code> can allow <code>stoop:log</code>.</dd>
+  <dd>A NUL byte or an add-mask command anywhere in the log prevents storage, as does a detected secret, a child holding a stream open beyond two seconds, or a reader closing early. Each refusal prints <code>stoop: log not stored: REASON</code>; subsequent runs requiring the log run again.</dd>
+  <dd>Replay writes recorded chunks to stdout and stderr in recorded order. Separate pipes make interleaving approximate; a shared pipe preserves it. Lines beginning with <code>::</code> after leading whitespace become <code>: :</code>, and every <code>##[</code> becomes <code># #[</code>. Control characters and escape sequences other than SGR color are removed, so annotations and groups are not recreated.</dd>
+  <dd>During capture the command sees pipes even when its original destination was a file or <code>/dev/null</code>; <code>isatty</code> still reports false. Debug lines printed during capture are included.</dd>
   <dd><code>stoop ls</code> shows <code>log N bytes</code>; <code>stoop outputs list</code> lists a non-empty log as a row with its content digest, one object and stored size.</dd>
   <dt id="opt-restore">--restore PATH</dt>
-  <dd>Name an output root to capture from a successful observed run, and restore it when a matching skip finds all named roots absent. Repeat to name more roots. Naming roots replaces <a href="#opt-outputs">the default choice</a>: only these are captured. A root must be inside the repository, absent before the run, and created by that run. A declared path may be at most 4,096 UTF-8 bytes and 255 components deep. Capture stores regular file bytes, executable status, directories, and links whose relative targets stay inside the root. It does not preserve owners, other mode bits, timestamps, ACLs, extended attributes, or hard-link identity. Capture is limited to 262,144 entries, 4 GiB of file bytes, and a 64 MiB manifest. Captured files are stored in plaintext; a shared CI cache exposes them to jobs allowed to restore it. A different or partly present root makes the command run. Windows cannot capture or restore outputs; a missing output makes the command run.</dd>
+  <dd>Name an output root to capture from a successful observed run, and restore it when a matching skip finds all named roots absent. Repeat to name more roots. Naming roots replaces <a href="#opt-outputs">the default choice</a>: only these are captured. A root must be inside the repository, absent before the run, and created by that run.</dd>
+  <dd>A declared path may be at most 4,096 UTF-8 bytes and 255 components deep. Capture stores regular file bytes, executable status, directories, and links whose relative targets stay inside the root. It does not preserve owners, other mode bits, timestamps, ACLs, extended attributes, or hard-link identity.</dd>
+  <dd>Capture is limited to 262,144 entries, 4 GiB of file bytes, and a 64 MiB manifest. Captured files are stored in plaintext; a shared CI cache exposes them to jobs allowed to restore it. A different or partly present root makes the command run. Windows cannot capture or restore outputs; a missing output makes the command run.</dd>
   <dt id="opt-outputs-store">--outputs-store DIR</dt>
-  <dd>Where captured output bytes and manifests live. Defaults to <code>&lt;store&gt;/outputs</code> or <code>STOOP_OUTPUTS_STORE</code>. The implicit store inside the repository is opened without resolving links; other outputs-store routes resolve existing links. Declared roots are checked for store overlap before launch and again at capture. Use a private store: output bytes can contain secrets. Owner and write-permission checks cover the outputs store and its contents, plus an implicit proof store inside the repository, not the directories above those stores.</dd>
+  <dd>Where captured output bytes and manifests live. Defaults to <code>&lt;store&gt;/outputs</code> or <code>STOOP_OUTPUTS_STORE</code>. The implicit store inside the repository is opened without resolving links; other outputs-store routes resolve existing links. Declared roots are checked for store overlap before launch and again at capture.</dd>
+  <dd>Use a private store: output bytes can contain secrets. Owner and write-permission checks cover the outputs store and its contents, plus an implicit proof store inside the repository, not the directories above those stores.</dd>
   <dd>Restore verifies every object against its hash and refuses one that does not match, so the command runs instead. The run's capture then replaces that object with the bytes it just hashed, and the next run restores from a healed store. Restore itself never writes the store.</dd>
   <dt id="opt-secret-guard">Secret guard</dt>
-  <dd>Before capture stores any byte, a secret guard reads every file in the roots it is about to capture, named or chosen by stoop. A match refuses capture for the whole proof: stoop prints <code>not restorable</code> with the path and the rule, never a value, and records the proof without outputs, so it skips only when the files are already in place. The guard looks for the values, at least eight bytes long, of environment variables whose names contain the word <code>TOKEN</code>, <code>SECRET</code>, <code>PASSWORD</code>, <code>KEY</code>, <code>CREDENTIAL</code>, <code>AUTH</code> or <code>PRIVATE</code>, and of the names in <code>STOOP_SECRET_ENV</code>; for PEM private keys, AWS access key ids, GitHub and Slack tokens, npm auth tokens, service account keys and bearer tokens next to a credential key; and for files named like <code>.env</code>, <code>.npmrc</code>, <code>.netrc</code>, <code>*.pem</code>, <code>*.key</code>, <code>id_rsa</code>, <code>*.tfstate</code> or <code>credentials*</code>, and anything inside <code>.aws</code>, <code>.ssh</code> or <code>.gnupg</code>. It cannot prove that no secret is present: encoded or compressed secrets and values it does not know pass. A path that matches by accident is allowed with <code>STOOP_CAPTURE_ALLOW</code>, one pattern per line relative to the repository root. An allowed path is exempt from every rule; there is no allowance for one rule.</dd>
+  <dd>Before capture stores any byte, the secret guard reads every file in the roots it is about to capture, named or chosen by stoop. A match refuses capture for the whole proof. Stoop prints <code>not restorable</code> with the path and the rule, never a value, and records the proof without outputs. It skips only when the files are already in place.</dd>
+  <dd>The guard looks for environment values at least eight bytes long whose names contain <code>TOKEN</code>, <code>SECRET</code>, <code>PASSWORD</code>, <code>KEY</code>, <code>CREDENTIAL</code>, <code>AUTH</code> or <code>PRIVATE</code>, and values named in <code>STOOP_SECRET_ENV</code>.</dd>
+  <dd>It also looks for PEM private keys, AWS access key ids, GitHub and Slack tokens, npm auth tokens, service account keys and bearer tokens next to a credential key.</dd>
+  <dd>It checks names like <code>.env</code>, <code>.npmrc</code>, <code>.netrc</code>, <code>*.pem</code>, <code>*.key</code>, <code>id_rsa</code>, <code>*.tfstate</code> or <code>credentials*</code>, and anything inside <code>.aws</code>, <code>.ssh</code> or <code>.gnupg</code>.</dd>
+  <dd>Encoded or compressed secrets and unknown values pass, so the guard cannot prove that no secret is present. Allow an accidental path match with <code>STOOP_CAPTURE_ALLOW</code>, one pattern per line relative to the repository root. An allowed path is exempt from every rule; there is no allowance for one rule.</dd>
   <dt id="opt-grace">--grace DUR</dt>
   <dd>For <code>stoop prune --outputs</code>, keep manifests and objects modified within this duration. Accepts seconds or a suffix such as <code>30m</code>, <code>1h</code>, or <code>1d</code>. Default <code>1h</code>; <code>0</code> disables the grace period. A retained manifest keeps its referenced objects too.</dd>
+</dl>
+<h3 id="option-environment">Environment inputs</h3>
+<dl>
   <dt id="opt-env">--env NAME</dt>
   <dd>Force this variable to count even when no command or input file names it, including CI metadata and <code>STOOP_*</code> controls. Repeatable; takes precedence over <code>--ignore-env</code>. For example, use <code>--env GITHUB_EVENT_PATH</code> when the command consumes the event payload; stoop also checks its contents.</dd>
   <dt id="opt-identity-env">--identity-env NAME</dt>
@@ -136,19 +183,30 @@ options = [{ names = ["--files", "-f"], values = "many" }]</code></pre>
   <dt id="opt-ignore-env">--ignore-env NAME</dt>
   <dd>Exempt a variable, including one named in a file or on the implicit allowlist. Repeatable; <code>--env</code> takes precedence when both name it.</dd>
   <dt id="opt-env-mention-ignore">--env-mention-ignore PATTERN</dt>
-  <dd>Do not read matching input files for variable names or environment dumps. Use it for files a command reads as data, such as workflow files read by a linter. The syntax is that of <a href="#opt-ignore"><code>--ignore</code></a> without the default paths: a name without a slash matches any path component, and a pattern with a slash is anchored at the repository root and covers what lies beneath a directory. The file is still an input, so changing it runs the command again; only the name scan is skipped. A qualifying name in the command or a name forced with <code>--env</code> still counts. Repeatable. The pattern set is part of the proof, so a run with a different set does not reuse it, and the planner does not model it.</dd>
+  <dd>Do not scan matching input files for variable names or environment dumps. Use it for files a command reads as data, such as workflow files read by a linter. It is repeatable.</dd>
+  <dd>The syntax is that of <a href="#opt-ignore"><code>--ignore</code></a> without the default paths: a name without a slash matches any path component; a pattern with a slash is anchored at the repository root and covers what lies beneath a directory.</dd>
+  <dd>The file is still an input, so changing it runs the command again. A qualifying name in the command or a name forced with <code>--env</code> still counts. The pattern set is part of the proof, so a run with a different set does not reuse it. The planner does not model it.</dd>
   <dt id="env-scan-all">STOOP_ENV_COUNT_ALL=1</dt>
   <dd>Count unnamed ordinary variables. CI metadata and <code>STOOP_*</code> controls remain omitted by default, including in dumps. <code>STOOP_ENV_SCAN_ALL</code> is accepted but has no effect.</dd>
   <dt id="env-redact-paths">STOOP_REDACT_PATHS=1</dt>
   <dd>Hide input and output paths in decision diagnostics. Paths are printed by default and can contain sensitive information. Environment-change diagnostics print names, not values.</dd>
   <dt id="opt-no-learn-volatile">--no-learn-volatile</dt>
   <dd>Do not update the local volatility history. Relevance still decides which names count. See <a href="blind-spots.html#volatile">environment relevance</a>.</dd>
+</dl>
+<h3 id="option-diagnostics">External state and diagnostics</h3>
+<dl>
   <dt id="opt-probe">--probe CMD</dt>
   <dd>External state to verify. CMD runs with <code>sh -c</code> before and after recording; its output is hashed into the proof and must match again for a skip. A failing or changed probe prevents recording. Repeatable.</dd>
   <dt id="opt-allow-network">--allow-network</dt>
-  <dd>Accepted for compatibility and has no effect. The overlay does not observe network activity.</dd>
-  <dt id="opt-observer">--observer auto|overlay|ptrace</dt>
-  <dd><code>auto</code>, the default, records through the overlay and, on Linux x86-64 and arm64, falls back to the ptrace tracer when the overlay cannot start, saying so on stderr. <code>overlay</code> never falls back: a clean pre-mount refusal runs the command once without a proof and returns its exit status. <code>ptrace</code> forces the tracer. A proof from one observer is never read as a proof from the other. If a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof.</dd>
+  <dd>The overlay does not observe network traffic, so this flag does not change an overlay run. With the Linux tracer, a network or local-service connection prevents recording unless <code>--allow-network</code> or a <code>--probe</code> is given.</dd>
+  <dd>The tracer also refuses to record when the command changes namespaces or uses certain low-level process operations. The <code>not recorded:</code> line names the reason.</dd>
+  <dt id="opt-observer">--observer (diagnostics)</dt>
+  <dd>Override observation for diagnosis. With the default <code>auto</code>, Stoop tries the overlay and falls back to ptrace on Linux x86-64 and arm64 if no overlay tier started the command.</dd>
+  <dd><code>overlay</code> disables fallback and ignores tracer proofs. <code>ptrace</code> forces the tracer and ignores overlay proofs; on other platforms the command runs untraced. Each proof records its observer. Other values fail with <code>--observer must be auto, overlay or ptrace</code>.</dd>
+  <dd>If a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof. See <a href="how-it-works.html#trace">observation and fallback</a>.</dd>
+</dl>
+<h3 id="option-retention">Retention and recording</h3>
+<dl>
   <dt id="opt-max-age">--max-age DUR</dt>
   <dd>A proof stops counting after DUR: <code>90s</code>, <code>30m</code>, <code>12h</code>, <code>7d</code>, or a bare number of seconds. Default <code>7d</code>; <code>0</code> means never expire.</dd>
   <dt id="opt-max-size">--max-size SIZE</dt>
@@ -165,6 +223,9 @@ options = [{ names = ["--files", "-f"], values = "many" }]</code></pre>
   <dd>For <code>stoop run</code> on Unix, write launch and result JSON lines to an inherited descriptor. See <a href="#wrapper-status">the wrapper status protocol</a>.</dd>
   <dt id="opt-literal">--literal</dt>
   <dd>Treat a <code>{changed}</code> placeholder as ordinary text. Turns off every hook rule for this invocation, including the empty-value hint. Use it when a literal brace argument is what you mean.</dd>
+</dl>
+<h3 id="option-sync">Sharing proofs</h3>
+<dl>
   <dt id="opt-sync">--sync git[:REMOTE]</dt>
   <dd>On a run miss, fetch this key's proofs from <code>refs/stoop/&lt;key&gt;</code> on the git remote (default <code>origin</code>) and check again. Explain checks local proofs without fetching. See <a href="ci.html#sync">git sync</a>.</dd>
   <dt id="opt-sync-write">--sync-write</dt>
@@ -194,16 +255,28 @@ options = [{ names = ["--files", "-f"], values = "many" }]</code></pre>
     <tr><td><code>STOOP_NO_OUTPUTS</code></td><td><code>--no-outputs</code></td><td>A switch.</td></tr>
   </tbody>
 </table>
-<p>A flag overrides the variable for <code>--key</code>, <code>--root</code> and <code>--max-age</code>. For the five list options the variable adds to the flags, flags first, as <code>STOOP_RESTORE</code> does for <code>--restore</code>. A list takes one value per line; empty lines are skipped and a trailing carriage return is dropped. A switch is off when empty or <code>0</code>, <code>false</code>, <code>no</code> or <code>off</code>, and a flag turns it on regardless. An empty or blank value is unset.</p>
-<p>A variable does exactly what its flag does. A probe or ignore rule given by variable is part of the proof, so a proof recorded with the flag matches a run that sets the variable, and the reverse. <code>STOOP_*</code> controls are omitted from environment relevance by default, even when named; <code>--env NAME</code> forces one, while <code>--enable-ci-env</code> restores ordinary relevance. The settings still take effect.</p>
+<h3 id="variable-precedence">Precedence and values</h3>
+<p>A flag overrides the variable for <code>--key</code>, <code>--root</code> and <code>--max-age</code>. For the five list options the variable adds to the flags, flags first, as <code>STOOP_RESTORE</code> does for <code>--restore</code>. A list takes one value per line; empty lines are skipped and a trailing carriage return is dropped.</p>
+<p>A switch is off when empty or <code>0</code>, <code>false</code>, <code>no</code> or <code>off</code>, and a flag turns it on regardless. An empty or blank value is unset.</p>
+<p>A variable does exactly what its flag does. A probe or ignore rule given by variable is part of the proof, so a proof recorded with the flag matches a run that sets the variable, and the reverse.</p>
+<h3 id="variable-relevance">Relevance and planning</h3>
+<p><code>STOOP_*</code> controls are omitted from environment relevance by default, even when named; <code>--env NAME</code> forces one, while <code>--enable-ci-env</code> restores ordinary relevance. The settings still take effect.</p>
 <p>A value stoop cannot use stops the command before it starts, with exit 2 and the variable's name: a <code>STOOP_MAX_AGE</code> that is not a duration, or a value that is not UTF-8. A switch that is not UTF-8 is off. Other commands, such as <code>stoop ls</code>, do not read these variables.</p>
-<p><code>stoop plan</code> reads supported options from workflow, job and step <code>env:</code>, a later layer replacing an earlier one. For <code>STOOP_ENABLE_CI_ENV</code>, it uses the workflow's static value or a <code>stoop sh --enable-ci-env</code> flag, not a value set only on the planner process. Non-static values make the job unplannable. <code>STOOP_IGNORE</code> adds ignore patterns as <code>--ignore</code> does. <code>STOOP_PROBE</code>, <code>STOOP_ROOT</code> and an enabled <code>STOOP_ALLOW_ID_TOKEN</code> also make the job unplannable, as their flags do.</p>
-<p>These options have no variable: <code>--store</code>, <code>--restore</code>, <code>--outputs-store</code>, <code>--sync</code>, <code>--sync-write</code>, <code>--no-record</code> and <code>--no-learn-volatile</code> already have one under another name; <code>--caller-skips</code>, <code>--no-metrics</code> and <code>--status-fd</code> belong to a wrapper's protocol and take a flag; <code>--outputs</code>, <code>--grace</code> and <code>--max-size</code> are for <code>stoop prune</code>; <code>--observer</code> selects between values that mean the same, and <code>--allow-network</code> does nothing.</p>
+<p><code>stoop plan</code> reads supported options from workflow, job and step <code>env:</code>, a later layer replacing an earlier one. For <code>STOOP_ENABLE_CI_ENV</code>, it uses the workflow's static value or a <code>stoop sh --enable-ci-env</code> flag, not a value set only on the planner process. Non-static values make the job unplannable.</p>
+<h3 id="variable-planning">Planner options</h3>
+<p><code>STOOP_IGNORE</code> adds ignore patterns as <code>--ignore</code> does. <code>STOOP_PROBE</code>, <code>STOOP_ROOT</code> and an enabled <code>STOOP_ALLOW_ID_TOKEN</code> also make the job unplannable, as their flags do.</p>
+<h3 id="variable-names">Other option names</h3>
+<p>Some options use a differently named variable: <code>--store</code>, <code>--restore</code>, <code>--outputs-store</code>, <code>--sync</code>, <code>--sync-write</code>, <code>--no-record</code> and <code>--no-learn-volatile</code>.</p>
+<p><code>--caller-skips</code>, <code>--no-metrics</code> and <code>--status-fd</code> take flags for a wrapper's protocol. <code>--outputs</code>, <code>--grace</code> and <code>--max-size</code> are for <code>stoop prune</code>. <code>--observer</code> and <code>--allow-network</code> have no environment variable.</p>
 <h2 id="wrapper-status">Wrapper status protocol</h2>
 <p>Pass <code>--status-fd N</code> before <code>--</code>, with an open writable descriptor numbered 3 or higher. Use a private pipe inaccessible to the command, drain it concurrently, preserve the complete stream through EOF, and close child-visible aliases. Close-on-exec prevents direct inheritance but does not protect a reachable file or another process's descriptor. Windows does not support this option.</p>
-<p><code>{"event":"launched"}</code> precedes an attempt to start the command and may precede a failed spawn. A final <code>event: "result"</code> has <code>decision</code> (ran, skipped, refused, or error), <code>how</code>, <code>key</code>, <code>traced</code>, <code>exit</code>, and <code>started</code>. A restore can add <code>restored</code> with <code>entries</code> and <code>bytes</code>. <code>started</code> means the launch event was written. A command exiting 2 reports <code>exit: 2</code> and <code>started: true</code>.</p>
+<h3 id="status-events">Events</h3>
+<p><code>{"event":"launched"}</code> precedes an attempt to start the command and may precede a failed spawn. A final <code>event: "result"</code> has <code>decision</code> (ran, skipped, refused, or error), <code>how</code>, <code>key</code>, <code>traced</code>, <code>exit</code>, and <code>started</code>.</p>
+<p>A restore can add <code>restored</code> with <code>entries</code> and <code>bytes</code>. <code>started</code> means the launch event was written. A command exiting 2 reports <code>exit: 2</code> and <code>started: true</code>.</p>
 <p><code>how</code> is recorded, unrecorded, failed, untraced, skipped, or refused. The key can be empty or null when no proof was selected. <code>traced</code> reflects the recording disposition and can misclassify unrecorded plain runs and diagnostics.</p>
-<p>After stoop exits and the complete, intact stream is read, retry only on a trusted result with <code>decision: "refused"</code> and <code>retry_safe: true</code>, without a launch event. An empty, malformed, truncated, or inaccessible stream is unknown and never authorizes a retry. A launch without a result is unknown, including when panic recovery replaces stoop with the command and exits normally. A skipped result is success and must not be rerun. The guarantee concerns the wrapped command and output restoration; helpers and metrics can have side effects.</p>
+<h3 id="status-retry">Retry safety</h3>
+<p>After stoop exits and the complete, intact stream is read, retry only on a trusted result with <code>decision: "refused"</code> and <code>retry_safe: true</code>, without a launch event. An empty, malformed, truncated, or inaccessible stream is unknown and never authorizes a retry.</p>
+<p>A launch without a result is unknown, including when panic recovery replaces stoop with the command and exits normally. A skipped result is success and must not be rerun. The guarantee concerns the wrapped command and output restoration; helpers and metrics can have side effects.</p>
 <table><thead><tr><th>Path</th><th>Status and command</th></tr></thead><tbody>
 <tr><td>Unknown option, invalid STOOP_PASS_ENV, refused descriptor</td><td>No line; command not started</td></tr>
 <tr><td>Invalid hook syntax detected during preflight</td><td>Refused result with retry_safe true; command not started</td></tr>
@@ -218,52 +291,63 @@ options = [{ names = ["--files", "-f"], values = "many" }]</code></pre>
 
 
 <h2 id="environment">Environment</h2>
+<p>For variables that set a command flag, see <a href="#option-variables">options from the environment</a>.</p>
 <table>
   <thead><tr><th>Variable</th><th>Effect</th></tr></thead>
   <tbody>
     <tr><td><code>STOOP_FULL=1</code></td><td>Never skip; still record. For the nightly full run.</td></tr>
-    <tr><td><code>STOOP_PASS_MODE=on</code></td><td>Use your <a href="ci.html#shared-passes">pass service</a> through the job's relay.</td></tr>
+    <tr><td><code>STOOP_PASS_MODE=on</code></td><td>Use a pass service through the job's relay.</td></tr>
+    <tr><td><code>STOOP_PASS_SEALED=1</code></td><td>Managed-job marker selecting encrypted sharing, even if a job must run locally.</td></tr>
+    <tr><td><code>STOOP_SECRET_KEY</code></td><td>Repository-specific managed-pass key, supplied only to the trusted action setup step or relay startup. Never expose it to wrapped commands, logs or command arguments.</td></tr>
     <tr><td><code>STOOP_PASS</code></td><td>Path to the relay socket, <code>stoop/relay.sock</code> under the job's temporary directory.</td></tr>
     <tr><td><code>STOOP_JOB_TEMP</code></td><td>A private temporary directory for this job when <code>RUNNER_TEMP</code> is absent. Use the same directory for start, flush and stop.</td></tr>
     <tr><td><code>STOOP_PASS_TOKEN</code></td><td>A provider-issued OIDC token for the service origin. Supply it to <code>stoop relay start</code> outside GitHub Actions, then unset it. Never put the token on the command line.</td></tr>
     <tr><td><code>STOOP_NO_RECORD=1</code></td><td>Same check role as <code>--no-record</code>: check for a skip, then run a miss without recording.</td></tr>
-    <tr><td><code>STOOP_SHADOW=1</code></td><td>Run even when a proof matches. A failing would-skip is reported; in GitHub Actions it also produces a warning.</td></tr>
-    <tr><td><code>STOOP_DROP_ON_FAILURE=1</code></td><td>On a failed run that may record, drop the key's previous local proofs; without the switch, a failed forced run that matched a proof also drops them, while other failed runs retain them. A forced run means <code>STOOP_FULL</code>, or <code>STOOP_SHADOW</code> in record role; a matching proof that would restore outputs counts. After a lookup timeout, cleanup still waits for the key lock with a bound. If cleanup cannot remove a proof, stoop reports that it marked the key refused; <code>stoop forget KEY</code> clears the refusal in the same store. If the marker cannot be written either, stoop warns that an old proof may still be used. Copies on a sync remote, if any, are not invalidated. Check role and off mode do not drop proofs. The action sets the switch in record role with the binary in on or shadow mode.</td></tr>
+    <tr><td><code>STOOP_DROP_ON_FAILURE=1</code></td><td>On a failed recording run, drop all local proofs for that command key, including other input versions. The Action leaves this choice to you.</td></tr>
+    <tr><td>Forced runs</td><td><code>STOOP_FULL</code> forces a run. A matching proof that would restore outputs counts as a match.</td></tr>
+    <tr><td>Contradictions</td><td>A failure on matching inputs invalidates that pass. A different command failing in the same workflow does not.</td></tr>
+    <tr><td>Cleanup refusal</td><td>After a lookup timeout, cleanup still waits for the key lock with a bound. If cleanup cannot remove a proof, stoop reports that it marked the key refused; <code>stoop forget KEY</code> clears the refusal in the same store.</td></tr>
+    <tr><td>Marker failure</td><td>If the marker cannot be written either, stoop warns that an old proof may still be used. Copies on a sync remote, if any, are not invalidated.</td></tr>
     <tr><td><code>STOOP_STORE_STATE</code></td><td>Label the summary's store state: <code>restored</code>, <code>verified</code>, <code>untrusted</code>, <code>cold</code> or <code>none</code>. The action sets it.</td></tr>
     <tr><td><code>STOOP_SCOPE</code></td><td>Labels the summary's cache scope. The action sets it.</td></tr>
     <tr><td><code>STOOP_OFF=1</code></td><td>Run commands directly without observation or skipping.</td></tr>
     <tr><td><code>STOOP_OVERLAY_TIERS</code></td><td>On Linux, restrict or reorder the comma-separated mount tiers for diagnosis: <code>fuse-userns</code>, <code>fuse-sudo</code>, <code>nfs-sudo</code> and <code>fuse-host</code>.</td></tr>
     <tr><td><code>STOOP_ENV_COUNT_ALL=1</code></td><td>Count unnamed ordinary environment names. CI metadata and <code>STOOP_*</code> controls remain omitted by default. Only <code>1</code> enables this setting.</td></tr>
     <tr><td><code>STOOP_ENV_SCAN_ALL</code></td><td>Since 0.7.0. Accepted for compatibility but has no effect.</td></tr>
-    <tr><td><code>STOOP_SHIMS</code></td><td>Removed. If set, stoop prints one removal notice; the runtime shims are gone.</td></tr>
-    <tr><td><code>STOOP_MACOS_TRACE</code></td><td>Ignored. If set, stoop prints one notice; DTrace tracing is gone.</td></tr>
+    <tr><td><code>STOOP_SHIMS</code></td><td>Ignored. Stoop prints <code>stoop: STOOP_SHIMS has been removed; runtime hooks are no longer used</code> once.</td></tr>
+    <tr><td><code>STOOP_MACOS_TRACE</code></td><td>Ignored. Stoop prints <code>stoop: STOOP_MACOS_TRACE is ignored</code> once.</td></tr>
     <tr><td><code>STOOP_STORE=DIR</code></td><td>Default for <code>--store</code>.</td></tr>
     <tr><td><code>STOOP_RESTORE</code></td><td>Output roots to capture and restore, one path per line. Combined with <code>--restore</code>. Naming roots turns off <a href="#opt-outputs">the default choice</a>.</td></tr>
     <tr><td><code>STOOP_CAPTURE_ALLOW</code></td><td>Paths whose captured outputs <a href="#opt-secret-guard">the secret guard</a> does not check, one pattern per line. Exempts the path from every rule.</td></tr>
     <tr><td><code>STOOP_SECRET_ENV</code></td><td>Extra environment variable names, comma- or space-separated, whose values the secret guard refuses to capture.</td></tr>
     <tr><td><code>STOOP_OUTPUTS_STORE=DIR</code></td><td>Default for <code>--outputs-store</code>.</td></tr>
-    <tr><td><code>STOOP_OUTPUTS_RELAY=SOCKET</code></td><td>A Unix socket served by an outputs relay: a process that holds the job's storage credentials, so stoop never does. When a proof's output bundle is not in the outputs store, stoop asks the relay for it, checks every file against its digest, and only then restores. Nothing the relay sends is trusted: a miss, an error, a bad digest or a slow answer runs the command, never skips it and never fails the job. Not read when the outputs are already in the store.</td></tr>
+    <tr><td><code>STOOP_OUTPUTS_RELAY=SOCKET</code></td><td>Request missing bundles over a Unix socket. The relay keeps the job's storage credentials. Stoop checks each file's digest before restoring it.</td></tr>
+    <tr><td>Relay refusal</td><td>A miss, error, bad digest or slow answer runs the command, never skips it and never fails the job. The relay is not read when outputs are already in the store.</td></tr>
     <tr><td><code>STOOP_SYNC=git[:REMOTE]</code></td><td>Default for <code>--sync</code>.</td></tr>
     <tr><td><code>STOOP_SYNC_WRITE=1</code></td><td>Same as <code>--sync-write</code>.</td></tr>
-    <tr><td><code>STOOP_LOOKUP_TIMEOUT</code></td><td>Limit the proof lookup and each recording probe phase. Defaults to 300 seconds; <code>0</code> disables the limit. A timed-out lookup or pre-run probe runs the command plainly without a proof. A timed-out post-run probe keeps the command's status and records nothing. A recording probe stuck in uninterruptible I/O may not exit after a kill signal, so the recording phase can wait beyond the limit.</td></tr>
+    <tr><td><code>STOOP_LOOKUP_TIMEOUT</code></td><td>Limit the proof lookup and each recording probe phase. Defaults to 300 seconds; <code>0</code> disables the limit.</td></tr>
+    <tr><td>When the limit expires</td><td>Before launch, a timed-out lookup or probe runs the command without a proof. After launch, a timed-out probe keeps the exit status and records nothing.</td></tr>
+    <tr><td>Timeout limit</td><td>A recording probe stuck in uninterruptible I/O may not exit after a kill signal, so the recording phase can wait beyond the limit.</td></tr>
     <tr><td><code>STOOP_PASS_ENV</code></td><td>Comma- or whitespace-separated names selected from <code>ACTIONS_ID_TOKEN_REQUEST_URL</code> and <code>ACTIONS_ID_TOKEN_REQUEST_TOKEN</code>. Each listed name requires <code>--allow-id-token</code>. See <a href="ci.html#github-actions">CI recipes</a>.</td></tr>
     <tr><td><code>STOOP_ENV_SALT</code></td><td>A secret that keys the environment hashes stored in proofs. Set it from a repository secret wherever proofs are published. See <a href="ci.html#sync">How git sync works</a>.</td></tr>
     <tr><td><code>STOOP_LEARN_VOLATILE=0</code></td><td>Same as <code>--no-learn-volatile</code>. Empty, <code>0</code>, <code>false</code>, <code>no</code> and <code>off</code> turn learning off.</td></tr>
-    <tr><td><code>STOOP_KEY</code>, <code>STOOP_ROOT</code>, <code>STOOP_MAX_AGE</code>, <code>STOOP_ENV</code>, <code>STOOP_ENABLE_CI_ENV</code>, <code>STOOP_IGNORE_ENV</code>, <code>STOOP_ENV_MENTION_IGNORE</code>, <code>STOOP_IGNORE</code>, <code>STOOP_PROBE</code>, <code>STOOP_ALLOW_ID_TOKEN</code>, <code>STOOP_QUIET</code>, <code>STOOP_LITERAL</code>, <code>STOOP_NO_OUTPUTS</code></td><td>The environment form of the option with the same name. See <a href="#option-variables">options from the environment</a>.</td></tr>
   </tbody>
 </table>
+<h3 id="environment-store">Store and refusal limits</h3>
 <p>Concurrent runs of one key against one store are not ordered, so a lookup already in progress can skip on a proof it loaded before another run refuted or replaced that proof.</p>
 <p>Refusal markers and their cleanup, stats cleanup, and the timed key lock reach the store's <code>proofs/</code>, <code>stats/</code> and <code>locks/</code> directories by path, so links in those internal directories are followed and remain part of the trusted store.</p>
+<h3 id="environment-refusal">Refusal visibility</h3>
 <p>The planner's stoop Action refusal compares owner and repository names as text, so a renamed or mirrored copy is not recognized and depends on the allowlist assertion.</p>
 <p><code>stoop ls</code> and MCP <code>list_proofs</code> display a refused key's remaining proofs without a refusal flag.</p>
+<h3 id="environment-timeout">Timeout limits</h3>
 <p>The timeout does not bound the hook catalog lock, volatile-state lock, sync import lock, restore-plan preparation, ordinary file reads, or the post-run <code>--sync-write</code> fetch.</p>
-<p>On lookup timeout stoop attempts to signal the registered probe or Git child's process group without waiting for cleanup; stoop can exit before the child is reaped. A child spawned as the deadline passes can survive the attempt. Descendants that leave the group or outlive its leader are outside cancellation. Sync fetch writes to the checkout, not an isolated Git directory: a fetch that completes before the timeout can leave updates to <code>refs/stoop/</code> and <code>FETCH_HEAD</code> even when its lookup result is discarded.</p>
+<p>On lookup timeout stoop attempts to signal the registered probe or Git child's process group without waiting for cleanup; stoop can exit before the child is reaped. A child spawned as the deadline passes can survive the attempt. Descendants that leave the group or outlive its leader are outside cancellation.</p>
+<p>Sync fetch writes to the checkout, not an isolated Git directory. A fetch that completes before the timeout can leave updates to <code>refs/stoop/</code> and <code>FETCH_HEAD</code> even when its lookup result is discarded.</p>
+<h3 id="environment-switches">Switch values</h3>
 <p class="note">These are switches. A variable that is empty, or set to <code>0</code>, <code>false</code>, <code>no</code> or <code>off</code>, is off; anything else is on. That makes the common CI idiom <code>STOOP_SYNC_WRITE: ${{ github.ref == 'refs/heads/main' &amp;&amp; '1' || '' }}</code> safe: the empty string on a pull request does not turn publishing on. An empty <code>STOOP_SYNC</code> or <code>STOOP_STORE</code> counts as unset.</p>
 
-<h2 id="split">Unit mode</h2>
-<p>Unit mode was removed in 0.8.0. Legacy placeholders run the full command on a miss, and <code>stoop forget --units</code> is no longer supported.</p>
-
 <h2 id="exit-codes">Exit codes</h2>
+<p>Check the exit code for the command you ran.</p>
 <table>
   <thead><tr><th>Command</th><th>Exit code</th></tr></thead>
   <tbody>
@@ -278,6 +362,8 @@ options = [{ names = ["--files", "-f"], values = "many" }]</code></pre>
 </table>
 
 <h2 id="messages">What the messages mean</h2>
+<p>Use these messages to interpret the result of a run.</p>
+<h3 id="messages-skips">Skips and replay</h3>
 <dl>
   <dt>stoop: skip KEY: N inputs unchanged since T ago (Xms)</dt>
   <dd>A proof matched. The command did not run. If the proof has a recorded duration, the line ends with <code>; the recorded run took D</code>. The duration includes observation overhead. Older proofs have no duration suffix.</dd>
@@ -293,8 +379,13 @@ options = [{ names = ["--files", "-f"], values = "many" }]</code></pre>
   <dd>The matching proof has no required log, so the command runs again.</dd>
   <dt>stoop: log not stored: REASON</dt>
   <dd>The log could not be stored; a later run requiring it runs again.</dd>
+</dl>
+<h3 id="messages-recording">Runs and recording</h3>
+<dl>
   <dt>stoop: run KEY: REASON</dt>
-  <dd>No proof matched. REASON is what differed from the newest one: <code>no proof yet</code>, <code>src/main.rs changed</code>, <code>env `NAME` changed</code>, <code>proof expired</code>, <code>STOOP_FULL is set</code>. Added and removed environment variables are reported as <code>env `NAME` changed (added)</code> or <code>env `NAME` changed (removed)</code>. A newly counted name that is unset is reported as <code>env `NAME` changed (newly counted, unset)</code>. When more names differ, the reason ends with <code>(+N more)</code>. <code>stoop explain</code> lists up to 20 differing names per proof and says why each counted. Environment values are not printed.</dd>
+  <dd>No proof matched. REASON is what differed from the newest one: <code>no proof yet</code>, <code>src/main.rs changed</code>, <code>env `NAME` changed</code>, <code>proof expired</code>, <code>STOOP_FULL is set</code>.</dd>
+  <dd>Added and removed environment variables are reported as <code>env `NAME` changed (added)</code> or <code>env `NAME` changed (removed)</code>. A newly counted name that is unset is reported as <code>env `NAME` changed (newly counted, unset)</code>. When more names differ, the reason ends with <code>(+N more)</code>.</dd>
+  <dd><code>stoop explain</code> lists up to 20 differing names per proof and says why each counted. Environment values are not printed.</dd>
   <dt>stoop: recorded N inputs for KEY</dt>
   <dd>The run passed and a proof was written.</dd>
   <dt>stoop: stored N outputs (B bytes) for KEY</dt>
@@ -303,8 +394,57 @@ options = [{ names = ["--files", "-f"], values = "many" }]</code></pre>
   <dd>The proof can still be recorded, but its declared outputs were not captured.</dd>
   <dt>stoop: not recorded: REASON</dt>
   <dd>The run passed but couldn't be vouched for. See <a href="how-it-works.html#fails-wide">when it runs anyway</a>.</dd>
+</dl>
+<h3 id="messages-observation">Observation and refusals</h3>
+<dl>
+  <dt id="msg-tracer-fallback">stoop: overlay could not start (REASON); recording with the ptrace tracer instead</dt>
+  <dd>On Linux x86-64 and arm64, the default can use the tracer when no overlay tier started the command. The notice appears after log capture, so replayed logs omit it. <code>--quiet</code> suppresses it. A command that started is never rerun under the tracer; a command that failed to start does not trigger fallback.</dd>
   <dt>stoop: not traced (overlay could not start: &lt;reasons&gt;); running without a proof</dt>
-  <dd>The mount refused cleanly before the command started. The command runs once without a proof and its exit status is returned. On Linux, the reasons name each attempted tier. If a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof.</dd>
+  <dd>No observer could start. The command runs once without a proof and returns its own exit status. Linux reasons name each attempted tier; if the tracer was tried too, the reason ends with <code>; the ptrace tracer could not start either: …</code>. <code>--quiet</code> suppresses this notice.</dd>
+  <dd>If a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof.</dd>
   <dt>stoop: not recorded: PATH changed but kept its size and modification time, so a cache keyed on them may be stale; touch it to record</dt>
   <dd>A file differs from what an earlier recorded run of this step read, while its size and whole-second modification time match. The check needs the earlier proof and witness in the same store. No proof is saved, and the command keeps its exit status. See <a href="blind-spots.html#metadata">the limits</a>.</dd>
 </dl>
+
+<h2 id="changed-hook">Changed-unit hook</h2>
+<p>Existing commands can pass a quoted <code>'{changed}'</code> placeholder or <code>'$STOOP_CHANGED'</code>. On a miss, stoop removes the placeholder and its owning option before running the full command. It prints the removed arguments; a whole-command proof can skip an unchanged run. <code>--literal</code> passes the placeholder unchanged.</p>
+<p>Unit mode was removed in 0.8.0. Legacy <code>.stoop.toml</code> unit settings produce a warning, while matching option arity declarations still guide placeholder removal.</p>
+<h3 id="hook-syntax">Placeholder syntax</h3>
+<p>Stoop detects common quoting mistakes and exits 2 before anything runs: a comma inside braces, a <code>|</code> or <code>;</code> outside quotes, a cut-off placeholder, a brace-expanded word such as <code>changed:*.t</code>, or a placeholder in shell code or a shell command's <code>$0</code>. An undeclared option with an ambiguous value extent is refused.</p>
+<p>Attach the placeholder, put it immediately after its option or after <code>--</code>, or declare the option in <code>.stoop.toml</code>.</p>
+<h3 id="hook-recovery">Recovering the full command</h3>
+<p>On the first run of a placeholder argv, stoop records that argv before running it, whatever the result. The record is not a proof and never causes a skip. If a later invocation has the placeholder removed or emptied, stoop recovers its full form only when the recorded form and configuration still agree.</p>
+<p>Changed configuration and conflicting configured forms are refused with exit 2. To refresh a stale record after changing configuration, run the same command again with the placeholder quoted. Multiple unconfigured legacy matches run as typed without a skip.</p>
+<h3 id="quoting">Quoting</h3>
+<p>Each row is what the shell does before stoop starts. Stoop's Linux CI covers every row.</p>
+<table>
+  <thead>
+    <tr><th>Shell or context</th><th>Write</th><th>What stoop receives</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>bash, dash, zsh, fish</td><td><code>'{changed:*.t}'</code></td><td>The placeholder, unchanged.</td></tr>
+    <tr><td>bash, dash, zsh, fish</td><td><code>'$STOOP_CHANGED'</code></td><td>The environment spelling, unchanged.</td></tr>
+    <tr><td>zsh, fish</td><td><code>{changed:*.t}</code>, unquoted</td><td>Nothing: the shell refuses the wildcard before stoop starts.</td></tr>
+    <tr><td>bash</td><td><code>{changed:*.t,*.u}</code>, unquoted</td><td>Brace expansion splits it into words without braces; stoop refuses that shape before it launches anything.</td></tr>
+    <tr><td>dash</td><td><code>{changed:*.t|*.u}</code>, unquoted</td><td>The pipe splits the command; stoop receives a cut-off word and refuses it.</td></tr>
+    <tr><td>Makefile recipe</td><td><code>'$$STOOP_CHANGED'</code></td><td>The environment spelling as <code>'$STOOP_CHANGED'</code>, because make turns <code>$$</code> into <code>$</code>.</td></tr>
+    <tr><td>GitHub Actions <code>run:</code></td><td><code>'{changed:*.t}'</code> or <code>'$STOOP_CHANGED'</code></td><td>The placeholder or environment spelling, unchanged, under the step's bash.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="configuration">Hook configuration</h2>
+<p>An existing <code>.stoop.toml</code> at the selected root can declare option arity for legacy placeholders. The file must be a regular file no larger than 8 MiB. Unit settings are ignored and produce a warning. Invalid declarations or multiple matching suites produce a warning; an ambiguous option still needs a valid declaration or an unambiguous argv.</p>
+<pre><code>[[units.suite]]
+id = "tests"
+cwd = "."
+match = ["./test", "--files", "base", "more", "{changed}"]
+options = [{ names = ["--files", "-f"], values = "many" }]</code></pre>
+<p>A suite's required <code>id</code> is unique, and its nonempty <code>match</code> array matches the typed argv exactly. A token <code>*</code> matches one argument. Placeholder aliases normalize to the same spelling, but filters and modifiers remain part of the match. <code>cwd</code> is root-relative, with <code>.</code> for the root; omitting it matches any directory.</p>
+<p>Each option declaration lists aliases and uses <code>values = 0</code>, <code>1</code>, or <code>"many"</code>. Declarations match exact option words and long <code>--name=value</code> forms. Attached short values or partial placeholder values touching a declared name are refused. Without a declaration, the v0.2.0 adjacent-option and attached-carrier rules remain, and ambiguous value extents refuse with exit 2.</p>
+<p>After <code>--</code> all words are positional. Zero leaves a following placeholder positional; one consumes one value; many consumes values through the next option or <code>--</code>. Repeated aliases of a selected declared option are removed too.</p>
+<h3 id="hook-option-examples">Option handling</h3>
+<p>For a declared <code>many</code> option, <code>-foo{changed} tail</code> and <code>--files=base{changed} tail</code> are refused. Without a declaration, those forms keep their v0.2.0 behavior.</p>
+<p>The delimiter cases preserve positional words. <code>./runner --files '{changed}' -- --files positional</code> runs <code>./runner -- --files positional</code>. <code>./runner -- --files '{changed}'</code> runs <code>./runner -- --files</code>.</p>
+
+<h2 id="split">Unit mode</h2>
+<p>Unit mode was removed in 0.8.0. Legacy placeholders run the full command on a miss, and <code>stoop forget --units</code> is no longer supported.</p>

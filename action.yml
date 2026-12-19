@@ -2,7 +2,7 @@ name: Set up stoop
 description: Install stoop and restore its proof store
 inputs:
   mode:
-    description: on, shadow, off, and optional per-scope overrides
+    description: on, off, and optional per-scope overrides
     required: false
     default: ''
   scope:
@@ -30,6 +30,10 @@ inputs:
     default: ''
   relay:
     description: Share proofs between refs through workflow artifacts. on, off, or empty for on in private repositories and off in public ones
+    required: false
+    default: ''
+  shared-passes:
+    description: Set to managed to use encrypted managed passes in trusted jobs
     required: false
     default: ''
   github-token:

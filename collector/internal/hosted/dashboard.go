@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"net/http"
 	"regexp"
 	"strings"
@@ -90,6 +91,9 @@ func Dashboard(w http.ResponseWriter, data any) error {
 			page.WriteString(map[string]string{"public": "Public report", "private": "Private report"}[view.Mode])
 		case "MODEKEY":
 			page.WriteString(view.Mode)
+		case "BASE":
+			owner, repo, _ := strings.Cut(view.Repo, "/")
+			page.WriteString(html.EscapeString(reportPath(owner, repo, 0, 0)))
 		case "DATA":
 			page.WriteString(`<script type="application/json" id="stoop-data">`)
 			page.Write(island)
@@ -159,8 +163,17 @@ func dashboardDecode(data any) (dashboardView, error) {
 
 func dashboardDecodeRow(raw json.RawMessage, mode string) (dashboardRow, error) {
 	var row dashboardRow
-	fields := map[string]json.RawMessage{}
-	if r := bytes.TrimSpace(raw); len(r) == 0 || r[0] != '{' || json.Unmarshal(r, &fields) != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	value, err := parseValue(decoder)
+	if err != nil {
+		return row, err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return row, errors.New("trailing JSON")
+	}
+	fields, ok := value.(map[string]interface{})
+	if !ok {
 		return row, errors.New("not an object")
 	}
 	for _, label := range []struct {
@@ -171,9 +184,9 @@ func dashboardDecodeRow(raw json.RawMessage, mode string) (dashboardRow, error) 
 		if !ok {
 			return row, fmt.Errorf("missing %s", label.name)
 		}
-		if !bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
-			var s string
-			if err := dashboardString(value, &s); err != nil {
+		if value != nil {
+			s, ok := value.(string)
+			if !ok {
 				return row, fmt.Errorf("%s must be a string or null", label.name)
 			}
 			*label.to = &s
@@ -245,7 +258,7 @@ func dashboardCursor(s string) bool {
 }
 
 // dashboardBuild fills the page's fixed tokens once: the stylesheet and script, the inlined lockup,
-// and the fog plate. The tokens left are the per-request REPO, MODE, MODEKEY and DATA.
+// and the fog plate. The tokens left are the per-request REPO, MODE, MODEKEY, BASE and DATA.
 func dashboardBuild() (dashboardPage, error) {
 	read := func(name string) (string, error) {
 		b, err := dashboardFiles.ReadFile(name)
@@ -283,7 +296,7 @@ func dashboardBuild() (dashboardPage, error) {
 		"LOGO":   dashboardInlineLogo(logo),
 		"FOG":    base64.StdEncoding.EncodeToString(fog),
 	}
-	perRequest := map[string]bool{"REPO": true, "MODE": true, "MODEKEY": true, "DATA": true}
+	perRequest := map[string]bool{"REPO": true, "MODE": true, "MODEKEY": true, "BASE": true, "DATA": true}
 	used := map[string]int{}
 	var page dashboardPage
 	var literal strings.Builder

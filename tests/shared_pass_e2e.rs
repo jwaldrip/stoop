@@ -19,6 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 const SCRIPT: &str = "cat input >/dev/null; printf ran; test \"$FAIL\" != 1";
+const THROTTLE_DETAIL: &str = "private-relay-error-detail";
 
 struct Temp(PathBuf);
 impl Temp {
@@ -54,7 +55,9 @@ struct State {
     corrupt: Option<String>,
     publish_calls: usize,
     candidate_keys: Vec<String>,
+    throttles_after_preflight: usize,
     find_probes: Vec<Vec<wire::Probe>>,
+    uses: Vec<wire::Request>,
     rewrite_during_find: Option<(PathBuf, Vec<u8>)>,
     rewrite_during_blob: Option<(String, PathBuf, Vec<u8>)>,
     contest_during_blob: Option<String>,
@@ -198,6 +201,13 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
     let mut state = state.lock().unwrap();
     if let wire::Request::Candidates { key, .. } = &request {
         state.candidate_keys.push(key.clone());
+        if state.candidate_keys.len() > 1 && state.throttles_after_preflight > 0 {
+            state.throttles_after_preflight -= 1;
+            return wire::Response::Error {
+                code: "rate_limited".into(),
+                message: THROTTLE_DETAIL.into(),
+            };
+        }
     }
     if let wire::Request::Find { probes, .. } = &request {
         state.find_probes.push(probes.clone());
@@ -222,6 +232,11 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
                 record.contested = true;
             }
         }
+    }
+    if matches!(&request, wire::Request::Use { .. }) {
+        state.uses.push(request);
+        // An older relay has no use operation. It must not invalidate a skip.
+        return error("unsupported");
     }
     if state.unauthenticated {
         return error("unauthenticated");
@@ -250,6 +265,8 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
             let candidates = records
                 .into_iter()
                 .map(|record| wire::Candidate {
+                    pr_checkout: None,
+                    producers: Vec::new(),
                     pass: wire::Pass {
                         signature: record.envelope.signature.clone(),
                         proof_hash: record.envelope.proof_hash.clone(),
@@ -459,6 +476,10 @@ fn workspace(parent: &Path, name: &str) -> PathBuf {
     path
 }
 fn command(root: &Path, relay: &Path, script: &str, opts: &[&str]) -> Command {
+    invocation("run", root, relay, script, opts)
+}
+
+fn invocation(action: &str, root: &Path, relay: &Path, script: &str, opts: &[&str]) -> Command {
     let mut command = support::stoop();
     command
         .env_clear()
@@ -474,7 +495,7 @@ fn command(root: &Path, relay: &Path, script: &str, opts: &[&str]) -> Command {
         .env("FAIL", "0")
         .current_dir(root)
         .args([
-            "run",
+            action,
             "--root",
             ".",
             "--ignore-env",
@@ -570,6 +591,7 @@ fn shared_log_fetch_rechecks_input_and_contest() {
             stderr(&result)
         );
         let state = relay.state.lock().unwrap();
+        assert!(state.uses.is_empty());
         if contest {
             assert!(state.contest_during_blob.is_none());
             assert!(state.records.values().any(|record| record.contested));
@@ -650,12 +672,27 @@ fn pass_reused_across_workspaces_and_byte_change_runs() {
     let a = workspace(&temp.0, "a");
     let b = workspace(&temp.0, "b");
     recorded(&output(&a, &relay.path, SCRIPT, &[]));
+    skipped(&output(&a, &relay.path, SCRIPT, &[]));
+    let explanation = invocation("explain", &a, &relay.path, SCRIPT, &[])
+        .output()
+        .unwrap();
+    assert!(explanation.status.success(), "{}", stderr(&explanation));
+    assert!(relay.state.lock().unwrap().uses.is_empty());
     let second = output(&b, &relay.path, SCRIPT, &[]);
     skipped(&second);
     assert!(stderr(&second).contains("pass from run 42 attempt 1"));
+    assert!(!stderr(&second).contains("unsupported"));
     {
         let state = relay.state.lock().unwrap();
         let published = &state.records.values().next().unwrap().envelope;
+        assert_eq!(
+            state.uses,
+            [wire::Request::Use {
+                key: published.key.clone(),
+                signature: published.signature.clone(),
+                proof_hash: published.proof_hash.clone(),
+            }]
+        );
         assert!(!state.find_probes.is_empty());
         assert!(state.find_probes.iter().flatten().all(|probe| {
             probe.pathset == published.pathset.id && probe.content == published.content
@@ -663,6 +700,89 @@ fn pass_reused_across_workspaces_and_byte_change_runs() {
     }
     fs::write(b.join("input"), b"same byteS").unwrap();
     recorded(&output(&b, &relay.path, SCRIPT, &[]));
+    assert_eq!(relay.state.lock().unwrap().uses.len(), 1);
+}
+
+#[test]
+fn throttled_command_lookup_retries_once_then_runs_if_still_limited() {
+    for throttles in [1, 2] {
+        let temp = Temp::new();
+        let relay = Relay::new(temp.0.join("relay.sock"));
+        let producer = workspace(&temp.0, "producer");
+        let consumer = workspace(&temp.0, "consumer");
+        recorded(&output(&producer, &relay.path, SCRIPT, &[]));
+        let key = {
+            let mut state = relay.state.lock().unwrap();
+            state.candidate_keys.clear();
+            state.throttles_after_preflight = throttles;
+            state.records.values().next().unwrap().envelope.key.clone()
+        };
+
+        let result = output(&consumer, &relay.path, SCRIPT, &[]);
+        let log = stderr(&result);
+        assert!(!log.contains(THROTTLE_DETAIL));
+        if throttles == 1 {
+            skipped(&result);
+            assert!(!log.contains("pass store unavailable"), "{log}");
+        } else {
+            assert!(result.status.success(), "{log}");
+            assert_eq!(result.stdout, b"ran", "{log}");
+            assert!(
+                log.contains("rate_limited: pass service rate limit exceeded after one retry"),
+                "{log}"
+            );
+        }
+        // Preflight, lookup, retry. A third lookup would get the valid pass.
+        let state = relay.state.lock().unwrap();
+        assert_eq!(state.candidate_keys.len(), 3, "{log}");
+        assert_eq!(state.candidate_keys[1], key);
+        assert_eq!(state.candidate_keys[2], key);
+    }
+}
+
+#[test]
+fn forcing_a_matching_shared_command_does_not_renew_it() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let a = workspace(&temp.0, "producer");
+    let b = workspace(&temp.0, "consumer");
+    recorded(&output(&a, &relay.path, SCRIPT, &[]));
+    let forced = command(&b, &relay.path, SCRIPT, &[])
+        .env("STOOP_FULL", "1")
+        .output()
+        .unwrap();
+    assert!(forced.status.success(), "{}", stderr(&forced));
+    assert_eq!(forced.stdout, b"ran");
+    let state = relay.state.lock().unwrap();
+    assert!(!state.find_probes.is_empty());
+    assert!(state.uses.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_log_replay_preserves_the_skip_without_renewing_it() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let a = workspace(&temp.0, "producer");
+    let b = workspace(&temp.0, "consumer");
+    let first = command(&a, &relay.path, SCRIPT, &[])
+        .env_remove("STOOP_NO_OUTPUTS")
+        .output()
+        .unwrap();
+    recorded(&first);
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let second = command(&b, &relay.path, SCRIPT, &[])
+        .env_remove("STOOP_NO_OUTPUTS")
+        .stdout(full)
+        .output()
+        .unwrap();
+    skipped(&second);
+    assert!(stderr(&second).contains("pass from run 42 attempt 1"));
+    assert!(stderr(&second).contains("stoop: replaying"));
+    assert!(relay.state.lock().unwrap().uses.is_empty());
 }
 
 #[test]
@@ -1202,6 +1322,7 @@ fn unauthenticated_fork_runs_with_populated_local_store_and_writes_nothing() {
     assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
     assert_eq!(fs::read(file).unwrap(), before);
     assert_eq!(relay.state.lock().unwrap().publish_calls, 1);
+    assert!(relay.state.lock().unwrap().uses.is_empty());
 }
 
 #[test]
@@ -1247,10 +1368,12 @@ fn damaged_blob_is_rejected_and_remote_output_corruption_runs_command() {
     let good = output(&restored, &relay.path, script, &["--restore", "output"]);
     skipped(&good);
     assert_eq!(fs::read(restored.join("output/file")).unwrap(), b"payload");
+    assert_eq!(relay.state.lock().unwrap().uses.len(), 1);
     relay.state.lock().unwrap().corrupt = Some(blake3::hash(b"payload").to_hex().to_string());
     let result = output(&b, &relay.path, script, &["--restore", "output"]);
     assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
     assert_eq!(fs::read(b.join("output/file")).unwrap(), b"payload");
+    assert_eq!(relay.state.lock().unwrap().uses.len(), 1);
 }
 
 #[test]

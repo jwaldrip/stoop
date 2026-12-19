@@ -63816,7 +63816,8 @@ var main_exports = {};
 __export(main_exports, {
   bounded: () => bounded,
   runMain: () => runMain,
-  setup: () => setup
+  setup: () => setup,
+  trustedManagedJob: () => trustedManagedJob
 });
 module.exports = __toCommonJS(main_exports);
 
@@ -105983,7 +105984,7 @@ var OIDC_REQUEST = ["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TO
 var RUNTIME = ["ACTIONS_RUNTIME_TOKEN"];
 var LISTING = ["INPUT_GITHUB-TOKEN"];
 function childEnv(env, { oidc = false, platform: platform2 = process.platform } = {}) {
-  const withheld = /* @__PURE__ */ new Set([...LISTING, ...oidc ? RUNTIME : [...OIDC_REQUEST, ...RUNTIME]]);
+  const withheld = /* @__PURE__ */ new Set([...LISTING, "STOOP_SECRET_KEY", ...oidc ? RUNTIME : [...OIDC_REQUEST, ...RUNTIME]]);
   const name = platform2 === "win32" ? (key) => key.toUpperCase() : (key) => key;
   return Object.fromEntries(Object.entries(env).filter(([key]) => !withheld.has(name(key))));
 }
@@ -106318,6 +106319,107 @@ async function install(options) {
   }
 }
 
+// src/lib/merge-group-senders.js
+var MAX_POLICY_BYTES = 1024;
+var MAX_RESPONSE_BYTES = 8 * 1024;
+var QUERY = `query($owner:String!, $name:String!, $at:GitObjectID!, $path:String!) {
+  repository(owner:$owner, name:$name) {
+    databaseId nameWithOwner isFork
+    owner { login ... on Organization { databaseId } ... on User { databaseId } }
+    defaultBranchRef {
+      name
+      target {
+        oid
+        ... on Commit {
+          policy: file(path:$path) {
+            path mode
+            object { __typename ... on Blob { byteSize isBinary isTruncated text } }
+          }
+        }
+      }
+    }
+    merge: object(oid:$at) { ... on Commit { oid parents(first:2) { totalCount nodes { oid } } } }
+  }
+}`;
+function matchesId(value, expected) {
+  return Number.isSafeInteger(value) && value > 0 && String(value) === expected;
+}
+function sameRepository(repo, env) {
+  if (typeof repo?.full_name !== "string" || repo.full_name !== env.GITHUB_REPOSITORY || repo.fork !== false || !matchesId(repo.id, env.GITHUB_REPOSITORY_ID) || !matchesId(repo.owner?.id, env.GITHUB_REPOSITORY_OWNER_ID)) return false;
+  const [owner, name, extra] = repo.full_name.split("/");
+  return extra === void 0 && /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i.test(owner) && !!name && /^[a-z0-9._-]{1,100}$/i.test(name) && name !== "." && name !== ".." && repo.name === name && repo.owner.login === owner && (env.GITHUB_REPOSITORY_OWNER === void 0 || env.GITHUB_REPOSITORY_OWNER === owner);
+}
+function validSha(value) {
+  return typeof value === "string" && /^[0-9a-f]{40}$/.test(value) && value !== "0".repeat(40);
+}
+function validBranch(branch) {
+  return typeof branch === "string" && branch.length <= 255 && !branch.includes("..") && !/^(?:refs|gh-readonly-queue)\//.test(branch) && branch.split("/").every((part) => /^[a-z0-9_][a-z0-9._-]*$/i.test(part) && !part.endsWith(".") && !part.endsWith(".lock"));
+}
+function queueParent(group2, branch, env) {
+  const prefix2 = `refs/heads/gh-readonly-queue/${branch}/`;
+  if (group2?.base_ref !== `refs/heads/${branch}` || typeof group2.head_ref !== "string" || group2.head_ref !== env.GITHUB_REF || !group2.head_ref.startsWith(prefix2) || !validSha(group2.base_sha) || !validSha(group2.head_sha) || group2.base_sha === group2.head_sha || group2.head_sha !== env.GITHUB_SHA || group2.head_commit !== void 0 && group2.head_commit?.id !== group2.head_sha) return;
+  const match3 = /^pr-([1-9]\d{0,15})-([0-9a-f]{40})$/.exec(group2.head_ref.slice(prefix2.length));
+  if (match3 && Number.isSafeInteger(Number(match3[1])) && validSha(match3[2]) && match3[2] !== group2.head_sha) return match3[2];
+}
+function matchesBatch({ number, pull_request: pr, sender }, branch, env) {
+  return Number.isSafeInteger(number) && number > 0 && pr?.number === number && env.GITHUB_REF === `refs/pull/${number}/merge` && pr.state === "open" && pr.draft === false && pr.user?.type === "Bot" && pr.user.login === sender.login && pr.user.id === sender.id && sameRepository(pr.base?.repo, env) && sameRepository(pr.head?.repo, env) && pr.base.ref === branch && env.GITHUB_BASE_REF === branch && pr.head.ref === env.GITHUB_HEAD_REF && typeof pr.head.ref === "string" && /^merge-batch\/v1\/[0-9a-f]{64}$/.test(pr.head.ref) && validSha(pr.base.sha) && validSha(pr.head.sha) && validSha(env.GITHUB_SHA) && pr.base.sha !== pr.head.sha && pr.base.sha !== env.GITHUB_SHA && pr.head.sha !== env.GITHUB_SHA;
+}
+async function readRepository(fetcher, variables, token, signal) {
+  const response = await fetcher("https://api.github.com/graphql", {
+    method: "POST",
+    redirect: "error",
+    signal,
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ query: QUERY, variables })
+  });
+  const length = response.headers.get("content-length");
+  if (response.status !== 200 || response.redirected || !response.body || length !== null && (!/^\d+$/.test(length) || Number(length) > MAX_RESPONSE_BYTES)) return;
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of response.body) {
+    size += chunk.byteLength;
+    if (size > MAX_RESPONSE_BYTES) return;
+    chunks.push(chunk);
+  }
+  const doc = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size)));
+  if (doc && !Object.hasOwn(doc, "errors")) return doc.data?.repository;
+}
+function listsSender(entry, path23, id) {
+  if (entry?.path !== path23 || entry.mode !== 33188 && entry.mode !== 33261) return false;
+  const file = entry.object;
+  if (file?.__typename !== "Blob" || file.isBinary !== false || file.isTruncated !== false || typeof file.text !== "string" || file.byteSize > MAX_POLICY_BYTES || file.byteSize !== Buffer.byteLength(file.text)) return false;
+  const ids = file.text.replace(/\n$/, "").split("\n");
+  return ids.length <= 4 && new Set(ids).size === ids.length && ids.includes(String(id)) && ids.every((line) => /^[1-9]\d{0,15}$/.test(line) && Number.isSafeInteger(Number(line)));
+}
+async function pinnedManagedSender(env, payload, token, signal, fetcher = fetch) {
+  const { repository, sender, action: action5 } = payload;
+  if (env.GITHUB_SERVER_URL !== "https://github.com" || env.GITHUB_TRIGGERING_ACTOR !== sender.login || !/^[a-z0-9][a-z0-9_-]*\[bot\]$/i.test(sender.login) || !matchesId(sender.id, env.GITHUB_ACTOR_ID) || !sameRepository(repository, env) || !validBranch(repository.default_branch) || typeof token !== "string" || !/^[!-~]+$/.test(token) || !env.ACTIONS_ID_TOKEN_REQUEST_URL || !env.ACTIONS_ID_TOKEN_REQUEST_TOKEN) return false;
+  const branch = repository.default_branch;
+  let policy, first, second;
+  if (env.GITHUB_EVENT_NAME === "merge_group" && action5 === "checks_requested") {
+    first = queueParent(payload.merge_group, branch, env);
+    if (!first) return false;
+    policy = "stoop-merge-group-senders";
+  } else if (env.GITHUB_EVENT_NAME === "pull_request" && ["opened", "synchronize"].includes(action5)) {
+    if (!matchesBatch(payload, branch, env)) return false;
+    first = payload.pull_request.base.sha;
+    second = payload.pull_request.head.sha;
+    policy = "stoop-batch-senders";
+  } else return false;
+  const path23 = `.github/${policy}`;
+  const current = await readRepository(fetcher, {
+    owner: repository.owner.login,
+    name: repository.name,
+    at: env.GITHUB_SHA,
+    path: path23
+  }, token, signal);
+  if (signal.aborted || current?.isFork !== false || current.databaseId !== repository.id || current.nameWithOwner !== repository.full_name || current.owner?.databaseId !== repository.owner.id || current.owner.login !== repository.owner.login || current.defaultBranchRef?.name !== branch || !validSha(current.defaultBranchRef.target?.oid) || current.merge?.oid !== env.GITHUB_SHA) return false;
+  const parents = current.merge.parents;
+  if (parents?.totalCount !== 2 || !Array.isArray(parents.nodes) || parents.nodes.length !== 2) return false;
+  const parent = parents.nodes[1]?.oid;
+  return parents.nodes[0]?.oid === first && validSha(parent) && parent !== first && parent !== env.GITHUB_SHA && (second === void 0 || parent === second) && listsSender(current.defaultBranchRef.target.policy, path23, sender.id);
+}
+
 // src/lib/mode.js
 function resolveMode(input, scope) {
   const invalid = (reason) => ({
@@ -106325,7 +106427,7 @@ function resolveMode(input, scope) {
     warning: `invalid mode "${input}": ${reason}; stoop is off for this job`
   });
   if (input.trim() === "") return { mode: "on" };
-  const valid = /* @__PURE__ */ new Set(["on", "shadow", "off"]);
+  const valid = /* @__PURE__ */ new Set(["on", "off"]);
   const overrides = /* @__PURE__ */ new Map();
   let defaultMode;
   for (const raw of input.split(",")) {
@@ -115047,6 +115149,41 @@ async function eventPayload(env) {
     return void 0;
   }
 }
+function managedAdmission(env, payload) {
+  const event = env.GITHUB_EVENT_NAME;
+  if (!["push", "pull_request", "merge_group"].includes(event)) return;
+  const actor = env.GITHUB_ACTOR;
+  if (typeof actor !== "string" || !actor || /^dependabot(?:\[bot\])?$/i.test(actor) || /^dependabot(?:\[bot\])?$/i.test(env.GITHUB_TRIGGERING_ACTOR ?? "") || payload?.sender?.login !== actor) return;
+  const repo = payload.repository;
+  const id = env.GITHUB_REPOSITORY_ID;
+  if (!id || !/^[1-9]\d*$/.test(id) || String(repo?.id ?? "") !== id || !env.GITHUB_REPOSITORY || repo?.full_name !== env.GITHUB_REPOSITORY) return;
+  if (event === "push" && actor === "github-merge-queue[bot]") {
+    const branch = repo.default_branch;
+    return env.GITHUB_SERVER_URL === "https://github.com" && payload.sender.type === "Bot" && payload.sender.id === 118344674 && env.GITHUB_ACTOR_ID === String(payload.sender.id) && typeof branch === "string" && branch.length > 0 && env.GITHUB_REF === `refs/heads/${branch}` && payload.ref === env.GITHUB_REF && /^[0-9a-f]{40}$/.test(env.GITHUB_SHA) && payload.after === env.GITHUB_SHA && !payload.deleted ? "trusted" : void 0;
+  }
+  if (payload.sender.type === "Bot") {
+    if (/^(?:github-actions|github-merge-queue)\[bot\]$/i.test(actor)) {
+      return event === "merge_group" ? "trusted" : void 0;
+    }
+    return event === "merge_group" || event === "pull_request" ? "check-policy" : void 0;
+  }
+  if (payload.sender.type !== "User" || /\[bot\]/i.test(actor)) return;
+  if (event === "pull_request") {
+    const head = payload.pull_request?.head?.repo;
+    const base = payload.pull_request?.base?.repo;
+    if (!head || String(head.id ?? "") !== id || head.full_name !== repo.full_name || String(base?.id ?? "") !== id || base?.full_name !== repo.full_name) return;
+  }
+  return "trusted";
+}
+function trustedManagedJob(env, payload) {
+  return managedAdmission(env, payload) === "trusted";
+}
+function validManagedKey(key) {
+  if (typeof key !== "string" || !/^stoopsk1_[A-Za-z0-9_-]{43}$/.test(key)) return false;
+  const encoded = key.slice(9);
+  const bytes = Buffer.from(encoded, "base64url");
+  return bytes.length === 32 && bytes.toString("base64url") === encoded;
+}
 async function shareProofs({ options, env, installed, keys, store, base, role, payload, share, legacyMinSeconds }) {
   if (!share.on || env.RUNNER_OS === "Windows") return { on: false };
   const name = relayName(installed.version ?? "unreleased", env, keys.scope);
@@ -115133,15 +115270,20 @@ function exportEnvironment(coreApi, env, state3) {
     env[name] = value;
     coreApi.exportVariable(name, value);
   };
+  if (state3.managed) {
+    set("STOOP_OUTPUTS_RELAY", "");
+    set("STOOP_PEER_RELAY", "");
+    set("STOOP_PASS_SEALED", "1");
+    set("STOOP_PASS_MODE", state3.managedStarted ? "on" : "off");
+    set("STOOP_PASS", state3.managedStarted ? import_node_path6.default.join(state3.base, "relay.sock") : "");
+  }
   set("STOOP_STORE", state3.store);
   set("STOOP_SCOPE", state3.scope);
   set("STOOP_LOOKUP_TIMEOUT", `${state3.lookupTimeout}s`);
   set("STOOP_LEARN_VOLATILE", "0");
   if (state3.role === "check") set("STOOP_NO_RECORD", "1");
-  if (state3.mode === "shadow") set("STOOP_SHADOW", "1");
   if (state3.mode === "off") set("STOOP_OFF", "1");
   if (state3.full) set("STOOP_FULL", "1");
-  if (state3.role === "record" && state3.mode !== "off" && !state3.shim) set("STOOP_DROP_ON_FAILURE", "1");
   if (state3.outputs) set("STOOP_OUTPUTS_STORE", state3.outputs.store);
   if (state3.relay) set("STOOP_OUTPUTS_RELAY", state3.relay.socket);
   if (state3.peerRelay) set("STOOP_PEER_RELAY", "1");
@@ -115151,9 +115293,54 @@ function exportEnvironment(coreApi, env, state3) {
 }
 async function setup(options) {
   const { env, coreApi, cacheApi, actionDir, inputMode, binary } = options;
+  const managed = options.inputSharedPasses === "managed";
+  const key = env.STOOP_SECRET_KEY;
+  delete env.STOOP_SECRET_KEY;
+  if (options.inputSharedPasses && !managed) {
+    const error2 = new Error("shared-passes must be empty or managed");
+    error2.managedConfiguration = true;
+    throw error2;
+  }
+  if (managed) {
+    for (const name of [
+      "STOOP_OUTPUTS_RELAY",
+      "STOOP_OUTPUTS_STORE",
+      "STOOP_PEER_RELAY",
+      "STOOP_PASS",
+      "STOOP_PASS_MODE",
+      "STOOP_PASS_SEALED",
+      "STOOP_PASS_TOKEN",
+      "STOOP_PASS_ENV"
+    ]) delete env[name];
+  }
+  const supported = env.RUNNER_OS !== "Windows" && process.platform !== "win32";
   const base = import_node_path6.default.join(env.RUNNER_TEMP || import_node_os3.default.tmpdir(), "stoop");
-  const binDir = import_node_path6.default.join(base, "bin");
-  const store = import_node_path6.default.join(base, "store");
+  const managedDir = import_node_path6.default.join(base, "managed");
+  const binDir = import_node_path6.default.join(managed ? managedDir : base, "bin");
+  const store = import_node_path6.default.join(managed ? managedDir : base, "store");
+  if (!managed && env.STOOP_OUTPUTS_STORE) {
+    const relative3 = import_node_path6.default.relative(managedDir, import_node_path6.default.resolve(env.STOOP_OUTPUTS_STORE));
+    if (relative3 === "" || !relative3.startsWith(`..${import_node_path6.default.sep}`) && relative3 !== ".." && !import_node_path6.default.isAbsolute(relative3)) {
+      delete env.STOOP_OUTPUTS_STORE;
+      coreApi.exportVariable("STOOP_OUTPUTS_STORE", "");
+    }
+  }
+  if (managed) {
+    for (const [name, value] of Object.entries({
+      STOOP_STORE: store,
+      STOOP_OUTPUTS_STORE: import_node_path6.default.join(managedDir, "outputs"),
+      STOOP_OUTPUTS_RELAY: "",
+      STOOP_PEER_RELAY: "",
+      STOOP_PASS: "",
+      STOOP_PASS_MODE: "off",
+      STOOP_PASS_SEALED: "1",
+      STOOP_PASS_TOKEN: "",
+      STOOP_PASS_ENV: ""
+    })) {
+      env[name] = value;
+      coreApi.exportVariable(name, value);
+    }
+  }
   const scope = options.inputScope ?? "";
   const resolved = resolveMode(inputMode, scope);
   if (resolved.warning) warn(coreApi, resolved.warning);
@@ -115175,7 +115362,23 @@ async function setup(options) {
     warn(coreApi, "invalid lookup-timeout: expected an integer from 1 to 300; stoop is off for this job");
     resolved.mode = "off";
   }
+  const active = managed && supported && resolved.mode !== "off";
+  const payload = active ? options.payload ?? await eventPayload(env) : void 0;
+  const admission = active && managedAdmission(env, payload);
+  let trusted = admission === "trusted";
+  if (trusted && !validManagedKey(key)) {
+    const error2 = new Error("managed shared passes require a valid STOOP_SECRET_KEY");
+    error2.managedConfiguration = true;
+    throw error2;
+  }
+  if (admission === "check-policy" && validScope(scope) && validManagedKey(key)) {
+    trusted = await bounded(
+      (signal) => pinnedManagedSender(env, payload, options.inputToken, signal, options.fetcher),
+      1e4
+    ).catch(() => false);
+  }
   const role = resolveRole(env);
+  if (trusted) role.role = "record";
   const common = {
     mode: resolved.mode,
     ...role,
@@ -115184,8 +115387,11 @@ async function setup(options) {
     store,
     storeState: "none",
     fingerprint: "",
+    managed,
+    managedStarted: false,
     matrix,
     identityEnv,
+    postOutputsStore: env.STOOP_OUTPUTS_STORE || "",
     lookupTimeout: /^\d+$/.test(lookupTimeout) && Number(lookupTimeout) >= 1 && Number(lookupTimeout) <= 300 ? lookupTimeout : "300"
   };
   if (env.RUNNER_OS !== "Windows" && process.platform !== "win32") {
@@ -115201,9 +115407,25 @@ async function setup(options) {
       console.log("stoop: this job's counts go to https://metrics.stoop.build when the job ends; STOOP_REPORT=off or DO_NOT_TRACK=1 stops it (https://stoop.build/docs/privacy.html)");
     }
   }
+  if (managed) {
+    if (!supported) await (0, import_promises10.mkdir)(base, { recursive: true });
+    await (0, import_promises10.mkdir)(managedDir, { mode: 448 }).catch((error2) => {
+      if (error2.code !== "EEXIST") throw error2;
+    });
+    if (supported) {
+      const stat2 = await (0, import_promises10.lstat)(managedDir);
+      if (!stat2.isDirectory() || stat2.isSymbolicLink() || stat2.uid !== process.getuid()) {
+        throw new Error("stoop managed directory is not owned by the runner");
+      }
+      await (0, import_promises10.chmod)(managedDir, 448);
+    }
+  }
   await clearStore(store);
   let state3;
   try {
+    if (managed && env.RUNNER_OS === "Windows" && /\.(?:cmd|bat)$/i.test(binary || "")) {
+      throw new Error("managed passes cannot start a shell launcher");
+    }
     const installed = await install({
       env,
       actionDir,
@@ -115223,7 +115445,7 @@ async function setup(options) {
       await clearStore(store);
       state3.storeState = "untrusted";
       console.log("stoop: store not trusted: invalid cache scope");
-    } else if (!installed.shim && resolved.mode !== "off" && canReadCache(env.ACTIONS_CACHE_MODE)) {
+    } else if (!managed && !installed.shim && resolved.mode !== "off" && canReadCache(env.ACTIONS_CACHE_MODE)) {
       Object.assign(state3, await restoreStore({
         cacheApi,
         coreApi,
@@ -115239,15 +115461,42 @@ async function setup(options) {
       }));
     }
     let cacheFingerprint;
-    if (!installed.shim && resolved.mode !== "off" && validScope(keys.scope)) {
+    if (managed) {
+      const outputStore = import_node_path6.default.join(managedDir, "outputs");
+      await (0, import_promises10.rm)(outputStore, { recursive: true, force: true });
+      state3.outputs = { store: outputStore };
+      if (trusted && !installed.shim && validScope(keys.scope)) {
+        state3.managedStarted = true;
+        saveState2(coreApi, state3);
+        try {
+          await runBinary(installed.file, ["relay", "start", "--managed"], {
+            env: { ...childEnv(env, { oidc: true }), STOOP_SECRET_KEY: key },
+            timeout: COMMAND_TIMEOUT_MS2,
+            windowsHide: true,
+            maxBuffer: 4 * 1024 * 1024
+          });
+        } catch {
+          state3.managedStarted = false;
+          try {
+            await runBinary(installed.file, ["relay", "stop"], {
+              env: childEnv(env),
+              timeout: COMMAND_TIMEOUT_MS2,
+              windowsHide: true
+            });
+          } catch {
+          }
+          console.log("stoop: managed relay unavailable; commands run locally");
+        }
+      }
+    } else if (!installed.shim && resolved.mode !== "off" && validScope(keys.scope)) {
       cacheFingerprint = await fingerprint(store);
       const cacheDisabled = !canReadCache(env.ACTIONS_CACHE_MODE) && !canWriteCache(env.ACTIONS_CACHE_MODE);
-      const payload = cacheDisabled ? void 0 : options.payload ?? await eventPayload(env);
-      const share = cacheDisabled ? { on: false, source: "none" } : resolveShare({ input: options.inputRelay, env, payload });
+      const payload2 = cacheDisabled ? void 0 : options.payload ?? await eventPayload(env);
+      const share = cacheDisabled ? { on: false, source: "none" } : resolveShare({ input: options.inputRelay, env, payload: payload2 });
       state3.outputs = await outputsStore({ options, env, cacheApi, base });
       const token = options.inputToken || env.GITHUB_TOKEN || "";
       const peerCapable = share.on && env.RUNNER_OS !== "Windows" && !cacheDisabled ? installed.custom ? await supportsPeerPack(installed.file, env) : true : !installed.custom;
-      const canPublishPeer = mayPublishPass(env, payload, role.role);
+      const canPublishPeer = mayPublishPass(env, payload2, role.role);
       const cacheReady = !cacheApi.available || cacheApi.available();
       const peerEnabled = Boolean(options.outputsRelay && share.on && peerCapable && env.RUNNER_OS !== "Windows" && canReadCache(env.ACTIONS_CACHE_MODE) && (cacheReady || Boolean(token) || canPublishPeer));
       const peer = peerEnabled ? {
@@ -115276,7 +115525,7 @@ async function setup(options) {
           store,
           base,
           role: role.role,
-          payload,
+          payload: payload2,
           share,
           legacyMinSeconds: Boolean(installed.custom && !peerCapable)
         });
@@ -115287,6 +115536,16 @@ async function setup(options) {
     state3.fingerprint = cacheFingerprint ?? await fingerprint(store);
   } catch (error2) {
     await stopRelay(state3?.relay);
+    if (state3?.managedStarted) {
+      try {
+        await runBinary(state3.file, ["relay", "stop"], {
+          env: childEnv(env),
+          timeout: COMMAND_TIMEOUT_MS2,
+          windowsHide: true
+        });
+      } catch {
+      }
+    }
     await clearStore(store);
     warn(coreApi, `stoop not installed: ${describe(error2)}; commands run without stoop`);
     const version4 = state3?.version ?? null;
@@ -115309,7 +115568,15 @@ async function setup(options) {
   return state3;
 }
 function runMain(options) {
-  return setup(options).catch((error2) => warn(options.coreApi, `stoop not installed: ${describe(error2)}; commands run without stoop`)).finally(() => exitAfterDrain(0));
+  let code = 0;
+  return setup(options).catch((error2) => {
+    if (error2.managedConfiguration) {
+      options.coreApi.setFailed(error2.message);
+      code = 1;
+    } else {
+      warn(options.coreApi, `stoop not installed: ${describe(error2)}; commands run without stoop`);
+    }
+  }).finally(() => exitAfterDrain(code));
 }
 if (typeof require !== "undefined" && require.main === module) {
   runMain({
@@ -115327,6 +115594,7 @@ if (typeof require !== "undefined" && require.main === module) {
     inputIdentityEnv: getInput("identity-env", { trimWhitespace: false }),
     binary: getInput("binary"),
     inputRelay: getInput("relay"),
+    inputSharedPasses: getInput("shared-passes"),
     inputToken: getInput("github-token"),
     inputRetention: getInput("relay-retention-days")
   });
@@ -115335,7 +115603,8 @@ if (typeof require !== "undefined" && require.main === module) {
 0 && (module.exports = {
   bounded,
   runMain,
-  setup
+  setup,
+  trustedManagedJob
 });
 /*! Bundled license information:
 

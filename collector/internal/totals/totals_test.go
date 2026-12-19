@@ -1,7 +1,9 @@
 package totals
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"sync/atomic"
 	"testing"
@@ -23,6 +25,102 @@ func TestClampingKeepsNetBeforeClamping(t *testing.T) {
 	}
 	if err := a.add(store.Agg{Counters: schema.Counters{SavedMS: -1}}); !errors.Is(err, store.ErrBadDoc) {
 		t.Fatal("negative counters accepted")
+	}
+}
+
+func TestTimedMixedWindowsAndBadgeShape(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	db := memory.New()
+	old := date(now.AddDate(0, 0, -31))
+	recent := date(now.AddDate(0, 0, -1))
+	if err := db.MarkLaunch(ctx, store.CI, old); err != nil {
+		t.Fatal(err)
+	}
+	err := db.Update(ctx, func(tx store.Tx) error {
+		jobs := []store.Job{
+			{ID: "old", Day: old, Source: store.CI, Established: true, Counters: schema.Counters{Checks: 1, Skipped: 1, SavedMS: 10, LargestSavedMS: 10}, Timed: &store.Timed{Jobs: 1, Checks: 1, SavedMS: 10, BaselineMS: 20}},
+			{ID: "recent", Day: recent, Source: store.CI, Established: true, Counters: schema.Counters{Checks: 1, OverheadMS: 30}, Timed: &store.Timed{Jobs: 1, Checks: 1, OverheadMS: 30, BaselineMS: 10}},
+			{ID: "legacy", Day: recent, Source: store.CI, Established: true, Counters: schema.Counters{Checks: 1, Skipped: 1, SavedMS: 90, LargestSavedMS: 90}},
+		}
+		for _, j := range jobs {
+			if err := tx.PutJob(j); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(db, func() time.Time { return now }, nil)
+	body, err := s.Totals(ctx, true, func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result Response
+	if err := json.Unmarshal(body, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Last30.Jobs != 2 || *result.Last30.Timed != (Timed{Jobs: 1, Checks: 1, OverheadMS: 30, NetSavedMS: -30, BaselineMS: 10}) {
+		t.Fatalf("last window: %+v", result.Last30)
+	}
+	if result.Since.Jobs != 3 || *result.Since.Timed != (Timed{Jobs: 2, Checks: 2, SavedMS: 10, OverheadMS: 30, NetSavedMS: -20, BaselineMS: 30}) {
+		t.Fatalf("since window: %+v", result.Since)
+	}
+	// A second refresh reads a checkpoint created by the first one.
+	body, err = s.Totals(ctx, true, func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var after Response
+	if err := json.Unmarshal(body, &after); err != nil {
+		t.Fatal(err)
+	}
+	if *after.Last30.Timed != *result.Last30.Timed || *after.Since.Timed != *result.Since.Timed {
+		t.Fatalf("checkpoint changed timing: before=%+v after=%+v", result, after)
+	}
+	var a, dev accumulator
+	badge, err := renderBadge(a.window("", "", nil, &dev), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(badge.JSON, []byte(`"timed"`)) {
+		t.Fatalf("badge exposed timing: %s", badge.JSON)
+	}
+}
+
+func TestTimedTotalsRejectOverflowAndInvalidCoverage(t *testing.T) {
+	var a accumulator
+	tooLarge := maxSafe + 1
+	v := store.Agg{
+		Jobs:     1,
+		Counters: schema.Counters{Checks: 1, SavedMS: tooLarge},
+		Timed:    store.Timed{Jobs: 1, Checks: 1, SavedMS: tooLarge, BaselineMS: tooLarge},
+	}
+	if err := a.add(v); !errors.Is(err, store.ErrBadDoc) {
+		t.Fatalf("unsafe integer accepted: %v", err)
+	}
+	var b accumulator
+	if err := b.add(store.Agg{Timed: store.Timed{BaselineMS: 1}}); !errors.Is(err, store.ErrBadDoc) {
+		t.Fatalf("zero-job timing accepted: %v", err)
+	}
+}
+
+func TestEmptyTimingIsPresent(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	s := New(memory.New(), func() time.Time { return now }, nil)
+	body, err := s.Totals(context.Background(), true, func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result Response
+	if err := json.Unmarshal(body, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Last30.Timed == nil || *result.Last30.Timed != (Timed{}) ||
+		result.Since.Timed == nil || *result.Since.Timed != (Timed{}) {
+		t.Fatalf("empty timing: %s", body)
 	}
 }
 

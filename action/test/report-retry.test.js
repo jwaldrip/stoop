@@ -33,6 +33,55 @@ test('respects quota and skips cross-repository runs', () => fixture(async ({env
   assert.equal(calls, 1);
 }));
 
+test('a complete 50-job page leaves the last available read for its log', () => fixture(async ({env, coreApi}) => {
+  let pages = 0;
+  const fetcher = async (url) => {
+    if (url.includes('/attempts/')) {
+      pages++;
+      const jobs = Array.from({length: 50}, (_, i) => ({id: i + 1, status: 'completed', conclusion: 'skipped'}));
+      Object.assign(jobs[49], {conclusion: 'success', check_run_url: 'https://api.github.com/check-runs/50'});
+      return Response.json({total_count: 50, jobs: pages === 1 ? jobs : []},
+        {headers: {'x-ratelimit-remaining': String(301 - pages)}});
+    }
+    if (url.endsWith('/jobs/50/logs')) return new Response(`stoop: metrics-v1 ${body}`);
+    return new Response(null, {status: 204});
+  };
+  const result = await report({env, coreApi, fetcher});
+  assert.equal(result.reported, 1);
+  assert.equal(pages, 1);
+}));
+
+test('the summary distinguishes an API reserve stop from no eligible jobs', () => fixture(async ({env, coreApi}) => {
+  const warnings = [];
+  let table;
+  coreApi.warning = text => warnings.push(text);
+  coreApi.summary.addTable = function (rows) { table = rows; return this; };
+  for (const total of [50, 51]) {
+    let reads = 0;
+    const fetcher = async () => {
+      reads++;
+      const jobs = Array.from({length: 50}, (_, i) => ({id: i + 1, status: 'completed', conclusion: 'success'}));
+      return Response.json({total_count: total, jobs}, {headers: {'x-ratelimit-remaining': '299'}});
+    };
+    await report({env, coreApi, fetcher});
+    assert.equal(reads, 1);
+    assert.equal(table[0].at(-1), 'Incomplete coverage');
+    assert.equal(table[1].at(-1), 'GitHub API reserve reached');
+  }
+  assert.equal(warnings.length, 2);
+}));
+
+test('a failed second page reports incomplete coverage instead of a clean zero', () => fixture(async ({env, coreApi}) => {
+  const warnings = [];
+  coreApi.warning = text => warnings.push(text);
+  const result = await report({env, coreApi, fetcher: async url => {
+    if (url.endsWith('&page=1')) return Response.json({total_count: 51, jobs: Array.from({length: 50}, (_, id) => ({id}))});
+    return new Response(null, {status: 502});
+  }});
+  assert.equal(result.failed, 1);
+  assert.match(warnings[0], /incomplete coverage/);
+}));
+
 test('refreshes a rejected OIDC token once', () => fixture(async ({env, coreApi, calls}) => {
   let posts = 0;
   const fetcher = async (url) => {
@@ -52,7 +101,10 @@ test('stops after five consecutive report refusals', () => fixture(async ({env, 
   const fetcher = async (url) => {
     url = String(url);
     if (url.includes('/attempts/')) return Response.json({jobs});
-    if (url.endsWith('/logs')) return new Response(`stoop: metrics-v1 ${body}`);
+    if (url.endsWith('/logs')) {
+      const id = url.split('/').at(-2);
+      return new Response(`stoop: metrics-v1 ${JSON.stringify({...JSON.parse(body), report: id.padStart(32, '0')})}`);
+    }
     posts++;
     return new Response(null, {status: 403});
   };
@@ -82,7 +134,8 @@ test('retries transient collector responses and masks the claim before uploading
   let posts = 0;
   const artifact = {async uploadArtifact(name, files, root, options) {
     assert.equal(name, 'stoop-badge'); assert.equal(options.retentionDays, 1);
-    assert.equal(JSON.parse(await readFile(files[0])).badge, 'a'.repeat(26));
+    const badge = 'a'.repeat(26);
+    assert.deepEqual(JSON.parse(await readFile(files[0])), {badge, svg: `https://metrics.stoop.build/b/${badge}.svg`});
     assert.deepEqual(calls.at(-1), ['secret', 'a'.repeat(26)]);
   }};
   const fetcher = async (url) => {

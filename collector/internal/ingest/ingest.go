@@ -50,6 +50,13 @@ func (s *Service) Accept(ctx context.Context, r schema.Report, project, owner st
 	now := s.Clock.Now().UTC()
 	day := now.Format("2006-01-02")
 	source := store.Source(r.Source)
+	var timed *store.Timed
+	if source == store.CI && r.BaselineMS != nil {
+		timed = &store.Timed{Jobs: 1, Checks: r.Checks, SavedMS: r.SavedMS, OverheadMS: r.OverheadMS, BaselineMS: *r.BaselineMS}
+		if r.WorkMS != nil {
+			timed.Work = store.Work{Jobs: 1, BaselineMS: *r.BaselineMS, WorkMS: *r.WorkMS}
+		}
+	}
 	var absent, changed, createdProject bool
 	update := func(admitted bool) error {
 		return s.Store.Update(ctx, func(tx store.Tx) error {
@@ -68,6 +75,7 @@ func (s *Service) Accept(ctx context.Context, r schema.Report, project, owner st
 				changed = true
 				job.Seq = r.Seq
 				job.Counters = r.Counters
+				job.Timed = timed
 				return tx.PutJob(job)
 			}
 			if !admitted {
@@ -131,7 +139,7 @@ func (s *Service) Accept(ctx context.Context, r schema.Report, project, owner st
 				return store.ErrBadDoc
 			}
 			project.ExpireAt = expiry.AddDate(0, 0, 35)
-			job = store.Job{ID: r.Report, PKey: pkey, Source: source, Day: day, Established: established, Seq: r.Seq, AcceptedAt: now, Counters: r.Counters, ExpireAt: midnight.AddDate(0, 0, store.JobTTLDays)}
+			job = store.Job{ID: r.Report, PKey: pkey, Source: source, Day: day, Established: established, Seq: r.Seq, AcceptedAt: now, Counters: r.Counters, Timed: timed, ExpireAt: midnight.AddDate(0, 0, store.JobTTLDays)}
 			changed = true
 			if err := tx.PutJob(job); err != nil {
 				return err

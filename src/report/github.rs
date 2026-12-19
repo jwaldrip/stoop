@@ -1,4 +1,5 @@
 //! Read-only collection of Actions evidence. Logs stay in memory and are never returned.
+use crate::gh::JOBS_PER_PAGE;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -10,7 +11,8 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 const MAX_BODY: usize = 16 * 1024 * 1024;
-const MAX_PAGES: usize = 100;
+const MAX_JOBS: usize = 10_000;
+const MAX_PAGES: usize = MAX_JOBS.div_ceil(JOBS_PER_PAGE);
 const WORKERS: usize = 4;
 
 fn valid_repo(repo: &str) -> bool {
@@ -114,8 +116,9 @@ fn get(endpoint: &str, raw: bool) -> Result<Vec<u8>, String> {
     if raw {
         command.args(["-H", "Accept: application/vnd.github.raw+json"]);
     }
+    let deadline = Instant::now() + Duration::from_secs(20);
     if endpoint.ends_with("/logs") {
-        command.arg("--allow-escape-sequences");
+        command.args(crate::gh::log_escape_flag(deadline));
     }
     let mut child = command
         .arg(endpoint)
@@ -138,8 +141,7 @@ fn get(endpoint: &str, raw: bool) -> Result<Vec<u8>, String> {
             .map(|_| b);
         let _ = tx.send(r);
     });
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let data = match rx.recv_timeout(Duration::from_secs(20)) {
+    let data = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(Ok(v)) if v.len() <= MAX_BODY => v,
         _ => {
             let _ = child.kill();
@@ -173,21 +175,22 @@ where
     let mut ids = BTreeSet::new();
     let mut expected = None;
     for page in 1..=MAX_PAGES {
-        let endpoint =
-            format!("{base}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100&page={page}");
+        let endpoint = format!(
+            "{base}/actions/runs/{run}/attempts/{attempt}/jobs?per_page={JOBS_PER_PAGE}&page={page}"
+        );
         let data = fetch(&endpoint)?;
         let n = data
             .get("total_count")
             .and_then(Value::as_u64)
             .ok_or("Incomplete job listing")? as usize;
-        if expected.replace(n).is_some_and(|old| old != n) || n > MAX_PAGES * 100 {
+        if expected.replace(n).is_some_and(|old| old != n) || n > MAX_JOBS {
             return Err("Inconsistent job listing".into());
         }
         let list = data
             .get("jobs")
             .and_then(Value::as_array)
             .ok_or("Incomplete job listing")?;
-        if list.len() > 100 {
+        if list.len() > JOBS_PER_PAGE {
             return Err("Invalid job listing".into());
         }
         for job in list {
@@ -331,6 +334,43 @@ fn key(s: &str) -> Option<&str> {
 fn command(k: &str) -> Value {
     json!({"key":k,"decision":"unknown","reason":null,"ms":null,"source":"unknown","lookup_ms":null,"prior_ms":null,"replay":null,"shared":null,"guard":null})
 }
+const MAX_COMPARISON_MS: u64 = 4_320_000_000_000;
+
+fn clock(s: &str) -> Option<u64> {
+    let (minutes, rest) = s.split_once(':')?;
+    let (seconds, millis) = rest.split_once('.')?;
+    if minutes.is_empty()
+        || seconds.len() != 2
+        || millis.len() != 3
+        || !minutes
+            .bytes()
+            .chain(seconds.bytes())
+            .chain(millis.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let seconds: u64 = seconds.parse().ok()?;
+    if seconds >= 60 {
+        return None;
+    }
+    let result = minutes
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(60_000)?
+        .checked_add(seconds * 1_000)?
+        .checked_add(millis.parse().ok()?)?;
+    (result <= MAX_COMPARISON_MS).then_some(result)
+}
+
+fn saved_pair(s: &str) -> Option<(&str, u64, u64)> {
+    let (saved, rest) = s.split_once(" for ")?;
+    let (k, rest) = rest.split_once(" (")?;
+    let (before, rest) = rest.split_once(" recorded, ")?;
+    let spent = rest.strip_suffix(" spent)")?;
+    let (saved, before, spent) = (clock(saved)?, clock(before)?, clock(spent)?);
+    (saved == before.saturating_sub(spent)).then_some((key(k)?, before, spent))
+}
 // The producer uses a fixed guard vocabulary; never echo arbitrary keys as categories.
 fn guard_count(k: &str, n: u64) -> bool {
     crate::guard_diag::Counts::parse(&format!("{k}={n}")).is_some()
@@ -407,7 +447,7 @@ fn plan_entry(v: &Value, repo: &str) -> Option<Value> {
         .and_then(Value::as_str)
         .filter(|s| valid_log(repo, s));
     Some(
-        json!({"job":job,"name":name,"key":k,"decision":decision,"would_skip":would_skip,"reason":why,"log":log,"commands":commands}),
+        json!({"job":job,"name":name,"key":k,"decision":decision,"would_skip":would_skip,"reason":why,"log":log,"commands":commands,"runner_class":v.get("runner_class").and_then(Value::as_str).filter(|s| super::price::info(s, Some("private")).is_some())}),
     )
 }
 
@@ -430,6 +470,9 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
     let mut e = Evidence::default();
     let mut cmds: BTreeMap<String, Value> = BTreeMap::new();
     let mut times: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    let mut pairs: BTreeMap<String, Vec<(String, Option<u64>, u64)>> = BTreeMap::new();
+    let mut old_early = BTreeSet::new();
+    let mut saved: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
     let mut decisions: BTreeMap<String, usize> = BTreeMap::new();
     let mut expecting_checkout = false;
     let mut other_checkouts = BTreeSet::new();
@@ -503,7 +546,60 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
                     .insert((parts[0].to_string(), parts[1].to_ascii_lowercase()));
             }
         }
-        if let Some(rest) = body.strip_prefix("stoop: ci-time-v1 ") {
+        if let Some(rest) = body.strip_prefix("stoop: ci-time-v3 ") {
+            if let Some(v) = leading_json(rest) {
+                if let Some(k) = field(&v, "key").and_then(key) {
+                    let decision = field(&v, "decision").unwrap_or("");
+                    let full = v.get("full_ms");
+                    let work = v.get("work_ms").and_then(Value::as_u64);
+                    let valid = v.as_object().is_some_and(|o| o.len() == 4)
+                        && matches!(decision, "run" | "skip" | "early")
+                        && full.is_some_and(|n| {
+                            n.is_null() || n.as_u64().is_some_and(|n| n <= MAX_COMPARISON_MS)
+                        })
+                        && work.is_some_and(|n| n <= MAX_COMPARISON_MS)
+                        && match (decision, full.and_then(Value::as_u64), work) {
+                            ("run", Some(f), Some(w)) => f == w,
+                            ("skip", _, Some(w)) => w == 0,
+                            ("early", Some(f), Some(w)) => w <= f,
+                            ("early", None, Some(_)) => true,
+                            _ => false,
+                        };
+                    pairs.entry(k.to_owned()).or_default().push((
+                        if valid {
+                            decision.to_owned()
+                        } else {
+                            String::new()
+                        },
+                        full.and_then(Value::as_u64),
+                        work.unwrap_or(0),
+                    ));
+                    if !valid {
+                        e.malformed = true;
+                    }
+                } else {
+                    e.malformed = true;
+                }
+            } else {
+                e.malformed = true;
+            }
+        } else if let Some(rest) = body.strip_prefix("stoop: ci-time-v2 ") {
+            // A draft marker cannot supply work, but it can disqualify a partial
+            // execution from being mistaken for a completed legacy run.
+            if let Some(v) = leading_json(rest) {
+                if field(&v, "decision") == Some("early") {
+                    if let Some(k) = field(&v, "key").and_then(key) {
+                        old_early.insert(k.to_owned());
+                    }
+                }
+            }
+        } else if let Some(rest) = body.strip_prefix("stoop: saved ") {
+            if let Some((k, before, spent)) = saved_pair(rest) {
+                saved.entry(k.to_owned()).or_default().push((before, spent));
+            } else {
+                e.malformed = true;
+            }
+        } else if let Some(rest) = body.strip_prefix("stoop: ci-time-v1 ") {
             if let Ok(v) = serde_json::from_str::<Value>(rest) {
                 if let (Some(k), Some(ms)) = (
                     field(&v, "key").and_then(key),
@@ -643,11 +739,59 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
         }
     }
     for (k, c) in &mut cmds {
-        if decisions.get(k) == Some(&1) && c["decision"] == "run" {
-            if let Some(values) = times.get(k).filter(|values| values.len() == 1) {
+        if decisions.get(k) == Some(&1)
+            && c["decision"] == "run"
+            && !pairs.contains_key(k)
+            && !old_early.contains(k)
+        {
+            if let Some(values) = times
+                .get(k)
+                .filter(|values| values.len() == 1 && values[0] <= MAX_COMPARISON_MS)
+            {
                 c["ms"] = json!(values[0]);
                 c["source"] = json!("measured");
             }
+        }
+        if decisions.get(k) != Some(&1) {
+            c["prior_ms"] = Value::Null;
+            continue;
+        }
+        let decision = match c["decision"].as_str() {
+            Some("run") => "run",
+            Some("skip") => "skip",
+            Some("early") => "early",
+            _ => "unknown",
+        };
+        let pair = if let Some(values) = pairs.get(k) {
+            // A v3 record takes precedence even when its full duration is unknown.
+            c["prior_ms"] = Value::Null;
+            if values.len() == 1 && values[0].0 == decision {
+                let (_, before, work) = &values[0];
+                before.map(|before| (before, *work))
+            } else {
+                None
+            }
+        } else if decision == "skip" {
+            if let Some(values) = saved.get(k) {
+                if values.len() != 1 {
+                    c["prior_ms"] = Value::Null;
+                }
+                values
+                    .first()
+                    .filter(|_| values.len() == 1)
+                    .map(|v| (v.0, 0))
+            } else {
+                c["prior_ms"]
+                    .as_u64()
+                    .filter(|n| *n <= MAX_COMPARISON_MS)
+                    .map(|n| (n, 0))
+            }
+        } else {
+            None
+        };
+        if let Some((before, spent)) = pair {
+            c["without_ms"] = json!(before);
+            c["with_ms"] = json!(spent);
         }
     }
     if replay_count == 1 {
@@ -711,9 +855,9 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
         if denominator == Some(candidates.len() as u64)
             && clock_compatible
             && candidates.iter().all(|i| {
-                e.commands[*i]["key"]
-                    .as_str()
-                    .is_some_and(|k| decisions.get(k) == Some(&1))
+                e.commands[*i]["key"].as_str().is_some_and(|k| {
+                    decisions.get(k) == Some(&1) && !pairs.contains_key(k) && !old_early.contains(k)
+                })
             })
         {
             let unknown: Vec<usize> = candidates
@@ -905,6 +1049,17 @@ fn observed_checkout(evidence: &[Option<Evidence>]) -> (Option<String>, bool, bo
     let tracked_only = checkout.is_some() && tested.is_empty();
     (checkout, conflict, tracked_only)
 }
+fn observed_runner_class(job: &Value) -> Option<&'static str> {
+    super::price::labels(job.get("labels"))
+        .ok()
+        .flatten()
+        .and_then(|labels| super::price::classify(&labels, field(job, "runner_group_name"), true))
+        .filter(|class| {
+            !class.starts_with("namespace-")
+                || field(job, "runner_name").is_some_and(|n| n.starts_with("nsc-runner-"))
+        })
+}
+
 fn build_job(
     job: &Value,
     evidence: Option<Evidence>,
@@ -1052,6 +1207,19 @@ fn one(repo: &str, run: (u64, Option<u64>)) -> Result<Value, String> {
                 .filter(|numbers| numbers.len() == 1)
                 .and_then(|numbers| numbers.into_iter().next())
         });
+    let visibility = meta
+        .pointer("/repository/visibility")
+        .and_then(Value::as_str)
+        .and_then(|v| match v {
+            "public" => Some("public"),
+            "private" | "internal" => Some("private"),
+            _ => None,
+        })
+        .or_else(|| {
+            meta.pointer("/repository/private")
+                .and_then(Value::as_bool)
+                .map(|v| if v { "private" } else { "public" })
+        });
     let jobs = jobs_with(run.0, attempt, &base, get_json)?;
     let next = AtomicUsize::new(0);
     let evidence = Mutex::new(
@@ -1107,7 +1275,9 @@ fn one(repo: &str, run: (u64, Option<u64>)) -> Result<Value, String> {
         if log.is_none() && !pending(j) && field(j, "conclusion") != Some("skipped") {
             incomplete = true;
         }
-        let (row, e) = build_job(j, log, checkout.as_deref(), wf.as_ref().map(|x| &x.0));
+        let (mut row, e) = build_job(j, log, checkout.as_deref(), wf.as_ref().map(|x| &x.0));
+        let runner_class = observed_runner_class(j);
+        row["runner_class"] = json!(runner_class);
         if e.malformed {
             incomplete = true;
             if !e.modes.is_empty() {
@@ -1179,7 +1349,7 @@ fn one(repo: &str, run: (u64, Option<u64>)) -> Result<Value, String> {
         }
     }
     Ok(
-        json!({"id":run.0,"attempt":attempt,"event":field(&meta,"event").unwrap_or("unknown"),"workflow":field(&meta,"name").unwrap_or("unknown"),"workflow_id":id(&meta,"workflow_id"),"github_pr":github_pr,"ref":field(&meta,"head_branch"),"sha":sha,"checkout":checkout,"conclusion":field(&meta,"conclusion").or_else(|| field(&meta,"status")).unwrap_or("unknown"),"started":stamp(&meta,"run_started_at"),"completed":if field(&meta,"status")==Some("completed") || field(&meta,"conclusion").is_some() {stamp(&meta,"updated_at")} else {None}, "observed":observed_now(),"pending":pending_count,"jobs":rendered,"plan":{"state":state,"jobs":planner_jobs,"entries":decisions,"warnings":[]},"warnings":warnings}),
+        json!({"id":run.0,"attempt":attempt,"event":field(&meta,"event").unwrap_or("unknown"),"workflow":field(&meta,"name").unwrap_or("unknown"),"workflow_id":id(&meta,"workflow_id"),"github_pr":github_pr,"ref":field(&meta,"head_branch"),"sha":sha,"checkout":checkout,"conclusion":field(&meta,"conclusion").or_else(|| field(&meta,"status")).unwrap_or("unknown"),"started":stamp(&meta,"run_started_at"),"completed":if field(&meta,"status")==Some("completed") || field(&meta,"conclusion").is_some() {stamp(&meta,"updated_at")} else {None}, "observed":observed_now(),"pending":pending_count,"visibility":visibility,"jobs":rendered,"plan":{"state":state,"jobs":planner_jobs,"entries":decisions,"warnings":[]},"warnings":warnings}),
     )
 }
 
@@ -1231,15 +1401,150 @@ mod tests {
     }
     #[test]
     fn pagination_rejects_duplicate_and_incomplete() {
-        let page = |n| json!({"total_count":101,"jobs":(n..n+100).map(|id| json!({"id":id,"run_id":8,"run_attempt":1,"name":"build"})).collect::<Vec<_>>()});
-        let mut i = 0;
-        assert!(jobs_with(8,1,"/repos/a/b", |_| { i+=1; Ok(if i==1 {page(1)} else {json!({"total_count":101,"jobs":[{"id":101,"run_id":8,"run_attempt":1,"name":"test"}]})}) }).is_ok());
-        assert!(jobs_with(8, 1, "/repos/a/b", |_| Ok(page(1))).is_err());
+        let page = |start, end, count| {
+            let jobs = (start..=end)
+                .map(|id| json!({"id":id,"run_id":8,"run_attempt":1,"name":"build"}))
+                .collect::<Vec<_>>();
+            json!({"total_count": count, "jobs": jobs})
+        };
+        let mut start = 1;
+        let all = jobs_with(8, 1, "/repos/a/b", |_| {
+            let data = page(start, start + 49, 10_000);
+            start += 50;
+            Ok(data)
+        })
+        .unwrap();
+        assert_eq!(all.len(), 10_000);
+        assert_eq!(all.last().unwrap()["id"], 10_000);
+        for (end, count) in [(50, 101), (51, 51), (1, 10_001)] {
+            assert!(jobs_with(8, 1, "/repos/a/b", |_| Ok(page(1, end, count))).is_err());
+        }
         assert!(jobs_with(8, 1, "/repos/a/b", |_| Ok(
             json!({"total_count":1,"jobs":[]})
         ))
         .is_err());
     }
+    #[test]
+    fn namespace_pricing_requires_observed_runner_identity() {
+        let mut job = json!({"labels":["nscloud-ubuntu-24.04-amd64-2x4"],"runner_group_name":"Namespace","runner_name":"nsc-runner-123"});
+        assert_eq!(
+            observed_runner_class(&job),
+            Some("namespace-linux-amd64-2x4")
+        );
+        job["runner_name"] = json!("other");
+        assert_eq!(observed_runner_class(&job), None);
+        job.as_object_mut().unwrap().remove("runner_name");
+        assert_eq!(observed_runner_class(&job), None);
+    }
+
+    #[test]
+    fn comparison_parses_many_historical_exact_clocks() {
+        let mut log = String::new();
+        for i in 0..20 {
+            log.push_str(&format!("stoop: skip cmd-{i}: the recorded run took 1200ms (3ms)\nstoop: saved 0:01.151 for cmd-{i} (0:01.234 recorded, 0:00.083 spent)\n"));
+        }
+        let e = parse_log(log.as_bytes(), "example/project");
+        assert_eq!(e.commands.len(), 20);
+        assert!(e
+            .commands
+            .iter()
+            .all(|c| c["without_ms"] == 1234 && c["with_ms"] == 0));
+    }
+
+    #[test]
+    fn comparison_uses_exact_unambiguous_invocation_pairs() {
+        let log = concat!(
+            "stoop: run run-1: no pass\n",
+            "stoop: ci-time-v1 {\"key\":\"run-1\",\"ms\":100}\n",
+            "stoop: ci-time-v2 {\"key\":\"run-1\",\"decision\":\"run\",\"with_ms\":130,\"without_ms\":100}\n",
+            "stoop: skip skip-1: the recorded run took 1200ms (3ms)\n",
+            "stoop: saved 0:01.151 for skip-1 (0:01.234 recorded, 0:00.083 spent)\n",
+            "stoop: run early-1: no pass\n",
+            "stoop: exited early: a peer passed early-1\n",
+            "stoop: ci-time-v3 {\"key\":\"early-1\",\"decision\":\"early\",\"full_ms\":200,\"work_ms\":150}\n",
+            "stoop: skip dup-1: unchanged (2ms)\n",
+            "stoop: saved 0:00.008 for dup-1 (0:00.010 recorded, 0:00.002 spent)\n",
+            "stoop: saved 0:00.008 for dup-1 (0:00.010 recorded, 0:00.002 spent)\n",
+            "stoop: run old-early: no pass\n",
+            "stoop: exited early: a peer passed old-early\n",
+            "stoop: ci-time-v2 {\"key\":\"old-early\",\"decision\":\"early\",\"with_ms\":130,\"without_ms\":200}\n",
+            "stoop: saved 0:00.008 for old-early (0:00.010 recorded, 0:00.002 spent)\n",
+            "stoop: run missing-early-marker: no pass\n",
+            "stoop: ci-time-v1 {\"key\":\"missing-early-marker\",\"ms\":12}\n",
+            "stoop: ci-time-v2 {\"key\":\"missing-early-marker\",\"decision\":\"early\",\"with_ms\":130,\"without_ms\":200}\n",
+            "stoop: skip null-1: the recorded run took 10ms (2ms)\n",
+            "stoop: saved 0:00.008 for null-1 (0:00.010 recorded, 0:00.002 spent)\n",
+            "stoop: ci-time-v3 {\"key\":\"null-1\",\"decision\":\"skip\",\"full_ms\":null,\"work_ms\":0}\n",
+            "stoop: skip zero-1: unchanged (0ms)\n",
+            "stoop: ci-time-v3 {\"key\":\"zero-1\",\"decision\":\"skip\",\"full_ms\":0,\"work_ms\":0}\n",
+            "stoop: skip bad-1: the recorded run took 10ms (2ms)\n",
+            "stoop: ci-time-v3 {\"key\":\"bad-1\",\"decision\":\"skip\",\"full_ms\":10,\"work_ms\":2}\n",
+        );
+        let e = parse_log(log.as_bytes(), "example/project");
+        let command = |key: &str| e.commands.iter().find(|c| c["key"] == key).unwrap();
+        assert_eq!(command("run-1")["ms"], 100);
+        assert_eq!(command("run-1")["source"], "measured");
+        assert_eq!(
+            (
+                command("skip-1")["without_ms"].as_u64(),
+                command("skip-1")["with_ms"].as_u64()
+            ),
+            (Some(1234), Some(0))
+        );
+        assert_eq!(
+            (
+                command("early-1")["without_ms"].as_u64(),
+                command("early-1")["with_ms"].as_u64()
+            ),
+            (Some(200), Some(150))
+        );
+        assert_eq!(
+            (
+                command("zero-1")["without_ms"].as_u64(),
+                command("zero-1")["with_ms"].as_u64()
+            ),
+            (Some(0), Some(0))
+        );
+        for key in ["dup-1", "old-early", "null-1", "bad-1"] {
+            assert!(command(key).get("without_ms").is_none());
+            assert!(command(key).get("with_ms").is_none());
+        }
+        assert!(command("missing-early-marker")["ms"].is_null());
+        assert!(command("dup-1")["prior_ms"].is_null());
+        assert!(command("null-1")["prior_ms"].is_null());
+        assert!(command("bad-1")["prior_ms"].is_null());
+        assert!(e.malformed);
+    }
+
+    #[test]
+    fn v3_reports_command_work_without_wrapper_time() {
+        let log = concat!(
+            "stoop: run build: no pass\n",
+            "stoop: ci-time-v3 {\"key\":\"build\",\"decision\":\"run\",\"full_ms\":120,\"work_ms\":120}\n",
+            "stoop: skip cached: unchanged (8ms)\n",
+            "stoop: ci-time-v3 {\"key\":\"cached\",\"decision\":\"skip\",\"full_ms\":60000,\"work_ms\":0}\n",
+            "stoop: run raced: no pass\n",
+            "stoop: exited early: a peer passed raced\n",
+            "stoop: ci-time-v3 {\"key\":\"raced\",\"decision\":\"early\",\"full_ms\":180000,\"work_ms\":110000}\n",
+            "stoop: run long: no pass\n",
+            "stoop: exited early: a peer passed long\n",
+            "stoop: ci-time-v3 {\"key\":\"long\",\"decision\":\"early\",\"full_ms\":65000,\"work_ms\":65000}\n",
+            "stoop: skip unknown: unchanged (3ms)\n",
+            "stoop: ci-time-v3 {\"key\":\"unknown\",\"decision\":\"skip\",\"full_ms\":null,\"work_ms\":0}\n",
+        );
+        let e = parse_log(log.as_bytes(), "example/project");
+        let pair = |key: &str| {
+            let c = e.commands.iter().find(|c| c["key"] == key).unwrap();
+            c["without_ms"].as_u64().zip(c["with_ms"].as_u64())
+        };
+        assert_eq!(pair("build"), Some((120, 120)));
+        assert_eq!(pair("cached"), Some((60000, 0)));
+        assert_eq!(pair("raced"), Some((180000, 110000)));
+        assert_eq!(pair("long"), Some((65000, 65000)));
+        assert_eq!(pair("unknown"), None);
+        assert!(!e.malformed);
+    }
+
     #[test]
     fn redacts_reasons_and_preserves_ambiguous_timings() {
         let log = b"2024-01-01T00:00:00Z stoop: run a-11: changed /private/secret\n2024-01-01T00:00:01Z stoop: run b-22: no pass\n2024-01-01T00:00:02Z stoop: totals {\"commands\":2,\"ran\":2,\"skipped\":0,\"command_ms\":500}\n";
@@ -1248,6 +1553,16 @@ mod tests {
         assert!(!s.contains("private"));
         assert!(e.commands.iter().all(|c| c["ms"].is_null()));
     }
+    #[test]
+    fn rate_limited_lookups_are_counted_as_unavailable() {
+        for detail in [
+            "hosted pass service unavailable: rate limited",
+            "hosted pass service unavailable: rate limited earlier in this plan",
+        ] {
+            assert_eq!(reason(detail), "proof unavailable");
+        }
+    }
+
     #[test]
     fn plan_receipts_are_sanitized_and_shadow_is_retained() {
         let l = b"stoop: ci-plan-v1 {\"what_if\":true,\"entry\":{\"job\":\"test\",\"name\":\"test\",\"key\":\"job-1\",\"decision\":\"run\",\"would_skip\":true,\"reason\":\"changed /private\",\"log\":\"https://evil.example/token\"}}\n";

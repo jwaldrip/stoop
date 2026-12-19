@@ -1,7 +1,9 @@
 "use strict";
 // stoop reports. The first page of history arrives in the page's own JSON island; older pages come
 // from the same path's data.json. Everything is drawn with DOM and SVG nodes, never markup strings,
-// and every page of data is checked against the closed record shape before it is used.
+// and every page of data is checked against the closed record shape before it is used. The page's
+// fragment ("#ledger?source=merge_queue") holds the section in view and the filters, so a drilldown is
+// a link the browser's Back button undoes; the fragment never leaves the browser.
 (() => {
   const SCHEMA = "stoop.hosted.history/1";
   const MAX_ROWS = 100;
@@ -9,6 +11,7 @@
   const MAX_COUNT = 1000000;
   const MAX_ID = Number.MAX_SAFE_INTEGER;
   const RUN_CHART_LIMIT = 200;
+  const TOP = 8;
   const HOUR_MS = 3600000;
   const DAY = 86400;
   const SVGNS = "http://www.w3.org/2000/svg";
@@ -17,6 +20,15 @@
   const CONCLUSIONS = ["success", "failure", "cancelled", "timed_out", "skipped", "neutral", "action_required", "startup_failure", "other"];
   const DECISIONS = ["run", "skip", "early", "unknown"];
   const ROW_KEYS = ["v", "mode", "run", "totals", "savings", "commands", "truncated", "branch", "workflow"];
+  // Version 2 records add the runner cost the reporter estimated on the runner, from each job's own
+  // runner and the published rates (src/report/price.rs). Only totals arrive: no labels, groups or names.
+  const ROW_KEYS_V2 = [...ROW_KEYS, "cost"];
+  const COST_KEYS = ["rates", "usd_micros", "priced_ms", "unpriced_ms", "projected_usd_micros", "projected_priced_ms", "projected_unpriced_ms"];
+  // Version 2 records may also carry Full (without_ms) and Stooped (with_ms) command work, summed over the
+  // commands that have both timings, and each published command may carry its own pair.
+  const COMPARE_KEYS = ["without_ms", "with_ms", "matched", "unmatched"];
+  const PAIR_KEYS = ["without_ms", "with_ms"];
+  const RATES = /^stoop-rates\/[1-9][0-9]{0,5}$/;
   const RUN_KEYS = ["id", "attempt", "workflow_id", "head_sha", "event", "ref_kind", "pr_number", "started_at", "updated_at", "conclusion"];
   const COUNTS = ["tracked", "partial", "unavailable", "untracked", "not_run", "pending", "commands", "skipped", "ran", "exited_early", "failed"];
   const TIMES = ["command_ms", "lookup_ms", "runner_ms"];
@@ -27,7 +39,9 @@
   const REPO = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
   const SHA = /^[0-9a-f]{40}$/;
   const DIGEST = /^[0-9a-f]{32}$/;
-  const PAGE = /^\/github\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:\/runs\/([0-9]+)\/attempts\/([0-9]+))?$/;
+  // The page's own path: owner and repository, behind "/github" (in any case) when the owner's name is
+  // one the service keeps for itself, then a run attempt for a run page.
+  const PAGE = /^(\/[Gg][Ii][Tt][Hh][Uu][Bb])?\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:\/runs\/([0-9]+)\/attempts\/([0-9]+))?$/;
   const NUMBER = /^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$/;
 
   const EVENT_TEXT = {
@@ -43,6 +57,8 @@
     ["all", "All sources"], ["pull_request", "Pull requests"], ["merge_queue", "Merge queue"],
     ["branch", "Branches"], ["tag", "Tags"], ["other", "Other"],
   ];
+  const HISTORY_SECTIONS = [["overview", "Overview"], ["where", "Where"], ["trend", "Over time"], ["ledger", "Runs"], ["worth", "Energy"], ["method", "How it's counted"]];
+  const SINGLE_SECTIONS = [["attempt-summary", "Summary"], ["attempt-jobs", "Jobs and commands"], ["attempt-commands", "Command timing"], ["method", "How it's counted"]];
 
   // ---------- the record shape ----------
   const isInt = (v, min, max) => Number.isSafeInteger(v) && v >= min && v <= max;
@@ -50,8 +66,32 @@
   const exactly = (o, keys) => isObject(o) && Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k));
   const isLabel = (v) => v === null || (typeof v === "string" && v.length <= 4096);
 
+  // A cost holds whole numbers that split each saved time into priced and not priced, with no more
+  // than ten millionths of a dollar for each priced millisecond (60 cents a minute): a sanity bound.
+  function validCost(c, s) {
+    if (!exactly(c, COST_KEYS) || typeof c.rates !== "string" || !RATES.test(c.rates)) return false;
+    if (![c.priced_ms, c.unpriced_ms, c.projected_priced_ms, c.projected_unpriced_ms].every((v) => isInt(v, 0, MAX_MS)) ||
+      !isInt(c.usd_micros, 0, MAX_ID) || !isInt(c.projected_usd_micros, 0, MAX_ID)) return false;
+    const fits = (usd, priced, unpriced, total) => priced + unpriced === total && (priced > 0 || usd === 0) && usd <= priced * 10;
+    return fits(c.usd_micros, c.priced_ms, c.unpriced_ms, s.realized_ms) && fits(c.projected_usd_micros, c.projected_priced_ms, c.projected_unpriced_ms, s.projected_ms);
+  }
+
+  // Full (without_ms) is the command work a run would have done in full; Stooped (with_ms) is the work
+  // that actually ran. Unpaired work is excluded from both sides, so a zero count holds zero on both;
+  // Stooped never exceeds Full, and Saved, the run's realized time, is exactly the difference.
+  function validComparison(c, s) {
+    return exactly(c, COMPARE_KEYS) && isInt(c.without_ms, 0, MAX_MS) && isInt(c.with_ms, 0, MAX_MS) &&
+      isInt(c.matched, 0, MAX_COUNT) && isInt(c.unmatched, 0, MAX_COUNT) && (c.matched > 0 || (c.without_ms === 0 && c.with_ms === 0)) &&
+      c.with_ms <= c.without_ms && s.realized_ms === c.without_ms - c.with_ms;
+  }
+  // One command's pair: a command that ran did the same work either way, a skip did none of it, and an
+  // early exit did part of it.
+  const validPair = (c) => (c.decision === "run" ? c.with_ms === c.without_ms : c.decision === "skip" ? c.with_ms === 0 : c.decision === "early" ? c.with_ms <= c.without_ms : false);
+
   function validRow(r, mode) {
-    if (!exactly(r, ROW_KEYS) || r.v !== 1 || r.mode !== mode || typeof r.truncated !== "boolean" || !isLabel(r.branch) || !isLabel(r.workflow)) return false;
+    const v2 = isObject(r) && r.v === 2;
+    const compared = v2 && Object.hasOwn(r, "comparison");
+    if (!exactly(r, v2 ? (compared ? [...ROW_KEYS_V2, "comparison"] : ROW_KEYS_V2) : ROW_KEYS) || (r.v !== 1 && !v2) || r.mode !== mode || typeof r.truncated !== "boolean" || !isLabel(r.branch) || !isLabel(r.workflow)) return false;
     const u = r.run;
     const t = r.totals;
     const s = r.savings;
@@ -64,10 +104,16 @@
       t.skipped + t.ran + t.exited_early > t.commands || t.failed > t.commands) return false;
     if (!exactly(s, [...SAVING_TIMES, ...SAVING_COUNTS]) || !SAVING_TIMES.every((k) => isInt(s[k], 0, MAX_MS)) || !SAVING_COUNTS.every((k) => isInt(s[k], 0, MAX_COUNT))) return false;
     if (s.realized_ms !== s.planner_ms + s.post_launch_ms || (s.post_launch_ms > 0 && t.skipped + t.exited_early === 0)) return false;
+    if (v2 && !validCost(r.cost, s)) return false;
+    if (compared && !validComparison(r.comparison, s)) return false;
     if (r.commands === null) return !r.truncated;
     if (!Array.isArray(r.commands) || r.commands.length > 1024 || (r.truncated && r.commands.length !== 1024)) return false;
-    return r.commands.every((c) => exactly(c, COMMAND_KEYS) && typeof c.cmd === "string" && DIGEST.test(c.cmd) && DECISIONS.includes(c.decision) &&
-      [c.ms, c.lookup_ms, c.prior_ms].every((v) => v === null || isInt(v, 0, MAX_MS)));
+    // A command carries both timings of its pair or neither, and only in a version 2 record.
+    return r.commands.every((c) => {
+      const paired = v2 && Object.hasOwn(c, "without_ms");
+      return exactly(c, paired ? [...COMMAND_KEYS, ...PAIR_KEYS] : COMMAND_KEYS) && typeof c.cmd === "string" && DIGEST.test(c.cmd) && DECISIONS.includes(c.decision) &&
+        [c.ms, c.lookup_ms, c.prior_ms].every((v) => v === null || isInt(v, 0, MAX_MS)) && (!paired || (PAIR_KEYS.every((k) => isInt(c[k], 0, MAX_MS)) && validPair(c)));
+    });
   }
 
   function validHistory(h, repo, mode) {
@@ -97,8 +143,23 @@
   }
   const hoursOf = (ms) => decimal(ms / HOUR_MS, ms > 0 && ms < 36000 ? 6 : 4);
   const usd = (v) => new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: v > 0 && v < 1 ? 4 : 2 }).format(v);
+  // Millionths of a dollar, as dollars: cents from a dollar up, finer below so a small figure is not 0.
+  // A positive estimate never shows as zero: under a hundredth of a cent reads as less than that.
+  const money = (micros) => (micros > 0 && micros < 100 ? "<$0.0001" : usd(micros / 1e6));
+  const pct = (part, whole) => {
+    if (whole <= 0) return null;
+    const p = (Math.abs(part) / whole) * 100;
+    if (p > 99 && p < 100) return ">99%";
+    return p > 0 && p < 1 ? "<1%" : `${Math.round(p)}%`;
+  };
+  const microsText = (micros) => `${count(micros)} millionths of a US dollar`;
   const kwh = (v) => `${decimal(v, v > 0 && v < 1 ? 4 : 2)} kWh`;
   const grams = (v) => (v >= 1000 ? `${decimal(v / 1000, 2)} kg CO2e` : `${decimal(v, v > 0 && v < 10 ? 2 : 0)} g CO2e`);
+  function share(part, whole) {
+    if (whole <= 0) return null;
+    const p = (part / whole) * 100;
+    return p > 0 && p < 1 ? "<1%" : `${Math.round(p)}%`;
+  }
   const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   const two = (n) => String(n).padStart(2, "0");
   const dayOf = (sec) => Math.floor(sec / DAY);
@@ -147,6 +208,8 @@
   const chevron = () => sv("svg", { viewBox: "0 0 10 10", "aria-hidden": "true", focusable: "false" }, sv("path", { d: "M3 1.5 7 5l-4 3.5" }));
   const external = (href, ...label) => el("a", { href, class: "ext" }, ...label, arrow());
   const na = (text) => el("span", { class: "na", text });
+  // The parts sit in a flex row; the spaces between them only matter to readers of the text.
+  const spaced = (parts) => parts.flatMap((part, i) => (i ? [" ", part] : [part]));
 
   // ---------- the page's data ----------
   const where = PAGE.exec(location.pathname.replace(/\/+$/, ""));
@@ -156,17 +219,19 @@
   } catch {
     first = null;
   }
-  if (!validHistory(first, where ? `${where[1]}/${where[2]}` : null, null)) {
+  if (!validHistory(first, where ? `${where[2]}/${where[3]}` : null, null)) {
     const main = byId("main");
     main.replaceChildren(el("p", { class: "fatal", role: "alert", text: "This report's data did not match the expected format, so nothing is shown." }));
     return;
   }
   const repo = first.repo;
   const mode = first.mode;
-  const base = where ? `/github/${where[1]}/${where[2]}` : null;
-  const single = where && where[3] !== undefined ? `${Number(where[3])}/${Number(where[4])}` : null;
+  // base: the history page's path exactly as the service served this page, prefix and case included.
+  const base = where ? `${where[1] ?? ""}/${where[2]}/${where[3]}` : null;
+  const single = where && where[4] !== undefined ? `${Number(where[4])}/${Number(where[5])}` : null;
   const slug = repo.replace("/", "-");
   const gh = (path) => `https://github.com/${repo}/${path}`;
+  const pageOf = (u) => `${base}/runs/${u.id}/attempts/${u.attempt}`;
   const store = new Map();
   const keyOf = (r) => `${r.run.id}/${r.run.attempt}`;
   let next = first.next;
@@ -175,10 +240,14 @@
   let stale = false;
   let loading = false;
   let loadError = null;
-  let open = single;
+  let open = null;
   let order = { key: "started", dir: -1 };
-  const filter = { source: "all", workflow: "all", query: "", gaps: false };
+  const blank = () => ({ source: "all", workflow: "all", query: "", gaps: false, unpriced: false });
+  const filter = blank();
   let current = { rows: [], t: null };
+  // shadow: a run in view carries a shadow estimate. That planner setting is gone, so the estimate
+  // is shown only for older records that hold one, apart from every total, and never offered.
+  let shadow = false;
 
   function add(rows) {
     for (const r of rows) {
@@ -192,6 +261,16 @@
   const chrono = (a, b) => a.run.started_at - b.run.started_at || a.run.attempt - b.run.attempt || a.run.id - b.run.id;
   const unread = (t) => t.partial + t.unavailable + t.pending;
   const hasGap = (r) => r.savings.unknown + r.savings.unverified + r.savings.conflicts + unread(r.totals) > 0;
+  // Measured: a version 2 record with its Full and Stooped comparison. Only measured records add to the
+  // totals; a version 1 record's older saved figure, or a record with no comparison, is left out of
+  // them and counted as left out, never as zero.
+  const cmpOf = (r) => (r.v === 2 && r.comparison ? r.comparison : null);
+  const savedOf = (r) => (cmpOf(r) ? r.savings.realized_ms : 0);
+  const costOf = (r) => (cmpOf(r) ? r.cost : null);
+  const pricedOf = (r) => costOf(r)?.priced_ms ?? 0;
+  const unpricedOf = (r) => costOf(r)?.unpriced_ms ?? 0;
+  const usdOf = (r) => costOf(r)?.usd_micros ?? 0;
+  const pairOf = (c) => (Object.hasOwn(c, "without_ms") ? c : null);
 
   function workflowNames() {
     const names = new Map();
@@ -206,28 +285,56 @@
     if (filter.source !== "all" && r.run.ref_kind !== filter.source) return false;
     if (filter.workflow !== "all" && String(r.run.workflow_id) !== filter.workflow) return false;
     if (filter.gaps && !hasGap(r)) return false;
+    if (filter.unpriced && !unpricedOf(r)) return false;
     const q = filter.query.trim().toLowerCase().replace(/^#/, "");
     if (q === "") return true;
     if (/^[0-9]+$/.test(q) && (String(r.run.pr_number) === q || String(r.run.id) === q)) return true;
     if (/^[0-9a-f]{4,40}$/.test(q) && r.run.head_sha.startsWith(q)) return true;
     return r.branch !== null && r.branch.toLowerCase().includes(q);
   }
-  const filtering = () => filter.source !== "all" || filter.workflow !== "all" || filter.query.trim() !== "" || filter.gaps;
+  const filtering = () => filter.source !== "all" || filter.workflow !== "all" || filter.query.trim() !== "" || filter.gaps || filter.unpriced;
 
   function sum(rows) {
-    const t = { runs: rows.length, realized: 0, planner: 0, post: 0, projected: 0, overlap: 0, unknown: 0, unverified: 0, conflicts: 0, jobs: 0, first: null, last: null };
+    const t = {
+      runs: rows.length, realized: 0, planner: 0, post: 0, projected: 0, overlap: 0, unknown: 0, unverified: 0, conflicts: 0, jobs: 0, first: null, last: null,
+      usd: 0, priced: 0, unpriced: 0, pusd: 0, ppriced: 0, punpriced: 0, gappy: 0, unpricedRuns: 0, dark: 0, attention: 0,
+      without: 0, with: 0, matched: 0, unmatched: 0, measured: 0, left: 0,
+    };
     for (const k of [...COUNTS, ...TIMES]) t[k] = 0;
     for (const r of rows) {
       const s = r.savings;
-      t.realized += s.realized_ms;
-      t.planner += s.planner_ms;
-      t.post += s.post_launch_ms;
+      const c = cmpOf(r);
+      if (c) {
+        t.measured += 1;
+        t.realized += s.realized_ms;
+        t.planner += s.planner_ms;
+        t.post += s.post_launch_ms;
+        t.without += c.without_ms;
+        t.with += c.with_ms;
+        t.matched += c.matched;
+        t.unmatched += c.unmatched;
+        t.usd += r.cost.usd_micros;
+        t.priced += r.cost.priced_ms;
+        t.unpriced += r.cost.unpriced_ms;
+      } else t.left += 1;
+      // Historical shadow estimates stay apart: priced only where a version 2 record priced them.
       t.projected += s.projected_ms;
+      t.pusd += r.v === 2 ? r.cost.projected_usd_micros : 0;
+      t.ppriced += r.v === 2 ? r.cost.projected_priced_ms : 0;
+      t.punpriced += r.v === 2 ? r.cost.projected_unpriced_ms : s.projected_ms;
       t.overlap += s.overlap_commands;
       t.unknown += s.unknown;
       t.unverified += s.unverified;
       t.conflicts += s.conflicts;
       t.jobs += r.totals.jobs;
+      // Needs attention: evidence gaps, or saved time with no rate at all. A run partly priced (one
+      // self-hosted job, say) is routine and shows in the cost's coverage instead.
+      const gap = hasGap(r);
+      const dark = savedOf(r) > 0 && pricedOf(r) === 0;
+      if (gap) t.gappy += 1;
+      if (unpricedOf(r) > 0) t.unpricedRuns += 1;
+      if (dark) t.dark += 1;
+      if (gap || dark) t.attention += 1;
       for (const k of [...COUNTS, ...TIMES]) t[k] += r.totals[k];
       const at = r.run.started_at;
       if (t.first === null || at < t.first) t.first = at;
@@ -236,23 +343,301 @@
     return t;
   }
 
+  // ---------- the fragment: which section, and which filters ----------
+  const isFilter = (f) => isObject(f) && SOURCES.some(([v]) => v === f.source) && (f.workflow === "all" || /^[0-9]{1,16}$/.test(f.workflow)) &&
+    typeof f.query === "string" && f.query.length <= 200 && typeof f.gaps === "boolean" && typeof f.unpriced === "boolean";
+  const sameFilter = (a, b) => a.source === b.source && a.workflow === b.workflow && a.query === b.query && a.gaps === b.gaps && a.unpriced === b.unpriced;
+  // "#ledger?source=merge_queue&q=%23107": the part before "?" names a section, the rest the filters.
+  // A fragment without "?" only moves to its section and leaves the filters as they are.
+  function readHash() {
+    const raw = location.hash.slice(1);
+    const at = raw.indexOf("?");
+    const section = at === -1 ? raw : raw.slice(0, at);
+    const out = { section: /^[a-z][a-z-]{0,31}$/.test(section) ? section : "", filter: null };
+    if (at === -1) return out;
+    const params = new URLSearchParams(raw.slice(at + 1));
+    const f = blank();
+    const source = params.get("source");
+    if (SOURCES.some(([v]) => v === source)) f.source = source;
+    const workflow = params.get("workflow") ?? "";
+    if (/^[0-9]{1,16}$/.test(workflow)) f.workflow = workflow;
+    f.query = (params.get("q") ?? "").slice(0, 200);
+    f.gaps = params.get("gaps") === "1";
+    f.unpriced = params.get("unpriced") === "1";
+    out.filter = f;
+    return out;
+  }
+  function hashFor(section, f) {
+    const params = new URLSearchParams();
+    if (f.source !== "all") params.set("source", f.source);
+    if (f.workflow !== "all") params.set("workflow", f.workflow);
+    if (f.query.trim() !== "") params.set("q", f.query.trim());
+    if (f.gaps) params.set("gaps", "1");
+    if (f.unpriced) params.set("unpriced", "1");
+    const p = params.toString();
+    return `#${section}${p ? `?${p}` : ""}`;
+  }
+  // Each history entry keeps the filters it was made with, so Back returns to them.
+  function keep(url) {
+    const state = { stoop: 1, filter: { ...filter } };
+    if (url === undefined) history.replaceState(state, "");
+    else history.replaceState(state, "", url);
+  }
+  // A link that shows only some of the runs: the filters held now, with these changed.
+  const drill = (change, ...label) => el("a", { class: "drill", href: hashFor("ledger", { ...filter, ...change }) }, ...label);
+  // The same, from a run page, into the history.
+  const fromHistory = (change) => `${base}${hashFor("ledger", { ...blank(), ...change })}`;
+
+  // The strip's height, for the sections to stop below it.
+  const measureStrip = () => {
+    const strip = byId("sections");
+    if (strip) document.documentElement.style.setProperty("--strip-h", `${Math.ceil(strip.getBoundingClientRect().height)}px`);
+  };
+  function show(id) {
+    const target = byId(id);
+    if (!target || target.closest("[hidden]")) return;
+    measureStrip();
+    target.scrollIntoView({ block: "start", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+  }
+  // A link into the page makes a new entry with no state of its own: its fragment says what to show,
+  // and the page moves to its section. Back and Forward return to entries that kept their filters, and
+  // the browser puts the scroll back where the reader left it.
+  let gone = false;
+  function arrive() {
+    if (gone) return;
+    const at = readHash();
+    const held = history.state?.stoop === 1 && isFilter(history.state.filter) ? history.state.filter : null;
+    const want = held ?? at.filter;
+    if (!single && want && !sameFilter(want, filter)) applyFilter(want);
+    keep();
+    if (!held && at.section) show(at.section);
+  }
+  function applyFilter(f) {
+    Object.assign(filter, f);
+    renderFilterOptions();
+    byId("f-query").value = filter.query;
+    byId("f-gaps").checked = filter.gaps;
+    byId("f-unpriced").checked = filter.unpriced;
+    renderAll();
+  }
+  // A filter set with the form: everything follows, and the address keeps it for sharing.
+  function changed() {
+    renderAll();
+    const section = readHash().section || "overview";
+    const hash = filtering() ? hashFor(section, filter) : location.hash ? `#${section}` : "";
+    keep(`${location.pathname}${location.search}${hash}`);
+  }
+  function clearFilters() {
+    Object.assign(filter, blank());
+    byId("f-source").value = "all";
+    byId("f-workflow").value = "all";
+    byId("f-query").value = "";
+    byId("f-gaps").checked = false;
+    byId("f-unpriced").checked = false;
+    changed();
+  }
+
+  // ---------- the head: what this page is about ----------
+  function renderHeading() {
+    const crumb = byId("crumb-repo");
+    if (!single) {
+      crumb.setAttribute("aria-current", "page");
+      return;
+    }
+    const [id, attempt] = single.split("/");
+    const name = `Run ${id}, attempt ${attempt}`;
+    document.title = `${name} · ${repo} · stoop reports`;
+    byId("title").textContent = name;
+    const run = byId("crumb-run");
+    run.hidden = false;
+    run.replaceChildren(el("span", { "aria-current": "page", text: `Run ${id} · attempt ${attempt}` }));
+    byId("lede").textContent = `One run attempt in ${repo}: its command work in full against the work that ran.`;
+    const r = store.get(single) ?? null;
+    if (!r) return;
+    const u = r.run;
+    const wf = workflowOf(r, workflowNames());
+    const pr = u.pr_number !== null ? external(gh(`pull/${u.pr_number}`), `pull request #${u.pr_number}`) : null;
+    let source;
+    if (u.ref_kind === "pull_request") source = pr ? ["Pull request run for ", pr] : ["Pull request run, ", na("number not available")];
+    else if (u.ref_kind === "merge_queue") source = pr ? ["Merge queue run for ", pr] : "Merge queue run";
+    else if (u.ref_kind === "branch") source = r.branch !== null ? ["Push to ", el("span", { class: "mono", text: clip(r.branch) })] : ["Push, ", na("branch name not available")];
+    else if (u.ref_kind === "tag") source = r.branch !== null ? ["Tag ", el("span", { class: "mono", text: clip(r.branch) })] : ["Tag, ", na("name not available")];
+    else source = EVENT_TEXT[u.event];
+    const context = byId("context");
+    context.hidden = false;
+    context.replaceChildren(
+      el("li", null, el("span", { class: `res-mark ${u.conclusion}`, text: RESULT_TEXT[u.conclusion] })),
+      el("li", null, source),
+      el("li", null, wf !== null ? `Workflow ${clip(wf)}` : na(`workflow ${u.workflow_id}, name not available`)));
+  }
+
   // ---------- the band: the total and exactly what it covers ----------
+  // The cost tile's qualifier. An estimate of zero cannot be told apart from a free rate, so it is
+  // never called free; work with no measurement is never called nothing saved.
+  function costNote(t) {
+    if (!t.measured) return "no Full and Stooped timings in view";
+    if (!t.realized) return t.unknown ? "no measured saving to price" : "nothing saved in view";
+    if (!t.priced) return "no published rate for these runners";
+    const part = t.unpriced ? `for ${share(t.priced, t.realized)} of Saved` : "";
+    if (!t.usd) return `${part ? `${part}; ` : ""}rounds to $0, a free rate or under a millionth`;
+    return part ? `${part}; the rest is not priced` : "an estimate at published rates, not a bill";
+  }
+  function costWord(t) {
+    if (t.priced) return money(t.usd);
+    if (!t.measured || (!t.realized && t.unknown)) return "Not measured";
+    return t.realized ? "Not priced" : money(0);
+  }
+  function attentionItems(t) {
+    const items = [];
+    if (t.gappy) items.push(single ? el("span", { text: "Evidence gaps in this attempt" }) : drill({ gaps: true }, `${plural(t.gappy, "run")} with evidence gaps`));
+    if (t.unpricedRuns) {
+      const what = single ? `${dur(t.unpriced)} of Saved not priced` : `${dur(t.unpriced)} not priced, in ${plural(t.unpricedRuns, "run")}`;
+      items.push(single ? el("span", { text: what }) : drill({ unpriced: true }, what));
+    }
+    if (!single && next !== null && !stale) items.push(el("span", { class: "soft", text: "Older runs not loaded yet" }));
+    return items;
+  }
+  // A small bar for each UTC day in view: when Saved accrued, at a glance.
+  function renderSpark(rows, t) {
+    const host = byId("spark");
+    if (single || !t.measured) {
+      host.replaceChildren();
+      return;
+    }
+    const lo = dayOf(t.first);
+    const days = Math.min(90, dayOf(t.last) - lo + 1);
+    const start = dayOf(t.last) - days + 1;
+    const per = new Array(days).fill(0);
+    for (const r of rows) {
+      const d = dayOf(r.run.started_at) - start;
+      if (d >= 0) per[d] += savedOf(r);
+    }
+    const top = Math.max(1, ...per);
+    const W = 240;
+    const H = 30;
+    const slot = W / days;
+    host.replaceChildren(sv("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none" },
+      per.map((v, i) => (v ? sv("rect", { x: (i * slot + slot * 0.12).toFixed(2), y: (H - Math.max(1.5, (v / top) * H)).toFixed(2), width: Math.max(0.8, slot * 0.76).toFixed(2), height: Math.max(1.5, (v / top) * H).toFixed(2) }) : null))));
+  }
+  // Two bars on one zero and one scale: Full, the command work in full, and Stooped, the work that ran.
+  // The dashed span past the end of Stooped is Saved.
+  function pairBars(full, stooped, { ids = {}, small = false } = {}) {
+    const top = Math.max(full, stooped, 1);
+    // A positive time always leaves a sliver, so a small Stooped figure is still drawn.
+    const w = (v) => `${v > 0 ? Math.max(0.6, (v / top) * 100) : 0}%`;
+    const row = (cls, label, v, id, extra) => el("div", { class: `pr ${cls}` },
+      el("span", { class: "pl", text: label }),
+      el("span", { class: "pt", "aria-hidden": "true" }, el("span", { class: "pf", vars: { "--w": w(v) } }), extra),
+      el("span", { class: "pval num", id: id ?? null, title: exact(v), data: { ms: v }, text: dur(v) }));
+    const gap = full > stooped ? el("span", { class: "gain", vars: { "--a": w(stooped), "--b": w(full) } }) : null;
+    return el("div", { class: `pair${small ? " small" : ""}` },
+      row("wo", "Full", full, ids.full, null),
+      row("wi", "Stooped", stooped, ids.stooped, gap));
+  }
+  const ofFull = (saved, full) => (full > 0 ? `${pct(saved, full)} of Full` : "");
+  const pairedText = (matched, unmatched) => `${count(matched)} of ${plural(matched + unmatched, "command")} paired`;
+  function coverText(t) {
+    const parts = [];
+    if (t.measured) parts.push(pairedText(t.matched, t.unmatched));
+    if (t.left) parts.push(`${plural(t.left, single ? "older record" : "older run")} left out`);
+    return parts.join("; ");
+  }
   function renderBand(t, rows) {
     const all = store.size;
-    const figure = byId("figure");
-    const scope = byId("scope");
-    figure.hidden = all === 0;
-    byId("saved").textContent = dur(t.realized);
-    byId("saved").title = exact(t.realized);
-    byId("saved-note").textContent = single ? "estimated command time avoided in this run attempt" : "estimated command time avoided";
+    const shown = single ? rows.length > 0 : all > 0;
+    byId("tiles").hidden = !shown;
+    byId("compare").hidden = !shown;
+    byId("figure").hidden = !shown;
+    const box = byId("compare");
+    box.dataset.state = t.measured ? "paired" : "none";
+    byId("compare-bars").replaceChildren(...(t.measured ? [pairBars(t.without, t.with, { ids: { full: "cmp-full", stooped: "cmp-stooped" } })] : []));
+    const saved = byId("saved");
+    saved.textContent = t.measured ? dur(t.realized) : "Not measured";
+    saved.classList.toggle("word", !t.measured);
+    saved.title = t.measured ? `${exact(t.realized)}: Full minus Stooped` : "";
+    saved.dataset.ms = t.measured ? String(t.realized) : "";
+    byId("saved-note").textContent = t.measured ? "Saved" : t.left ? "these records carry no Full and Stooped timings" : "";
+    byId("cmp-pct").textContent = t.measured ? ofFull(t.realized, t.without) : "";
+    byId("cmp-cover").textContent = coverText(t);
+    byId("cmp-meter").hidden = !t.measured;
+    byId("cmp-meter").style.setProperty("--w", `${t.matched + t.unmatched > 0 ? (t.matched / (t.matched + t.unmatched)) * 100 : 0}%`);
+    const cost = byId("cost");
+    cost.textContent = costWord(t);
+    cost.classList.toggle("word", !t.priced && (t.realized > 0 || t.unknown > 0 || !t.measured));
+    cost.title = t.priced ? `${microsText(t.usd)} for ${exact(t.priced)} of priced time` : t.unpriced ? `${exact(t.unpriced)} not priced` : "";
+    cost.dataset.micros = String(t.usd);
+    byId("cost-note").textContent = costNote(t);
+    byId("cost-meter").style.setProperty("--w", `${t.realized > 0 ? (t.priced / t.realized) * 100 : 0}%`);
+    byId("cost-meter").title = t.realized > 0 ? `Priced: ${share(t.priced, t.realized) ?? "0%"} of Saved` : "";
+    const items = attentionItems(t);
+    const flagged = single ? (t.gappy || t.dark ? 1 : 0) : t.attention;
+    byId("attention").textContent = single ? (flagged ? "Check" : "Clear") : count(flagged);
+    byId("attention").classList.toggle("word", Boolean(single));
+    byId("attention").classList.toggle("calm", flagged === 0);
+    byId("attention-note").textContent = single
+      ? (flagged ? "evidence gaps, or no runner priced" : t.unpricedRuns ? "timed and matched; some of Saved not priced" : "timed, matched and priced throughout")
+      : flagged ? `of ${plural(t.runs, "run")}: evidence gaps or no price` : t.unpricedRuns ? "no gaps; some of Saved not priced" : "every run in view timed, matched and priced";
+    byId("attention-list").replaceChildren(...items.map((item) => el("li", null, item)));
+    renderSpark(rows, t);
     let text;
-    if (all === 0) text = "No run attempts have been published for this repository in the last 90 days.";
-    else if (single) text = rows.length ? `Run ${rows[0].run.id}, attempt ${rows[0].run.attempt}, started ${stamp(rows[0].run.started_at, true)} UTC.` : "This run attempt is not in the data.";
-    else if (!rows.length) text = `No loaded run attempt matches the filters. ${plural(all, "run attempt")} are loaded.`;
-    else if (filtering()) text = `Across ${count(rows.length)} of ${plural(all, "loaded run attempt")} that match the filters, started ${span(t.first, t.last)} (UTC).`;
-    else text = `Across ${plural(rows.length, "run attempt")} started ${span(t.first, t.last)} (UTC).`;
-    if (rows.length && t.unknown) text += ` Another ${plural(t.unknown, "skip or omission", "skips or omissions")} had no recorded duration and ${t.unknown === 1 ? "is" : "are"} not included.`;
-    scope.textContent = text;
+    if (single) text = rows.length ? `Started ${stamp(rows[0].run.started_at, true)} UTC, last updated ${stamp(rows[0].run.updated_at, true)} UTC.` : "This run attempt is not in the data.";
+    else if (all === 0) text = "No run attempts have been published for this repository in the last 90 days.";
+    else if (!rows.length) text = `No loaded run attempt matches the filters. ${plural(all, "run attempt")} ${all === 1 ? "is" : "are"} loaded.`;
+    else if (filtering()) text = `${count(rows.length)} of ${plural(all, "loaded run attempt")} match the filters, started ${span(t.first, t.last)} (UTC).`;
+    else text = `${plural(rows.length, "run attempt")} started ${span(t.first, t.last)} (UTC).`;
+    if (rows.length && t.unknown) text += ` ${plural(t.unknown, "skip or omission", "skips or omissions")} without a recorded duration ${t.unknown === 1 ? "is" : "are"} left out.`;
+    byId("scope").textContent = text;
+  }
+
+  // ---------- the strip: the sections, and the filters when there are any ----------
+  const seen = new Map();
+  let shownSections = "";
+  function mark() {
+    const links = [...byId("section-links").querySelectorAll("a")];
+    const now = links.find((a) => seen.get(a.dataset.section)) ?? null;
+    for (const a of links) {
+      if (a === now) a.setAttribute("aria-current", "true");
+      else a.removeAttribute("aria-current");
+    }
+  }
+  const spy = new IntersectionObserver((entries) => {
+    for (const e of entries) seen.set(e.target.id, e.isIntersecting);
+    mark();
+  }, { rootMargin: "-20% 0px -70% 0px" });
+  function renderSections() {
+    const list = (single ? SINGLE_SECTIONS : HISTORY_SECTIONS).filter(([id]) => {
+      const section = byId(id);
+      return section !== null && section.closest("[hidden]") === null;
+    });
+    byId("back").hidden = !single || !base;
+    byId("sections").hidden = !single && list.length < 2;
+    const key = list.map(([id]) => id).join(" ");
+    if (key !== shownSections) {
+      shownSections = key;
+      byId("section-links").replaceChildren(...list.map(([id, label]) => el("li", null, el("a", { data: { section: id }, text: label }))));
+      for (const [id] of list) spy.observe(byId(id));
+    }
+    // Moving between sections keeps the filters in the address, so it can still be shared.
+    for (const a of byId("section-links").querySelectorAll("a")) a.setAttribute("href", single ? `#${a.dataset.section}` : hashFor(a.dataset.section, filter));
+    mark();
+  }
+  function renderFiltered(rows) {
+    const box = byId("filtered");
+    box.hidden = Boolean(single) || store.size === 0 || !filtering();
+    if (box.hidden) {
+      box.replaceChildren();
+      return;
+    }
+    const names = workflowNames();
+    const what = [];
+    if (filter.source !== "all") what.push(SOURCES.find(([v]) => v === filter.source)[1]);
+    if (filter.workflow !== "all") what.push(clip(names.get(Number(filter.workflow)) ?? `workflow ${filter.workflow}`));
+    if (filter.query.trim() !== "") what.push(`“${clip(filter.query.trim())}”`);
+    if (filter.gaps) what.push("with evidence gaps");
+    if (filter.unpriced) what.push("with time not priced");
+    box.replaceChildren(
+      el("p", null, el("b", { text: "Filtered" }), `: ${what.join(", ")}. ${count(rows.length)} of ${plural(store.size, "loaded run attempt")}.`),
+      el("button", { type: "button", class: "quiet", on: { click: clearFilters } }, "Clear filters"));
   }
 
   // ---------- filters ----------
@@ -275,10 +660,12 @@
   }
 
   // ---------- the statement ----------
+  // One line of the statement: a label, one figure, and a qualifier short enough to read at a glance.
+  // How each figure is made is in the method below, once.
   function line(label, amount, why, opts = {}) {
     return el("div", { class: opts.class ?? null },
       el("dt", { text: label }),
-      el("dd", { class: "amt", title: opts.title ?? null, vars: opts.vars ?? null, text: amount }),
+      el("dd", { class: "amt", title: opts.title ?? null, vars: opts.vars ?? null, data: opts.data ?? null, text: amount }),
       el("dd", { class: "why", text: why }));
   }
   function renderTally(t) {
@@ -290,31 +677,37 @@
     const split = t.realized > 0 ? (t.planner / t.realized) * 100 : 0;
     const gaps = t.unknown + t.unverified + t.conflicts;
     const others = [
-      [t.partial, "partly read"], [t.unavailable, "with no readable record"], [t.untracked, "without Stoop"],
+      [t.partial, "partly read"], [t.unavailable, "with no readable record"], [t.untracked, "not run by Stoop"],
       [t.not_run, "that did not run"], [t.pending, "still running when reported"],
     ].filter(([n]) => n > 0).map(([n, what]) => `${count(n)} ${what}`);
     const cmdParts = [`${count(t.skipped)} skipped`, `${count(t.ran)} ran${t.failed ? ` (${count(t.failed)} failed)` : ""}`];
     if (t.exited_early) cmdParts.push(`${count(t.exited_early)} exited early`);
-    tally.replaceChildren(
-      line("Command time avoided", dur(t.realized), "Before jobs started plus after jobs started. An estimate from recorded durations, not runner or elapsed time.", { class: "total", title: exact(t.realized), vars: { "--split": `${split}%` } }),
-      line("Before jobs started", dur(t.planner), "Jobs or commands the planner left out before launch, timed by their recorded durations.", { title: exact(t.planner) }),
-      line("After jobs started", dur(t.post), "Commands Stoop skipped inside running jobs, timed by their recorded durations.", { title: exact(t.post) }),
-      line("Shadow estimate", dur(t.projected), "What the planner in shadow mode would have left out. Those jobs ran, so it is not added.", { class: "muted", title: exact(t.projected) }),
-      line("Evidence gaps", count(gaps), gaps
-        ? `${plural(t.unknown, "skip or omission", "skips or omissions")} without a recorded duration, ${plural(t.unverified, "planner receipt")} that could not be matched to a job, ${plural(t.conflicts, "receipt")} that disagreed. Their time is unknown or unverified, so it is left out of every total rather than counted as zero.`
-        : "Every skip, omission and planner receipt in view was timed and matched."),
-      line("Jobs read in full", `${count(t.tracked)} of ${count(t.jobs)}`, `${others.length ? `Also ${others.join(", ")}. ` : ""}Recorded job time in view: ${dur(t.runner_ms)}.`),
-      line("Commands", count(t.commands), `${cmdParts.join(", ")}. Time in commands that ran: ${dur(t.command_ms)}. Proof lookups: ${dur(t.lookup_ms)}.`),
-    );
+    const pricedShare = t.realized > 0 ? (t.priced / t.realized) * 100 : 0;
+    tally.replaceChildren(...[
+      t.measured ? line("Full", dur(t.without), "command work in full", { class: "cmp", title: exact(t.without), data: { metric: "full-ms" } }) : null,
+      t.measured ? line("Stooped", dur(t.with), "command work that ran", { class: "cmp", title: exact(t.with), data: { metric: "stooped-ms" } }) : null,
+      t.measured
+        ? line("Saved", dur(t.realized), t.realized === 0 && t.unknown ? "no measured saving" : ofFull(t.realized, t.without), { class: "total", title: exact(t.realized), vars: { "--split": `${split}%` }, data: { metric: "saved-ms" } })
+        : line("Saved", "Not measured", "no Full and Stooped timings in view", { class: "total", data: { metric: "saved-ms" } }),
+      t.measured ? line("Jobs not launched", dur(t.planner), "part of Saved", { title: exact(t.planner) }) : null,
+      t.measured ? line("Commands skipped", dur(t.post), "part of Saved", { title: exact(t.post) }) : null,
+      t.left ? line("Older runs", count(t.left), "no Full and Stooped timings; left out", { class: "flag", data: { metric: "left-runs" } }) : null,
+      line("Estimated cost saved", costWord(t), costNote(t),
+        { class: "cost", title: microsText(t.usd), vars: { "--priced": `${pricedShare}%` }, data: { metric: "cost-usd-micros", micros: t.usd } }),
+      t.measured ? line("Saved, not priced", dur(t.unpriced), t.unpriced ? "no published rate for these runners" : "every saved minute has a rate",
+        { class: t.unpriced ? "flag" : null, title: exact(t.unpriced), data: { metric: "unpriced-ms" } }) : null,
+      shadow ? line("Historical shadow estimate", dur(t.projected), `older records only, not added${t.ppriced ? `; ${money(t.pusd)} for ${dur(t.ppriced)} priced, ${dur(t.punpriced)} not` : "; not priced"}`,
+        { class: "muted", title: exact(t.projected), data: { metric: "shadow-priced-ms", priced: t.ppriced } }) : null,
+      line("Evidence gaps", count(gaps), gaps ? `${count(t.unknown)} untimed, ${count(t.unverified)} unverified, ${count(t.conflicts)} conflicting; left out` : "every skip and receipt timed and matched",
+        { class: gaps ? "flag" : null }),
+      line("Jobs read in full", `${count(t.tracked)} of ${count(t.jobs)}`, others.length ? `also ${others.slice(0, 2).join(", ")}` : `recorded job time ${dur(t.runner_ms)}`),
+      line("Commands", count(t.commands), `${cmdParts.join(", ")}; lookups ${dur(t.lookup_ms)}`),
+    ].filter(Boolean));
   }
 
   function loadControls() {
+    if (single) return [];
     const parts = [];
-    if (single) {
-      parts.push("This page shows one run attempt.");
-      if (base) parts.push(el("a", { href: base, text: "See every run attempt" }));
-      return parts;
-    }
     const button = (label, action) => el("button", { type: "button", class: "quiet strong", disabled: loading || null, on: { click: action } }, label);
     const problem = loadError && loadError !== "signin" ? el("span", { role: "status", text: loadError }) : null;
     parts.push(`${plural(store.size, "run attempt")} loaded, newest first.`);
@@ -326,7 +719,7 @@
       parts.push("That is every attempt the report keeps (90 days).");
       parts.push(problem);
     } else {
-      parts.push("Older attempts are kept but not loaded yet.");
+      parts.push("Older attempts are not loaded yet, and no total includes them.");
       parts.push(problem);
       if (base) parts.push(button(loading ? "Loading older runs…" : problem ? "Try again" : "Load older runs", loadOlder));
     }
@@ -336,11 +729,9 @@
     if (base) parts.push(el("a", { href: `${base}/data.json`, download: `${slug}-history.json`, text: "Newest page as JSON" }));
     return parts.filter(Boolean);
   }
-  // The parts sit in a flex row; the spaces between them only matter to readers of the text.
-  const spaced = (parts) => parts.flatMap((part, i) => (i ? [" ", part] : [part]));
   function renderCoverage() {
     byId("coverage").replaceChildren(...spaced(loadControls()));
-    byId("more").replaceChildren(...(single ? [] : spaced(loadControls())));
+    byId("more").replaceChildren(...spaced(loadControls()));
   }
 
   // One page of history from the service. Returns the page, or "refused" for a 400, or null with
@@ -405,6 +796,95 @@
     renderAll();
   }
 
+  // ---------- where the time was saved ----------
+  function tallyOf(rows) {
+    const g = { runs: 0, realized: 0, planner: 0, projected: 0, unknown: 0, last: 0, queue: 0, usd: 0, priced: 0, measured: 0 };
+    for (const r of rows) {
+      g.runs += 1;
+      g.realized += savedOf(r);
+      g.usd += usdOf(r);
+      g.priced += pricedOf(r);
+      if (cmpOf(r)) {
+        g.measured += 1;
+        g.planner += r.savings.planner_ms;
+      }
+      g.projected += r.savings.projected_ms;
+      g.unknown += r.savings.unknown;
+      g.last = Math.max(g.last, r.run.started_at);
+      if (r.run.ref_kind === "merge_queue") g.queue += 1;
+    }
+    return g;
+  }
+  function groupBy(rows, keyFn) {
+    const groups = new Map();
+    for (const r of rows) {
+      const k = keyFn(r);
+      if (k === undefined) continue;
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(r);
+    }
+    return [...groups.entries()].map(([key, list]) => ({ key, ...tallyOf(list) }))
+      .sort((a, b) => b.realized - a.realized || b.runs - a.runs || b.last - a.last);
+  }
+  // One breakdown: each line a way into the runs behind it, its share of Saved in view, and
+  // any shadow estimate beside it, never added.
+  function splitTable(caption, head, groups, total, label) {
+    const shown = groups.slice(0, TOP);
+    const max = shown.reduce((m, g) => Math.max(m, g.realized), 0);
+    const table = el("table", { class: "split-table" },
+      el("caption", { text: caption }),
+      el("thead", null, el("tr", null,
+        el("th", { scope: "col", text: head }),
+        el("th", { scope: "col", class: "n", text: "Attempts" }),
+        el("th", { scope: "col", class: "n", text: "Est. cost" }),
+        el("th", { scope: "col", class: "n", text: "Saved" }))),
+      el("tbody", null, shown.map((g) => {
+        const part = share(g.realized, total);
+        return el("tr", null,
+          el("th", { scope: "row" }, label(g)),
+          el("td", { class: "n num", text: count(g.runs) }),
+          el("td", { class: "n c-cost" }, costFigure({ usd: g.usd, priced: g.priced, realized: g.realized, unknown: g.unknown, measured: g.measured })),
+          el("td", { class: "n" },
+            el("span", { class: "num", title: exact(g.realized), text: dur(g.realized) }),
+            part ? el("span", { class: "share", text: ` ${part}` }) : null,
+            el("span", { class: `mini${g.realized ? "" : " zero"}`, "aria-hidden": "true", vars: { "--w": `${max > 0 ? (g.realized / max) * 100 : 0}%`, "--split": `${g.realized > 0 ? (g.planner / g.realized) * 100 : 0}%` } }),
+            g.projected ? el("span", { class: "sub shadowed", title: `Historical shadow estimate, ${exact(g.projected)}: not added to Saved.` }, "historical shadow ", el("span", { class: "dur", text: dur(g.projected) })) : null,
+            g.unknown ? el("span", { class: "sub", text: `+ ${count(g.unknown)} untimed` }) : null));
+      })));
+    const rest = groups.length - shown.length;
+    return [table, rest > 0 ? el("p", { class: "more-note", text: `${count(rest)} more in view, with less saved.` }) : null];
+  }
+  function renderWhere(rows, t) {
+    const section = byId("where");
+    section.hidden = Boolean(single) || store.size === 0;
+    if (section.hidden) return;
+    const names = workflowNames();
+    byId("where-note").textContent = rows.length
+      ? `Select a name to show only its runs.${shadow ? " Shadow estimates are never added." : ""}`
+      : "No loaded run attempt matches the filters, so there is nothing to split.";
+    const fill = (id, parts) => byId(id).replaceChildren(...[parts].flat().filter(Boolean));
+    if (!rows.length) {
+      for (const id of ["by-source", "by-workflow", "by-pr", "by-branch"]) fill(id, []);
+      return;
+    }
+    const sourceText = Object.fromEntries(SOURCES);
+    fill("by-source", splitTable("By source", "Source", groupBy(rows, (r) => r.run.ref_kind), t.realized,
+      (g) => drill({ source: g.key }, sourceText[g.key])));
+    fill("by-workflow", splitTable("By workflow", "Workflow", groupBy(rows, (r) => r.run.workflow_id), t.realized,
+      (g) => {
+        const name = names.get(g.key) ?? null;
+        return drill({ workflow: String(g.key) }, name !== null ? clip(name) : na(`Workflow ${g.key}, name not available`));
+      }));
+    const prs = groupBy(rows.filter((r) => r.run.pr_number !== null), (r) => r.run.pr_number);
+    fill("by-pr", prs.length ? splitTable("Pull requests, with their merge queue runs", "Pull request", prs, t.realized, (g) => [
+      drill({ query: `#${g.key}` }, `#${g.key}`), " ", external(gh(`pull/${g.key}`), el("span", { class: "vh", text: `Pull request #${g.key} on GitHub` })),
+      el("span", { class: "sub", text: g.queue ? `${plural(g.runs - g.queue, "pull request run")}, ${plural(g.queue, "merge queue run")}` : plural(g.runs, "pull request run") }),
+    ]) : []);
+    const pushes = groupBy(rows.filter((r) => r.run.ref_kind === "branch"), (r) => r.branch ?? "");
+    fill("by-branch", pushes.length ? splitTable("Branches, from pushes", "Branch", pushes, t.realized,
+      (g) => (g.key === "" ? na("Branch name not available") : drill({ source: "branch", query: g.key }, el("span", { class: "mono", text: clip(g.key) })))) : []);
+  }
+
   // ---------- charts ----------
   const STEPS = [1e3, 2e3, 5e3, 1e4, 15e3, 3e4, 6e4, 12e4, 3e5, 6e5, 9e5, 18e5, 36e5, 72e5, 108e5, 216e5, 432e5, 864e5];
   function scale(max) {
@@ -453,8 +933,10 @@
       const d = dayOf(r.run.started_at);
       const e = byDay.get(d) ?? { runs: 0, planner: 0, post: 0, projected: 0 };
       e.runs += 1;
-      e.planner += r.savings.planner_ms;
-      e.post += r.savings.post_launch_ms;
+      if (cmpOf(r)) {
+        e.planner += r.savings.planner_ms;
+        e.post += r.savings.post_launch_ms;
+      }
       e.projected += r.savings.projected_ms;
       byDay.set(d, e);
     }
@@ -485,7 +967,7 @@
     kids(g, [
       area(() => 0, (p) => p.planner, "a-planner"),
       area((p) => p.planner, (p) => p.planner + p.post, "a-post"),
-      sv("polyline", { class: "l-shadow", points: points.map((p) => `${x(p.d).toFixed(1)},${y(p.shadow).toFixed(1)}`).join(" ") }),
+      shadow ? sv("polyline", { class: "l-shadow", points: points.map((p) => `${x(p.d).toFixed(1)},${y(p.shadow).toFixed(1)}`).join(" ") }) : null,
     ]);
     const labels = [[lo, "start"], [hi + 1, "end"]];
     if (hi - lo >= 6) labels.splice(1, 0, [Math.round((lo + hi + 1) / 2), "middle"]);
@@ -496,7 +978,7 @@
     const guide = sv("line", { class: "guide", y1: f.top, y2: f.height - f.bottom, visibility: "hidden" });
     const dot = sv("circle", { class: "dot", r: 3.5, visibility: "hidden" });
     const end = points[points.length - 1];
-    const resting = `${span(t.first, t.last)[0].toUpperCase()}${span(t.first, t.last).slice(1)}: ${dur(end.planner + end.post)} avoided, ${dur(end.planner)} before jobs started and ${dur(end.post)} after. Shadow estimate ${dur(end.shadow)}, not added.`;
+    const resting = `${span(t.first, t.last)[0].toUpperCase()}${span(t.first, t.last).slice(1)}: ${dur(end.planner + end.post)} saved, ${dur(end.planner)} in jobs not launched and ${dur(end.post)} in skipped commands.${shadow ? ` Historical shadow estimate ${dur(end.shadow)}, not added.` : ""}`;
     readout.textContent = resting;
     const hit = sv("rect", { class: "hit", x: f.left, y: f.top, width: f.width - f.left - f.right, height: f.height - f.top - f.bottom });
     const show = (event) => {
@@ -510,8 +992,8 @@
       dot.setAttribute("cy", y(p.planner + p.post));
       guide.setAttribute("visibility", "visible");
       dot.setAttribute("visibility", "visible");
-      const that = p.day ? `That day: ${plural(p.day.runs, "run attempt")}, ${dur(p.day.planner + p.day.post)} avoided.` : "No run attempts that day.";
-      readout.textContent = `By the end of ${dayText(d, true)}: ${dur(p.planner + p.post)} avoided (${dur(p.planner)} before, ${dur(p.post)} after); shadow estimate ${dur(p.shadow)}. ${that}`;
+      const that = p.day ? `That day: ${plural(p.day.runs, "run attempt")}, ${dur(p.day.planner + p.day.post)} saved.` : "No run attempts that day.";
+      readout.textContent = `By the end of ${dayText(d, true)}: ${dur(p.planner + p.post)} saved (${dur(p.planner)} not launched, ${dur(p.post)} skipped)${shadow ? `; historical shadow estimate ${dur(p.shadow)}` : ""}. ${that}`;
     };
     hit.addEventListener("pointermove", show);
     hit.addEventListener("pointerdown", show);
@@ -523,18 +1005,18 @@
     kids(g, [guide, dot, hit]);
     const svg = sv("svg", {
       viewBox: `0 0 ${f.width} ${f.height}`, width: f.width, height: f.height, role: "img",
-      "aria-label": `Command time avoided to date, by UTC day. ${resting}`,
+      "aria-label": `Saved to date, by UTC day. ${resting}`,
     }, g);
     host.replaceChildren(svg);
     const days = points.filter((p) => p.day);
     table.replaceChildren(
-      el("thead", null, el("tr", null, ["Day (UTC)", "Run attempts", "Avoided that day", "Avoided to date", "Shadow that day"].map((h) => el("th", { scope: "col", text: h })))),
+      el("thead", null, el("tr", null, ["Day (UTC)", "Run attempts", "Saved that day", "Saved to date", shadow ? "Historical shadow that day" : null].filter(Boolean).map((h) => el("th", { scope: "col", text: h })))),
       el("tbody", null, days.map((p) => el("tr", null,
         el("td", { text: dayText(p.at, true) }),
         el("td", { class: "num", text: count(p.day.runs) }),
         el("td", { class: "num", text: dur(p.day.planner + p.day.post) }),
         el("td", { class: "num", text: dur(p.planner + p.post) }),
-        el("td", { class: "num", text: dur(p.day.projected) })))));
+        shadow ? el("td", { class: "num", text: dur(p.day.projected) }) : null))));
   }
 
   function runSummary(r) {
@@ -542,7 +1024,10 @@
     const s = r.savings;
     const ref = u.pr_number !== null ? ` · PR #${u.pr_number}` : r.branch !== null ? ` · ${clip(r.branch)}` : "";
     const untimed = s.unknown ? `; ${plural(s.unknown, "skip")} untimed` : "";
-    return `${stamp(u.started_at, true)} UTC · run ${u.id}, attempt ${u.attempt}${ref}: ${dur(s.realized_ms)} avoided (${dur(s.planner_ms)} before, ${dur(s.post_launch_ms)} after); shadow ${dur(s.projected_ms)}${untimed}.`;
+    const c = cmpOf(r);
+    if (!c) return `${stamp(u.started_at, true)} UTC · run ${u.id}, attempt ${u.attempt}${ref}: an older record with no Full and Stooped timings, left out of the totals.`;
+    const priced = pricedOf(r) > 0 ? `, est. ${money(usdOf(r))}` : s.realized_ms ? ", not priced" : "";
+    return `${stamp(u.started_at, true)} UTC · run ${u.id}, attempt ${u.attempt}${ref}: Full ${dur(c.without_ms)}, Stooped ${dur(c.with_ms)}, Saved ${dur(s.realized_ms)}${priced} (${dur(s.planner_ms)} not launched, ${dur(s.post_launch_ms)} skipped)${s.projected_ms ? `; historical shadow ${dur(s.projected_ms)}` : ""}${untimed}.`;
   }
 
   function renderRuns(rows) {
@@ -556,7 +1041,7 @@
     const list = rows.slice().sort(chrono);
     const shown = list.slice(-RUN_CHART_LIMIT);
     const f = frame(host);
-    const top = scale(Math.max(1, ...shown.map((r) => Math.max(r.savings.realized_ms, r.savings.projected_ms)))).top;
+    const top = scale(Math.max(1, ...shown.map((r) => Math.max(savedOf(r), r.savings.projected_ms)))).top;
     const g = sv("g");
     const y = grid(g, f, top);
     const plotW = f.width - f.left - f.right;
@@ -564,20 +1049,23 @@
     const bar = Math.max(1, slot > 8 ? slot * 0.68 : slot > 3 ? slot - 1 : slot);
     const baseY = y(0);
     const resting = list.length > shown.length
-      ? `The latest ${count(shown.length)} of ${plural(list.length, "run attempt")} in view, oldest on the left. Select a bar to open it in the ledger.`
-      : `${plural(list.length, "run attempt")} in view, oldest on the left. Select a bar to open it in the ledger.`;
+      ? `The latest ${count(shown.length)} of ${plural(list.length, "run attempt")} in view, oldest on the left. Select a bar to open it in the run list.`
+      : `${plural(list.length, "run attempt")} in view, oldest on the left. Select a bar to open it in the run list.`;
     readout.textContent = resting;
     shown.forEach((r, i) => {
       const s = r.savings;
       const k = keyOf(r);
       const x0 = f.left + i * slot;
       const bx = x0 + (slot - bar) / 2;
-      const hp = baseY - y(s.planner_ms);
-      const hq = baseY - y(s.post_launch_ms);
+      const old = !cmpOf(r);
+      const hp = old ? 0 : baseY - y(s.planner_ms);
+      const hq = old ? 0 : baseY - y(s.post_launch_ms);
       const parts = [sv("rect", { class: "hit", x: x0, y: f.top, width: slot, height: f.height - f.top - f.bottom })];
       if (hp > 0) parts.push(sv("rect", { class: "a-planner", x: bx, y: baseY - hp, width: bar, height: hp }));
       if (hq > 0) parts.push(sv("rect", { class: "a-post", x: bx, y: baseY - hp - hq, width: bar, height: hq }));
       if (s.projected_ms > 0) parts.push(sv("rect", { class: "b-shadow", x: bx, y: y(s.projected_ms), width: bar, height: baseY - y(s.projected_ms) }));
+      // An older record has no Full and Stooped timings, so it draws as a hollow mark at the base.
+      if (old) parts.push(sv("rect", { class: "m-old", x: bx, y: baseY - 3, width: bar, height: 3 }));
       if (hasGap(r)) parts.push(sv("circle", { class: "m-gap", cx: x0 + slot / 2, cy: baseY + 6, r: Math.max(1.2, Math.min(3, slot / 3)) }));
       const slotG = sv("g", { class: `slot${k === open ? " sel" : ""}`, data: { key: k } }, parts);
       slotG.addEventListener("pointerenter", () => { readout.textContent = runSummary(r); });
@@ -593,7 +1081,7 @@
     ]);
     host.replaceChildren(sv("svg", {
       viewBox: `0 0 ${f.width} ${f.height}`, width: f.width, height: f.height, role: "img",
-      "aria-label": `Command time avoided per run attempt, ${resting} Every bar is also a row in the run ledger.`,
+      "aria-label": `Saved per run attempt, ${resting} Every bar is also a row in the run list.`,
     }, g));
   }
 
@@ -605,7 +1093,7 @@
     renderRuns(rows);
   }
 
-  // ---------- what it could be worth ----------
+  // ---------- energy and carbon, from figures the reader enters ----------
   function reading(id) {
     const input = byId(id);
     const error = byId(`${id}-e`);
@@ -629,22 +1117,18 @@
   }
   function renderWorth(t) {
     const section = byId("worth");
-    section.hidden = store.size === 0;
+    section.hidden = Boolean(single) || store.size === 0;
     if (section.hidden) return;
-    const price = reading("s-price");
     const watts = reading("s-watts");
     const grid = reading("s-grid");
     const sums = byId("sums");
     if (!t.runs) {
-      sums.replaceChildren(sumLine("Command time avoided", null, "No run attempts in view, so there is nothing to estimate."));
+      sums.replaceChildren(sumLine("Saved", null, "No run attempts in view, so there is nothing to estimate."));
       return;
     }
     const h = t.realized / HOUR_MS;
     const hText = `${hoursOf(t.realized)} h`;
-    const lines = [sumLine("Command time avoided", `${hText}`, `${dur(t.realized)}, estimated across ${plural(t.runs, "run attempt")} in view${t.unknown ? `; ${plural(t.unknown, "untimed skip or omission", "untimed skips or omissions")} not included` : ""}.`)];
-    lines.push(price.state === "ok"
-      ? sumLine("Cost", usd(h * 60 * price.value), `${hText} × 60 min/h × ${usd(price.value)} per runner-minute`, { formula: true })
-      : sumLine("Cost", null, missing(price, "price per runner-minute")));
+    const lines = [sumLine("Saved", `${hText}`, `${dur(t.realized)} across ${plural(t.measured, "measured run")} in view`)];
     const energy = watts.state === "ok" ? (h * watts.value) / 1000 : null;
     lines.push(energy !== null
       ? sumLine("Energy", kwh(energy), `${hText} × ${decimal(watts.value, 4)} W ÷ 1,000`, { formula: true })
@@ -654,20 +1138,16 @@
     } else {
       lines.push(sumLine("Carbon", null, energy === null ? missing(watts, "power per runner") : missing(grid, "grid intensity")));
     }
-    if (t.projected > 0 && (price.state === "ok" || energy !== null)) {
+    if (t.projected > 0 && energy !== null) {
       const hs = t.projected / HOUR_MS;
-      const parts = [];
-      if (price.state === "ok") parts.push(usd(hs * 60 * price.value));
-      if (energy !== null) {
-        parts.push(kwh((hs * watts.value) / 1000));
-        if (grid.state === "ok") parts.push(grams(((hs * watts.value) / 1000) * grid.value));
-      }
-      lines.push(sumLine("Shadow estimate", parts.join(" · "), `The same figures applied to ${hoursOf(t.projected)} h of shadow estimate. Not included above.`, { cls: "aside" }));
+      const parts = [kwh((hs * watts.value) / 1000)];
+      if (grid.state === "ok") parts.push(grams(((hs * watts.value) / 1000) * grid.value));
+      lines.push(sumLine("Historical shadow estimate", parts.join(" · "), `The same figures applied to ${hoursOf(t.projected)} h of historical shadow estimate. Not included above.`, { cls: "aside" }));
     }
     sums.replaceChildren(...lines);
   }
 
-  // ---------- the ledger ----------
+  // ---------- one run attempt: in the run list, and on its own page ----------
   function sourceCell(r, names) {
     const u = r.run;
     const pr = u.pr_number !== null ? external(gh(`pull/${u.pr_number}`), `PR #${u.pr_number}`) : null;
@@ -683,12 +1163,34 @@
     sub.push(wf !== null ? clip(wf) : na(`workflow ${u.workflow_id}, name not available`));
     return [el("span", { class: "lab" }, main), el("span", { class: "sub lab" }, sub)];
   }
-  function commandsCell(t) {
-    if (t.commands === 0) return el("span", { class: "soft", text: "None recorded" });
-    const rest = [`${count(t.ran)} ran`];
-    if (t.exited_early) rest.push(`${count(t.exited_early)} exited early`);
-    if (t.failed) rest.push(`${count(t.failed)} failed`);
-    return [el("span", { class: "cmds", text: `${count(t.skipped)} of ${count(t.commands)} skipped` }), el("span", { class: "sub", text: rest.join(" · ") })];
+  // A cost figure. Dollars when any of Saved has a rate, with a bar of the share priced; "Not priced"
+  // for runners without a rate; "Not measured" for an older record or when the only savings found have
+  // no recorded duration. A zero estimate is never called free.
+  const costOfRun = (r) => ({ usd: usdOf(r), priced: pricedOf(r), realized: savedOf(r), unknown: r.savings.unknown, measured: cmpOf(r) ? 1 : 0 });
+  function costFigure({ usd: usdMicros, priced, realized, unknown, measured }) {
+    if (!measured) return el("span", { class: "na", title: "No Full and Stooped timings: left out of the totals", text: "Not measured" });
+    if (realized === 0) {
+      return unknown
+        ? el("span", { class: "na", title: `${plural(unknown, "skip or omission", "skips or omissions")} without a recorded duration: no measured saving to price`, text: "Not measured" })
+        : el("span", { class: "num soft", title: "Nothing saved", text: money(0) });
+    }
+    if (priced === 0) return el("span", { class: "na", title: `${exact(realized)} with no published rate`, text: "Not priced" });
+    const part = priced < realized;
+    return [
+      el("span", { class: "num", title: `${microsText(usdMicros)} for ${exact(priced)} of priced time${usdMicros === 0 ? ": rounds to $0, a free rate or under a millionth" : ""}${part ? `; ${exact(realized - priced)} not priced` : ""}`, text: money(usdMicros) }),
+      part ? el("span", { class: "vh", text: ` for ${share(priced, realized)} of Saved` }) : null,
+      part ? el("span", { class: "cov", "aria-hidden": "true", vars: { "--w": `${(priced / realized) * 100}%` } }) : null,
+    ];
+  }
+  // A run's Full and Stooped bars, on the scale of the largest run in view.
+  function compareCell(r, max) {
+    const c = cmpOf(r);
+    if (!c || !c.matched) return el("span", { class: "na", title: c ? "No command in this attempt has both timings" : "An older record: no Full and Stooped timings", text: c ? "Not paired" : "Older record" });
+    const w = (v) => `${max > 0 && v > 0 ? Math.max(0.6, (v / max) * 100) : 0}%`;
+    return el("span", { class: "duo", title: `Full ${dur(c.without_ms)}, Stooped ${dur(c.with_ms)}; ${pairedText(c.matched, c.unmatched)}` },
+      el("span", { class: "vh", text: `Full ${dur(c.without_ms)}, Stooped ${dur(c.with_ms)}` }),
+      el("span", { class: "duo-wo", "aria-hidden": "true", vars: { "--w": w(c.without_ms) } }),
+      el("span", { class: "duo-wi", "aria-hidden": "true", vars: { "--w": w(c.with_ms) } }));
   }
   function gapsCell(r) {
     const s = r.savings;
@@ -702,7 +1204,7 @@
   }
   const rowId = (k) => `run-${k.replace("/", "-")}`;
 
-  function rowFor(r, max, names) {
+  function rowFor(r, cmax, names) {
     const u = r.run;
     const s = r.savings;
     const k = keyOf(r);
@@ -712,105 +1214,224 @@
       title: `${iso(u.started_at)}. ${isOpen ? "Close" : "Open"} this run attempt.`, data: { key: k },
       on: { click: () => choose(isOpen ? null : k, { focus: k }) },
     }, chevron(), stamp(u.started_at));
-    const width = max > 0 ? (s.realized_ms / max) * 100 : 0;
-    const split = s.realized_ms > 0 ? (s.planner_ms / s.realized_ms) * 100 : 0;
+    const github = external(gh(`actions/runs/${u.id}/attempts/${u.attempt}`), "GitHub");
     return el("tr", { class: `run${isOpen ? " open" : ""}`, id: rowId(k), data: { key: k } },
       el("td", { class: "c-when" }, toggle),
-      el("td", { class: "c-run" }, el("span", { class: "m-label", text: "Run " }), external(gh(`actions/runs/${u.id}/attempts/${u.attempt}`), el("span", { class: "mono", text: String(u.id) })), el("span", { class: "sub", text: `attempt ${u.attempt}` })),
+      el("td", { class: "c-run" }, el("span", { class: "m-label", text: "Run " }),
+        base ? el("a", { class: "mono", href: pageOf(u), title: `The page for run ${u.id}, attempt ${u.attempt}`, text: String(u.id) }) : el("span", { class: "mono", text: String(u.id) }),
+        el("span", { class: "sub" }, `attempt ${u.attempt} · `, github)),
       el("td", { class: "c-source" }, sourceCell(r, names)),
       el("td", { class: "c-result" }, el("span", { class: `res-mark ${u.conclusion}`, text: RESULT_TEXT[u.conclusion] })),
-      el("td", { class: "c-cmds" }, commandsCell(r.totals)),
+      el("td", { class: "c-cmp" }, compareCell(r, cmax)),
+      el("td", { class: "c-cost" }, el("span", { class: "m-label", text: "Est. cost " }), costFigure(costOfRun(r))),
       el("td", { class: "c-saved" },
-        el("span", { class: "m-label", text: "Avoided " }),
-        el("span", { class: "num", title: `${exact(s.realized_ms)}: ${dur(s.planner_ms)} before jobs started, ${dur(s.post_launch_ms)} after`, text: dur(s.realized_ms) }),
-        el("span", { class: `mini${s.realized_ms ? "" : " zero"}`, "aria-hidden": "true", vars: { "--w": `${width}%`, "--split": `${split}%` } }),
+        el("span", { class: "m-label", text: "Saved " }),
+        cmpOf(r)
+          ? el("span", { class: "num", title: `${exact(s.realized_ms)}: ${dur(s.planner_ms)} in jobs not launched, ${dur(s.post_launch_ms)} in skipped commands`, text: dur(s.realized_ms) })
+          : el("span", { class: "na", title: "An older record: its own figure is shown in its details and left out of the totals", text: "Not measured" }),
         s.unknown ? el("span", { class: "gapnote", title: `${plural(s.unknown, "skip or omission", "skips or omissions")} with no recorded duration: their time is unknown and not included.`, text: `+ ${count(s.unknown)} untimed` }) : null),
-      el("td", { class: "c-shadow" }, el("span", { class: "m-label", text: "Shadow " }), el("span", { class: s.projected_ms ? "num" : "num soft", title: exact(s.projected_ms), text: dur(s.projected_ms) })),
+      shadow ? el("td", { class: "c-shadow" }, el("span", { class: "m-label", text: "Historical shadow " }), el("span", { class: s.projected_ms ? "num" : "num soft", title: exact(s.projected_ms), text: dur(s.projected_ms) })) : null,
       el("td", { class: "c-gaps" }, gapsCell(r)));
   }
 
-  function facts(title, rows) {
-    return el("section", null, el("h4", { text: title }), el("dl", null, rows.map(([label, value, cls]) => el("div", { class: cls ?? null }, el("dt", { text: label }), el("dd", { text: value })))));
+  function facts(title, rows, cls = null) {
+    return el("section", { class: cls }, el("h4", { text: title }), el("dl", null, rows.map(([label, value, rowCls]) => el("div", { class: rowCls ?? null }, el("dt", { text: label }), el("dd", null, value)))));
+  }
+  // Saved, in its two parts. An older record keeps its own figure here, apart and not counted.
+  function avoidedFacts(r) {
+    const s = r.savings;
+    const old = !cmpOf(r);
+    return facts(old ? "Older measure, not counted" : "Saved", [
+      ["Jobs not launched", dur(s.planner_ms)],
+      ["Commands skipped", dur(s.post_launch_ms)],
+      [old ? "Older figure" : "Total saved", dur(s.realized_ms), old ? "aside" : "sum"],
+      s.projected_ms ? ["Historical shadow estimate, not added", dur(s.projected_ms), "aside"] : null,
+      s.projected_ms || s.overlap_commands ? ["Counted once, as skips", count(s.overlap_commands)] : null,
+    ].filter(Boolean), old ? "old" : null);
+  }
+  function costFacts(r) {
+    const c = r.v === 2 ? r.cost : null;
+    const s = r.savings;
+    return facts("Estimated cost saved", [
+      ["Total", costFigure(costOfRun(r)), "sum"],
+      cmpOf(r) ? ["Priced time", dur(pricedOf(r))] : null,
+      cmpOf(r) ? ["Saved, not priced", dur(unpricedOf(r))] : null,
+      s.projected_ms ? ["Historical shadow, priced", c && c.projected_priced_ms ? `${money(c.projected_usd_micros)} for ${dur(c.projected_priced_ms)}` : "not priced", "aside"] : null,
+      s.projected_ms ? ["Historical shadow, not priced", dur(c ? c.projected_unpriced_ms : s.projected_ms), "aside"] : null,
+    ].filter(Boolean));
+  }
+  // Full and Stooped for one attempt: the two bars and what they cover.
+  function compareFacts(r) {
+    const c = cmpOf(r);
+    const box = el("section", { class: "cmp-facts" }, el("h4", { text: "Full and Stooped" }));
+    if (!c || !c.matched) {
+      box.append(el("p", { class: "soft", text: c ? "Not measured: no command in this attempt has both timings." : "Not measured: an older record with no Full and Stooped timings." }));
+      return box;
+    }
+    box.append(pairBars(c.without_ms, c.with_ms, { small: true }),
+      el("p", { class: "cmp-line" }, el("b", { text: `Saved ${dur(r.savings.realized_ms)}` }), ` ${ofFull(r.savings.realized_ms, c.without_ms)}. ${pairedText(c.matched, c.unmatched)}.`));
+    return box;
+  }
+  function evidenceFacts(s) {
+    return facts("Evidence", [
+      ["Without a recorded duration", count(s.unknown)],
+      ["Unverified planner receipts", count(s.unverified)],
+      ["Conflicting receipts", count(s.conflicts)],
+    ]);
   }
   function jobsFacts(t) {
-    const kinds = [["tracked", "Read in full"], ["partial", "Partly read"], ["unavailable", "No readable record"], ["untracked", "Without Stoop"], ["not_run", "Did not run"], ["pending", "Still running when reported"]];
+    const kinds = [["tracked", "Read in full"], ["partial", "Partly read"], ["unavailable", "No readable record"], ["untracked", "Not run by Stoop"], ["not_run", "Did not run"], ["pending", "Still running when reported"]];
     const bar = el("div", { class: "jobsbar", role: "img", "aria-label": kinds.map(([k, label]) => `${label}: ${count(t[k])}`).join(", ") },
       kinds.filter(([k]) => t[k] > 0).map(([k]) => el("span", { class: `j-${k}`, vars: { "flex-grow": String(t[k]) } })));
     return el("section", null, el("h4", { text: `Jobs (${count(t.jobs)})` }), bar,
       el("dl", null, kinds.map(([k, label]) => el("div", null, el("dt", { text: label }), el("dd", { text: count(t[k]) })))));
   }
-  function commandTable(r) {
+  function commandFacts(t) {
+    return facts(`Commands (${count(t.commands)})`, [
+      ["Skipped", count(t.skipped)],
+      ["Ran", count(t.ran)],
+      ["Exited early", count(t.exited_early)],
+      ["Failed", count(t.failed)],
+      ["Time in commands that ran", dur(t.command_ms)],
+      ["Proof lookups", dur(t.lookup_ms)],
+      ["Recorded job time", dur(t.runner_ms)],
+    ]);
+  }
+  // Where the attempt came from: its source, branch, workflow and commit, as GitHub reported them when
+  // this page was read.
+  function contextFacts(r) {
+    const u = r.run;
+    const wf = workflowOf(r, workflowNames());
+    const pr = u.pr_number !== null ? external(gh(`pull/${u.pr_number}`), `#${u.pr_number}`) : null;
+    let source;
+    if (u.ref_kind === "pull_request") source = pr ? ["Pull request ", pr] : ["Pull request ", na("(number not available)")];
+    else if (u.ref_kind === "merge_queue") source = pr ? ["Merge queue, for pull request ", pr] : "Merge queue";
+    else if (u.ref_kind === "branch") source = "Branch push";
+    else if (u.ref_kind === "tag") source = "Tag";
+    else source = "Other";
+    return facts("Where it came from", [
+      ["Source", source],
+      [u.ref_kind === "tag" ? "Tag" : "Branch", r.branch !== null ? el("span", { class: "mono", text: clip(r.branch) }) : na("not available")],
+      ["Workflow", wf !== null ? clip(wf) : na(`${u.workflow_id}, name not available`)],
+      ["Event", EVENT_TEXT[u.event]],
+      ["Result", el("span", { class: `res-mark ${u.conclusion}`, text: RESULT_TEXT[u.conclusion] })],
+      ["Commit", external(gh(`commit/${u.head_sha}`), el("span", { class: "mono", text: u.head_sha.slice(0, 7) }))],
+      ["Started (UTC)", stamp(u.started_at, true)],
+      ["Last updated (UTC)", stamp(u.updated_at, true)],
+    ], "origin");
+  }
+  function commandTable(r, heading) {
     if (r.commands === null) return el("p", { class: "cmd-note", text: "Command detail was not published for this run attempt." });
     if (!r.commands.length) return el("p", { class: "cmd-note", text: "This run attempt published command detail, and it listed no commands." });
-    const weight = (c) => Math.max(c.ms ?? 0, c.prior_ms ?? 0);
+    const paired = r.commands.some(pairOf);
+    const weight = (c) => Math.max(c.without_ms ?? 0, c.ms ?? 0, c.prior_ms ?? 0);
     const list = r.commands.slice().sort((a, b) => weight(b) - weight(a) || a.cmd.localeCompare(b.cmd));
     const time = (v) => (v === null ? el("span", { class: "soft", text: "not recorded" }) : el("span", { title: exact(v), text: dur(v) }));
+    const top = paired ? Math.max(1, ...list.filter(pairOf).map((c) => c.without_ms)) : 1;
+    const w = (v) => `${v > 0 ? Math.max(0.6, (v / top) * 100) : 0}%`;
+    // With pairs, each command shows the same three figures as the totals; without, what was recorded.
+    const head = paired ? ["Command digest", "Outcome", "Full", "Stooped", "Saved"] : ["Command digest", "Outcome", "Ran for", "Lookup", "Recorded duration"];
+    const cells = (c) => {
+      if (!paired) return [el("td", { class: "num" }, time(c.ms)), el("td", { class: "num" }, time(c.lookup_ms)), el("td", { class: "num" }, time(c.prior_ms))];
+      const p = pairOf(c);
+      if (!p) return [el("td", { class: "num soft", text: "not paired" }), el("td", { class: "num soft", text: "not paired" }), el("td", { class: "num soft", text: "unknown" })];
+      return [
+        el("td", { class: "num" }, time(p.without_ms)),
+        el("td", { class: "num" }, time(p.with_ms)),
+        el("td", { class: "num diff" },
+          el("span", { title: exact(p.without_ms - p.with_ms), text: dur(p.without_ms - p.with_ms) }),
+          el("span", { class: "duo-wo", "aria-hidden": "true", vars: { "--w": w(p.without_ms) } }),
+          el("span", { class: "duo-wi", "aria-hidden": "true", vars: { "--w": w(p.with_ms) } })),
+      ];
+    };
     return el("div", { class: "cmd-table" },
-      el("h4", { text: `Command timing (${plural(r.commands.length, "command")})` }),
-      el("p", { class: "cmd-note", text: `Commands appear as digests: the report never receives their names. A skipped command's recorded duration is the time its proof says it took when it last ran.${r.truncated ? " Only the first 1,024 commands were published for this attempt." : ""}` }),
-      el("div", { class: "scroll" }, el("table", null,
-        el("thead", null, el("tr", null, ["Command digest", "Outcome", "Ran for", "Lookup", "Recorded duration"].map((h) => el("th", { scope: "col", text: h })))),
+      el(heading, { text: `Command timing (${plural(r.commands.length, "command")})` }),
+      el("p", { class: "cmd-note", text: `Digests only; names never reach the report.${paired ? " A command that ran did the same work either way, so its Full and Stooped match. Unpaired commands are left out of both." : " A skipped command's recorded duration is its last run."}${r.truncated ? " Only the first 1,024 commands were published." : ""}` }),
+      el("div", { class: "scroll" }, el("table", { class: paired ? "paired" : null },
+        el("thead", null, el("tr", null, head.map((h) => el("th", { scope: "col", text: h })))),
         el("tbody", null, list.map((c) => el("tr", null,
           el("td", { class: "mono", title: c.cmd, text: c.cmd.slice(0, 12) }),
           el("td", { text: DECISION_TEXT[c.decision] }),
-          el("td", { class: "num" }, time(c.ms)),
-          el("td", { class: "num" }, time(c.lookup_ms)),
-          el("td", { class: "num" }, time(c.prior_ms))))))));
+          cells(c)))))));
   }
-  function detailFor(r) {
+  function attemptLinks(r, onPage) {
     const u = r.run;
-    const s = r.savings;
-    const t = r.totals;
-    const k = keyOf(r);
-    const links = [
+    return [
+      !onPage && base ? el("a", { class: "page-link", href: pageOf(u), text: "Open this attempt's page" }) : null,
       external(gh(`actions/runs/${u.id}/attempts/${u.attempt}`), "Run on GitHub"),
       external(gh(`commit/${u.head_sha}`), "Commit ", el("span", { class: "mono", text: u.head_sha.slice(0, 7) })),
       u.pr_number !== null ? external(gh(`pull/${u.pr_number}`), `Pull request #${u.pr_number}`) : null,
-      base && !single ? el("a", { href: `${base}/runs/${u.id}/attempts/${u.attempt}`, text: "Page for this attempt" }) : null,
-      base ? el("a", { href: `${base}/runs/${u.id}/attempts/${u.attempt}/data.json`, download: `${slug}-run-${u.id}-attempt-${u.attempt}.json`, text: "This attempt as JSON" }) : null,
+      base ? el("a", { href: `${pageOf(u)}/data.json`, download: `${slug}-run-${u.id}-attempt-${u.attempt}.json`, text: "This attempt as JSON" }) : null,
+      onPage && base && u.pr_number !== null ? el("a", { href: fromHistory({ query: `#${u.pr_number}` }), text: `Runs for pull request #${u.pr_number}` }) : null,
+      onPage && base ? el("a", { href: fromHistory({ workflow: String(u.workflow_id) }), text: "Runs of this workflow" }) : null,
     ].filter(Boolean);
+  }
+  // What else is loaded beside an attempt: the run's other attempts, and the rest of its pull
+  // request, merge queue runs included.
+  function related(r) {
+    const u = r.run;
+    const held = [...store.values()];
+    const parts = [];
+    const others = held.filter((x) => x.run.id === u.id && x.run.attempt !== u.attempt).sort((a, b) => a.run.attempt - b.run.attempt);
+    if (others.length && base) {
+      parts.push(el("p", null, `Also loaded from run ${u.id}: `, spaced(others.map((x) => el("a", { href: pageOf(x.run), text: `attempt ${x.run.attempt}` }))), "."));
+    }
+    if (u.pr_number !== null) {
+      const g = tallyOf(held.filter((x) => x.run.pr_number === u.pr_number));
+      parts.push(g.runs > 1
+        ? el("p", null,
+          `Pull request #${u.pr_number} has ${plural(g.runs, "run attempt")} loaded${g.queue ? `, ${count(g.queue)} of them in the merge queue` : ""}, ${dur(g.realized)} saved between them. `,
+          drill({ query: `#${u.pr_number}` }, `Show only pull request #${u.pr_number}`))
+        : el("p", { text: `This is the only run attempt loaded for pull request #${u.pr_number}.` }));
+    }
+    return parts.length ? el("div", { class: "related" }, el("h4", { text: "Related runs loaded" }), parts) : null;
+  }
+  function detailFor(r) {
+    const u = r.run;
+    const k = keyOf(r);
     const panel = el("div", { class: "panel" },
       el("h3", { text: `Run ${u.id}, attempt ${u.attempt}` }),
       el("p", { class: "when", text: `${RESULT_TEXT[u.conclusion]} · ${EVENT_TEXT[u.event]} · started ${stamp(u.started_at, true)} UTC · last updated ${stamp(u.updated_at, true)} UTC` }),
-      el("ul", { class: "links" }, links.map((a) => el("li", null, a))),
-      el("div", { class: "facts" },
-        facts("Command time avoided", [
-          ["Before jobs started", dur(s.planner_ms)],
-          ["After jobs started", dur(s.post_launch_ms)],
-          ["Total avoided", dur(s.realized_ms), "sum"],
-          ["Shadow estimate, not added", dur(s.projected_ms), "aside"],
-          ["Counted once, as skips", count(s.overlap_commands)],
-        ]),
-        facts("Evidence", [
-          ["Without a recorded duration", count(s.unknown)],
-          ["Unverified planner receipts", count(s.unverified)],
-          ["Conflicting receipts", count(s.conflicts)],
-        ]),
-        jobsFacts(t),
-        facts(`Commands (${count(t.commands)})`, [
-          ["Skipped", count(t.skipped)],
-          ["Ran", count(t.ran)],
-          ["Exited early", count(t.exited_early)],
-          ["Failed", count(t.failed)],
-          ["Time in commands that ran", dur(t.command_ms)],
-          ["Proof lookups", dur(t.lookup_ms)],
-          ["Recorded job time", dur(t.runner_ms)],
-        ])),
-      commandTable(r));
-    return el("tr", { class: "detail", id: `${rowId(k)}-detail` }, el("td", { colspan: "8" }, panel));
+      el("ul", { class: "links" }, attemptLinks(r, false).map((a) => el("li", null, a))),
+      compareFacts(r),
+      el("div", { class: "facts" }, avoidedFacts(r), costFacts(r), evidenceFacts(r.savings), jobsFacts(r.totals), commandFacts(r.totals)),
+      related(r),
+      commandTable(r, "h4"));
+    return el("tr", { class: "detail", id: `${rowId(k)}-detail` }, el("td", { colspan: shadow ? "9" : "8" }, panel));
+  }
+  function renderAttempt() {
+    const section = byId("attempt");
+    const r = single ? store.get(single) ?? null : null;
+    section.hidden = r === null;
+    const body = byId("attempt-body");
+    if (r === null || body.childElementCount) return;
+    body.replaceChildren(
+      el("div", { class: "block", id: "attempt-summary" },
+        el("h3", { text: "Summary" }),
+        el("ul", { class: "links" }, attemptLinks(r, true).map((a) => el("li", null, a))),
+        el("div", { class: "facts" }, avoidedFacts(r), costFacts(r), evidenceFacts(r.savings), contextFacts(r))),
+      el("div", { class: "block", id: "attempt-jobs" },
+        el("h3", { text: "Jobs and commands" }),
+        el("div", { class: "facts" }, jobsFacts(r.totals), commandFacts(r.totals))),
+      el("div", { class: "block", id: "attempt-commands" }, commandTable(r, "h3")));
   }
 
   function sorter(a, b) {
-    if (order.key === "saved") return order.dir * (a.savings.realized_ms - b.savings.realized_ms) || -chrono(a, b);
+    // Older records, with no Saved of their own in the totals, sort below every measured one.
+    const saved = (r) => (cmpOf(r) ? r.savings.realized_ms : -1);
+    if (order.key === "saved") return order.dir * (saved(a) - saved(b)) || -chrono(a, b);
+    // Not priced sorts below a priced zero, so "most first" never leads with an unknown.
+    const worth = (r) => (pricedOf(r) > 0 || (cmpOf(r) && r.savings.realized_ms === 0 && !r.savings.unknown) ? usdOf(r) : -1);
+    if (order.key === "cost") return order.dir * (worth(a) - worth(b)) || -chrono(a, b);
     return order.dir * chrono(a, b);
   }
   function renderLedger(rows) {
     const section = byId("ledger");
-    section.hidden = store.size === 0;
+    section.hidden = Boolean(single) || store.size === 0;
     if (section.hidden) return;
     const names = workflowNames();
     const sorted = rows.slice().sort(sorter);
-    const max = sorted.reduce((m, r) => Math.max(m, r.savings.realized_ms), 0);
+    const max = sorted.reduce((m, r) => Math.max(m, cmpOf(r)?.without_ms ?? 0), 0);
     const frag = document.createDocumentFragment();
     for (const r of sorted) {
       frag.append(rowFor(r, max, names));
@@ -824,10 +1445,11 @@
     }
     const empty = byId("empty");
     empty.hidden = rows.length > 0;
-    empty.textContent = rows.length ? "" : "No loaded run attempt matches the filters.";
-    byId("ledger-note").textContent = single
-      ? "The run attempt this page is about, opened."
-      : `${plural(rows.length, "run attempt")}${filtering() ? ` of ${count(store.size)} loaded` : ""}. Open a row for its jobs, commands and links.`;
+    empty.replaceChildren(...(rows.length ? [] : [
+      el("p", null, "No loaded run attempt matches the filters.", next !== null && !stale ? " Older attempts are kept but not loaded yet, so they were not searched." : ""),
+      el("button", { type: "button", class: "quiet", on: { click: clearFilters } }, "Clear filters"),
+    ]));
+    byId("ledger-note").textContent = `${plural(rows.length, "run attempt")}${filtering() ? ` of ${count(store.size)} loaded` : ""}. Open a row for its jobs, commands and cost.`;
   }
 
   function choose(k, { focus = null, scroll = false } = {}) {
@@ -847,34 +1469,39 @@
     const rows = [...store.values()].filter(matches);
     const t = sum(rows);
     current = { rows, t };
+    shadow = t.projected > 0;
+    for (const node of document.querySelectorAll("[data-shadow]")) node.hidden = !shadow;
+    byId("runs").classList.toggle("with-shadow", shadow);
     const has = store.size > 0;
+    byId("nothing").hidden = Boolean(single) || has || next !== null;
+    byId("overview").hidden = Boolean(single) || (!has && next === null);
     byId("filters").hidden = !has || Boolean(single);
     byId("f-clear").disabled = !filtering();
-    byId("statement").hidden = !has && next === null;
+    byId("statement").hidden = !has;
     renderBand(t, rows);
     renderTally(t);
     renderCoverage();
+    renderFiltered(rows);
+    renderWhere(rows, t);
     renderCharts(rows, t);
     renderWorth(t);
     renderLedger(rows);
+    renderAttempt();
+    renderSections();
   }
 
   const form = byId("filters");
   form.addEventListener("submit", (event) => event.preventDefault());
   form.addEventListener("reset", (event) => {
     event.preventDefault();
-    Object.assign(filter, { source: "all", workflow: "all", query: "", gaps: false });
-    byId("f-source").value = "all";
-    byId("f-workflow").value = "all";
-    byId("f-query").value = "";
-    byId("f-gaps").checked = false;
-    renderAll();
+    clearFilters();
   });
-  byId("f-source").addEventListener("change", (event) => { filter.source = event.target.value; renderAll(); });
-  byId("f-workflow").addEventListener("change", (event) => { filter.workflow = event.target.value; renderAll(); });
-  byId("f-query").addEventListener("input", (event) => { filter.query = event.target.value; renderAll(); });
-  byId("f-gaps").addEventListener("change", (event) => { filter.gaps = event.target.checked; renderAll(); });
-  for (const id of ["s-price", "s-watts", "s-grid"]) byId(id).addEventListener("input", () => renderWorth(current.t));
+  byId("f-source").addEventListener("change", (event) => { filter.source = event.target.value; changed(); });
+  byId("f-workflow").addEventListener("change", (event) => { filter.workflow = event.target.value; changed(); });
+  byId("f-query").addEventListener("input", (event) => { filter.query = event.target.value.slice(0, 200); changed(); });
+  byId("f-gaps").addEventListener("change", (event) => { filter.gaps = event.target.checked; changed(); });
+  byId("f-unpriced").addEventListener("change", (event) => { filter.unpriced = event.target.checked; changed(); });
+  for (const id of ["s-watts", "s-grid"]) byId(id).addEventListener("input", () => renderWorth(current.t));
   for (const button of document.querySelectorAll("#runs .sort")) {
     button.addEventListener("click", () => {
       const key = button.dataset.sort;
@@ -896,9 +1523,14 @@
         done = false;
       }
       if (done) {
+        gone = true;
         watch.disconnect();
+        spy.disconnect();
+        fit.disconnect();
         store.clear();
-        byId("main").replaceChildren(el("p", { class: "fatal", role: "status", text: "You are signed out. Reload the page to sign in again." }));
+        byId("stoop-data")?.remove();
+        byId("main").replaceChildren(el("p", { class: "fatal notice", role: "status" }, "You are signed out, and this page no longer holds the report. ",
+          el("a", { href: `/auth/login?return=${encodeURIComponent(location.pathname)}`, text: "Sign in again" })));
         out.hidden = true;
         return;
       }
@@ -906,6 +1538,9 @@
       byId("coverage").append(el("span", { role: "status", text: "Signing out did not work. Try again." }));
     });
   }
+
+  const fit = new ResizeObserver(measureStrip);
+  fit.observe(byId("sections"));
 
   let width = 0;
   const watch = new ResizeObserver(() => {
@@ -918,8 +1553,17 @@
   });
   watch.observe(byId("plot-days"));
 
+  const start = readHash();
+  if (start.filter && !single) Object.assign(filter, start.filter);
+  renderHeading();
   renderFilterOptions();
+  byId("f-query").value = filter.query;
+  byId("f-gaps").checked = filter.gaps;
+  byId("f-unpriced").checked = filter.unpriced;
   renderAll();
   width = byId("plot-days").clientWidth;
-  if (single) byId(rowId(single))?.querySelector(".toggle")?.setAttribute("aria-current", "page");
+  keep();
+  window.addEventListener("popstate", arrive);
+  window.addEventListener("hashchange", arrive);
+  if (start.section) requestAnimationFrame(() => show(start.section));
 })();

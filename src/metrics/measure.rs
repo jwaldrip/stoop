@@ -29,7 +29,54 @@ pub(crate) struct Counters {
     pub inputs_checked: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Contribution {
+    pub counters: Counters,
+    pub baseline_ms: Option<u64>,
+    pub work_ms: Option<u64>,
+}
+
+impl Contribution {
+    #[cfg(unix)]
+    pub(crate) fn combined_baseline(self, previous: Option<u64>) -> Option<u64> {
+        previous
+            .zip(self.baseline_ms)
+            .and_then(|(before, added)| before.checked_add(added))
+            .filter(|&value| value <= super::job::MAX_BASELINE_MS)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn combined_work(self, previous: Option<u64>) -> Option<u64> {
+        previous
+            .zip(self.work_ms)
+            .and_then(|(before, added)| before.checked_add(added))
+            .filter(|&value| value <= super::job::MAX_BASELINE_MS)
+    }
+}
+
 impl Measure {
+    pub(crate) fn timed_contribution(self, invocation_ms: u64) -> Option<Contribution> {
+        let counters = self.contribution(invocation_ms)?;
+        let baseline_ms = match self {
+            Self::None => return None,
+            Self::Overhead | Self::ExplainRun => Some(0),
+            Self::Skip { duration_ms, .. } => duration_ms,
+            Self::Ran { command_ms } if command_ms <= invocation_ms => Some(command_ms),
+            Self::Ran { .. } => None,
+        };
+        let work_ms = match self {
+            Self::None => return None,
+            Self::Overhead | Self::ExplainRun => Some(0),
+            Self::Skip { duration_ms, .. } => duration_ms.map(|_| 0),
+            Self::Ran { .. } => baseline_ms,
+        };
+        Some(Contribution {
+            counters,
+            baseline_ms,
+            work_ms,
+        })
+    }
+
     pub(crate) fn contribution(self, invocation_ms: u64) -> Option<Counters> {
         let mut c = Counters::default();
         match self {
@@ -85,6 +132,80 @@ impl Counters {
 #[cfg(test)]
 mod tests {
     use super::{Counters, Measure};
+
+    #[cfg(unix)]
+    #[test]
+    fn incomplete_and_out_of_range_baselines_remain_unknown() {
+        let known = Measure::Ran { command_ms: 1 }
+            .timed_contribution(1)
+            .unwrap();
+        assert_eq!(
+            known.combined_baseline(Some(1_209_599_999)),
+            Some(1_209_600_000)
+        );
+        assert_eq!(known.combined_baseline(Some(1_209_600_000)), None);
+        assert_eq!(known.combined_baseline(Some(u64::MAX)), None);
+        assert_eq!(known.combined_baseline(None), None);
+        let unknown = Measure::Skip {
+            duration_ms: None,
+            age_s: 0,
+            inputs: 0,
+        }
+        .timed_contribution(1)
+        .unwrap();
+        assert_eq!(unknown.combined_baseline(Some(0)), None);
+    }
+
+    #[test]
+    fn baseline_tracks_only_known_command_time() {
+        assert_eq!(
+            Measure::Overhead.timed_contribution(5).unwrap().baseline_ms,
+            Some(0)
+        );
+        assert_eq!(
+            Measure::ExplainRun
+                .timed_contribution(5)
+                .unwrap()
+                .baseline_ms,
+            Some(0)
+        );
+        assert_eq!(
+            Measure::Ran { command_ms: 90 }
+                .timed_contribution(100)
+                .unwrap()
+                .baseline_ms,
+            Some(90)
+        );
+        assert_eq!(
+            Measure::Ran { command_ms: 101 }
+                .timed_contribution(100)
+                .unwrap()
+                .baseline_ms,
+            None
+        );
+        assert_eq!(
+            Measure::Skip {
+                duration_ms: Some(150),
+                age_s: 0,
+                inputs: 0
+            }
+            .timed_contribution(100)
+            .unwrap()
+            .baseline_ms,
+            Some(150)
+        );
+        assert_eq!(
+            Measure::Skip {
+                duration_ms: None,
+                age_s: 0,
+                inputs: 0
+            }
+            .timed_contribution(100)
+            .unwrap()
+            .baseline_ms,
+            None
+        );
+    }
 
     #[test]
     fn contribution_table() {

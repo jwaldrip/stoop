@@ -7,10 +7,18 @@ import (
 	"strings"
 
 	"github.com/jwaldrip/stoop/collector/internal/logx"
+	"github.com/jwaldrip/stoop/collector/internal/reportentry"
 	"github.com/jwaldrip/stoop/collector/internal/totals"
 )
 
 func badgePath(path string) (string, string, bool) {
+	if strings.HasPrefix(path, "/r/") {
+		name := strings.TrimPrefix(path, "/r/")
+		if validBadgeHandle(name) {
+			return name, "html", true
+		}
+		return "", "", false
+	}
 	if !strings.HasPrefix(path, "/b/") {
 		return "", "", false
 	}
@@ -25,15 +33,19 @@ func badgePath(path string) (string, string, bool) {
 	} else {
 		return "", "", false
 	}
+	return name, ext, validBadgeHandle(name)
+}
+
+func validBadgeHandle(name string) bool {
 	if len(name) != 26 {
-		return "", "", false
+		return false
 	}
 	for _, c := range []byte(name) {
 		if (c < 'a' || c > 'z') && (c < '2' || c > '7') {
-			return "", "", false
+			return false
 		}
 	}
-	return name, ext, true
+	return true
 }
 
 func (h *Handler) read(w http.ResponseWriter, r *http.Request) {
@@ -47,8 +59,16 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	if ext == "json" {
+		w.WriteHeader(http.StatusGone)
+		return
+	}
+	if ext == "html" {
+		reportentry.Serve(w, false)
+		return
+	}
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	// Keep ServeHTTP's no-store policy for totals, badge JSON and badge images alike.
+	// Keep ServeHTTP's no-store policy for totals and badge images alike.
 	if h.Reads == nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -62,11 +82,7 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request) {
 	} else {
 		var result totals.Badge
 		result, err = h.Reads.Badge(ctx, id, h.BadgeReadsAccepted, h.Limits.Badge)
-		if ext == "svg" {
-			body = result.SVG
-		} else {
-			body = result.JSON
-		}
+		body = result.SVG
 	}
 	if errors.Is(err, totals.ErrDisabled) {
 		w.WriteHeader(http.StatusGone)

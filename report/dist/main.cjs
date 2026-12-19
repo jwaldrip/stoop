@@ -5459,7 +5459,7 @@ var require_body = __commonJS({
         }
       });
     }
-    function extractBody2(object, keepalive = false) {
+    function extractBody(object, keepalive = false) {
       let stream4 = null;
       if (object instanceof ReadableStream) {
         stream4 = object;
@@ -5600,7 +5600,7 @@ Content-Type: ${value.type || "application/octet-stream"}\r
         assert(!util3.isDisturbed(object), "The body has already been consumed.");
         assert(!object.locked, "The stream is locked.");
       }
-      return extractBody2(object, keepalive);
+      return extractBody(object, keepalive);
     }
     function cloneBody(instance, body2) {
       const [out1, out2] = body2.stream.tee();
@@ -5718,7 +5718,7 @@ Content-Type: ${value.type || "application/octet-stream"}\r
       return mimeType;
     }
     module2.exports = {
-      extractBody: extractBody2,
+      extractBody,
       safelyExtractBody,
       cloneBody,
       mixinBody,
@@ -5791,7 +5791,7 @@ var require_client_h1 = __commonJS({
     var kIdleSocketValidation = /* @__PURE__ */ Symbol("kIdleSocketValidation");
     var kIdleSocketValidationTimeout = /* @__PURE__ */ Symbol("kIdleSocketValidationTimeout");
     var kSocketUsed = /* @__PURE__ */ Symbol("kSocketUsed");
-    var extractBody2;
+    var extractBody;
     async function lazyllhttp() {
       const llhttpWasmData = process.env.JEST_WORKER_ID ? require_llhttp_wasm() : void 0;
       let mod;
@@ -6458,10 +6458,10 @@ var require_client_h1 = __commonJS({
       let { body: body2, headers, contentLength: contentLength2 } = request2;
       const expectsPayload = method === "PUT" || method === "POST" || method === "PATCH" || method === "QUERY" || method === "PROPFIND" || method === "PROPPATCH";
       if (util3.isFormDataLike(body2)) {
-        if (!extractBody2) {
-          extractBody2 = require_body().extractBody;
+        if (!extractBody) {
+          extractBody = require_body().extractBody;
         }
-        const [bodyStream, contentType2] = extractBody2(body2);
+        const [bodyStream, contentType2] = extractBody(body2);
         if (request2.contentType == null) {
           headers.push("content-type", contentType2);
         }
@@ -6893,7 +6893,7 @@ var require_client_h2 = __commonJS({
       kHTTPContext
     } = require_symbols();
     var kOpenStreams = /* @__PURE__ */ Symbol("open streams");
-    var extractBody2;
+    var extractBody;
     var h2ExperimentalWarned = false;
     var http22;
     try {
@@ -7169,8 +7169,8 @@ var require_client_h2 = __commonJS({
       }
       let contentLength2 = util3.bodyLength(body2);
       if (util3.isFormDataLike(body2)) {
-        extractBody2 ??= require_body().extractBody;
-        const [bodyStream, contentType2] = extractBody2(body2);
+        extractBody ??= require_body().extractBody;
+        const [bodyStream, contentType2] = extractBody(body2);
         headers["content-type"] = contentType2;
         body2 = bodyStream.stream;
         contentLength2 = bodyStream.length;
@@ -12372,7 +12372,7 @@ var require_response = __commonJS({
   "node_modules/undici/lib/web/fetch/response.js"(exports2, module2) {
     "use strict";
     var { Headers: Headers2, HeadersList, fill, getHeadersGuard, setHeadersGuard, setHeadersList } = require_headers();
-    var { extractBody: extractBody2, cloneBody, mixinBody, hasFinalizationRegistry, streamRegistry, bodyUnusable } = require_body();
+    var { extractBody, cloneBody, mixinBody, hasFinalizationRegistry, streamRegistry, bodyUnusable } = require_body();
     var util3 = require_util();
     var nodeUtil = require("node:util");
     var { kEnumerableProperty } = util3;
@@ -12413,7 +12413,7 @@ var require_response = __commonJS({
         const bytes = textEncoder.encode(
           serializeJavascriptValueToJSONString(data)
         );
-        const body2 = extractBody2(bytes);
+        const body2 = extractBody(bytes);
         const responseObject = fromInnerResponse(makeResponse({}), "response");
         initializeResponse(responseObject, init, { body: body2[0], type: "application/json" });
         return responseObject;
@@ -12454,7 +12454,7 @@ var require_response = __commonJS({
         setHeadersList(this[kHeaders], this[kState].headersList);
         let bodyWithType = null;
         if (body2 != null) {
-          const [extractedBody, type] = extractBody2(body2);
+          const [extractedBody, type] = extractBody(body2);
           bodyWithType = { body: extractedBody, type };
         }
         initializeResponse(this, init, bodyWithType);
@@ -12812,7 +12812,7 @@ var require_dispatcher_weakref = __commonJS({
 var require_request2 = __commonJS({
   "node_modules/undici/lib/web/fetch/request.js"(exports2, module2) {
     "use strict";
-    var { extractBody: extractBody2, mixinBody, cloneBody, bodyUnusable } = require_body();
+    var { extractBody, mixinBody, cloneBody, bodyUnusable } = require_body();
     var { Headers: Headers2, fill: fillHeaders, HeadersList, setHeadersGuard, getHeadersGuard, setHeadersList, getHeadersList } = require_headers();
     var { FinalizationRegistry: FinalizationRegistry2 } = require_dispatcher_weakref()();
     var util3 = require_util();
@@ -13111,7 +13111,7 @@ var require_request2 = __commonJS({
         }
         let initBody = null;
         if (init.body != null) {
-          const [extractedBody, contentType2] = extractBody2(
+          const [extractedBody, contentType2] = extractBody(
             init.body,
             request2.keepalive
           );
@@ -13554,7 +13554,7 @@ var require_fetch = __commonJS({
     } = require_util2();
     var { kState, kDispatcher } = require_symbols2();
     var assert = require("node:assert");
-    var { safelyExtractBody, extractBody: extractBody2 } = require_body();
+    var { safelyExtractBody, extractBody } = require_body();
     var {
       redirectStatusSet,
       nullBodyStatus,
@@ -13910,7 +13910,7 @@ var require_fetch = __commonJS({
           const serializedFullLength = isomorphicEncode(`${fullLength}`);
           const type = blob.type;
           if (!request2.headersList.contains("range", true)) {
-            const bodyWithType = extractBody2(blob);
+            const bodyWithType = extractBody(blob);
             response.statusText = "OK";
             response.body = bodyWithType[0];
             response.headersList.set("content-length", serializedFullLength, true);
@@ -13935,7 +13935,7 @@ var require_fetch = __commonJS({
               }
             }
             const slicedBlob = blob.slice(rangeStart, rangeEnd, type);
-            const slicedBodyWithType = extractBody2(slicedBlob);
+            const slicedBodyWithType = extractBody(slicedBlob);
             response.body = slicedBodyWithType[0];
             const serializedSlicedLength = isomorphicEncode(`${slicedBlob.size}`);
             const contentRange = buildContentRange(rangeStart, rangeEnd, fullLength);
@@ -106385,6 +106385,8 @@ var import_node_path = __toESM(require("node:path"), 1);
 // src/lib/metrics-line.js
 var import_node_crypto4 = require("node:crypto");
 var fields = ["v", "source", "report", "seq", "project", "checks", "skipped", "skipped_unknown", "saved_ms", "overhead_ms", "largest_saved_ms", "longest_unchanged_s", "inputs_checked"];
+var timedFields = [...fields, "baseline_ms"];
+var workFields = [...timedFields, "work_ms"];
 function projectFor(repository) {
   return (0, import_node_crypto4.createHash)("sha256").update(`stoop metrics project v1
 github.com/${repository.toLowerCase()}`).digest("hex");
@@ -106397,16 +106399,34 @@ function validateBody(body2, repository) {
   } catch {
     return false;
   }
-  if (!r || typeof r !== "object" || Array.isArray(r) || Object.keys(r).join(",") !== fields.join(",") || JSON.stringify(r) !== body2) return false;
+  if (!r || typeof r !== "object" || Array.isArray(r)) return false;
+  const timed = Object.hasOwn(r, "baseline_ms");
+  const work = Object.hasOwn(r, "work_ms");
+  const expected = work ? workFields : timed ? timedFields : fields;
+  const keys = Object.keys(r);
+  if (keys.length !== expected.length || keys.some((key, i) => key !== expected[i]) || JSON.stringify(r) !== body2) return false;
   const bounded = (key, min, max) => Number.isSafeInteger(r[key]) && r[key] >= min && r[key] <= max;
-  return r.v === 1 && ["github-actions", "developer"].includes(r.source) && /^[0-9a-f]{32}$/.test(r.report) && /^[0-9a-f]{64}$/.test(r.project) && (!repository || r.project === projectFor(repository)) && bounded("seq", 1, 1e6) && (r.source !== "developer" || r.seq === 1) && bounded("checks", 1, 1e6) && bounded("skipped", 0, r.checks) && bounded("skipped_unknown", 0, r.skipped) && bounded("saved_ms", 0, 6048e5) && bounded("overhead_ms", 0, 6048e5) && bounded("largest_saved_ms", 0, Math.min(432e6, r.saved_ms)) && bounded("longest_unchanged_s", 0, 31536e3) && bounded("inputs_checked", 0, 1e10) && (r.saved_ms === 0 || r.skipped > r.skipped_unknown);
+  return r.v === 1 && ["github-actions", "developer"].includes(r.source) && /^[0-9a-f]{32}$/.test(r.report) && /^[0-9a-f]{64}$/.test(r.project) && (!repository || r.project === projectFor(repository)) && bounded("seq", 1, 1e6) && (r.source !== "developer" || r.seq === 1) && bounded("checks", 1, 1e6) && bounded("skipped", 0, r.checks) && bounded("skipped_unknown", 0, r.skipped) && bounded("saved_ms", 0, 6048e5) && bounded("overhead_ms", 0, 6048e5) && bounded("largest_saved_ms", 0, Math.min(432e6, r.saved_ms)) && bounded("longest_unchanged_s", 0, 31536e3) && bounded("inputs_checked", 0, 1e10) && (r.saved_ms === 0 || r.skipped > r.skipped_unknown) && (!timed || r.source === "github-actions" && r.skipped_unknown === 0 && bounded("baseline_ms", r.saved_ms, 12096e5)) && (!work || timed && bounded("work_ms", 0, r.baseline_ms) && r.baseline_ms - r.work_ms >= r.saved_ms && (r.skipped !== 0 || r.work_ms === r.baseline_ms));
 }
-function extractBody(log2, repository) {
-  const lines = log2.split(/\r?\n/).map((line) => line.replace(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z\s*/, ""));
-  const matches = lines.filter((line) => line.startsWith("stoop: metrics-v1 "));
-  if (matches.length !== 1 || !/^stoop: metrics-v1 \{[^\r\n]*\}$/.test(matches[0])) return null;
-  const body2 = matches[0].slice("stoop: metrics-v1 ".length);
-  return validateBody(body2, repository) ? body2 : null;
+function extractMetrics(log2, repository) {
+  let base, companion;
+  for (const match of log2.matchAll(/(?:^|\n)(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z[ \t]*)?stoop: metrics-v1( |-timed)([^\n]*)/g)) {
+    const text = match[2].replace(/\r$/, "");
+    if (match[1] === " ") {
+      if (base !== void 0) return null;
+      base = text;
+    } else {
+      companion = companion === void 0 && text.startsWith(" ") ? text.slice(1) : null;
+    }
+  }
+  if (!base || !validateBody(base, repository)) return null;
+  if (companion && validateBody(companion, repository)) {
+    const { baseline_ms, work_ms, ...original } = JSON.parse(companion);
+    if (baseline_ms !== void 0 && work_ms !== void 0 && JSON.stringify(original) === base) {
+      return { base, timed: companion };
+    }
+  }
+  return { base, timed: null };
 }
 
 // src/report.js
@@ -106422,7 +106442,8 @@ function collectorOrigin(value) {
   return url2.origin;
 }
 async function report({ env, coreApi, fetcher = fetch, artifact = new DefaultArtifactClient(), sleep = pause }) {
-  const counts = { reported: 0, skipped: 0, refused: 0, failed: 0 };
+  const counts = { reported: 0, timed: 0, skipped: 0, refused: 0, failed: 0 };
+  let incomplete;
   const request2 = async (url2, token, options = {}) => fetcher(url2, { ...options, signal: AbortSignal.timeout(3e4), headers: {
     accept: "application/vnd.github+json",
     "x-github-api-version": "2022-11-28",
@@ -106451,6 +106472,8 @@ async function report({ env, coreApi, fetcher = fetch, artifact = new DefaultArt
     const max = integer("max-jobs", "256");
     const token = input("github-token", env.GITHUB_TOKEN || "");
     const origin = collectorOrigin(input("collector-origin", "https://metrics.stoop.build"));
+    const target = new URL(origin);
+    const timingAllowed = origin === "https://metrics.stoop.build" || target.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(target.hostname);
     const base = `${env.GITHUB_API_URL || "https://api.github.com"}/repos/${repo}`;
     const run = event.workflow_run;
     if (!Number.isSafeInteger(run.id) || !Number.isSafeInteger(run.run_attempt)) throw new Error("invalid run identity");
@@ -106463,36 +106486,64 @@ async function report({ env, coreApi, fetcher = fetch, artifact = new DefaultArt
       if (!response.ok && !(response.status >= 300 && response.status < 400)) throw new Error(`GitHub API HTTP ${response.status}`);
       return response;
     };
-    const jobs = [];
-    for (let page = 1; jobs.length < max; page++) {
-      const response = await api(`${base}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100&page=${page}`);
-      if (!response) break;
-      const data = await response.json();
-      if (!Array.isArray(data.jobs)) throw new Error("invalid jobs response");
-      jobs.push(...data.jobs);
-      if (data.jobs.length < 100) break;
+    const completed = [];
+    const pageSize = 50;
+    const scanLimit = Math.max(1e4, max);
+    let listed = 0, expected;
+    for (let page = 1; max > 0; page++) {
+      const response = await api(`${base}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=${pageSize}&page=${page}`);
+      if (!response) {
+        incomplete = "GitHub API reserve reached";
+        break;
+      }
+      const { jobs, total_count: total } = await response.json();
+      if (!Array.isArray(jobs) || jobs.length > pageSize || page > 1 && total !== expected || total !== void 0 && (!Number.isSafeInteger(total) || total < listed + jobs.length)) {
+        throw new Error("invalid jobs response");
+      }
+      expected = total;
+      listed += jobs.length;
+      for (const job of jobs) {
+        if (job.status === "completed" && ["success", "failure"].includes(job.conclusion)) completed.push(job);
+      }
+      const last = expected === void 0 ? jobs.length < pageSize : listed === expected;
+      if (!last && jobs.length < pageSize) throw new Error("incomplete job listing");
+      if (completed.length > max || completed.length === max && !last) {
+        incomplete = "max-jobs reached";
+        break;
+      }
+      if (last) break;
+      if (listed >= scanLimit) {
+        incomplete = "job listing limit reached";
+        break;
+      }
     }
-    const completed = jobs.filter((job) => job.status === "completed" && ["success", "failure"].includes(job.conclusion));
-    const matching = completed.filter((job) => job.steps?.some((step) => /stoop/i.test(step.name)));
+    const seen = /* @__PURE__ */ new Set();
     let oidc;
     let consecutive = 0;
-    for (const job of (matching.length ? matching : completed).slice(0, max)) {
-      if (remaining < reserve || consecutive >= 5) break;
+    for (let i = 0; i < completed.length && i < max; i++) {
+      if (consecutive >= 5) {
+        incomplete = "five consecutive reporting errors";
+        break;
+      }
+      const job = completed[i];
       try {
         const response = await api(`${base}/actions/jobs/${job.id}/logs`);
-        if (!response) break;
+        if (!response) {
+          incomplete = "GitHub API reserve reached";
+          break;
+        }
         let log2;
         if (response.status >= 300 && response.status < 400) {
           const location = response.headers.get("location");
           if (!location) throw new Error("missing log redirect");
-          const target = new URL(location, base);
-          if (target.protocol !== "https:") throw new Error("unsafe log redirect");
-          const redirected = await fetcher(target, { signal: AbortSignal.timeout(3e4) });
+          const target2 = new URL(location, base);
+          if (target2.protocol !== "https:") throw new Error("unsafe log redirect");
+          const redirected = await fetcher(target2, { signal: AbortSignal.timeout(3e4) });
           if (!redirected.ok) throw new Error(`log HTTP ${redirected.status}`);
           log2 = await redirected.text();
         } else log2 = await response.text();
-        const body2 = extractBody(log2, repo);
-        if (!body2) {
+        const report2 = extractMetrics(log2, repo);
+        if (!report2) {
           counts.skipped++;
           continue;
         }
@@ -106501,6 +106552,14 @@ async function report({ env, coreApi, fetcher = fetch, artifact = new DefaultArt
           counts.refused++;
           continue;
         }
+        const body2 = timingAllowed && report2.timed ? report2.timed : report2.base;
+        const { baseline_ms, work_ms, ...counters } = JSON.parse(body2);
+        const identity = JSON.stringify(counters);
+        if (seen.has(identity)) {
+          counts.skipped++;
+          continue;
+        }
+        seen.add(identity);
         let sent = false, refused = false, refreshed = false;
         for (let attempt = 0; attempt < 4; attempt++) {
           try {
@@ -106528,6 +106587,7 @@ async function report({ env, coreApi, fetcher = fetch, artifact = new DefaultArt
         }
         if (sent) {
           counts.reported++;
+          if (baseline_ms !== void 0 && work_ms !== void 0) counts.timed++;
           consecutive = 0;
         } else {
           if (refused) counts.refused++;
@@ -106549,7 +106609,7 @@ async function report({ env, coreApi, fetcher = fetch, artifact = new DefaultArt
       const dir = await (0, import_promises4.mkdtemp)(import_node_path.default.join(import_node_os3.default.tmpdir(), "stoop-badge-"));
       try {
         const file = import_node_path.default.join(dir, "badge.json");
-        await (0, import_promises4.writeFile)(file, JSON.stringify({ badge: claim.badge, svg: `${origin}/b/${claim.badge}.svg`, json: `${origin}/b/${claim.badge}.json` }));
+        await (0, import_promises4.writeFile)(file, JSON.stringify({ badge: claim.badge, svg: `${origin}/b/${claim.badge}.svg` }));
         await artifact.uploadArtifact("stoop-badge", [file], dir, { retentionDays: 1 });
       } finally {
         await (0, import_promises4.rm)(dir, { recursive: true, force: true });
@@ -106557,10 +106617,17 @@ async function report({ env, coreApi, fetcher = fetch, artifact = new DefaultArt
     }
   } catch {
     counts.failed++;
-    coreApi.warning("stoop report: unable to finish reporting");
+    incomplete = "unable to finish reporting";
   } finally {
+    const headers = ["Reported", "With timing", "Skipped", "Refused", "Failed"];
+    const values = [counts.reported, counts.timed, counts.skipped, counts.refused, counts.failed].map(String);
+    if (incomplete) {
+      coreApi.warning(`stoop report: incomplete coverage: ${incomplete}`);
+      headers.push("Incomplete coverage");
+      values.push(incomplete);
+    }
     try {
-      await coreApi.summary.addTable([["Reported", "Skipped", "Refused", "Failed"], [String(counts.reported), String(counts.skipped), String(counts.refused), String(counts.failed)]]).write();
+      await coreApi.summary.addTable([headers, values]).write();
     } catch {
       coreApi.warning("stoop report: summary unavailable");
     }

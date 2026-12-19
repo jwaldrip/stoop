@@ -75,7 +75,10 @@ func TestRetainedExpiredJobsAreRecoveredAndDisclosed(t *testing.T) {
 		if i == 2 && (response.Since.PendingDays != 0 || response.Since.UnverifiedDays != 765) {
 			t.Fatalf("gap disclosure=%+v", response.Since)
 		}
-		if counted.queries > 51 || counted.transactions > 3 {
+		if counted.queries != counted.ciChunks*7+counted.devChunks*5+counted.splitCounts+counted.firstDayQueries+counted.otherQueries {
+			t.Fatalf("query model did not account for every query: %+v", counted)
+		}
+		if counted.queries > 58 || counted.transactions > 3 {
 			t.Fatalf("queries=%d transactions=%d", counted.queries, counted.transactions)
 		}
 	}

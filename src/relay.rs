@@ -6,12 +6,12 @@ use crate::metrics::send::{self, Credentials};
 use crate::pass::{self, Envelope, PathsetRef, Request, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 #[cfg(test)]
 use std::fs::{self, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 #[cfg(test)]
@@ -28,6 +28,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_FLUSH_MS: u64 = 120_000;
 const QUEUE_LIMIT: usize = 256;
+const USE_QUEUE_LIMIT: usize = QUEUE_LIMIT - 64;
 const MAX_CLIENTS: usize = 64;
 const MAX_BLOB_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_BLOB_CACHE_FILES: usize = 128;
@@ -44,11 +45,26 @@ struct Startup {
     request_url: Option<String>,
     request_token: Option<String>,
     fixed_token: Option<String>,
+    secret_key: Option<String>,
 }
 
 pub(crate) fn command(args: &[OsString]) -> i32 {
     let result = match args.first().and_then(|v| v.to_str()) {
-        Some("start") if args.len() == 3 && args[1] == "--url" => start(args[2].as_os_str()),
+        Some("start") if args.len() == 3 && args[1] == "--url" => start(args[2].as_os_str(), false),
+        Some("start") if args.len() == 4 && args[1] == "--url" && args[3] == "--sealed" => {
+            match args[2].to_str() {
+                Some(url) if cfg!(debug_assertions) && http::is_loopback_http(url) => {
+                    start(args[2].as_os_str(), true)
+                }
+                _ => Err("sealed URL override requires a debug loopback origin".into()),
+            }
+        }
+        Some("start") if args.len() == 2 && args[1] == "--managed" => {
+            match option_env!("STOOP_MANAGED_PASSES_ORIGIN") {
+                Some(origin) if managed_origin(origin) => start(OsStr::new(origin), true),
+                _ => Err("managed pass service origin is unavailable".into()),
+            }
+        }
         Some("flush") if args.len() == 1 => control(
             Request::Flush {
                 deadline_ms: 30_000,
@@ -67,7 +83,7 @@ pub(crate) fn command(args: &[OsString]) -> i32 {
         Some("stop") if args.len() == 1 => control(Request::Stop, CALL_TIMEOUT),
         Some("serve") if args.len() == 1 => return serve_child(),
         _ => {
-            eprintln!("usage: stoop relay start --url ORIGIN | flush [--deadline-ms N] | stop");
+            eprintln!("usage: stoop relay start --managed | start --url ORIGIN [--sealed] | flush [--deadline-ms N] | stop");
             return 2;
         }
     };
@@ -88,29 +104,88 @@ fn socket_path() -> Result<PathBuf, String> {
 }
 
 const HOSTED_REFUSAL: &str =
-    "stoop does not host shared passes; deploy your own (https://stoop.build/docs/ci.html)";
+    "plaintext relay refused for a Stoop origin; use stoop relay start --managed";
 
 /// A service origin the relay may talk to: a valid origin that is not one stoop serves.
 fn checked_origin(url: &str) -> Result<&str, String> {
     let origin = http::service_origin(url).ok_or("invalid service origin")?;
-    if http::stoop_hosted(origin) {
+    if http::stoop_hosted(origin) || operated_host(origin) {
         return Err(HOSTED_REFUSAL.into());
     }
     Ok(origin)
 }
 
-fn start(url: &OsStr) -> Result<(), String> {
-    let url = url
-        .to_str()
-        .ok_or("invalid service origin")?
-        .trim_end_matches('/');
-    checked_origin(url)?;
+fn managed_origin(url: &str) -> bool {
+    let Some(number) = url
+        .strip_prefix("https://stoop-passes-")
+        .and_then(|rest| rest.strip_suffix(".us-central1.run.app"))
+    else {
+        return false;
+    };
+    !number.is_empty() && !number.starts_with('0') && number.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn operated_host(url: &str) -> bool {
+    let Some((_, authority)) = url.split_once("://") else {
+        return false;
+    };
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    // Identify the already operated host without embedding its project number.
+    const OPERATED_HOST_SHA256: [u8; 32] = [
+        0x52, 0x92, 0x94, 0x52, 0xd3, 0x56, 0xf7, 0x16, 0x8b, 0x0c, 0x56, 0x6e, 0x88, 0xde, 0x2b,
+        0xfe, 0xc6, 0x4b, 0x7a, 0x96, 0x1e, 0xb5, 0x5c, 0x2a, 0xe3, 0x17, 0x77, 0xf5, 0xbc, 0xf5,
+        0xe7, 0x37,
+    ];
+    ring::digest::digest(&ring::digest::SHA256, host.as_bytes()).as_ref()
+        == &OPERATED_HOST_SHA256[..]
+        || option_env!("STOOP_MANAGED_PASSES_ORIGIN")
+            .and_then(|origin| origin.strip_prefix("https://"))
+            .is_some_and(|expected| host == expected)
+}
+
+fn checked_sealed_origin(url: &str) -> Result<&str, String> {
+    let origin = http::service_origin(url).ok_or("invalid service origin")?;
+    let configured =
+        option_env!("STOOP_MANAGED_PASSES_ORIGIN").filter(|value| managed_origin(value));
+    if configured == Some(origin) || (cfg!(debug_assertions) && http::is_loopback_http(origin)) {
+        Ok(origin)
+    } else {
+        Err("invalid sealed service origin".into())
+    }
+}
+
+fn start(url: &OsStr, sealed: bool) -> Result<(), String> {
+    let url = url.to_str().ok_or("invalid service origin")?;
+    let url = if sealed {
+        checked_sealed_origin(url)?
+    } else {
+        checked_origin(url.trim_end_matches('/'))?
+    };
+    let secret_key = if sealed {
+        let key = crate::run::secret_key_value()
+            .and_then(|value| value.into_string().ok())
+            .ok_or("missing managed pass key")?;
+        crate::seal::Key::parse(&key).map_err(|_| "invalid managed pass key")?;
+        Some(key)
+    } else {
+        None
+    };
     let startup = Startup {
         service_url: url.to_owned(),
         curl: resolve_curl()?,
         request_url: crate::run::id_token_string("ACTIONS_ID_TOKEN_REQUEST_URL"),
         request_token: crate::run::id_token_string("ACTIONS_ID_TOKEN_REQUEST_TOKEN"),
-        fixed_token: crate::run::pass_token_value().and_then(|value| value.into_string().ok()),
+        fixed_token: if !sealed || (cfg!(debug_assertions) && http::is_loopback_http(url)) {
+            crate::run::pass_token_value().and_then(|value| value.into_string().ok())
+        } else {
+            None
+        },
+        secret_key,
     };
     let executable = std::env::current_exe().map_err(|_| "cannot locate stoop")?;
     let mut command = Command::new(executable);
@@ -136,7 +211,12 @@ fn start(url: &OsStr) -> Result<(), String> {
                 .fixed_token
                 .as_ref()
                 .is_some_and(|v| contains(bytes, v.as_bytes()))
+            || startup
+                .secret_key
+                .as_ref()
+                .is_some_and(|v| contains(bytes, v.as_bytes()))
             || key == "STOOP_PASS_TOKEN"
+            || key == "STOOP_SECRET_KEY"
         {
             command.env_remove(key);
         }
@@ -300,7 +380,18 @@ fn serve_child() -> i32 {
 }
 
 fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Result<(), String> {
-    let origin = checked_origin(&startup.service_url)?.to_owned();
+    let sealed = startup
+        .secret_key
+        .as_deref()
+        .map(crate::seal::Key::parse)
+        .transpose()
+        .map_err(|_| "invalid managed pass key")?;
+    let origin = if sealed.is_some() {
+        checked_sealed_origin(&startup.service_url)?
+    } else {
+        checked_origin(&startup.service_url)?
+    }
+    .to_owned();
     if !startup.curl.is_absolute()
         || !std::fs::metadata(&startup.curl).is_ok_and(|meta| meta.is_file())
     {
@@ -308,10 +399,13 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
     }
     let credentials = match (startup.request_url, startup.request_token) {
         (Some(url), Some(token)) => Some(Auth::Github(Credentials::from_parts(url, token))),
-        _ => startup
-            .fixed_token
-            .filter(|value| valid_fixed_token(value))
-            .map(Auth::Fixed),
+        _ if sealed.is_none() || (cfg!(debug_assertions) && http::is_loopback_http(&origin)) => {
+            startup
+                .fixed_token
+                .filter(|value| valid_fixed_token(value))
+                .map(Auth::Fixed)
+        }
+        _ => None,
     };
     let state = crate::journal::JobState::open()?;
     let guard = state.lock()?;
@@ -326,6 +420,7 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
         origin,
         curl: startup.curl,
         credentials,
+        sealed,
         token: Mutex::new(None),
     });
     let (tx, rx) = mpsc::sync_channel(QUEUE_LIMIT);
@@ -337,6 +432,7 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
     std::thread::spawn(move || work_queue(rx, worker_service, worker_progress, worker_blobs));
     let instance_id = new_instance_id()?;
     let server = Arc::new(Server {
+        uses: use_queue(&service, &progress),
         service,
         queue: tx,
         directory,
@@ -517,11 +613,17 @@ struct Service {
     origin: String,
     curl: PathBuf,
     credentials: Option<Auth>,
+    sealed: Option<crate::seal::Key>,
     token: Mutex<Option<(String, Instant)>>,
 }
 
 impl Service {
-    fn bearer(&self, deadline: Instant, refresh: bool) -> Result<String, &'static str> {
+    fn bearer(
+        &self,
+        deadline: Instant,
+        refresh: bool,
+        notice: bool,
+    ) -> Result<String, &'static str> {
         let credentials = self.credentials.as_ref().ok_or("unauthenticated")?;
         let credentials = match credentials {
             Auth::Fixed(value) => {
@@ -541,8 +643,16 @@ impl Service {
                 }
             }
         }
-        let value = send::token_with_curl(credentials, &self.origin, deadline, &self.curl)
-            .map_err(|_| "unavailable")?;
+        let fetch = || {
+            send::token_with_curl(credentials, &self.origin, deadline, &self.curl)
+                .map_err(|_| "unavailable")
+        };
+        if notice {
+            // Never hold up a publication or veto while renewing a notice's credentials.
+            drop(token);
+            return fetch();
+        }
+        let value = fetch()?;
         *token = Some((value.clone(), Instant::now() + Duration::from_secs(180)));
         Ok(value)
     }
@@ -551,13 +661,55 @@ impl Service {
         &self,
         method: &str,
         endpoint: &str,
-        body: &Value,
+        mut document: Value,
         deadline: Instant,
     ) -> Result<(u16, Value), &'static str> {
-        let body = serde_json::to_string(body).map_err(|_| "invalid request")?;
+        if let Some(key) = &self.sealed {
+            if matches!(
+                endpoint,
+                "/v1/pathsets"
+                    | "/v1/passes:candidates"
+                    | "/v1/passes:find"
+                    | "/v1/passes:use"
+                    | "/v1/passes"
+                    | "/v1/contradictions"
+            ) {
+                let object = document.as_object_mut().ok_or("invalid request")?;
+                let original = object
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .ok_or("invalid request")?;
+                object.insert("key".into(), Value::String(key.index(original)));
+                if endpoint == "/v1/passes" {
+                    let proof = object
+                        .get("proof_hash")
+                        .and_then(Value::as_str)
+                        .ok_or("invalid request")?;
+                    let sealed_proof = key.address(proof).map_err(|_| "invalid request")?;
+                    let pathset = object
+                        .get("pathset")
+                        .and_then(|v| v.get("blob_hash"))
+                        .and_then(Value::as_str)
+                        .ok_or("invalid request")?;
+                    let sealed_pathset = key.address(pathset).map_err(|_| "invalid request")?;
+                    object.remove("repair_logless");
+                    object.insert("sealed_proof".into(), Value::String(sealed_proof));
+                    object.insert("sealed_pathset".into(), Value::String(sealed_pathset));
+                    if let Some(blobs) = object.get_mut("blobs") {
+                        for hash in blobs.as_array_mut().ok_or("invalid request")? {
+                            let address = key
+                                .address(hash.as_str().ok_or("invalid request")?)
+                                .map_err(|_| "invalid request")?;
+                            *hash = Value::String(address);
+                        }
+                    }
+                }
+            }
+        }
+        let body = serde_json::to_string(&document).map_err(|_| "invalid request")?;
         let url = format!("{}{endpoint}", self.origin);
         for refresh in [false, true] {
-            let bearer = self.bearer(deadline, refresh)?;
+            let bearer = self.bearer(deadline, refresh, endpoint == "/v1/passes:use")?;
             let authorization = format!("Bearer {bearer}");
             let headers = [
                 ("Authorization", authorization.as_str()),
@@ -603,14 +755,50 @@ impl Service {
         Err("unauthenticated")
     }
 
+    fn publish(&self, envelope: Envelope, required_blobs: Vec<String>) -> Result<(), &'static str> {
+        let deadline = Instant::now() + TRANSFER_TIMEOUT;
+        let encode = || serde_json::to_value(&envelope).map_err(|_| "invalid request");
+        let mut body = encode()?;
+        // Larger publications still use all pages to verify delivery locally.
+        // Never send a partial dependency list as if it covered the whole pass.
+        let tracked = (1..=pass::MAX_PUBLISH_HASHES_PER_PAGE).contains(&required_blobs.len());
+        if tracked {
+            body["blobs"] = Value::Array(required_blobs.into_iter().map(Value::String).collect());
+        }
+        let (mut status, _) = self.api("PUT", "/v1/passes", body, deadline)?;
+        if tracked && status == 400 {
+            // An older revision can reject unknown fields during a rolling upgrade.
+            // Retry this publication alone. The next one may reach a newer revision.
+            status = self.api("PUT", "/v1/passes", encode()?, deadline)?.0;
+        }
+        if status == 204 {
+            Ok(())
+        } else {
+            Err(status_reason(status))
+        }
+    }
+
     fn upload(&self, hash: &str, size: u64, file: &File) -> Result<(), &'static str> {
         let deadline = Instant::now() + TRANSFER_TIMEOUT;
-        let (status, answer) = self.api(
-            "POST",
-            "/v1/blobs:missing",
-            &json!({"hash": hash, "size": size}),
-            deadline,
-        )?;
+        // Ask by the keyed address first. Even a large output already present
+        // in the store needs no encryption, staging file or second read.
+        let (address, wire_size) = if let Some(key) = &self.sealed {
+            if size > pass::MAX_BLOB_SIZE - crate::seal::OVERHEAD {
+                return Err("too_large");
+            }
+            (
+                key.address(hash).map_err(|_| "invalid blob identity")?,
+                size + crate::seal::OVERHEAD,
+            )
+        } else {
+            (hash.to_owned(), size)
+        };
+        let request = if self.sealed.is_some() {
+            json!({"hash": address, "size": wire_size, "sealed": true})
+        } else {
+            json!({"hash": address, "size": wire_size})
+        };
+        let (status, answer) = self.api("POST", "/v1/blobs:missing", request, deadline)?;
         if status == 413 {
             return Err("too_large");
         }
@@ -630,13 +818,40 @@ impl Service {
             .and_then(Value::as_str)
             .ok_or("invalid upload response")?;
         let headers = signed_headers(&answer)?;
-        if !valid_upload_headers(&headers, size)
+        if !valid_upload_headers(&headers, wire_size)
             || !file
                 .metadata()
                 .is_ok_and(|metadata| metadata.is_file() && metadata.len() == size)
         {
             return Err("refused");
         }
+        let mut sealed_file = None;
+        let mut digest = None;
+        if let Some(key) = &self.sealed {
+            let mut input = file.try_clone().map_err(|_| "cannot read blob")?;
+            input
+                .seek(SeekFrom::Start(0))
+                .map_err(|_| "cannot read blob")?;
+            let mut plaintext = Vec::with_capacity(wire_size as usize);
+            input
+                .take(size + 1)
+                .read_to_end(&mut plaintext)
+                .map_err(|_| "cannot read blob")?;
+            if plaintext.len() as u64 != size {
+                return Err("cannot read blob");
+            }
+            let encrypted = key.seal(hash, plaintext).map_err(|_| "cannot seal blob")?;
+            digest = Some(blake3::hash(&encrypted).to_hex().to_string());
+            let directory = socket_path().map_err(|_| "cannot store blob")?;
+            let directory = File::open(directory.parent().ok_or("cannot store blob")?)
+                .map_err(|_| "cannot store blob")?;
+            let mut staged = temporary_file(&directory)?;
+            staged
+                .write_all(&encrypted)
+                .map_err(|_| "cannot store blob")?;
+            sealed_file = Some(staged);
+        }
+        let file = sealed_file.as_ref().unwrap_or(file);
         let borrowed: Vec<(&str, &str)> = headers
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -657,15 +872,17 @@ impl Service {
             &mut std::io::sink(),
         )
         .map_err(|_| "unavailable")?;
+        if status == 412 && self.sealed.is_some() {
+            return self.confirm_promoted_blob(&address, deadline);
+        }
         if !(200..300).contains(&status) && status != 412 {
             return Err(status_reason(status));
         }
-        let (status, _) = self.api(
-            "POST",
-            "/v1/blobs:finalize",
-            &json!({"hash": hash}),
-            deadline,
-        )?;
+        let finalize = match digest {
+            Some(digest) => json!({"hash": address, "sealed": true, "digest": digest}),
+            None => json!({"hash": address}),
+        };
+        let (status, _) = self.api("POST", "/v1/blobs:finalize", finalize, deadline)?;
         if status == 204 {
             Ok(())
         } else {
@@ -673,10 +890,49 @@ impl Service {
         }
     }
 
+    // A competing uploader may have claimed the same staging reservation.
+    // Only the verified-object lookup can confirm it was promoted.
+    fn confirm_promoted_blob(&self, address: &str, deadline: Instant) -> Result<(), &'static str> {
+        loop {
+            if Instant::now() >= deadline {
+                return Err("unavailable");
+            }
+            match self.api(
+                "POST",
+                "/v1/blobs:get",
+                json!({"hash": address, "sealed": true}),
+                deadline,
+            ) {
+                Ok((200, answer))
+                    if answer
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .is_some_and(|url| !url.is_empty())
+                        && signed_headers(&answer).is_ok() =>
+                {
+                    return Ok(())
+                }
+                Ok((404, _)) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err("unavailable");
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(50)));
+                }
+                Ok((status, _)) => return Err(status_reason(status)),
+                Err(reason) => return Err(reason),
+            }
+        }
+    }
+
     fn download(&self, hash: &str, mut file: File) -> Result<File, &'static str> {
         let deadline = Instant::now() + CALL_TIMEOUT;
-        let (status, answer) =
-            self.api("POST", "/v1/blobs:get", &json!({"hash": hash}), deadline)?;
+        let request = if let Some(key) = &self.sealed {
+            json!({"hash": key.address(hash).map_err(|_| "invalid blob identity")?, "sealed": true})
+        } else {
+            json!({"hash": hash})
+        };
+        let (status, answer) = self.api("POST", "/v1/blobs:get", request, deadline)?;
         if status != 200 {
             return Err("blob unavailable");
         }
@@ -689,21 +945,32 @@ impl Service {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let status = http::request(
-            http::Request {
-                executable: &self.curl,
-                method: "GET",
-                url,
-                headers: &borrowed,
-                body: Body::Empty,
-                max_response: pass::MAX_BLOB_SIZE,
-                deadline,
-            },
-            &mut file,
-        )
-        .map_err(|_| "blob download failed")?;
-        if status != 200 {
-            return Err("blob download failed");
+        let request = http::Request {
+            executable: &self.curl,
+            method: "GET",
+            url,
+            headers: &borrowed,
+            body: Body::Empty,
+            max_response: pass::MAX_BLOB_SIZE,
+            deadline,
+        };
+        if let Some(key) = &self.sealed {
+            let mut encrypted = Vec::new();
+            let status =
+                http::request(request, &mut encrypted).map_err(|_| "blob download failed")?;
+            if status != 200 {
+                return Err("blob download failed");
+            }
+            let plaintext = key
+                .open(hash, encrypted)
+                .map_err(|_| "blob verification failed")?;
+            file.write_all(&plaintext)
+                .map_err(|_| "cannot store blob")?;
+        } else {
+            let status = http::request(request, &mut file).map_err(|_| "blob download failed")?;
+            if status != 200 {
+                return Err("blob download failed");
+            }
         }
         file.seek(SeekFrom::Start(0))
             .map_err(|_| "cannot verify blob")?;
@@ -848,10 +1115,13 @@ struct CachedPathsets {
     next_cursor: Option<String>,
 }
 
+type UseIdentity = (String, String, String);
+
 struct Server {
     instance_id: String,
     service: Arc<Service>,
     queue: mpsc::SyncSender<Work>,
+    uses: mpsc::SyncSender<Arc<UseIdentity>>,
     progress: Arc<Progress>,
     directory: File,
     pathsets: Mutex<HashMap<(String, Option<String>), CachedPathsets>>,
@@ -885,6 +1155,9 @@ enum Work {
 struct Counts {
     queued: u64,
     done: u64,
+    uses_in_flight: HashSet<Arc<UseIdentity>>,
+    uses_queued: u64,
+    uses_done: u64,
     publish_queued: u64,
     published: u64,
     publish_failed: u64,
@@ -928,6 +1201,66 @@ fn enqueue(server: &Server, work: Work) -> Response {
             }
         }
         Err(_) => failure("unavailable", "publish queue is full or unavailable"),
+    }
+}
+
+// A slow or unsupported use endpoint must never hold up a blob, publication or veto.
+fn use_queue(
+    service: &Arc<Service>,
+    progress: &Arc<Progress>,
+) -> mpsc::SyncSender<Arc<UseIdentity>> {
+    let (tx, rx) = mpsc::sync_channel::<Arc<UseIdentity>>(USE_QUEUE_LIMIT);
+    let service = Arc::clone(service);
+    let progress = Arc::clone(progress);
+    std::thread::spawn(move || {
+        while let Ok(identity) = rx.recv() {
+            let (key, signature, proof_hash) = identity.as_ref();
+            let _ = service.api(
+                "POST",
+                "/v1/passes:use",
+                json!({"key":key, "signature":signature, "proof_hash":proof_hash}),
+                // The service has a 25-second deadline for protecting shared files.
+                Instant::now() + Duration::from_secs(25),
+            );
+            if let Ok(mut counts) = progress.counts.lock() {
+                // A later skip may refresh this proof again, even if this delivery failed.
+                counts.uses_in_flight.remove(&identity);
+                counts.uses_done += 1;
+                progress.changed.notify_all();
+            }
+        }
+    });
+    tx
+}
+
+fn enqueue_use(server: &Server, key: String, signature: String, proof_hash: String) -> Response {
+    if key.is_empty()
+        || key.len() > 250
+        || !signature.strip_prefix("s-").is_some_and(valid_hash)
+        || !valid_hash(&proof_hash)
+    {
+        return failure("invalid", "invalid pass identity");
+    }
+    let Ok(mut counts) = server.progress.counts.lock() else {
+        return failure("unavailable", "use queue unavailable");
+    };
+    if counts.stopping {
+        return failure("unavailable", "relay is stopping");
+    }
+    let identity = (key, signature, proof_hash);
+    if !counts.uses_in_flight.contains(&identity) {
+        if counts.queued - counts.done >= USE_QUEUE_LIMIT as u64 {
+            return failure("unavailable", "use queue limit exceeded");
+        }
+        let identity = Arc::new(identity);
+        if server.uses.try_send(Arc::clone(&identity)).is_err() {
+            return failure("unavailable", "use queue is full or unavailable");
+        }
+        counts.uses_in_flight.insert(identity);
+        counts.uses_queued += 1;
+    }
+    Response::Queued {
+        instance_id: server.instance_id.clone(),
     }
 }
 
@@ -1096,26 +1429,15 @@ fn work_queue(
                 }) {
                     Err("an earlier blob failed")
                 } else {
-                    let result = service.api(
-                        "PUT",
-                        "/v1/passes",
-                        &serde_json::to_value(envelope).unwrap_or(Value::Null),
-                        Instant::now() + TRANSFER_TIMEOUT,
-                    );
-                    match result {
-                        Ok((204, _)) => {
-                            published = true;
-                            Ok(())
-                        }
-                        Ok((status, _)) => Err(status_reason(status)),
-                        Err(_) => Err("unavailable"),
-                    }
+                    let result = service.publish(envelope, required_blobs);
+                    published = result.is_ok();
+                    result
                 }
             }
             Work::Contradict { key, signature } => match service.api(
                 "POST",
                 "/v1/contradictions",
-                &json!({"key":key,"signature":signature}),
+                json!({"key":key,"signature":signature}),
                 Instant::now() + TRANSFER_TIMEOUT,
             ) {
                 Ok((204, _)) => Ok(()),
@@ -1163,7 +1485,10 @@ fn flush(server: &Server, ms: u64) -> Response {
         return failure("unavailable", "publish queue unavailable");
     };
     let target = counts.queued;
-    while counts.done < target {
+    // Each worker drains the work it had accepted at the start of this flush.
+    // Notices share the caller's deadline but never affect the delivery verdict.
+    let uses = counts.uses_queued;
+    while counts.done < target || counts.uses_done < uses {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
@@ -1224,6 +1549,11 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
             total,
             required_blobs,
         ),
+        Request::Use {
+            key,
+            signature,
+            proof_hash,
+        } => enqueue_use(server, key, signature, proof_hash),
         Request::Contradict { key, signature } => {
             if let Ok(mut cache) = server.pathsets.lock() {
                 cache.retain(|(cached, _), _| cached != &key);
@@ -1264,7 +1594,7 @@ fn candidates(server: &Server, key: String, cursor: Option<String>) -> Response 
     match server.service.api(
         "POST",
         "/v1/passes:candidates",
-        &json!({"key": key, "cursor": cursor}),
+        json!({"key": key, "cursor": cursor}),
         Instant::now() + CALL_TIMEOUT,
     ) {
         Ok((200, value)) => match serde_json::from_value::<pass::CandidatePage>(value) {
@@ -1282,7 +1612,7 @@ fn candidates(server: &Server, key: String, cursor: Option<String>) -> Response 
             }
             _ => failure("unavailable", "invalid service response"),
         },
-        Ok((429, _)) => failure("unavailable", "pass service rate limit exceeded"),
+        Ok((429, _)) => failure("rate_limited", "pass service rate limit exceeded"),
         _ => failure("unavailable", "pass service unavailable"),
     }
 }
@@ -1299,7 +1629,7 @@ fn find(server: &Server, key: String, probes: Vec<pass::Probe>) -> Response {
     match server.service.api(
         "POST",
         "/v1/passes:find",
-        &json!({"key":key,"probes":probes}),
+        json!({"key":key,"probes":probes}),
         Instant::now() + CALL_TIMEOUT,
     ) {
         Ok((200, value)) => match serde_json::from_value::<Vec<pass::Pass>>(
@@ -1341,7 +1671,7 @@ fn pathsets(server: &Server, key: String, cursor: Option<String>) -> Response {
     };
     match server
         .service
-        .api("POST", "/v1/pathsets", &body, Instant::now() + CALL_TIMEOUT)
+        .api("POST", "/v1/pathsets", body, Instant::now() + CALL_TIMEOUT)
     {
         Ok((200, value)) => {
             let pathsets = match serde_json::from_value::<Vec<PathsetRef>>(
@@ -1705,6 +2035,76 @@ mod tests {
     }
 
     #[test]
+    fn collision_requires_a_promoted_object() {
+        for (responses, expected) in [
+            (
+                vec![
+                    (404, ""),
+                    (
+                        200,
+                        r#"{"url":"https://example.invalid/blob","headers":{}}"#,
+                    ),
+                ],
+                true,
+            ),
+            (vec![(404, ""), (503, "")], false),
+            (vec![(200, r#"{"url":"","headers":{}}"#)], false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let mut requests = Vec::new();
+                for (status, body) in responses {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    requests.push(read_request(&mut stream));
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ).unwrap();
+                }
+                requests
+            });
+            let service = Service {
+                sealed: None,
+                origin,
+                curl: resolve_curl().unwrap(),
+                credentials: Some(Auth::Fixed("header.payload.signature".into())),
+                token: Mutex::new(None),
+            };
+            let address = "a".repeat(64);
+            assert_eq!(
+                service
+                    .confirm_promoted_blob(&address, Instant::now() + Duration::from_secs(3))
+                    .is_ok(),
+                expected
+            );
+            for request in server.join().unwrap() {
+                let request = String::from_utf8(request).unwrap();
+                assert!(request.starts_with("POST /v1/blobs:get "));
+                let body: Value =
+                    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(body, json!({"hash": address, "sealed": true}));
+            }
+        }
+    }
+
+    #[test]
+    fn collision_confirmation_honors_the_existing_deadline() {
+        let service = Service {
+            sealed: None,
+            origin: "http://127.0.0.1:1".into(),
+            curl: resolve_curl().unwrap(),
+            credentials: Some(Auth::Fixed("header.payload.signature".into())),
+            token: Mutex::new(None),
+        };
+        assert_eq!(
+            service.confirm_promoted_blob(&"a".repeat(64), Instant::now()),
+            Err("unavailable")
+        );
+    }
+
+    #[test]
     fn fixed_bearer_is_validated_and_never_refreshed() {
         assert!(valid_fixed_token("header.payload.signature"));
         for value in ["", "a.b", "a..c", "a.b.c.d", "a.b.c=", "a.b c.d"] {
@@ -1713,6 +2113,7 @@ mod tests {
         assert!(!valid_fixed_token(&format!("{}.b.c", "a".repeat(8190))));
         let (origin, server) = fake_service(401, Duration::ZERO);
         let service = Service {
+            sealed: None,
             origin,
             curl: resolve_curl().unwrap(),
             credentials: Some(Auth::Fixed("header.payload.signature".into())),
@@ -1722,7 +2123,7 @@ mod tests {
             service.api(
                 "POST",
                 "/v1/passes:find",
-                &json!({}),
+                json!({}),
                 Instant::now() + CALL_TIMEOUT
             ),
             Err("unauthenticated")
@@ -1755,6 +2156,7 @@ mod tests {
 
     fn fixture(origin: String) -> Server {
         let service = Arc::new(Service {
+            sealed: None,
             origin,
             curl: resolve_curl().unwrap(),
             credentials: Some(Auth::Github(Credentials::from_parts(
@@ -1777,6 +2179,7 @@ mod tests {
         });
         Server {
             instance_id: "0".repeat(32),
+            uses: use_queue(&service, &progress),
             service,
             queue,
             progress,
@@ -1849,17 +2252,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn paged_publication_handles_more_than_one_frame_of_hashes() {
+    fn request_body(request: &[u8]) -> Value {
+        let (_, body) = std::str::from_utf8(request)
+            .unwrap()
+            .split_once("\r\n\r\n")
+            .unwrap();
+        serde_json::from_str(body).unwrap()
+    }
+
+    fn published_body(hashes: &[String]) -> Value {
         let (origin, service) = fake_service(204, Duration::ZERO);
         let server = fixture(origin);
-        let hashes: Vec<String> = (0..131_073u32)
-            .map(|value| format!("{value:064x}"))
-            .collect();
-        assert!(serde_json::to_vec(&hashes).unwrap().len() > pass::MAX_FRAME);
         {
             let mut states = server.blob_states.lock().unwrap();
-            for hash in &hashes {
+            for hash in hashes {
                 states.insert(hash.clone(), true);
             }
         }
@@ -1885,7 +2291,26 @@ mod tests {
         }
         assert_eq!(flush(&server, 3000), flushed(&server, 1, 1, 0, 0, 0));
         assert_eq!(server.dependency_slots.load(Ordering::Acquire), 0);
-        assert!(service.join().unwrap().starts_with(b"PUT /v1/passes "));
+        let request = service.join().unwrap();
+        assert!(request.starts_with(b"PUT /v1/passes "));
+        request_body(&request)
+    }
+
+    #[test]
+    fn a_full_dependency_page_is_sent_to_the_service() {
+        let hashes: Vec<String> = (0..pass::MAX_PUBLISH_HASHES_PER_PAGE)
+            .map(|value| format!("{value:064x}"))
+            .collect();
+        assert_eq!(published_body(&hashes)["blobs"], json!(hashes));
+    }
+
+    #[test]
+    fn paged_publication_handles_more_than_one_frame_of_hashes() {
+        let hashes: Vec<String> = (0..131_073u32)
+            .map(|value| format!("{value:064x}"))
+            .collect();
+        assert!(serde_json::to_vec(&hashes).unwrap().len() > pass::MAX_FRAME);
+        assert!(published_body(&hashes).get("blobs").is_none());
     }
 
     #[test]
@@ -2035,6 +2460,67 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_or_failed_use_does_not_count_as_a_delivery() {
+        let (origin, service) = fake_service(503, Duration::from_millis(250));
+        let server = fixture(origin);
+        let pass = envelope();
+        assert_eq!(
+            enqueue_use(&server, pass.key, pass.signature, pass.proof_hash),
+            queued(&server)
+        );
+        assert_eq!(flush(&server, 0), flushed(&server, 0, 0, 0, 0, 0));
+        assert_eq!(flush(&server, 3000), flushed(&server, 0, 0, 0, 0, 0));
+        let request = service.join().unwrap();
+        assert!(request.starts_with(b"POST /v1/passes:use "));
+    }
+
+    #[test]
+    fn flush_drains_distinct_slow_uses_while_publication_proceeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = fixture(format!("http://{}", listener.local_addr().unwrap()));
+        let notice = |hash: &str| {
+            let pass = envelope();
+            assert_eq!(
+                enqueue_use(&server, pass.key, pass.signature, hash.repeat(64)),
+                queued(&server)
+            );
+        };
+        notice("1");
+        let (mut first, _) = listener.accept().unwrap();
+        assert!(read_request(&mut first).starts_with(b"POST /v1/passes:use "));
+        notice("1"); // Already in flight.
+        notice("2");
+        assert_eq!(
+            enqueue(&server, publication(&server, envelope(), Vec::new())),
+            queued(&server)
+        );
+        let (mut publish, _) = listener.accept().unwrap();
+        assert!(read_request(&mut publish).starts_with(b"PUT /v1/passes "));
+        let success = b"HTTP/1.1 204 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        publish.write_all(success).unwrap();
+
+        // Each request fits its timeout; together they need more than one.
+        let service = std::thread::spawn(move || {
+            let delay = CALL_TIMEOUT * 3 / 5;
+            std::thread::sleep(delay);
+            first.write_all(success).unwrap();
+            let (mut second, _) = listener.accept().unwrap();
+            assert_eq!(
+                request_body(&read_request(&mut second))["proof_hash"],
+                "2".repeat(64)
+            );
+            std::thread::sleep(delay);
+            second.write_all(success).unwrap();
+        });
+        assert_eq!(flush(&server, 10_000), flushed(&server, 1, 1, 0, 0, 0));
+        let counts = server.progress.counts.lock().unwrap();
+        assert_eq!((counts.uses_queued, counts.uses_done), (2, 2));
+        assert!(counts.uses_in_flight.is_empty());
+        drop(counts);
+        service.join().unwrap();
+    }
+
+    #[test]
     fn slow_publish_stays_queued_after_flush_timeout() {
         let (origin, service) = fake_service(204, Duration::from_millis(250));
         let server = fixture(origin);
@@ -2097,7 +2583,7 @@ mod tests {
                 server.service.api(
                     "PUT",
                     "/v1/passes",
-                    &json!({}),
+                    json!({}),
                     Instant::now() + CALL_TIMEOUT
                 ),
                 Ok((204, _))
@@ -2161,12 +2647,17 @@ mod tests {
             }
         );
         service.join().unwrap();
-        for status in [403, 404, 500] {
+        for (status, expected) in [
+            (403, "unavailable"),
+            (404, "unavailable"),
+            (429, "rate_limited"),
+            (500, "unavailable"),
+        ] {
             let (origin, service) = fake_service(status, Duration::ZERO);
             let server = fixture(origin);
             assert!(matches!(
                 candidates(&server, "key".into(), None),
-                Response::Error { code, .. } if code == "unavailable"
+                Response::Error { code, .. } if code == expected
             ));
             service.join().unwrap();
         }
@@ -2175,6 +2666,31 @@ mod tests {
             candidates(&server, "key".into(), Some("bad".into())),
             Response::Error { code, .. } if code == "invalid"
         ));
+    }
+
+    #[test]
+    fn candidates_preserve_independent_checkout_bindings_through_relay_frames() {
+        let mut candidate = candidate_json(1);
+        candidate["pr_checkout"] = json!({"sha":"a".repeat(40),"job_id":"1"});
+        candidate["producers"] = json!([
+            {"origin":{"run_id":"43","run_attempt":2},"proof_hash":"b".repeat(64),
+             "pr_checkout":{"sha":"b".repeat(40),"job_id":"2"}},
+            {"origin":{"run_id":"44","run_attempt":1},"proof_hash":"c".repeat(64)}
+        ]);
+        let (origin, service) = fake_body(
+            200,
+            json!({"candidates":[candidate.clone()],"next_cursor":null}).to_string(),
+        );
+        let server = fixture(origin);
+        let response = candidates(&server, "key".into(), None);
+        let mut frame = Vec::new();
+        pass::write_frame(&mut frame, &response).unwrap();
+        let decoded: Response = pass::read_frame(&mut frame.as_slice()).unwrap();
+        assert_eq!(
+            serde_json::to_value(decoded).unwrap(),
+            json!({"type":"candidates","candidates":[candidate],"next_cursor":null})
+        );
+        service.join().unwrap();
     }
 
     #[test]
@@ -2190,6 +2706,13 @@ mod tests {
         invalid_content["content"] = json!("c-invalid");
         let mut invalid_origin = candidate_json(2);
         invalid_origin["origin"]["run_id"] = json!("0");
+        let mut invalid_checkout = candidate_json(2);
+        invalid_checkout["pr_checkout"] = json!({"sha":"a".repeat(40),"job_id":"01"});
+        let mut invalid_producer_checkout = candidate_json(2);
+        invalid_producer_checkout["producers"] = json!([
+            {"origin":{"run_id":"43","run_attempt":1},"proof_hash":"b".repeat(64),
+             "pr_checkout":{"sha":"A".repeat(40),"job_id":"1"}}
+        ]);
         let previous = format!("s-{:064x}", 2);
         let invalid_pages = vec![
             (json!({"candidates":[]}), None),
@@ -2212,6 +2735,14 @@ mod tests {
             ),
             (
                 json!({"candidates":[invalid_origin],"next_cursor":null}),
+                None,
+            ),
+            (
+                json!({"candidates":[invalid_checkout],"next_cursor":null}),
+                None,
+            ),
+            (
+                json!({"candidates":[invalid_producer_checkout],"next_cursor":null}),
                 None,
             ),
             (
@@ -2435,6 +2966,10 @@ mod tests {
             .contains("authorization:"));
         assert!(requests[2].starts_with(b"POST /v1/blobs:finalize "));
         assert!(requests[3].starts_with(b"PUT /v1/passes "));
+        assert_eq!(
+            request_body(&requests[3])["blobs"],
+            json!([blake3::hash(payload).to_hex().as_str()])
+        );
     }
 
     #[test]
@@ -2666,6 +3201,48 @@ mod tests {
             http::service_origin("https://user@passes.example.org"),
             None
         );
+    }
+
+    #[test]
+    fn managed_origin_is_exact_and_canonical() {
+        assert!(managed_origin(
+            "https://stoop-passes-123.us-central1.run.app"
+        ));
+        for url in [
+            "https://stoop-passes-.us-central1.run.app",
+            "https://stoop-passes-0.us-central1.run.app",
+            "https://stoop-passes-0123.us-central1.run.app",
+            "https://STOOP-passes-123.us-central1.run.app",
+            "https://stoop-passes-123.us-central1.run.app/",
+            "https://stoop-passes-123.us-central1.run.app:443",
+            "https://stoop-passes-123.us-central1.run.app.example.org",
+        ] {
+            assert!(!managed_origin(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn source_build_recognizes_only_the_operated_cloud_run_host() {
+        let operations = include_str!("../collector/OPERATIONS.md");
+        let number = operations
+            .lines()
+            .find(|line| line.contains(" passes-print "))
+            .and_then(|line| line.split_whitespace().nth(3))
+            .expect("operations names the operated project number");
+        let host = format!("stoop-passes-{number}.us-central1.run.app");
+        assert!(operated_host(&format!("https://{host}")));
+        assert!(operated_host(&format!(
+            "https://{}.:443",
+            host.to_ascii_uppercase()
+        )));
+        assert_eq!(
+            checked_origin(&format!("https://{host}")),
+            Err(HOSTED_REFUSAL.into())
+        );
+        let another = "https://stoop-passes-123.us-central1.run.app";
+        if option_env!("STOOP_MANAGED_PASSES_ORIGIN") != Some(another) {
+            assert_eq!(checked_origin(another), Ok(another));
+        }
     }
 
     #[test]

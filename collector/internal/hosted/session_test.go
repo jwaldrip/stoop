@@ -53,7 +53,17 @@ func TestOAuthFlowAndLogout(t *testing.T) {
 	if w := request(h, "GET", "/auth/login?return=https://example.com", nil, nil); w.Code != 400 {
 		t.Fatal("open redirect accepted")
 	}
-	login := request(h, "GET", "/auth/login?return=%2Fgithub%2Fexample%2Fproject", nil, nil)
+	for _, bad := range []string{"//example.com/x", "/github/example/project", "/example/project/data.json", "/example/../project"} {
+		value, err := h.Sessions.seal(sessionData{Kind: "state", Nonce: "state", Return: bad, Expiry: time.Now().Add(time.Hour).Unix()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := request(h, "GET", "/auth/callback?state=state&code=test", nil, &http.Cookie{Name: "__session", Value: value})
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("callback accepted return %q: %d", bad, w.Code)
+		}
+	}
+	login := request(h, "GET", "/auth/login?return=%2Fexample%2Fproject", nil, nil)
 	if login.Code != 302 {
 		t.Fatal(login.Code)
 	}
@@ -71,13 +81,13 @@ func TestOAuthFlowAndLogout(t *testing.T) {
 	}
 	callback := "/auth/callback?state=" + url.QueryEscape(state) + "&code=test"
 	// A new process has the same key and durable state, but no process memory.
-	restarted := &Handler{PublishAccepted: h.PublishAccepted, ViewsAccepted: h.ViewsAccepted, Store: h.Store, GitHub: h.GitHub, ClientID: h.ClientID, Repositories: h.Repositories}
+	restarted := &Handler{PublishAccepted: h.PublishAccepted, ViewsAccepted: h.ViewsAccepted, Store: h.Store, GitHub: h.GitHub, ClientID: h.ClientID, Owners: h.Owners}
 	restarted.Sessions, err = newSessions(bytes.Repeat([]byte{1}, 32))
 	if err != nil {
 		t.Fatal(err)
 	}
 	result := request(restarted, "GET", callback, nil, cookies[0])
-	if result.Code != 302 || result.Header().Get("Location") != "/github/example/project" {
+	if result.Code != 302 || result.Header().Get("Location") != "/example/project" {
 		t.Fatalf("callback %d", result.Code)
 	}
 	if again := request(restarted, "GET", callback, nil, cookies[0]); again.Code != 400 {

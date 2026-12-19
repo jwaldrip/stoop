@@ -81,7 +81,7 @@ pub(super) mod race {
     pub(in crate::run) struct Race {
         pub(in crate::run) gate: Arc<StopGate>,
         client: Option<Client>,
-        service: bool,
+        service: Option<crate::pass::Client>,
         file_commands: crate::gha::file_commands::Snapshot,
     }
 
@@ -99,9 +99,9 @@ pub(super) mod race {
                 return None;
             }
             let client = Client::peer();
-            let service = crate::pass::Client::configured().is_some();
+            let service = crate::pass::Client::configured();
             if client.is_none()
-                && !service
+                && service.is_none()
                 && std::env::var_os("STOOP_STORE").is_none()
                 && cx.o.store.is_none()
             {
@@ -149,6 +149,7 @@ pub(super) mod race {
                     .map(|m| (m.dev(), m.ino(), m.mtime(), m.mtime_nsec()))
             };
             let mut old = None;
+            let mut hosted = None;
             let mut delay = Duration::from_secs(1);
             let mut more = false;
             let mut retry = false;
@@ -164,7 +165,8 @@ pub(super) mod race {
                 if !self.gate.wait_stoppable(Duration::from_millis(100)) {
                     continue;
                 }
-                delay = (delay * 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
+                let ceiling = if self.service.is_some() { 5 } else { 30 };
+                delay = (delay * 2).clamp(Duration::from_secs(1), Duration::from_secs(ceiling));
                 let pending = std::mem::take(&mut retry);
                 let arrived = !pending
                     && self.client.as_ref().is_some_and(|client| {
@@ -182,7 +184,34 @@ pub(super) mod race {
                         }
                     });
                 let new = stamp();
-                if !pending && !arrived && !self.service && old == new {
+                // Candidate metadata is a notification, not a verdict. Keep
+                // the last successful snapshot on errors so a later response
+                // cannot consume a newly published pass without checking it.
+                let changed = self.service.as_ref().is_some_and(|service| {
+                    let Ok(candidates) =
+                        service.watch_candidates(key, Instant::now() + Duration::from_secs(5))
+                    else {
+                        return false;
+                    };
+                    let mut snapshot: Vec<_> = candidates
+                        .into_iter()
+                        .map(|candidate| {
+                            (
+                                candidate.pass.signature,
+                                candidate.pass.proof_hash,
+                                candidate.pathset.id,
+                                candidate.content,
+                                candidate.pass.contested_by.is_some(),
+                            )
+                        })
+                        .collect();
+                    snapshot.sort_unstable();
+                    snapshot.dedup();
+                    let changed = hosted.as_ref() != Some(&snapshot);
+                    hosted = Some(snapshot);
+                    changed
+                });
+                if !pending && !arrived && !changed && old == new {
                     continue;
                 }
                 old = new;
@@ -214,8 +243,16 @@ pub(super) mod race {
                     remote: None,
                 };
                 let Some(found) = lookup_inner(&check, key, 5, false) else {
+                    retry = true;
                     continue;
                 };
+                if found.store_error.is_some()
+                    || found.ignore_error.is_some()
+                    || found.reason_code == "pass-store-unavailable"
+                {
+                    retry = true;
+                    continue;
+                }
                 let Some(index) = found.hit_idx else { continue };
                 let proof = &found.proofs[index];
                 if !invocation(&options, key, proof)

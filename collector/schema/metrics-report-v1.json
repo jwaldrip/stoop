@@ -16,20 +16,27 @@
     {"name":"longest_unchanged_s","kind":"integer","min":0,"max":31536000,"meaning":"Oldest proof used by a skip in seconds"},
     {"name":"inputs_checked","kind":"integer","min":0,"max":10000000000,"meaning":"Inputs verified by skips"}
   ],
+  "optional_fields": [
+    {"name":"baseline_ms","kind":"integer","min":0,"max":1209600000,"meaning":"Estimated command milliseconds without Stoop across every check in this job"},
+    {"name":"work_ms","kind":"integer","min":0,"max":1209600000,"meaning":"Actual command milliseconds excluding wrapper overhead"}
+  ],
   "rules": [
     "skipped <= checks",
     "skipped_unknown <= skipped",
     "largest_saved_ms <= saved_ms",
     "saved_ms > 0 requires skipped > skipped_unknown",
-    "source = developer requires seq = 1"
+    "source = developer requires seq = 1",
+    "baseline_ms precedes work_ms when present and requires source = github-actions, skipped_unknown = 0 and saved_ms <= baseline_ms",
+    "work_ms requires baseline_ms, 0 <= work_ms <= baseline_ms, baseline_ms - work_ms >= saved_ms, and work_ms = baseline_ms when skipped = 0",
+    "stored fields are base, base plus all timed fields, or base plus all timed and work fields"
   ],
   "stored": [
-    {"collection":"jobs","key":"report","fields":["pkey","source","day","established","seq","accepted_at","checks","skipped","skipped_unknown","saved_ms","overhead_ms","largest_saved_ms","longest_unchanged_s","inputs_checked","expire_at"],"kept":"35 days after the job day"},
+    {"collection":"jobs","key":"report","fields":["pkey","source","day","established","seq","accepted_at","checks","skipped","skipped_unknown","saved_ms","overhead_ms","largest_saved_ms","longest_unchanged_s","inputs_checked","expire_at"],"optional_fields":["timed_jobs","timed_checks","timed_saved_ms","timed_overhead_ms","timed_baseline_ms","work_jobs","work_baseline_ms","work_ms"],"kept":"35 days after the job day"},
     {"collection":"projects","key":"pkey","fields":["last_day","prev_day","dev_last_day","dev_prev_day","expire_at"],"kept":"35 days after the later last day"},
     {"collection":"days","key":"date","fields":["jobs","jobs_skipping","checks","skipped","skipped_unknown","saved_ms","overhead_ms","largest_saved_ms","longest_unchanged_s","inputs_checked","developer"],"legacy":true,"kept":"indefinitely; no longer read or written"},
     {"collection":"checkpoints","key":"totals","fields":["v","through","folded","unverified","unverified_through","jobs","jobs_skipping","checks","skipped","skipped_unknown","saved_ms","overhead_ms","largest_saved_ms","longest_unchanged_s","inputs_checked","developer"],"legacy":true,"kept":"indefinitely; no longer read or written"},
-    {"collection":"days-v2","key":"date","fields":["jobs","jobs_skipping","checks","skipped","skipped_unknown","saved_ms","overhead_ms","largest_saved_ms","longest_unchanged_s","inputs_checked","developer"],"kept":"indefinitely"},
-    {"collection":"checkpoints-v2","key":"totals","fields":["v","through","folded","unverified","unverified_through","jobs","jobs_skipping","checks","skipped","skipped_unknown","saved_ms","overhead_ms","largest_saved_ms","longest_unchanged_s","inputs_checked","developer"],"kept":"indefinitely"},
+    {"collection":"days-v2","key":"date","fields":["jobs","jobs_skipping","checks","skipped","skipped_unknown","saved_ms","overhead_ms","largest_saved_ms","longest_unchanged_s","inputs_checked","developer"],"optional_fields":["timed_jobs","timed_checks","timed_saved_ms","timed_overhead_ms","timed_baseline_ms","work_jobs","work_baseline_ms","work_ms"],"kept":"indefinitely"},
+    {"collection":"checkpoints-v2","key":"totals","fields":["v","through","folded","unverified","unverified_through","jobs","jobs_skipping","checks","skipped","skipped_unknown","saved_ms","overhead_ms","largest_saved_ms","longest_unchanged_s","inputs_checked","developer"],"optional_fields":["timed_jobs","timed_checks","timed_saved_ms","timed_overhead_ms","timed_baseline_ms","work_jobs","work_baseline_ms","work_ms"],"kept":"indefinitely"},
     {"collection":"meta","key":"launch","fields":["first_day","developer_first_day"],"kept":"indefinitely"}
   ],
   "switches": ["STOOP_REPORT","DO_NOT_TRACK","STOOP_REPORT_URL","stoop.report"]

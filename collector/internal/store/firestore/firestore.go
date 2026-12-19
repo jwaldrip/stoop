@@ -75,7 +75,59 @@ func timeField(m map[string]interface{}, name string) (time.Time, bool) {
 	return v, ok
 }
 
-var counterNames = []string{"checks", "skipped", "skipped_unknown", "saved_ms", "overhead_ms", "largest_saved_ms", "longest_unchanged_s", "inputs_checked"}
+var (
+	counterNames = []string{"checks", "skipped", "skipped_unknown", "saved_ms", "overhead_ms", "largest_saved_ms", "longest_unchanged_s", "inputs_checked"}
+	timedNames   = []string{"timed_jobs", "timed_checks", "timed_saved_ms", "timed_overhead_ms", "timed_baseline_ms"}
+	workNames    = []string{"work_jobs", "work_baseline_ms", "work_ms"}
+)
+
+func fieldsWithTimed(m map[string]interface{}, names []string) bool {
+	timed := append(append([]string{}, names...), timedNames...)
+	return fields(m, names...) || fields(m, timed...) || fields(m, append(timed, workNames...)...)
+}
+
+func putTimed(m map[string]interface{}, t store.Timed) {
+	if t.Jobs == 0 {
+		return
+	}
+	m["timed_jobs"], m["timed_checks"], m["timed_saved_ms"] = t.Jobs, t.Checks, t.SavedMS
+	m["timed_overhead_ms"], m["timed_baseline_ms"] = t.OverheadMS, t.BaselineMS
+	if t.Work.Jobs != 0 {
+		m["work_jobs"], m["work_baseline_ms"], m["work_ms"] = t.Work.Jobs, t.Work.BaselineMS, t.Work.WorkMS
+	}
+}
+
+func readTimed(m map[string]interface{}) (store.Timed, error) {
+	var t store.Timed
+	if _, ok := m["timed_jobs"]; !ok {
+		return t, nil
+	}
+	targets := []*int64{&t.Jobs, &t.Checks, &t.SavedMS, &t.OverheadMS, &t.BaselineMS}
+	for i, name := range timedNames {
+		value, ok := intField(m, name)
+		if !ok || value < 0 {
+			return store.Timed{}, store.ErrBadDoc
+		}
+		*targets[i] = value
+	}
+	if t.Jobs == 0 {
+		return store.Timed{}, store.ErrBadDoc
+	}
+	if _, ok := m["work_jobs"]; ok {
+		targets := []*int64{&t.Work.Jobs, &t.Work.BaselineMS, &t.Work.WorkMS}
+		for i, name := range workNames {
+			value, ok := intField(m, name)
+			if !ok || value < 0 {
+				return store.Timed{}, store.ErrBadDoc
+			}
+			*targets[i] = value
+		}
+		if t.Work.Jobs == 0 || !store.ValidWork(t.Work, t) {
+			return store.Timed{}, store.ErrBadDoc
+		}
+	}
+	return t, nil
+}
 
 func counterMap(c schema.Counters) map[string]interface{} {
 	return map[string]interface{}{"checks": c.Checks, "skipped": c.Skipped, "skipped_unknown": c.SkippedUnknown, "saved_ms": c.SavedMS, "overhead_ms": c.OverheadMS, "largest_saved_ms": c.LargestSavedMS, "longest_unchanged_s": c.LongestUnchangedS, "inputs_checked": c.InputsChecked}
@@ -103,6 +155,9 @@ func jobMap(j store.Job) map[string]interface{} {
 	m["seq"] = j.Seq
 	m["accepted_at"] = j.AcceptedAt
 	m["expire_at"] = j.ExpireAt
+	if j.Timed != nil {
+		putTimed(m, *j.Timed)
+	}
 	return m
 }
 
@@ -112,7 +167,7 @@ func projectMap(p store.Project) map[string]interface{} {
 
 func readJob(id string, m map[string]interface{}) (store.Job, error) {
 	names := append([]string{"pkey", "source", "day", "established", "seq", "accepted_at", "expire_at"}, counterNames...)
-	if !fields(m, names...) {
+	if !fieldsWithTimed(m, names) {
 		return store.Job{}, store.ErrBadDoc
 	}
 	var j store.Job
@@ -143,7 +198,21 @@ func readJob(id string, m map[string]interface{}) (store.Job, error) {
 	}
 	var err error
 	j.Counters, err = counters(m)
-	return j, err
+	if err != nil {
+		return j, err
+	}
+	if _, ok := m["timed_jobs"]; ok {
+		t, err := readTimed(m)
+		if err != nil || j.Source != store.CI || t.Jobs != 1 || t.Checks != j.Counters.Checks ||
+			t.SavedMS != j.Counters.SavedMS || t.OverheadMS != j.Counters.OverheadMS ||
+			j.Counters.SkippedUnknown != 0 || t.BaselineMS < t.SavedMS || t.BaselineMS > 1_209_600_000 ||
+			(t.Work.Jobs != 0 && (t.Work.BaselineMS != t.BaselineMS || t.Work.BaselineMS-t.Work.WorkMS < t.SavedMS ||
+				(j.Counters.Skipped == 0 && t.Work.WorkMS != t.Work.BaselineMS))) {
+			return j, store.ErrBadDoc
+		}
+		j.Timed = &t
+	}
+	return j, nil
 }
 
 func readProject(id string, m map[string]interface{}) (store.Project, error) {
@@ -442,6 +511,9 @@ func (s *Store) Aggregate(ctx context.Context, f store.Filter) (store.Agg, error
 					return err
 				}
 			}
+			if err := store.AddTimed(&result.Timed, value.Timed); err != nil {
+				return err
+			}
 			result.Counters.LargestSavedMS = max(result.Counters.LargestSavedMS, value.Counters.LargestSavedMS)
 			result.Counters.LongestUnchangedS = max(result.Counters.LongestUnchangedS, value.Counters.LongestUnchangedS)
 		}
@@ -515,6 +587,40 @@ func (s *Store) aggregateChunk(ctx context.Context, tx *firestore.Transaction, f
 			return out, store.ErrBadDoc
 		}
 	}
+	if f.Source == store.CI && f.PKey == "" {
+		a := q.NewAggregationQuery()
+		for _, name := range timedNames {
+			a = a.WithSum(name, name)
+		}
+		r, err := a.Transaction(tx).Get(ctx)
+		if err != nil {
+			return out, err
+		}
+		targets := []*int64{&out.Timed.Jobs, &out.Timed.Checks, &out.Timed.SavedMS, &out.Timed.OverheadMS, &out.Timed.BaselineMS}
+		for i, name := range timedNames {
+			var ok bool
+			if *targets[i], ok = intField(r.Data(), name); !ok {
+				return out, store.ErrBadDoc
+			}
+		}
+		workQuery := q.NewAggregationQuery()
+		for _, name := range workNames {
+			workQuery = workQuery.WithSum(name, name)
+		}
+		workResult, err := workQuery.Transaction(tx).Get(ctx)
+		if err != nil {
+			return out, err
+		}
+		workTargets := []*int64{&out.Timed.Work.Jobs, &out.Timed.Work.BaselineMS, &out.Timed.Work.WorkMS}
+		for i, name := range workNames {
+			if *workTargets[i], ok = intField(workResult.Data(), name); !ok {
+				return out, store.ErrBadDoc
+			}
+		}
+		if !store.ValidTimed(out.Timed, out) {
+			return out, store.ErrBadDoc
+		}
+	}
 	if out.Counters.LargestSavedMS, err = maximum(ctx, tx, q, "largest_saved_ms"); err != nil {
 		return out, err
 	}
@@ -553,6 +659,7 @@ func dayMap(d store.Day) map[string]interface{} {
 	m["jobs"] = d.CI.Jobs
 	m["jobs_skipping"] = d.CI.JobsSkipping
 	m["developer"] = counterMap(d.Dev)
+	putTimed(m, d.CI.Timed)
 	return m
 }
 
@@ -575,12 +682,19 @@ func decodeDay(id string, m map[string]interface{}) (store.Day, error) {
 		return d, store.ErrBadDoc
 	}
 	d.Dev, err = counters(dev)
-	return d, err
+	if err != nil {
+		return d, err
+	}
+	d.CI.Timed, err = readTimed(m)
+	if err != nil || !store.ValidTimed(d.CI.Timed, d.CI) {
+		return d, store.ErrBadDoc
+	}
+	return d, nil
 }
 
 func readDay(id string, m map[string]interface{}) (store.Day, error) {
 	names := append([]string{"jobs", "jobs_skipping", "developer"}, counterNames...)
-	if !store.ValidDate(id) || !fields(m, names...) {
+	if !store.ValidDate(id) || !fieldsWithTimed(m, names) {
 		return store.Day{}, store.ErrBadDoc
 	}
 	return decodeDay(id, m)
@@ -595,7 +709,7 @@ func checkpointMap(cp store.Checkpoint) map[string]interface{} {
 
 func readCheckpoint(m map[string]interface{}) (store.Checkpoint, error) {
 	names := append([]string{"v", "through", "folded", "unverified", "unverified_through", "jobs", "jobs_skipping", "developer"}, counterNames...)
-	if !fields(m, names...) {
+	if !fieldsWithTimed(m, names) {
 		return store.Checkpoint{}, store.ErrBadDoc
 	}
 	version, ok := intField(m, "v")

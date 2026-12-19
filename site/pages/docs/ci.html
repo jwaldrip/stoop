@@ -1,40 +1,80 @@
-<!--meta {"title": "CI recipes", "description": "Share proofs and outputs through your own pass service on GitHub Actions, GitLab CI, CircleCI and Buildkite.", "lede": "A fresh runner can reuse a check that passed on a different machine. The runner still checks the inputs before it skips.", "image": "04-city", "alt": "A peregrine on the parapet of a high-rise at dawn above a hazy city."}-->
-<h2 id="shape">Choose where passes live</h2>
-<p>GitHub Actions can use its own cache and artifacts with the <a href="getting-started.html#ci">setup action alone</a>. The four recipes below use a <a href="#shared-passes">pass service you deploy</a>. No job needs Git push access. Keep deploys, publishing and other steps with external effects outside Stoop.</p>
-<p class="note">Use Stoop 0.19.0 or later on both the runner and the service for these recipes. Older clients can publish a proof without the log a fresh runner needs to replay it.</p>
-<div class="note">
-  <p><strong>Choose who can write.</strong> A proof lets a later run skip a check. Limit proof writers to trusted jobs, and check the trust limits of the sharing method before using its proofs.</p>
+<!--meta {"title": "CI recipes", "description": "Share passes in CI using managed or customer-operated storage.", "lede": "A fresh runner can reuse a check that passed on a different machine. The runner still checks the inputs before it skips.", "image": "04-city", "alt": "A peregrine on the parapet of a high-rise at dawn above a hazy city."}-->
+<h2 id="shape">Set up CI</h2>
+<p>The <a href="getting-started.html#ci">GitHub setup action</a> uses Actions cache and artifacts by default. Approved repositories can use <a href="#managed-passes">managed passes</a> instead. You can also <a href="#shared-passes">operate a pass service</a> for the provider recipes below.</p>
+<p>No job needs Git push access for these recipes. Keep deploys, publishing and other steps with external effects outside Stoop.</p>
+<p class="note">Managed passes require Stoop 0.21.0 or later. If you run your own service, use Stoop 0.19.0 or later on both the runner and the service. Older clients can publish a proof without the log a fresh runner needs to replay it.</p>
+<div class="note warn">
+  <p><strong>Limit who can write.</strong> A proof lets a later run skip a check. Only trusted jobs should publish proofs. Check who can write to the cache or service before you use it.</p>
 </div>
-<h3 id="shared-pass-trust">Shared pass service trust</h3>
-<p>When the shared pass service is enabled, any process running as the job's user can publish passes for that repository. The relay socket is in an owner-only directory with mode 0600; it is not a boundary between processes belonging to that user.</p>
-<p>The service checks the CI provider's signed identity token and admits only projects on your allowlist. Keep untrusted code, including fork jobs, out of jobs that can publish. A failing full run can contest a matching pass. Schedule a nightly <code>STOOP_FULL=1</code> run to execute checks even when they match.</p>
-<p>Prebuilt binaries support Linux and macOS on x86-64 and arm64. Linux uses FUSE or NFS, and macOS uses NFS. Windows source builds use SMB on build 26100 or later; there is no Windows release binary yet, and <a href="https://github.com/jwaldrip/stoop/issues/320">issue #320</a> tracks paths that can bypass the mapped drive.</p>
-<h2 id="upgrading">Upgrading to the overlay</h2>
-<p>In a Git checkout, stoop checks the bytes a command read and keeps fingerprints for protected files. A metadata lookup alone can count by <a href="blind-spots.html#metadata">presence</a>. A step that reads only ordinary installed dependencies or untracked build output can skip after those files change. For a step that depends on installed packages, add <code>--probe 'git hash-object package-lock.json'</code> so a lockfile change makes it run.</p>
-<p>Existing proofs go cold. The next eligible passing run records a new proof.</p>
-<p>Steps that read <code>.git</code> or use the network can now record and skip. History and network responses do not count as inputs. Leave history-dependent steps unwrapped or add <code>--probe 'git rev-parse HEAD'</code>; use a probe for network state that affects the result.</p>
-<p>The mount has <a href="blind-spots.html#platform">filesystem limits</a>. Where it cannot start, as in an unprivileged sandbox with no user namespaces, on Linux stoop records with the ptrace tracer instead and says so on stderr.</p>
-<p>A file that differs from an earlier recorded content witness, but keeps its size and whole-second modification time, prevents a new proof. See the <a href="blind-spots.html#metadata">stale-stat guard</a>.</p>
-<p><a href="blind-spots.html#mid-run-edits">Changes made outside the run</a> are not tracked, including writes through a bind mount of the same checkout.</p>
-<p>Listings count tracked names below the root, including new matches for a glob. The <a href="blind-spots.html#root-listing">root listing</a> is never an input.</p>
-<p>A <a href="blind-spots.html#platform">hard link across the mount edge</a> fails with a cross-device error.</p>
-<p>A <a href="blind-spots.html#inherited-input">redirect opened inside the checkout before stoop starts</a> makes the command run without a proof.</p>
-<p>GitHub Actions file-command destinations set at launch are compared before and after the command; changed or unverifiable destinations prevent recording. Writes elsewhere outside the checkout are not observed. The <a href="blind-spots.html#metadata">absolute checkout path</a> is not an input, and on Windows a native absolute path can bypass the mapped drive.</p>
-<p>The earlier system-call observers and runtime hooks are removed. Setting <code>STOOP_SHIMS</code> prints <code>stoop: STOOP_SHIMS has been removed; runtime hooks are no longer used</code>. Setting <code>STOOP_MACOS_TRACE</code> prints <code>stoop: STOOP_MACOS_TRACE is ignored</code>. <code>stoop prune --shims</code> prints <code>stoop: prune --shims has been removed</code> and exits 2. A nonempty action <code>dtrace</code> input other than <code>off</code> prints <code>stoop: the dtrace input is ignored</code>. <code>--observer auto</code> now selects the overlay, as does <code>--observer overlay</code>; another value exits 2 with <code>--observer must be auto or overlay</code>.</p>
-<p>To go back, pin both the binary and the action to the previous release.</p>
+<p>Prebuilt binaries support Linux and macOS on x86-64 and arm64. Linux uses FUSE or NFS, and macOS uses NFS. Windows source builds use SMB on build 26100 or later; there is no Windows release binary yet. <a href="https://github.com/jwaldrip/stoop/issues/320">Issue #320</a> tracks paths that can bypass the mapped drive.</p>
+<p>Stoop tries an overlay first. On supported Linux architectures, if no overlay starts the command, it can fall back to the tracer. See <a href="how-it-works.html#trace">how recording and fallback work</a>.</p>
+<h3 id="ci-input-limits">Input and filesystem limits</h3>
+<p>In a Git checkout, stoop checks the bytes a command read and keeps fingerprints for protected files. A metadata lookup alone can count by <a href="blind-spots.html#metadata">presence</a>.</p>
+<ul>
+  <li>Ordinary installed dependencies and untracked build output are not inputs. Add <code>--probe 'git hash-object package-lock.json'</code> when a step depends on installed packages.</li>
+  <li>History and network responses are not inputs. Leave history-dependent steps unwrapped or add <code>--probe 'git rev-parse HEAD'</code>; use a probe for network state that affects the result.</li>
+  <li>A changed file with the same size and whole-second modification time as an earlier content witness prevents a new proof. See the <a href="blind-spots.html#metadata">stale-stat guard</a>.</li>
+  <li><a href="blind-spots.html#mid-run-edits">Changes made outside the run</a>, including writes through a bind mount of the checkout, are not tracked.</li>
+  <li>Listings count tracked names below the root, including new glob matches. The <a href="blind-spots.html#root-listing">root listing</a> is never an input.</li>
+  <li>A <a href="blind-spots.html#platform">hard link across the mount edge</a> fails with a cross-device error. A <a href="blind-spots.html#inherited-input">redirect opened inside the checkout before stoop starts</a> runs without a proof.</li>
+  <li>GitHub Actions file-command destinations set at launch are compared before and after the command; changed or unverifiable destinations prevent recording. Other writes outside the checkout are not observed.</li>
+  <li>The <a href="blind-spots.html#metadata">absolute checkout path</a> is not an input. On Windows a native absolute path can bypass the mapped drive.</li>
+</ul>
 <h3 id="runner-mounts">Runner mounts</h3>
 <p>On macOS, a plain step's bash working in the repository root prevents recording. Use <code>shell: stoop sh {0}</code>, or start stoop from a subfolder with <code>--root</code> naming the repository, and keep other processes out of the root. See <a href="blind-spots.html#macos-busy">macOS process limits</a>.</p>
-<p>GitHub-hosted <code>ubuntu-24.04</code> and <code>ubuntu-24.04-arm</code> record and reuse proofs across all four FUSE tiers.</p>
-<p>GitHub's <code>ubuntu-latest</code> label provides Ubuntu 26.04 images. On stock hosted <code>ubuntu-26.04</code> and <code>ubuntu-26.04-arm</code> runners, stoop records and reuses proofs out of the box using unforced <code>fuse-sudo</code>, with nothing installed and no security setting changed. Both <code>fuse-sudo</code> and <code>nfs-sudo</code> pass the same proofs as on 24.04, while <code>fuse-userns</code> is blocked by default just as on 24.04. On tested Ubuntu 26.04 images, forced unprivileged <code>fuse-host</code> mounts and runs the command once, then fails to record (<code>stoop doctor</code> prints <code>stoop: overlay fuse-host: unavailable (overlay teardown or observation failed: Operation not permitted (os error 1))</code>, and a run ends with <code>stoop: not recorded: overlay teardown or observation failed: Operation not permitted (os error 1)</code>), leaving nothing mounted, unlike Ubuntu 24.04 controls. Automatic unmount cleanup is retained; <a href="https://github.com/jwaldrip/stoop/issues/352">issue #352</a> tracks supporting unprivileged <code>fuse-host</code> on Ubuntu 26.04 without removing it. That affects only a 26.04 host with neither usable user namespaces nor passwordless sudo; hosted runners are unaffected.</p>
-<p>On stock Ubuntu 24.04 and 26.04, unprivileged user namespaces are restricted (<code>kernel.apparmor_restrict_unprivileged_userns=1</code>). Inside an unprivileged sandbox where sudo is unavailable, <code>fuse-userns</code> cannot start; when no unprivileged fallback tier can record, stoop falls back cleanly to running the command once without a proof. In controlled runner testing, rootless recording succeeded only on runners provisioned by their administrator with an unprivileged user-namespace policy that allowed it. Do not weaken a developer machine's or shared host's kernel security settings as a workaround.</p>
+<h3 id="ubuntu-runners">Ubuntu runners</h3>
+<p>GitHub-hosted <code>ubuntu-24.04</code> and <code>ubuntu-24.04-arm</code> can record and reuse overlay proofs. Run <code>stoop doctor</code> to check which mount types a runner permits.</p>
+<p>GitHub's <code>ubuntu-latest</code> label provides Ubuntu 26.04 images. Stock hosted <code>ubuntu-26.04</code> and <code>ubuntu-26.04-arm</code> record and reuse proofs with unforced <code>fuse-sudo</code>, without installing anything or changing security settings. Both <code>fuse-sudo</code> and <code>nfs-sudo</code> pass the same proofs as on 24.04. <code>fuse-userns</code> is blocked by default on both versions.</p>
+<p>On tested Ubuntu 26.04 images, forced unprivileged <code>fuse-host</code> mounts and runs the command once, then fails to record. Unlike the Ubuntu 24.04 controls, it leaves nothing mounted. Automatic unmount cleanup remains in place.</p>
+<ul>
+  <li><code>stoop doctor</code> reports <code>stoop: overlay fuse-host: unavailable (overlay teardown or observation failed: Operation not permitted (os error 1))</code>.</li>
+  <li>A run ends with <code>stoop: not recorded: overlay teardown or observation failed: Operation not permitted (os error 1)</code>.</li>
+</ul>
+<p><a href="https://github.com/jwaldrip/stoop/issues/352">Issue #352</a> tracks support for unprivileged <code>fuse-host</code> on Ubuntu 26.04 without removing it. This affects a 26.04 host with neither usable user namespaces nor passwordless sudo; hosted runners are unaffected.</p>
+<p>Stock Ubuntu 24.04 and 26.04 restrict unprivileged user namespaces (<code>kernel.apparmor_restrict_unprivileged_userns=1</code>). In an unprivileged sandbox without sudo, <code>fuse-userns</code> cannot start. If no overlay starts the command, Stoop may use its <a href="how-it-works.html#trace">Linux tracer fallback</a>.</p>
+<p>In controlled runner testing, rootless recording succeeded only where the administrator's user-namespace policy allowed it. Do not weaken a developer machine's or shared host's kernel security settings as a workaround.</p>
+<h3 id="container-mounts">Container mounts</h3>
 <p>Containers need <code>/dev/fuse</code> and either usable user and mount namespaces with a mountable <code>/proc</code>, or root with mount rights. A partly hidden <code>/proc</code> can prevent the rootless tier from starting, so stoop tries the next tier. See <a href="blind-spots.html#platform">platform limits</a>.</p>
 
 <h2 id="hook-verification">Full verification for explicit hooks</h2>
 <p>For a command with a quoted <code>'{changed}'</code> placeholder, stoop removes the placeholder and its owning option before running the full command on a miss. Set <code>STOOP_FULL=1</code> to run a command even when a proof matches.</p>
 
-<h2 id="shared-passes">Shared pass service</h2>
-<p><a href="https://github.com/jwaldrip/stoop/blob/main/collector/OPERATIONS.md#shared-passes-setup">Deploy the service in your own project</a>. Firestore holds the index. Your bucket holds proofs, path lists, captured files and replay logs. Stoop hosts metrics only. The relay refuses <code>stoop.build</code> and its subdomains.</p>
-<p>Set <code>STOOP_PASS_URL</code> in your CI settings to the service's HTTPS origin, without a path or trailing slash. The examples use this variable both as the service address and the token audience. Configure <code>PASSES_PROVIDERS</code> on the service for providers other than GitHub. Add each allowed project to <code>PASSES_REPOSITORIES</code> with its quota. Use the IDs in the signed token, not display names.</p>
+<p>The <code>v0</code> action tag moves to each verified v0 release. Pin a specific release commit SHA for stricter supply-chain control.</p>
+<h2 id="managed-passes">Managed passes for GitHub Actions</h2>
+<p>Stoop runs the pass service for a closed pilot of approved GitHub repositories. With Stoop 0.21.0 or later, trusted Actions jobs can share matching passes across branches and pull requests. You only configure CI. For GitLab CI, CircleCI and Buildkite, use the <a href="#shared-passes">self-hosted instructions</a>.</p>
+<p>On an eligible repository, preview setup with <code>stoop ci setup --shared-passes managed</code>. Add <code>--write</code> to apply workflow changes and create the repository's <code>STOOP_SECRET_KEY</code> CI secret if setup can establish that it is absent. Setup refuses indeterminate secret states and does not intentionally overwrite an existing key. Initialize from one trusted administrator session at a time: GitHub's secret API is an upsert, so concurrent initializations are not atomic. Preview and <code>--check</code> make no writes. Losing the key makes previously encrypted data unreadable.</p>
+<p>For a custom planner workflow, <code>stoop ci setup --shared-passes managed --key-only --write --repository OWNER/REPO</code> initializes the secret without reading or changing workflows. The same single-administrator and existing-secret safeguards apply.</p>
+<pre><code>permissions:
+  contents: read
+  id-token: write
+steps:
+  - uses: actions/checkout@v4
+  - uses: jwaldrip/stoop@v0
+    with:
+      scope: test
+      shared-passes: managed
+    env:
+      STOOP_SECRET_KEY: ${{ secrets.STOOP_SECRET_KEY }}
+  - shell: stoop sh {0}
+    run: cargo test</code></pre>
+<p>The <code>v0</code> tag follows the latest 0.x release. It does not enroll a repository. The action starts the relay and flushes pending uploads when the job ends. Give the key only to the setup step as shown above. Never pass it as an action input, command argument or job-wide environment variable.</p>
+<p>The action verifies user pushes, same-repository pull requests and merge groups. It also accepts a push from GitHub's merge queue bot to the repository's default branch on GitHub.com. Other bot pushes, forks, Dependabot and <code>pull_request_target</code> run checks without sharing or cache use. A missing or malformed key on an eligible managed request fails setup. Service or network unavailability runs checks without shared publishing. Managed mode does not fall back to Git sync, peer artifacts or Actions caches.</p>
+<p>Output files and replay logs are encrypted before upload and can be read by holders of the repository's CI secret, not the service operator without it. The service still receives operational metadata, including repository identity, timing, hashes and pass index information. Local job files are plaintext and same-user processes can use the relay socket. See <a href="privacy.html#passes">shared pass privacy</a>.</p>
+<h3 id="queue-senders">Merge groups started by a GitHub App</h3>
+<p>If an installed App puts pull requests into your merge queue, verify its installation on this repository and the numeric user ID of its bot account. The bot user ID differs from the App ID and the installation ID.</p>
+<p>To let that bot start managed checks on the default branch's merge queue, add its numeric user ID to <code>.github/stoop-merge-group-senders</code> on the default branch. Use one ID per line, up to four. Review changes to this file like changes to a workflow. The setup step needs a GitHub token with <code>contents: read</code>.</p>
+<p>The action reads the approved IDs from the default branch, not from the queued changes. It checks the sender, repository, queue ref and commit against the GitHub event. A missing or invalid list leaves custom bot runs in local mode. Remove an ID to revoke the approval for future setup steps. This approval does not cover pushes or pull requests from the App.</p>
+<h3 id="batch-senders">Batch pull requests opened by a GitHub App</h3>
+<p>If an App assembles and repairs integration batches, approve its numeric bot user ID separately in <code>.github/stoop-batch-senders</code> on the default branch. Use the same one-ID-per-line format. The setup token needs <code>contents: read</code>.</p>
+<p>The same bot must own the pull request and trigger its opening or update. The branch must be in the same repository, start with <code>merge-batch/v1/</code> and end in exactly 64 lowercase hexadecimal characters. Stoop checks the synthetic merge commit against the exact base and head commits. Other bot pull requests and pushes run without managed sharing.</p>
+<p>Stoop checks that the pull request was open, ready for review and targeting the default branch when GitHub sent the event. It does not recheck the pull request's status later. At setup, Stoop reads the applicable list from the current default commit. The list must be a regular file.</p>
+<h2 id="shared-passes">Customer-operated pass service</h2>
+<p><a href="https://github.com/jwaldrip/stoop/blob/main/collector/OPERATIONS.md#shared-passes-setup">Deploy the service in your own project</a> if you prefer to operate it. Firestore holds the index. Your bucket holds proofs, path lists, captured files and replay logs. The plaintext <code>--url</code> relay refuses Stoop-operated and <code>stoop.build</code> origins.</p>
+<h3 id="shared-pass-trust">Shared pass service trust</h3>
+<p>Any process running as the job's user can publish passes for that repository. The relay socket is in an owner-only directory with mode 0600; it is not a boundary between processes belonging to that user.</p>
+<p>The service checks the CI provider's signed identity token and admits only projects on your allowlist. Keep untrusted code, including fork jobs, out of jobs that can publish. A failing full run can contest a matching pass. Schedule a nightly <code>STOOP_FULL=1</code> run to execute checks even when they match.</p>
+<h3 id="service-configuration">Configure the service</h3>
+<p>Set <code>STOOP_PASS_URL</code> in CI to the service's HTTPS origin, without a path or trailing slash. The examples use it as both the address and token audience. Configure <code>PASSES_PROVIDERS</code> on the service for providers other than GitHub. Add each allowed project and its quota to <code>PASSES_REPOSITORIES</code>. Use IDs from the signed token, not display names.</p>
 <table>
   <thead><tr><th>CI provider</th><th>Allowlist key</th><th>Token source</th></tr></thead>
   <tbody>
@@ -46,12 +86,23 @@
 </table>
 <p>Each project has its own passes, even if two providers build the same Git repository. A command key finds candidates within that project. The runner checks the recorded inputs, environment, options, probes and required outputs before it skips. Keep the default <code>.stoop</code> store on fresh runners so a temporary checkout path or an authenticated clone URL doesn't change the key.</p>
 <p>On GitLab, CircleCI and Buildkite, the relay reads <code>STOOP_PASS_TOKEN</code> at startup and cannot renew it. Use a fresh private temporary directory outside the checkout. If the token or relay is unavailable, run without sharing. Flush even after a failed check so the service can learn about a contested pass. Delivery errors belong in the log and must not replace the check's exit status.</p>
-<p>A valid local proof can still skip even when it cannot be shared. Shared passes do not yet support a <a href="https://github.com/jwaldrip/stoop/issues/269">user-supplied <code>--key</code></a>, <a href="https://github.com/jwaldrip/stoop/issues/270">proofs that record an absent Unix socket</a>, or <a href="https://github.com/jwaldrip/stoop/issues/271">any individual proof, pathset, manifest or output object over 64 MiB</a>. When one of these prevents publication, stoop prints a reason and keeps the local result.</p>
+<h3 id="service-limits">Sharing limits</h3>
+<p>Each repository on the managed service can reserve 50 GB of uploads over the current and previous nine UTC dates. Each reservation counts for at least 64 KiB. Deleting a file frees storage, but its charge stays until it leaves that window.</p>
+<p>The request rate limit is separate from the upload allowance. If the service rate limits a candidate lookup, Stoop waits briefly and retries that page once when the original deadline permits. If the limit persists, the check runs. The planner distinguishes the refused lookup from later checks it ran without another lookup. Background polls wait for their next turn.</p>
+<p>The managed service uses a five-day idle window. New passes expire five days after publication or the last reported skip, whichever came later. Starting in 0.21.5, the relay reports a shared command skip or a job omitted by the GitHub planner. No pass can extend past seven days from its original publication. Looking up a candidate or publishing the same pass again does not reset the clock.</p>
+<p>The service can only extend a pass when it receives the notice and can retain all its files. Older clients and publications with more than 8,192 objects omit the file list, so those passes keep their original deadline.</p>
+<p>Stoop sends large sets of small files in packs. The receiving runner checks each restored file against its recorded digest. Older runners that can't fetch the files individually run the command instead.</p>
+<p>A valid local proof can still skip when it cannot be shared. Stoop prints a reason and keeps the local result. The service does not yet support:</p>
+<ul>
+  <li>A <a href="https://github.com/jwaldrip/stoop/issues/269">user-supplied <code>--key</code></a>.</li>
+  <li><a href="https://github.com/jwaldrip/stoop/issues/270">Proofs that record an absent Unix socket</a>.</li>
+  <li><a href="https://github.com/jwaldrip/stoop/issues/271">An individual proof, pathset, manifest or output object over 64 MiB</a>.</li>
+</ul>
 <p>The job summary distinguishes passes queued at the relay from passes the service confirmed at flush. Queued passes without a confirmation remain unconfirmed. Any process running as the job's user can publish a pass for that repository, so run jobs that can request its identity only with code you trust.</p>
 
 <h2 id="github-actions">GitHub Actions</h2>
 <p>Pin a release tag: main is not a release and its action falls back to plain command execution. For supply-chain hardening, you may pin the commit SHA behind the release tag instead. To test a custom or locally built binary, pass its path with the action's <code>binary</code> input.</p>
-<p>The action installs Stoop and manages the Actions cache. To also use your pass service, set the repository variable <code>STOOP_PASS_URL</code>. Start the relay with a plain shell, run the check through <code>stoop sh</code>, then flush and stop the relay. Without a pass service, use the <a href="getting-started.html#ci">cache-only setup</a> and omit the relay steps and socket variables.</p>
+<p>This customer-operated recipe uses the Actions cache and a service at the repository variable <code>STOOP_PASS_URL</code>. Start the relay with a plain shell, run the check through <code>stoop sh</code>, then flush and stop the relay. For the closed managed pilot, use <a href="#managed-passes">managed setup</a> instead. Without a pass service, use the <a href="getting-started.html#ci">cache-only setup</a>.</p>
 <pre data-recipe="github"><code><span class="k">name</span>: CI
 <span class="k">on</span>: [push]
 <span class="k">permissions</span>:
@@ -63,7 +114,7 @@
     <span class="k">runs-on</span>: ubuntu-24.04
     <span class="k">steps</span>:
       - <span class="k">uses</span>: actions/checkout@v4
-      - <span class="k">uses</span>: jwaldrip/stoop@v0.17.1
+      - <span class="k">uses</span>: jwaldrip/stoop@v0
         <span class="k">with</span>:
           <span class="k">scope</span>: test
       - <span class="k">id</span>: relay
@@ -80,29 +131,91 @@
         <span class="k">run</span>: |
           stoop relay flush || echo "::warning::Pass delivery failed"
           stoop relay stop || echo "::warning::Relay did not stop"</code></pre>
-<p>The action installs the matching release, restores a scope-specific Actions cache, and exports the store and role settings. Its post step summarizes the job and, in the record role, prunes proofs and outputs and saves a changed store. Installation or restore failures leave commands running without a usable store; installation failure runs commands plainly. The post step is skipped on cancellation.</p>
-<p>A job that can write the Actions cache uses the record role, whatever its ref, event or attempt: it restores the scoped store, skips a command whose proof matches, records the commands it runs, and saves a changed store. Scheduled record runs force commands to run again. A job that cannot write the cache uses the check role. GitHub gives a job <code>read</code> or <code>none</code> access when its workflow declares that <code>cache-mode</code>, and <code>read</code> by default for the low-trust triggers <code>pull_request_target</code>, <code>issue_comment</code> and <code>workflow_run</code>. In the check role a matching proof can skip, while a miss runs without recording a proof. Set <code>mode: shadow</code> to run commands even when they match; the summary counts matches and failures. <code>mode: off</code> runs plainly. The mode also accepts scope overrides, for example <code>on, test=shadow, lint=off</code>; invalid input switches the job off with a warning.</p>
-<p>A job needs <code>id-token: write</code> to attest the store it saves. Without it, the record role can still use a store that carries no attestation, but a check-role job rejects an unattested store and runs cold. Verification uses GitHub's public keys and does not need an OIDC token of its own, so a job without the permission still verifies an attestation and uses the store. The workflow-wide permission above gives it to every job; it can instead be limited to the jobs that record.</p>
-<p>The action stages cache archives itself, refusing unsafe members, and verifies a check-role store before installing it. With OIDC request credentials present, or when the store carries an attestation, it verifies a record-role restore too. Otherwise a record-role restore relies on GitHub's cache scope, which limits a job to the caches its own ref and its base branch saved. Captured outputs in the cache are plaintext.</p>
+<p>In the customer-operated recipe above and the cache-only setup, the action installs the matching release, restores the Actions cache for the job's scope and exports the store and role settings. Managed mode uses separate job-local storage and does not use this cache.</p>
+<ul>
+  <li>If installation fails, commands run without Stoop. If the cache cannot be restored, they run without a usable store.</li>
+  <li>The post step summarizes the job. In the record role it also prunes proofs and outputs and saves the store if it changed. Cancellation skips the post step.</li>
+</ul>
+<h3 id="action-roles">Recording and checking</h3>
+<p>In cache-based mode, the action selects a role based on cache access, regardless of ref, event or attempt. Managed mode uses the admission rules above instead.</p>
+<table>
+  <thead><tr><th>Role</th><th>Behavior</th></tr></thead>
+  <tbody>
+    <tr><td>Record</td><td>A cache-writing job restores the scoped store, skips matching proofs, records commands it runs and saves a changed store. Scheduled record runs execute commands again.</td></tr>
+    <tr><td>Check</td><td>A job without cache write access can skip on a matching proof. A miss runs without recording a proof.</td></tr>
+  </tbody>
+</table>
+<p>A workflow can set <code>cache-mode</code> to <code>read</code> or <code>none</code>. GitHub defaults to <code>read</code> for the low-trust triggers <code>pull_request_target</code>, <code>issue_comment</code> and <code>workflow_run</code>.</p>
+<p><code>mode: off</code> runs plainly. Scope overrides are supported, for example <code>on, lint=off</code>. Invalid input switches the job off with a warning.</p>
+<h3 id="store-attestation">Attest the store</h3>
+<p>A job needs <code>id-token: write</code> to attest the store it saves. A record-role job can still use an unattested store without that permission; a check-role job rejects one and runs cold.</p>
+<p>Verification uses GitHub's public keys, so a job without an OIDC token can verify and use an attested store. The workflow-wide permission above gives every job a token; it can instead be limited to recording jobs.</p>
+<p>The action stages cache archives and rejects unsafe entries. Cached outputs are plaintext.</p>
+<dl class="facts">
+  <dt>Check role</dt><dd>The action verifies the store before installing it.</dd>
+  <dt>Record role</dt><dd>The action verifies the store if the job has OIDC request credentials or the store carries an attestation. Otherwise it relies on GitHub's cache scope: the job can restore caches saved by its own ref or its base branch.</dd>
+</dl>
+<h3 id="cache-metrics">Local metrics in caches</h3>
 <p>The action excludes a real top-level <code>metrics/</code> directory from cache uploads and restored stores. It does not exclude a file with that name or a nested <code>proofs/metrics/</code> directory, and it refuses a metrics symlink. A separate copy or user-managed cache of the whole store still includes local statistics.</p>
-<p>In a job that can read the cache, on Linux and macOS, the action also starts an outputs relay: a separate process that holds the cache credentials and serves output bundles to stoop through a Unix socket named by <code>STOOP_OUTPUTS_RELAY</code>. The runtime token reaches it through a pipe, not its environment or arguments, so a later step cannot read it from the process table; the relay trusts the job, as any step with the same user could also talk to its socket. When a proof's output bundle is not in the outputs store, stoop asks the relay for the bundle of the outputs the proof recorded, named by what is in them. It rebuilds the proof's own manifest from the bundle, installs it only if it is the manifest the proof recorded, checks every file against its digest and only then restores it. A miss, an error, a bad digest, a proof recorded before bundles were named by their content, or a relay that did not start runs the command; it never skips and never fails the job. A job with <code>cache-mode</code> <code>write-only</code> or <code>none</code> gets no relay. The post step stops it.</p>
-<p>In a job that can write the cache, the post step saves each output bundle that the job's proofs name as its own cache entry, keyed by a digest of what is in the outputs (every path, kind and content), not by the proof that recorded them. A rebuild that changes no output is the same entry, and a bundle one recording saved restores for any proof that recorded the same outputs. It does so after the proof store is saved, and only if that save succeeded. The action keeps the outputs store beside the proof store through <code>STOOP_OUTPUTS_STORE</code>, so bundles do not count against the proof store's 256 MiB, and a bundle the cache already holds is looked up and not uploaded again. A job that sets its own <code>STOOP_OUTPUTS_STORE</code> manages its outputs itself and publishes nothing. The job token cannot read the repository's cache limit (GitHub answers 403), so a job spends a fixed budget: at most 512 MiB for one bundle and 2 GiB in all. A bundle over budget, or one the cache refuses, is skipped with a note; the proof is still recorded, and a later run restores nothing and runs the command. For that reason stoop does not capture on its own when a run created more than 512 MiB: it adds up file sizes first, prints <code>not restorable</code>, and records the step as it did before capture was the default. A 974&nbsp;MiB <code>target</code> measured 9 seconds (19%) of capture on a 47 second step and could never have been saved. A build directory that large never restores from outputs; the supported case for the Actions cache is lint-sized. GitHub evicts caches unused for seven days, and the least recently used ones when the repository reaches its limit. An evicted bundle costs a run, never a skip that cannot restore. Bundles follow GitHub's scoping of each cache to its ref: a pull request's bundles can be restored only by re-runs of that pull request, not by other pull requests or the merge queue. GitHub documents that a pull request reads its base branch's caches; stoop has not verified that for bundles. Bundles are plaintext.</p>
+<h3 id="outputs-cache">Output bundles</h3>
+<p>On Linux and macOS, a cache-reading job starts an outputs relay. This separate process holds cache credentials and serves bundles over the Unix socket named by <code>STOOP_OUTPUTS_RELAY</code>. Jobs with <code>cache-mode</code> <code>write-only</code> or <code>none</code> get no relay. The post step stops it.</p>
+<p>The runtime token reaches the relay through a pipe, not its environment or arguments, so later steps cannot read it from the process table. The relay trusts the job: any step running as the same user can talk to its socket.</p>
+<p>If a proof's bundle is missing locally, stoop asks for the bundle named by its contents. It rebuilds the proof's manifest, installs it only when it matches the recorded manifest, and checks each file's digest before restoration.</p>
+<h3 id="bundle-restoration">Restore and save bundles</h3>
+<p>A miss, error, bad digest, old proof recorded before content-named bundles, or relay startup failure runs the command instead of skipping or failing the job.</p>
+<p>A cache-writing job saves each bundle as a separate entry after saving the proof store, and only if that save succeeds. The key hashes every output path, kind and content. Recordings with identical outputs share an entry; an existing bundle is not uploaded again.</p>
+<ul>
+  <li>The action places bundles beside the proof store using <code>STOOP_OUTPUTS_STORE</code>, outside the proof store's 256 MiB limit. A job setting its own <code>STOOP_OUTPUTS_STORE</code> manages outputs itself and publishes none.</li>
+  <li>GitHub returns 403 when the job token asks for the repository cache limit. The fixed budget is 512 MiB per bundle and 2 GiB total. An oversized or refused bundle is skipped with a note; its proof remains recorded and a later run executes the command.</li>
+  <li>Stoop totals file sizes before capture. Above 512 MiB it prints <code>not restorable</code> and records without automatic capture. A 974&nbsp;MiB <code>target</code> measured 9 seconds (19%) of capture on a 47 second step and could never have been saved. Actions cache output restoration is intended for lint-sized output.</li>
+  <li>GitHub evicts caches unused for seven days, and the least recently used when the repository reaches its limit. An evicted bundle causes a run.</li>
+  <li>A pull request's bundles are scoped to its ref and restore only on its re-runs, not on other pull requests or the merge queue. GitHub documents base-branch cache access for pull requests; stoop has not verified that for bundles. Bundles are plaintext.</li>
+</ul>
 <p>The outputs relay stores recorded logs as separate cache entries. A command that printed something needs its log for replay. If the runner cannot retrieve a required log or file bundle, it runs the command again.</p>
-<p>A verified store can be up to seven days old, including proofs that the default branch later dropped; each proof's own maximum age also applies. Any job in the repository with <code>id-token: write</code> can attest a store, on any ref and event. Verification checks the repository, not the ref, the event, the workflow or the job, so granting that permission extends the trust base. The attestation names the run and commit that issued it, and <code>stoop store verify</code> prints them.</p>
-<p>GitHub scopes each cache to the ref that saved it: a job restores its own ref's caches and its base branch's. A pull request therefore reads the default branch's store and its own, never another pull request's, and the merge queue reads the default branch's store, not the pull request's. The cache alone does not share proofs between pull requests or into the merge queue; <a href="#relay">the artifact relay below</a> does, in private repositories.</p>
-<p>A proof records what a command read and wrote, not who ran it. A job that runs code you have not reviewed, such as a pull request's, can record a proof for a command it chose, and a later run that restores that cache scope skips the command on a match. GitHub's scoping confines a planted proof to that pull request's own later runs: it never reaches the default branch's store. The exception is a workflow that grants a low-trust trigger (<code>pull_request_target</code>, <code>issue_comment</code> or <code>workflow_run</code>) a write-capable <code>cache-mode</code>: that job can save into the default branch's scope with a valid attestation, because verification does not check the event. GitHub withholds cache writes from those triggers by default; do not grant them. Stoop does not run commands again to catch one; set <code>STOOP_FULL=1</code> on a job that must execute everything, as the scheduled run does. This is a residual risk we accept: a pull request's own green is its author's claim, and the default branch's runs are the check on it.</p>
+<h3 id="cache-scope">Cache scope and trust</h3>
+<p>A verified store can be up to seven days old, including proofs the default branch later dropped. Each proof's maximum age also applies.</p>
+<p>Any job with <code>id-token: write</code> can attest a store, on any ref and event. Verification checks the repository, not the ref, event, workflow or job, so that permission extends the trust base. The attestation names the issuing run and commit; <code>stoop store verify</code> prints them.</p>
+<p>GitHub scopes each cache to its saving ref. A job restores its own ref's caches and its base branch's:</p>
+<ul>
+  <li>A pull request reads its own store and the default branch's, never another pull request's.</li>
+  <li>The merge queue reads the default branch's store, not the pull request's.</li>
+</ul>
+<p>In private repositories, <a href="#relay">the artifact relay</a> can share proofs between pull requests and into the merge queue. The <a href="#managed-passes">closed managed pilot</a> uses encrypted sharing instead.</p>
+<h3 id="cache-writer-trust">Limit cache writers</h3>
+<p>A proof records what a command read and wrote, not who ran it. A pull request can record a proof for a command its author chose; a later run restoring that scope can skip on a match. GitHub confines that proof to the pull request's later runs, unless the workflow grants a low-trust trigger write access.</p>
+<p>Do not grant a write-capable <code>cache-mode</code> to <code>pull_request_target</code>, <code>issue_comment</code> or <code>workflow_run</code>. Such a job can save a validly attested store into the default branch's scope because verification does not check the event. GitHub withholds cache writes from these triggers by default.</p>
+<p>Stoop does not rerun a command to catch a planted proof. Set <code>STOOP_FULL=1</code> on a job that must execute everything, as the scheduled run does. A pull request's own green is its author's claim; the default branch's runs check it.</p>
 <h3 id="relay">Proofs across refs</h3>
-<p>In a private repository, the Action publishes each eligible command's proof, log and output bundles as soon as the command passes. A merge queue run can use a pull request's result even if the job name, workflow and cache scope differ. There is no minimum duration. A payload can hold up to 8 MiB and stays available for one day by default.</p>
-<p>After a local miss, the Action looks for artifacts by command key, version, operating system and architecture. It can check multiple input signatures for the same command, including those from a single workflow run. Each candidate must match the current invocation, observed reads, relevant environment and probes. If a required bundle is missing, stoop tries another candidate or runs the command. Lookup has a deadline and stops spending the job token's quota when fewer than 200 requests remain.</p>
-<p>Listing artifacts needs <code>permissions: actions: read</code> on the reading job. Without it the log says <code>relay unavailable (HTTP 403): give this job `permissions: actions: read` to read proofs from other refs</code> and the job runs as it would without the relay. Uploading needs no permission. An artifact counts only when its run and its head belong to this repository, so a pull request from a fork never reaches a store, and a job with <code>id-token: write</code> uses a payload only if it carries a valid attestation, as it does for a cache.</p>
-<p>A payload holds plaintext command lines, repository paths and logs. Everyone who can read the repository's artifacts can read them, including read-only collaborators the cache never exposed. A proof whose text or paths the secret guard refuses stays out of the payload. A public repository shares nothing by default for that reason; pass <code>relay: on</code> to opt in, <code>relay: off</code> to turn it off anywhere, or set <code>STOOP_RELAY=on|off</code>. <code>relay-retention-days</code> changes the retention period. Windows runners do not share.</p>
+<p>With the artifact relay rather than managed mode, the Action publishes each eligible command's proof, log and output bundles as soon as the command passes in a private repository. A merge queue run can use a pull request's result even if the job name, workflow and cache scope differ. There is no minimum duration. A payload can hold up to 8 MiB and stays available for one day by default.</p>
+<p>After a local miss, the Action searches artifacts by command key, version, operating system and architecture. It can check multiple input signatures for the same command, including those from one workflow run.</p>
+<p>Each candidate must match the invocation, observed reads, relevant environment and probes. If a required bundle is missing, stoop tries another candidate or runs the command. Lookup has a deadline and stops spending the job token's quota when fewer than 200 requests remain.</p>
+<h3 id="artifact-permissions">Set artifact permissions</h3>
+<p>Listing artifacts needs <code>permissions: actions: read</code> on the reading job. Without it the log says <code>relay unavailable (HTTP 403): give this job `permissions: actions: read` to read proofs from other refs</code>, and the job runs without the relay. Uploading needs no permission.</p>
+<p>An artifact counts only when its run and head belong to this repository, so a fork pull request never reaches a store. A job with <code>id-token: write</code> uses only a validly attested payload, as it does for a cache.</p>
+<h3 id="artifact-privacy">Protect shared artifacts</h3>
+<p>Payloads contain plaintext command lines, repository paths and logs. Anyone who can read repository artifacts can read them, including read-only collaborators who cannot access the cache. A proof whose text or paths the secret guard refuses stays out of the payload.</p>
+<ul>
+  <li>Public repositories share nothing by default. Pass <code>relay: on</code> to opt in, <code>relay: off</code> to turn it off anywhere, or set <code>STOOP_RELAY=on|off</code>.</li>
+  <li>Set <code>relay-retention-days</code> to change retention. Windows runners do not share.</li>
+</ul>
 <p>A command that reads a protected file such as <code>.env.test</code> can share a pass. The input record contains the repository-relative name and a fingerprint, never the file contents. An observed failed lookup must still be absent after the run. Changing, creating or removing that file makes the command run again, even when Git ignores it. The Git-only planner leaves the check to the runner.</p>
 <p>Artifact readers can see those names. Without <code>STOOP_ENV_SALT</code> they can test guesses about low-entropy values. The same salt keys protected file fingerprints and environment hashes. Protected external paths and outputs still block sharing. If a required log cannot be safely stored and replayed, the command runs again.</p>
-<h4 id="guard-diagnostics">Why the path guard kept a pass out</h4>
-<p>When the path guard refuses a pass, the command's log reports counts, never paths. For example: <code>stoop: pass not shared for check: refused: refused by secret path guard; output/key-material=1</code>. Each item is <code>observation/category=count</code>. The observation distinguishes repository inputs, external inputs, Git-only markers, observed absences, protected outputs and reads hidden by a parent marker. A Git-only marker cannot prove that a file was absent from disk. The <a href="cli.html#opt-secret-guard">file category</a> identifies the rule. <code>--quiet</code> omits the log line.</p>
-<p>The post step adds one <code>stoop: guard-refusals</code> JSON line, grouped by scope, with the number of commands refused and the same counts per scope. The <code>stoop: totals</code> line gains <code>guard_refused</code> (counts by <code>observation/category</code>) and <code>guard_refused_commands</code>, both absent when the guard refused nothing, and the job summary gains one sentence. Counts never decide anything: the guard refuses exactly what it refused before, <code>STOOP_CAPTURE_ALLOW</code> still exempts a path, and a count a reader cannot match to the fixed lists is dropped. <code>stoop store pack</code> prints the same counts as <code>stoop: guard path refusals: …</code> after its report.</p>
-<p>If two copies run at once, the Linux namespace launcher checks for a matching pass before the command writes or prints anything. After a confirmed stop, stoop checks the proof again, including the reads the command already made, before restoring outputs and replaying the winner's log. The summary counts this as <code>exited_early</code>. A command with consumable stdin or other shared I/O finishes normally, as do forced runs, shadow runs and launches outside the Linux namespace. Keep commands with external effects, such as sending a message, outside stoop.</p>
-<p>For selective wrapping, use the action once and put <code>stoop run --</code> in front of each command instead of changing the job shell:</p>
+<h3 id="guard-diagnostics">Why the path guard kept a pass out</h3>
+<p>When the path guard refuses a pass, the command log reports counts, never paths. For example: <code>stoop: pass not shared for check: refused: refused by secret path guard; output/key-material=1</code>. Each item is <code>observation/category=count</code>; the <a href="cli.html#opt-secret-guard">file category</a> identifies the rule. <code>--quiet</code> omits the line.</p>
+<p>Observations distinguish repository inputs, external inputs, Git-only markers, observed absences, protected outputs and reads hidden by a parent marker. A Git-only marker cannot prove a file was absent from disk.</p>
+<ul>
+  <li>The post step adds a <code>stoop: guard-refusals</code> JSON line grouped by scope, with refused command counts and category counts.</li>
+  <li><code>stoop: totals</code> adds <code>guard_refused</code> counts by <code>observation/category</code> and <code>guard_refused_commands</code>. Both are absent when nothing was refused. The job summary gains one sentence.</li>
+  <li><code>stoop store pack</code> prints the same counts as <code>stoop: guard path refusals: …</code> after its report.</li>
+</ul>
+<p>Counts do not change the guard's decisions. <code>STOOP_CAPTURE_ALLOW</code> still exempts a path, and a count that cannot be matched to the fixed lists is dropped.</p>
+<h3 id="early-exit">When two runners start the same command</h3>
+<p>The first runner to pass shares its result. Other runners check for new passes through the Actions relay or a pass service, either <a href="#managed-passes">managed</a> or <a href="#shared-passes">customer-operated</a>. The same command name alone never stops a running check.</p>
+<p>For example, two runners can start <code>yarn test</code> on different branches. Stoop checks the files, directory listings and environment the passing command used. If a new test changes a directory the command listed, the other runner keeps testing.</p>
+<p>On Linux, the namespace launcher can stop a matching command while it has yet to write or print anything. Stoop checks the winner again against the reads the stopped command made, restores its outputs and replays its log. The summary counts this as <code>exited_early</code>.</p>
+<p>Commands with consumable stdin or other shared I/O finish normally, as do forced runs and launches outside the Linux namespace. Keep commands with external effects, such as sending a message, outside stoop.</p>
+<h3 id="selective-wrapping">Wrap selected commands</h3>
+<p>Use the action once and put <code>stoop run --</code> in front of each selected command instead of changing the job shell:</p>
 <pre><code><span class="k">jobs</span>:
   <span class="k">checks</span>:
     <span class="k">runs-on</span>: ubuntu-latest
@@ -111,16 +224,21 @@
       <span class="k">id-token</span>: write
     <span class="k">steps</span>:
       - <span class="k">uses</span>: actions/checkout@v4
-      - <span class="k">uses</span>: jwaldrip/stoop@v0.5.1
+      - <span class="k">uses</span>: jwaldrip/stoop@v0
         <span class="k">with</span>:
           <span class="k">scope</span>: checks
-          <span class="k">mode</span>: shadow
       - <span class="k">run</span>: stoop run -- cargo fmt --check
       - <span class="k">run</span>: stoop run -- cargo test
       - <span class="k">run</span>: cargo --version</code></pre>
-<p><code>stoop sh</code> keys and runs each entire shell step. <code>stoop run</code> keys each wrapped command separately, so a multi-command step can wrap some commands and leave others plain. Action steps run normally in either form. For a mandatory check or a verdict that must read live results, use <code>stoop run --always -- COMMAND</code> or <code>shell: stoop sh --always {0}</code>. Stoop times the command, preserves its exit status and neither looks up nor saves a pass. See <a href="#dynamic-planning">how the CI planner handles Action jobs</a>.</p>
+<p><code>stoop sh</code> keys and runs the entire shell step. <code>stoop run</code> keys each wrapped command separately, so a multi-command step can leave other commands plain. Action steps run normally in either form.</p>
+<p>For a mandatory check or a verdict that must read live results, use <code>stoop run --always -- COMMAND</code> or <code>shell: stoop sh --always {0}</code>. Stoop times the command and preserves its exit status without looking up or saving a pass. See <a href="#dynamic-planning">how the CI planner handles Action jobs</a>.</p>
+<h3 id="action-inputs">Configure action inputs</h3>
 <p>The action's setup and post steps need host access to the release, Actions cache, and GitHub keys. Wrapped commands need no network access for the integration itself. A sandbox must pass through <code>STOOP_*</code>, <code>RUNNER_TEMP</code>, <code>GITHUB_*</code> and the installed binary's <code>PATH</code>. A command that depends on a network service needs a probe for the external state that can change its result.</p>
-<p>The required <code>scope</code> input names the job cache, using one to 128 ASCII letters, numbers, underscores or hyphens. Different jobs and workflows may share a scope when they should reuse the same proofs. Give matrix legs separate scopes when their stores must stay separate. The action exports the selected value as <code>STOOP_SCOPE</code>. An invalid scope is untrusted and is never restored or saved.</p>
+<p>Set <code>scope</code> to name the job cache. Use 1 to 128 ASCII letters, digits, underscores or hyphens. The action exports the name as <code>STOOP_SCOPE</code> and never restores or saves an invalid scope.</p>
+<ul>
+  <li>Share a scope across jobs or workflows that should reuse the same proofs.</li>
+  <li>Give matrix legs separate scopes to keep their stores apart.</li>
+</ul>
 <p><code>lookup-timeout</code> sets <code>STOOP_LOOKUP_TIMEOUT</code> in seconds, from 1 through 300; its default is 300. Its limits are those of the CLI lookup timeout, not the action's cache download timeout. The retained <code>dtrace</code> input is ignored; a nonempty value other than <code>off</code> prints a notice.</p>
 <h3 id="ci-report-action">Attach a report to a run</h3>
 <p>Add a final job to the workflow you want to inspect. Replace <code>test</code> and <code>lint</code> with every job you want it to wait for. Pin <code>ci-report</code> to a release commit from 0.19.0 or later. The runner needs <code>gh</code>. No checkout, publication setting or identity token is needed.</p>
@@ -132,27 +250,42 @@
       actions: read
       contents: read
     steps:
-      - uses: jwaldrip/stoop/ci-report@b4a005e6529c01227ff5c541a949f2f7f0621429 # v0.19.0
+      - uses: jwaldrip/stoop/ci-report@v0
         with:
           retention-days: '7'</code></pre>
 <p>Open the job summary or download <code>stoop-ci-report-ATTEMPT</code> under Artifacts. Open the HTML file locally, or use the <a href="cli.html#ci-report">JSON evidence</a> to render it again. The reporting job itself can still be running. The report marks pending work and gaps in the logs. GitHub controls who can download artifacts.</p>
-<h3 id="hosted-history">Publish a run history (opt-in pilot)</h3>
-<p>Hosted history is off by default, including for public repositories. The pilot requires an enrolled repository and the Stoop Reports GitHub App with read access to metadata and Actions. An installation alone publishes nothing.</p>
-<p>For an enrolled repository, run the same pinned <code>ci-report</code> action from the default branch's <code>.github/workflows/stoop-report.yml</code> on <code>workflow_run</code> completion, as in the <a href="#report-action">reporter workflow</a> below. Use <code>actions: read</code>, <code>contents: read</code> and <code>id-token: write</code>. Do not check out or execute the source run's code. Set <code>publish: private</code> for readers with GitHub Actions access, or <code>publish: public</code> for anyone to read a public repository's report. Leave <code>publish-commands</code> off unless you also want <a href="privacy.html#hosted-history">per-command measurements</a>.</p>
-<p>Each successful publication links to <code>reports.stoop.build/github/OWNER/REPO</code> and its run attempt. Retrying publication replaces the same attempt. Separate attempts count separately. Price, power and grid intensity are optional inputs to a scenario, not measurements of a bill or of emissions.</p>
-<h3 id="metrics-privacy">Metrics privacy</h3>
-<p>On github.com Actions, stoop reports job counts at the end of the job by default. Set <code>STOOP_REPORT=off</code> or <code>DO_NOT_TRACK=1</code> on the job and its reporter to stop reporting. Setting or clearing <code>DO_NOT_TRACK</code> re-records proofs. The collector accepts repositories unless their repository or owner is denied. See <a href="privacy.html#reports">who reports</a>.</p>
-<p>The collector keys a repository's records by its numeric repository ID, so a renamed or transferred repository keeps its counters, and a repository that later takes its old name starts with none.</p>
-<p>Badge claims use the collector's <code>PUBLIC_ORIGIN</code> as the token audience; the hosted collector's is <code>https://metrics.stoop.build</code>. Denied repositories and owners cannot claim badges. Deletion uses the required <code>DELETE_AUDIENCE</code>, a distinct HTTPS URL configured on the collector, and is off on the hosted collector. Tokens can be reused while accepted, including up to 60 seconds after expiration, so treat them as credentials.</p>
-<p>Since-launch totals report whether their history is complete. After a long interruption, old reports may have expired before they could be counted. The response marks those days as unverified and reports pending days still being recovered. The last 30 days remain separate.</p>
+<h3 id="hosted-history">Publish a run history (opt-in)</h3>
+<p>Hosted history is off by default, including for public repositories. It requires an enrolled GitHub account, the Stoop Reports App installed for this repository with read access to metadata and Actions, and a reporting workflow. Installing the App alone publishes nothing.</p>
+<ol class="steps">
+  <li>In the enrolled repository's default branch, add the <code>ci-report</code> action to <code>.github/workflows/stoop-report.yml</code>. Run it on <code>workflow_run</code> completion, as in the <a href="#report-action">reporter workflow</a>.</li>
+  <li>Grant <code>actions: read</code>, <code>contents: read</code> and <code>id-token: write</code>. Never check out or run code from the source workflow.</li>
+  <li>Use <code>publish: private</code> to require GitHub sign-in and current Actions access. Use <code>publish: public</code> only for a public repository. Leave <code>publish-commands</code> off unless you want <a href="privacy.html#hosted-history">per-command measurements</a>.</li>
+</ol>
+<p>After publication, the job summary links to <code>reports.stoop.build/OWNER/REPO</code> and the specific run attempt. For owners named <code>auth</code>, <code>v1</code> or <code>github</code>, the path starts with <code>/github/</code>.</p>
+<p>Publishing the same attempt again replaces it. A new attempt counts separately. The report estimates the value of time saved from the runner's published rate. It leaves time unpriced when it can't identify the runner.</p>
+<p><a href="https://docs.github.com/en/billing/reference/actions-runner-pricing">GitHub's standard rates</a> apply to private repositories. Standard GitHub runners are free for public repositories. For supported <a href="https://namespace.so/pricing#shape-unit-minutes">Namespace shapes</a>, the estimate uses prepaid rates. The estimate excludes billing increments, included minutes and discounts.</p>
+<h3 id="metrics-privacy">Control job metrics</h3>
+<p>On github.com, the Action reports counts at the end of each job by default. The choice of pass service does not change where Stoop sends <a href="privacy.html#reports">job counts</a> or publishes an opted-in history.</p>
+<dl class="facts">
+  <dt>Opt out</dt>
+  <dd>Set <code>STOOP_REPORT=off</code> or <code>DO_NOT_TRACK=1</code> on both the job and its reporter. Setting or clearing <code>DO_NOT_TRACK</code> makes Stoop record proofs again.</dd>
+  <dt>Rename or transfer a repository</dt>
+  <dd>Counters follow GitHub's numeric repository ID. A different repository that takes the old name starts with no counters.</dd>
+  <dt>Claim a badge</dt>
+  <dd>Use the collector's <code>PUBLIC_ORIGIN</code> as the token audience. For the hosted collector, use <code>https://metrics.stoop.build</code>. The collector rejects reports and claims from denied repositories and owners.</dd>
+  <dt>Delete records</dt>
+  <dd>Deletion is off on the hosted collector. A collector that enables it needs a separate HTTPS token audience in <code>DELETE_AUDIENCE</code>.</dd>
+</dl>
+<div class="note warn"><p>Keep tokens private. Anyone holding one can reuse it while the collector accepts it, including up to 60 seconds after expiry.</p></div>
+<p>Since-launch totals flag days still being recovered and days that expired before the collector could count them. The last 30 days have their own total.</p>
 <h3 id="report-action">Report jobs without an OIDC token</h3>
-<p>Jobs without <code>id-token: write</code> print their unsent counts as a metrics line. Add the following as <code>.github/workflows/stoop-report.yml</code>, replacing the workflow names and runner label with those used by your repository. Pin the action to a published release commit as shown below. GitHub runs this workflow from the default branch, not from pull request code. See <a href="privacy.html#reporter">reporter privacy</a>.</p>
+<p>Jobs without <code>id-token: write</code> can leave their counts and command time in the job log. A <a href="privacy.html#reporter">reporter workflow</a> on the default branch forwards the totals without running pull request code. Use 0.21.1 or later for both the source and reporter to include Full and Stooped time. The <strong>With timing</strong> column counts accepted reports with both durations.</p>
+<p>Save this example as <code>.github/workflows/stoop-report.yml</code>. Replace the workflow names and runner label with yours. For an immutable version, pin the Action to a published release commit.</p>
 <pre><code>name: stoop report
 
 # Sends the stoop counts of this repository's CI jobs to https://metrics.stoop.build after each CI run.
-# Jobs without id-token: write print their counts as one `stoop: metrics-v1` line; this job reads those
-# lines through the Actions API and sends them. GitHub runs it from the default branch's copy of this file,
-# never a pull request's, and it runs no repository code. Delete this file to stop it.
+# This job reads counts and optional timing from Actions logs. GitHub runs the default branch's
+# copy of this file without running any pull request code. Delete this file to stop forwarding.
 # What is sent: https://stoop.build/docs/privacy.html#reporter
 on:
   workflow_run:
@@ -175,22 +308,15 @@ jobs:
       actions: read
       id-token: write
     steps:
-      - uses: jwaldrip/stoop/report@b4a005e6529c01227ff5c541a949f2f7f0621429 # v0.19.0
+      - uses: jwaldrip/stoop/report@v0
         with:
           claim: true</code></pre>
-<p>Download the <code>stoop-badge</code> artifact to get the badge address, add it to the README, then remove <code>claim: true</code>. The address is unlisted, not secret; anyone with it can read the badge and its JSON counters.</p>
-<h3 id="shadow-trial">Counting a shadow trial</h3>
-<p>Each available post-step <code>stoop: totals</code> line reports the mode, role, store state and decisions. A useful trial counts jobs only when <code>mode</code> is <code>shadow</code> and <code>store</code> is <code>verified</code> or <code>restored</code>. Cold and untrusted stores cannot demonstrate a matching proof. For a sample gate, require at least 30 such runs with no <code>would_skip_failed</code>, a default-branch push with <code>recorded</code> above zero and <code>failed</code> zero, and a scheduled full run with both failure counts zero. These ledger totals are advisory, not an authorization boundary.</p>
-<p>To count the named job's available totals from the latest 100 completed pull request runs of a workflow, replace <code>OWNER/REPO</code>, <code>ci.yml</code>, and the job name:</p>
-<pre><code>repo=OWNER/REPO; job='test'
-gh run list -R "$repo" --workflow ci.yml --event pull_request --status completed --limit 100 \
-  --json databaseId --jq '.[].databaseId' |
-while read -r run; do
-  for id in $(gh run view "$run" -R "$repo" --json jobs --jq ".jobs[] | select(.name == \"$job\") | .databaseId"); do
-    gh api "repos/$repo/actions/jobs/$id/logs" | awk -F'stoop: totals ' 'NF &gt; 1 { print $2; exit }'
-  done
-done | jq -s '[.[] | select(.mode == "shadow" and .record == false and .store == "verified")]
-  | {runs: length, would_skip: (map(.would_skip) | add // 0), would_skip_failed: (map(.would_skip_failed) | add // 0)}'</code></pre>
+<p>Download the <code>stoop-badge</code> artifact and remove <code>claim: true</code>. Use the <code>svg</code> value from <code>badge.json</code> as the image. Link the image to your repository's reporting workflow, replacing <code>OWNER</code> and <code>REPO</code> with the GitHub names:</p>
+<pre><code>[![Net CI time saved](SVG_URL)](https://github.com/OWNER/REPO/actions/workflows/stoop-report.yml)</code></pre>
+<p>Open a completed run for its summary. Add <a href="#ci-report-action">ci-report</a> to attach the HTML and JSON. If you <a href="#hosted-history">publish a history</a>, use the <strong>Hosted history</strong> link from a successful report as the badge destination instead.</p>
+<p>Anyone with the image link can see the net time saved, even for a private repository. The image grants no access to run history.</p>
+<h3 id="shadow-trial">Job totals</h3>
+<p>Each available post-step <code>stoop: totals</code> line reports the role, store state and decisions. Ledger totals are advisory; use the required aggregate to verify scheduled checks and planned omissions.</p>
 <h3 id="prune-action">Pruning Actions caches</h3>
 <p>The <code>jwaldrip/stoop/prune</code> action needs <code>actions: write</code>, <code>contents: read</code>, and <code>pull-requests: read</code>. Its <code>token</code> defaults to the workflow token, <code>keep</code> defaults to two, <code>keep-refs</code> defaults to one, and <code>dry-run</code> defaults to false. Review the selected IDs with <code>dry-run: 'true'</code> before enabling deletion.</p>
 <pre><code><span class="k">permissions</span>:
@@ -201,48 +327,96 @@ done | jq -s '[.[] | select(.mode == "shadow" and .record == false and .store ==
   <span class="k">prune</span>:
     <span class="k">runs-on</span>: ubuntu-latest
     <span class="k">steps</span>:
-      - <span class="k">uses</span>: jwaldrip/stoop/prune@&lt;release-commit-sha&gt;
+      - <span class="k">uses</span>: jwaldrip/stoop/prune@v0
         <span class="k">with</span>:
           <span class="k">keep</span>: '2'
           <span class="k">keep-refs</span>: '1'
           <span class="k">dry-run</span>: 'true'</code></pre>
-<p>It deletes recognized caches from older releases and from deleted or merged branches and closed pull requests. For each version, operating system, architecture and scope, it keeps the newest <code>keep</code> default-branch caches and the newest <code>keep-refs</code> caches on each other ref. Non-default refs are pruned first and never displace a default-branch cache. The action reads all caches and the needed branch and open-pull-request inventories before deleting; an unreadable inventory or branch comparison stops pruning. Unknown keys and groups with invalid creation dates are retained. A source checkout without a release version cannot prune.</p>
+<p>The action deletes recognized caches from older releases, deleted or merged branches, and closed pull requests. For each version, operating system, architecture and scope, it keeps the newest <code>keep</code> default-branch caches and the newest <code>keep-refs</code> caches on each other ref. Non-default refs are pruned first and never displace a default-branch cache.</p>
+<p>Before deleting, the action reads all caches and the needed branch and open-pull-request inventories. An unreadable inventory or branch comparison stops pruning. Unknown keys and groups with invalid creation dates are retained. A source checkout without a release version cannot prune.</p>
 <h3 id="ci-setup">Give each shard its own key</h3>
-<p>If five shards run the same script, tell the Action which one this is. Add <code>matrix: ${{ toJSON(matrix) }}</code> under <code>with:</code>. When the matrix contains run-specific data, pass a stable ID instead, such as <code>${{ toJSON(matrix.leg.id) }}</code>. The ID must include the shard number and total. For a split outside a matrix, set <code>identity-env: TEST_SHARD_ARGS</code>. Use one name per line for multiple variables.</p>
-<p>Changing branches does not by itself change the command key. The script, arguments, working directory, matrix and declared dimensions do. Setup uses the GitHub origin to show the lookup keys for a standard Actions checkout. Without a GitHub origin, pass <code>--repository OWNER/REPO</code> or inspect the unscoped keys. Input files and ordinary environment dependencies still have to match to reuse a pass.</p>
+<p>If five shards run the same script, give each shard a stable identity under <code>with:</code>.</p>
+<dl class="facts">
+  <dt>Matrix</dt><dd>Use <code>matrix: ${{ toJSON(matrix) }}</code>.</dd>
+  <dt>Matrix with run-specific data</dt><dd>Pass a stable ID such as <code>${{ toJSON(matrix.leg.id) }}</code> instead. Include the shard number and total.</dd>
+  <dt>Outside a matrix</dt><dd>Set <code>identity-env: TEST_SHARD_ARGS</code>. List multiple variable names one per line.</dd>
+</dl>
+<p>The command key depends on the script, arguments, working directory, matrix and declared dimensions. Changing branches alone leaves it intact. Files and ordinary environment dependencies must still match for a skip.</p>
+<p>Setup reads the GitHub origin to show lookup keys for a standard Actions checkout. Without one, pass <code>--repository OWNER/REPO</code> or inspect the unscoped keys.</p>
 <pre><code>stoop ci setup --workflow .github/workflows/ci.yml
 stoop ci setup --workflow .github/workflows/ci.yml --write
 stoop ci setup --workflow .github/workflows/ci.yml --check</code></pre>
-<p>Review the diff before committing. Setup adds an experimental planner and job conditions to simple Linux checks with pinned actions. It leaves existing dependencies, conditions, output producers and unfamiliar commands ungated. Use <code>--format json</code> to list the keys and exclusions. Give commands that collide a distinct, stable dimension.</p>
+<p>Setup uses <code>jwaldrip/stoop@v0</code>. It adds a planner and job conditions to independent Linux checks. Other actions still need immutable pins. Jobs with existing dependencies, conditions, output producers or unfamiliar commands keep running. Review the diff and use <code>--format json</code> to inspect keys and exclusions.</p>
 <p>Setup keeps matrix check names present by default. Pass <code>--optional-matrix test</code> only when no leg of <code>test</code> is a required check. This lets Stoop omit proven legs and keeps the original matrix as the fallback. Use <code>--matrix test=legs.json</code> to inspect a dynamic job's keys without executing a repository script. The identity input does not itself change a job's gate.</p>
-<p><code>stoop plan --ci --what-if</code> previews decisions without dropping any work. For a skip, the planner needs the Actions peer relay, read access to jobs and logs through <code>gh</code>, a successful job from the same workflow, and the exact recorded command proofs. It checks the current commit's inputs and links the original job log in the summary. Missing evidence runs the job. A command skipped inside a running job still replays its output. Public repositories must opt in to peer sharing. Use a non-required workflow to evaluate planning.</p>
+<h3 id="preview-planning">Plan Actions jobs</h3>
+<p>Use <code>stoop plan --ci</code> to schedule checks from verified evidence. Public repositories must opt in to peer sharing.</p>
+<p>A failed workflow can still contain passing checks. The planner looks for successful jobs in push and merge queue history. With managed sharing it can also use jobs from pull requests in the same repository. It checks every required command against the current inputs and links the original job log. Give <code>gh</code> read access to Actions jobs, logs and repository contents.</p>
+<p>GitHub usually tests a temporary merge commit on a pull request. The managed service identifies that commit and check from GitHub's signed job identity. The planner requires a matching recording and log from that check. If it can't verify the checkout or runs out of GitHub requests, it schedules the affected job.</p>
+<p>If one required command lacks a verified match, the job starts. Other commands in it can still reuse their own passes and replay their output.</p>
 
 <h3 id="dynamic-planning">Plan a generated matrix</h3>
 <p>Give the planner the complete list of checks, before any filtering. For a <code>test</code> job, write a JSON file with an <code>include</code> array of unique matrix entries. Name each leg so you can find its exact log. Run the planner in a top-level job called <code>stoop-plan</code> with the Action, a checkout that includes history, and read access to Actions:</p>
-<pre><code>stoop plan --ci --format github --what-if --matrix test=legs.json</code></pre>
-<p>Start with <code>--what-if</code> and leave scheduling unchanged. Compare the proposed skips with actual results. A first run needs to record the commands on the same committed workflow. Use <code>STOOP_FULL=1</code> on the checks to refresh the evidence after a workflow change. If you use the Action's <code>mode: ${{ vars.STOOP_MODE }}</code>, set <code>STOOP_PLANNER_MODE: ${{ vars.STOOP_MODE }}</code> on the plan step too.</p>
-<p>The job's <code>STOOP_MATRIX_CONTEXT: ${{ toJSON(matrix) }}</code> binds a receipt to the whole entry. Keep the Action's <code>matrix</code> input stable for the command key. An unsupported command or changed input keeps that leg in the run. The others can still qualify. Only use <code>--neutral-setup test</code> for setup that can safely be omitted along with the test. Declare every tracked setup file or directory with a separate <code>--setup-input PATH</code>. If the setup depends on changing external state, leave the job ungated.</p>
+<pre><code>stoop plan --ci --format github --matrix test=legs.json</code></pre>
+<p>A first run needs to record the commands on the same committed workflow. Use <code>STOOP_FULL=1</code> on the checks to refresh the evidence after a workflow change.</p>
+<p>The job's <code>STOOP_MATRIX_CONTEXT: ${{ toJSON(matrix) }}</code> binds a receipt to the whole entry. Keep the Action's <code>matrix</code> input stable for the command key. An unsupported command or changed input keeps that leg in the run; other legs can still qualify.</p>
+<p>Use <code>--neutral-setup test</code> only for setup that can be omitted with the test. Declare each tracked setup file or directory with a separate <code>--setup-input PATH</code>. Leave the job ungated when setup depends on changing external state.</p>
+<h3 id="schedule-planned-matrix">Schedule a planned matrix</h3>
 <p>With active scheduling, export <code>skip</code>, <code>report</code> and <code>matrix-test</code> from the step named <code>plan</code>. The test job needs <code>stoop-plan</code> and uses:</p>
 <pre><code>if: ${{ !cancelled() &amp;&amp; needs.stoop-plan.result == 'success' &amp;&amp; !contains(needs.stoop-plan.outputs.skip, ',test,') }}
 strategy:
   matrix: ${{ fromJSON(needs.stoop-plan.outputs.matrix-test) }}
 env:
   STOOP_MATRIX_CONTEXT: ${{ toJSON(matrix) }}</code></pre>
-<p>Require a separate aggregate check, never a leg the planner may omit. Make the planner and every gated job direct dependencies. Run the aggregate with <code>if: always()</code>, save <code>${{ toJSON(needs) }}</code> to a file and run <code>stoop ci verify --needs needs.json --matrix test=legs.json</code> against the original matrix. Check the returned omissions against the actual job list and require one successful execution for every other entry. A missing matrix file fails planning. A failed or missing plan cannot authorize an omission. <a href="cli.html#ci-report">Inspect a run</a> to distinguish a job that never started from a command that skipped on its runner.</p>
+<p>Require a separate aggregate check, never a leg the planner may omit. Make the planner and every gated job direct dependencies. Run the aggregate with <code>if: always()</code>, save <code>${{ toJSON(needs) }}</code> to a file, and run <code>stoop ci verify --needs needs.json --matrix test=legs.json</code> against the original matrix.</p>
+<p>Check the returned omissions against the actual job list and require one successful execution for every other entry. A missing matrix file fails planning; a failed or missing plan cannot authorize an omission. <a href="cli.html#ci-report">Inspect a run</a> to distinguish a job that never started from a command that skipped on its runner.</p>
 <h3 id="experimental-planning">Experimental Git journal planning</h3>
-<p>Manual git-sync publishing jobs can attach a GitHub OIDC token to each job record with <code>id-token: write</code>. Planning needs <code>contents: read</code>, access to <code>token.actions.githubusercontent.com</code>, the sync remote, <code>git ls-remote</code> access to <code>GITHUB_SERVER_URL</code>, and the GitHub archive API. Action downloads use the checkout's Git HTTP credentials when available; the runner's proxy and certificate environment is part of the trust base.</p>
-<p>A job record's token identifies the workflow and run, not an individual job. Any process with the request credentials can request a token for another job's record in that workflow; a separate writer can publish it later. The planner accepts records from protected branches on any runner, and the planned workflow must be the same file that recorded the job. GitHub Enterprise Server and GitHub Enterprise Cloud custom OIDC issuers are unsupported and fail closed. Use single-use recording runners with clean state or a persistent pool kept apart from untrusted jobs and their workspaces, runner home, tools, caches, <code>.stoop</code>, git config, and startup environment. See <a href="blind-spots.html#actions">runner trust limits</a>.</p>
-<p>Stoop captures <code>ACTIONS_ID_TOKEN_REQUEST_URL</code> and <code>ACTIONS_ID_TOKEN_REQUEST_TOKEN</code> for attestation and removes them before starting commands, probes, or Git hooks. This prevents accidental inheritance, not deliberate access: same-user Linux processes may read the original environment from <code>/proc/&lt;pid&gt;/environ</code>. A command needing them must list each in <code>STOOP_PASS_ENV</code> and pass <code>--allow-id-token</code>, such as <code>shell: stoop sh --allow-id-token {0}</code>. That command runs without observation, without using or writing a proof, blocks job attestation, and joins the workflow's token trust base.</p>
+<ul>
+  <li>Manual git-sync publishing jobs can attach a GitHub OIDC token to each job record with <code>id-token: write</code>.</li>
+  <li>Planning needs <code>contents: read</code>, access to <code>token.actions.githubusercontent.com</code>, the sync remote and the GitHub archive API, plus <code>git ls-remote</code> access to <code>GITHUB_SERVER_URL</code>.</li>
+  <li>Action downloads use the checkout's Git HTTP credentials when available. They rely on the runner's proxy and certificate settings.</li>
+</ul>
+<h3 id="recording-job-trust">Trust recording jobs</h3>
+<p>A job record's token identifies the workflow and run, not an individual job. Any process with request credentials can request a token for another job's record in that workflow; a separate writer can publish it later.</p>
+<p>The planner accepts records from protected branches on any runner. The planned workflow must be the same file that recorded the job. GitHub Enterprise Server and GitHub Enterprise Cloud custom OIDC issuers are unsupported and fail closed.</p>
+<p>Use single-use recording runners with clean state, or a persistent pool separated from untrusted jobs and their workspaces, runner home, tools, caches, <code>.stoop</code>, git config and startup environment. See <a href="blind-spots.html#actions">runner trust limits</a>.</p>
+<h3 id="planning-token-access">Token access</h3>
+<p>Stoop captures <code>ACTIONS_ID_TOKEN_REQUEST_URL</code> and <code>ACTIONS_ID_TOKEN_REQUEST_TOKEN</code> for attestation, then removes them before starting commands, probes or Git hooks. Same-user Linux processes may still read the original environment from <code>/proc/&lt;pid&gt;/environ</code>.</p>
+<p>A command needing these variables must list each in <code>STOOP_PASS_ENV</code> and pass <code>--allow-id-token</code>, such as <code>shell: stoop sh --allow-id-token {0}</code>. It runs without observation or a proof, blocks job attestation, and joins the workflow's token trust base.</p>
 <p>Keep the Git journal planner out of required gates. <code>STOOP_STRICT_ACTIONS=1</code> additionally refuses floating remote action refs.</p>
+<h3 id="planning-setup">Planning setup</h3>
 <p>The plan job must live in the top-level workflow. Set <code>STOOP_JOB_WORKFLOW_REF: ${{ job.workflow_ref }}</code> on the plan step. A missing or different value makes every job run. Image <code>ENV</code> and neutral setup must not set <code>STOOP_*</code> controls; the planner assumes this and does not verify it. Nonempty container options are not plannable.</p>
-<p>Neutral setup must leave <code>.stoopignore</code> unchanged; the planner does not verify what an opaque step does. For admitted cache and setup actions it refuses paths that could cover that file, including globs, variables, parent and workspace-root paths, home or absolute paths, and unresolved expressions. It checks <code>path</code> for <code>actions/cache</code>, <code>actions/cache/restore</code>, and <code>actions/cache/save</code>; <code>workspaces</code> and <code>cache-directories</code> for <code>swatinem/rust-cache</code>; <code>cache-workspaces</code>, <code>rust-src-dir</code>, and <code>cache-directories</code> for <code>actions-rust-lang/setup-rust-toolchain</code>; and <code>settings-path</code> for <code>actions/setup-java</code>. The check covers named paths, not what an untrusted cache entry contains.</p>
+<p>Neutral setup must leave <code>.stoopignore</code> unchanged; the planner cannot verify an opaque step. For admitted cache and setup actions it refuses paths that could cover the file: globs, variables, parent and workspace-root paths, home or absolute paths, and unresolved expressions.</p>
+<p>The planner checks these inputs:</p>
+<ul>
+  <li><code>path</code> for <code>actions/cache</code>, <code>actions/cache/restore</code> and <code>actions/cache/save</code>.</li>
+  <li><code>workspaces</code> and <code>cache-directories</code> for <code>swatinem/rust-cache</code>.</li>
+  <li><code>cache-workspaces</code>, <code>rust-src-dir</code> and <code>cache-directories</code> for <code>actions-rust-lang/setup-rust-toolchain</code>.</li>
+  <li><code>settings-path</code> for <code>actions/setup-java</code>.</li>
+</ul>
+<p>The check covers named paths, not what an untrusted cache entry contains.</p>
 <p>The ignore-policy read uses only local objects for <code>.stoopignore</code> and the Git attributes that decide its checkout conversion. If a required object is missing, the planner runs the job. Other planner reads in a partial clone can still fetch missing objects.</p>
-<p>Setup actions with built-in caching are trusted not to restore over <code>.stoopignore</code>; the planner assumes their tool-resolved cache destinations lie outside the workspace root and that file. Pointing a tool cache such as <code>GOCACHE</code> at the workspace root is outside this contract. The git journal planner refuses the Stoop action even if marked neutral or listed in <code>STOOP_ALLOW_USES</code>. Use <code>stoop plan --ci</code> for Actions receipts.</p>
+<div class="note warn">
+  <p>Keep tool caches such as <code>GOCACHE</code> outside the workspace. The planner trusts setup actions with built-in caching to resolve their cache paths outside the workspace root and never restore over <code>.stoopignore</code>.</p>
+  <p>Use <code>stoop plan --ci</code> for Actions receipts. The git journal planner refuses the Stoop action even when marked neutral or listed in <code>STOOP_ALLOW_USES</code>.</p>
+</div>
+<h3 id="allow-setup-actions">Allow setup actions</h3>
 <p>Set <code>STOOP_ALLOW_USES</code> at workflow or job level to exact comma- or newline-separated <code>owner/repo</code> or <code>owner/repo@ref</code> entries. This is the workflow author's assertion that those actions are side-effect free. <code>--allow-uses</code> is for local dry runs only. The plan job and publishing jobs need the same <code>STOOP_ENV_SALT</code> when proofs are salted.</p>
 <p>A proved leg's JSON <code>record</code> includes a digest of the job record and its ordered step proof digests. These identify the evidence used; they do not preserve records after retention or pruning removes them. Run decisions have no record.</p>
-<p>When a proof recorded a git blob id for a tracked file, the planner compares that id with the file's blob at the planned revision and does not read the file. Equal ids mean the step would read the same bytes. The shortcut applies only when no conversion attribute or <code>core.autocrlf</code> applies to the file, the repository uses SHA-1 object ids, and the recorded id is well formed. Every other comparison hashes the file, as before. <code>stoop plan --prefilter on</code> is the default, <code>off</code> hashes every file, and <code>check</code> evaluates each record both ways and fails the job on any difference.</p>
+<h3 id="planning-file-comparisons">File comparisons</h3>
+<p>When a proof records a tracked file's Git blob id, the planner compares it with the blob at the planned revision without reading the file. Equal ids mean the step would read the same bytes.</p>
+<p>The shortcut requires a well-formed recorded id, SHA-1 object ids, and no conversion attribute or <code>core.autocrlf</code> for the file. Other comparisons hash the file.</p>
+<p><code>stoop plan --prefilter on</code> is the default. <code>off</code> hashes every file; <code>check</code> evaluates each record both ways and fails the job on any difference.</p>
+<h3 id="file-comparison-counts">Read comparison counts</h3>
 <p>A file with no recorded blob id, because the run changed Git's attribute or configuration state, is hashed as before and counted under <code>oid-unavailable</code>.</p>
-<p>A proved leg's <code>checked</code> object counts its comparisons. <code>by_oid</code> counts those decided by blob id, <code>hashed</code> counts those that read or hashed the file, <code>blob_reads</code> counts the blob reads the record needed, and <code>declined</code> counts the comparisons that fell back, by reason. The reasons are <code>oid-unavailable</code> (no blob id was recorded, for example a proof recorded before blob ids or a directory alias), <code>conversion</code> (a conversion applied when the proof was recorded), <code>object-format</code> (the repository or the recorded id is not SHA-1), <code>mode</code> (the executable bit differs from the tree), and <code>id-malformed</code> (the content id is not a valid hash). <code>--explain</code> prints each comparison that used a blob id and each reason it did not.</p>
+<p>A proved leg's <code>checked</code> object counts comparisons: <code>by_oid</code> for blob-id decisions, <code>hashed</code> for file reads or hashes, <code>blob_reads</code> for blob reads the record needed, and <code>declined</code> for fallbacks by reason.</p>
+<ul>
+  <li><code>oid-unavailable</code>: no blob id was recorded, for example for an older proof or a directory alias.</li>
+  <li><code>conversion</code>: a conversion applied when the proof was recorded.</li>
+  <li><code>object-format</code>: the repository or recorded id is not SHA-1.</li>
+  <li><code>mode</code>: the executable bit differs from the tree.</li>
+  <li><code>id-malformed</code>: the content id is not a valid hash.</li>
+</ul>
+<p><code>--explain</code> prints each comparison that used a blob id and each reason it did not.</p>
 
 <h3 id="github-cache">Without the action: the Actions cache</h3>
 <p><strong>Trust warning:</strong> a pull request can restore a cache saved by its own runs. Those runs can save forged proofs under the same prefix, so this manual recipe trusts entries the pull request author can write. Saving only on main does not prevent that. Use the action's verified store for untrusted pull requests, or avoid restoring this cache there. See <a href="https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching">GitHub's cache access rules</a>.</p>
@@ -262,12 +436,16 @@ env:
         <span class="k">with</span>:
           <span class="k">path</span>: .stoop
           <span class="k">key</span>: stoop-${{ github.job }}-${{ github.run_id }}</code></pre>
-<p>A build that creates its output, such as <code>dist/</code> or <code>target/</code>, needs no flag: stoop keeps what the run created, and a skip on a fresh checkout puts it back. To keep exactly some paths instead, name them with <code>stoop run --restore out -- your-build-command</code>; <code>--no-outputs</code> disables automatic file and log capture but still captures named roots. Cache <code>.stoop/</code> as above to carry the proof, manifest and output bytes together. Git sync carries proofs only. Restore reads plaintext bytes from the cache, so do not put secrets in captured outputs or let untrusted jobs write the cache that trusted jobs restore.</p>
+<p>A build that creates <code>dist/</code> or <code>target/</code> needs no flag: stoop keeps what the run created and restores it on a skip in a fresh checkout. To keep specific paths instead, use <code>stoop run --restore out -- your-build-command</code>. <code>--no-outputs</code> disables automatic file and log capture but still captures named roots.</p>
+<p>Cache <code>.stoop/</code> as above to carry the proof, manifest and output bytes together. Git sync carries proofs only. Restore reads plaintext from the cache: keep secrets out of captured outputs, and keep untrusted jobs from writing the cache trusted jobs restore.</p>
 <p>On Unix, redirected stdout and stderr are recorded and replayed on a skip when outputs are enabled. Git sync carries proofs but not logs; a capturing run needs the log from its outputs store or relay, or it runs again. See <a href="cli.html#opt-log">recorded logs</a>.</p>
 
 <h3 id="namespace">Namespace runners</h3>
-<p>Use the GitHub Actions recipe with your Namespace runner label. Apply the same recording-runner isolation: use clean single-use runners without untrusted imported state, or a persistent pool separated from untrusted jobs and their workspaces, runner home, tools, caches, <code>.stoop</code>, git config, and startup environment. A clean planner cannot repair a compromised recording, and platform checks do not authenticate which machine ran the job.</p>
-<p>For a manual install with <code>gh</code> installed, set <code>GH_TOKEN</code> for provenance verification to authenticate. The action uses its release manifest instead. On Namespace GitHub Actions runners, stoop excludes the three observed per-instance variables <code>NSC_INSTANCE_ID</code>, <code>NSC_INSTANCE_URL</code>, and <code>NSC_VM_ID</code> when <code>NAMESPACE_GITHUB_RUNTIME</code> is set. The planner assumes these variables when a proof records that their exclusion was curated rather than learned. Namespace proofs recorded before this release lack that evidence and are re-recorded on the next full run. This was measured on one Linux runner shape, not macOS or Windows.</p>
+<p>Use the GitHub Actions recipe with your Namespace runner label. Use clean single-use recording runners without untrusted imported state, or a persistent pool separated from untrusted jobs and their workspaces, runner home, tools, caches, <code>.stoop</code>, git config and startup environment.</p>
+<p>A clean planner cannot repair a compromised recording. Platform checks do not authenticate which machine ran the job.</p>
+<h3 id="namespace-environment">Namespace environment</h3>
+<p>For a manual install with <code>gh</code> installed, set <code>GH_TOKEN</code> for provenance verification. The action uses its release manifest instead.</p>
+<p>On Namespace GitHub Actions runners, stoop excludes <code>NSC_INSTANCE_ID</code>, <code>NSC_INSTANCE_URL</code> and <code>NSC_VM_ID</code> when <code>NAMESPACE_GITHUB_RUNTIME</code> is set. The planner assumes these variables when a proof records that their exclusion was curated rather than learned. This was measured on one Linux runner shape, not macOS or Windows.</p>
 
 <h2 id="gitlab">GitLab CI</h2>
 <p>Set <code>STOOP_PASS_URL</code> in the project. GitLab's <a href="https://docs.gitlab.com/ci/secrets/id_token_authentication/">id_tokens</a> creates the token for this job. Limit the job to trusted refs. The example uses the default branch.</p>
@@ -337,10 +515,14 @@ env:
       unset STOOP_PASS_TOKEN
       stoop run -- cargo test</code></pre>
 
-<p>CI metadata and <code>STOOP_*</code> controls are omitted from environment relevance by default, even when named by a command or input file. Use <code>--env NAME</code> or <code>STOOP_ENV</code> for a specific dependency, such as a <code>GITHUB_SHA</code> written into output. <code>--enable-ci-env</code> or <code>STOOP_ENABLE_CI_ENV=1</code> restores ordinary relevance for both families, not every value. A policy change may require a fresh proof. See <a href="environment.html">how environment variables count</a>.</p>
+<p>Stoop ignores CI metadata and <code>STOOP_*</code> controls by default, even when a command or input file names them. Changing this policy may require a fresh proof.</p>
+<ul>
+  <li>If a command writes <code>GITHUB_SHA</code> into its output, declare that dependency with <code>--env NAME</code> or <code>STOOP_ENV</code>.</li>
+  <li>Use <code>--enable-ci-env</code> or <code>STOOP_ENABLE_CI_ENV=1</code> to apply the <a href="environment.html">ordinary relevance rules</a> to both families. Only relevant values count.</li>
+</ul>
 
-<h2 id="sync">Optional Git transport</h2>
-<p>Use this only for an existing proof store backed by Git. None of the provider recipes above needs it. Git sync transfers proofs, not output files or replay logs.</p>
+<h2 id="sync">Git transport reference</h2>
+<p>Git sync transfers proofs, not output files or replay logs. The provider recipes above do not need it.</p>
 <p>Git sync trusts anyone who can push <code>refs/stoop/*</code>. Restrict write access to those refs; <code>STOOP_SYNC_WRITE</code> is a stoop setting, not a server-side permission.</p>
 <ul>
   <li><code>--sync git</code> (or <code>STOOP_SYNC=git</code>) uses the remote named <code>origin</code>; <code>git:NAME</code> picks another.</li>
@@ -349,16 +531,32 @@ env:
   <li>With <code>--sync-write</code> (or <code>STOOP_SYNC_WRITE=1</code>), a recorded run publishes its proofs, merged with what is already there.</li>
   <li><code>stoop prune</code> deletes published proofs older than <code>--max-age</code> (default 7 days). It needs write access; a scheduled job on main is the place for it.</li>
   <li>Shallow checkouts are fine: the proof refs are fetched on their own.</li>
-  <li>Proofs record hashes of relevant environment variables, and published proofs are readable by anyone who can read the repository. An unsalted hash of a low-entropy value (a short token, a flag) can be guessed offline. Set <code>STOOP_ENV_SALT</code> from a repository secret on every job that records or checks proofs: the hashes are then keyed with it (they start with <code>s:</code>) and stoop warns when it publishes without one. A run without the secret, such as a pull request from a fork, cannot match a salted proof and simply runs the command. Proofs published before you set it keep their unsalted hashes until they expire or you remove them with <code>stoop prune --max-age 0</code>.</li>
+  <li>Proofs record hashes of relevant environment variables. Anyone who can read the repository can read published proofs and guess an unsalted hash of a low-entropy value such as a short token or flag offline.</li>
+  <li>Set <code>STOOP_ENV_SALT</code> from a repository secret on every job that records or checks proofs. The keyed hashes start with <code>s:</code>; stoop warns when it publishes without a salt. A run without the secret, such as a fork pull request, cannot match a salted proof and runs the command.</li>
+  <li>Previously published proofs retain their unsalted hashes until they expire or you remove them with <code>stoop prune --max-age 0</code>.</li>
 </ul>
-<p>On Unix, a GitHub Actions <code>stoop sh</code> shell that can publish through git sync keeps a job journal in <code>RUNNER_TEMP</code>. Check, off and shadow roles do not publish job records. The action uses its cache rather than git sync, and its jobs are unplannable. The separate experimental planner checks a sync-published record's attestation, step proofs and action-content witness before allowing a skip.</p>
+<p>On Unix, a GitHub Actions <code>stoop sh</code> shell that publishes through Git sync keeps a job journal in <code>RUNNER_TEMP</code>. Check and off roles don't publish records.</p>
+<dl class="facts">
+  <dt>Git journal</dt><dd>The experimental planner checks the published record's attestation, step proofs and action-content witness before it allows a skip.</dd>
+  <dt>GitHub Action</dt><dd>The Action uses its cache instead of Git sync. Use <code>stoop plan --ci</code> with the peer relay.</dd>
+</dl>
 <p>The publishing shell serializes journal admission, blocking and publication with a per-job lock. It blocks the record before an unrecorded plain path or refuses to launch when the block cannot be made safely. It re-reads the script after admission; a changed script blocks the record and runs plainly. The script can still change after that witness and before Bash opens it.</p>
-<p>The record covers declared workflow steps. A non-declared shell queued behind final publication or started afterward is outside it. If stoop is killed during the final push, its Git child can still publish after the journal lock is released. Locking coordinates cooperating shells; a same-user process that replaces the journal lock or job-state directory during a push is outside that contract. The runner-supplied <code>RUNNER_TEMP</code> route is trusted, and marker survival across a machine crash is not guaranteed when the state directory already existed. The planner re-verifies each recorded step's proof digest. On Windows the shell publishes no job record, so the planner runs the job.</p>
-<p>When publishing, stoop warns if a token reports an unprotected or non-branch ref, an untrusted event, a branch different from this run's default, or an unknown default. A later default-branch change can alter the branch decision; planner annotations identify refused records whose inputs matched and note that later checks were not evaluated. A job without <code>id-token: write</code> publishes without an attestation warning; if its record's inputs match, the planner annotates the missing attestation.</p>
-<p>At the first recorded <code>stoop sh</code> step, stoop resolves each action ref, downloads the repository archive at that commit, and hashes the files and executable bits. It compares that tree with the runner's downloaded <code>_actions</code> copy, then follows composite actions' nested <code>uses:</code> refs. Local actions are compared with their committed tree. Docker actions need an image pinned by a SHA-256 digest. A missing copy, corrupt or incomplete archive, unavailable repository, unsupported archive entry, oversized download, or timeout leaves the job without a usable action witness.</p>
+<h3 id="journal-limits">Journal limits</h3>
+<p>The record covers declared workflow steps. An undeclared shell queued behind final publication or started afterward is outside it. If stoop is killed during the final push, its Git child can still publish after the journal lock is released.</p>
+<p>Locking coordinates cooperating shells, not a same-user process that replaces the journal lock or job-state directory during a push. The runner-supplied <code>RUNNER_TEMP</code> route is trusted. Marker survival across a machine crash is not guaranteed when the state directory already existed.</p>
+<p>The planner re-verifies each recorded step's proof digest. On Windows the shell publishes no job record, so the planner runs the job.</p>
+<h3 id="journal-warnings">Read publication warnings</h3>
+<p>When publishing, stoop warns if a token reports an unprotected or non-branch ref, an untrusted event, a branch different from this run's default, or an unknown default. A later default-branch change can alter the branch decision.</p>
+<p>Planner annotations identify refused records whose inputs matched and note that later checks were not evaluated. A job without <code>id-token: write</code> publishes without an attestation warning; if its record's inputs match, the planner annotates the missing attestation.</p>
+<h3 id="action-witness">Action witnesses</h3>
+<p>At the first recorded <code>stoop sh</code> step, stoop resolves each action ref, downloads its repository archive, and hashes files and executable bits. It compares that tree with the runner's downloaded <code>_actions</code> copy, then follows nested <code>uses:</code> refs in composite actions.</p>
+<p>Local actions are compared with their committed tree. Docker actions need an image pinned by a SHA-256 digest. A missing copy, corrupt or incomplete archive, unavailable repository, unsupported archive entry, oversized download or timeout leaves the job without a usable action witness.</p>
 <p>Archive downloads follow at most three redirects and remain on the original URL scheme. Curl does not forward the checkout authorization header to a different host.</p>
-<p>The planner resolves refs again and downloads fresh archives for the planned run. A moved ref reports <code>action-moved</code>, changed archive contents report <code>action-content-changed</code>, and an unavailable or unsupported check reports <code>action-unverifiable</code>. All three run the job. A process-local cache avoids duplicate downloads during one plan, with a 512 MiB total retained-tree budget across jobs. Actions exceeding the budget make their jobs run. Action archives are not written to disk. Reusable-workflow jobs remain unplannable because their records cannot satisfy the current attestation policy.</p>
+<h3 id="action-changes">Check action changes</h3>
+<p>The planner resolves refs again and downloads fresh archives for the planned run. A moved ref reports <code>action-moved</code>, changed archive contents report <code>action-content-changed</code>, and an unavailable or unsupported check reports <code>action-unverifiable</code>. All three run the job.</p>
+<p>A process-local cache avoids duplicate downloads during one plan, with a 512 MiB total retained-tree budget across jobs. Actions exceeding the budget make their jobs run. Archives are not written to disk. Reusable-workflow jobs remain unplannable because their records cannot satisfy the current attestation policy.</p>
 <p>Archive and runner-copy comparison covers committed files, including committed <code>node_modules</code>. It does not continuously monitor the action directory or verify dependencies installed or changed after the snapshot. The runner's preinstalled tools, tool cache, preinstalled actions, and toolchains downloaded by actions remain outside this check. See <a href="blind-spots.html#actions">action and tool limits</a>.</p>
+<h3 id="pin-actions-and-images">Pin actions and images</h3>
 <p>Container and service images must be pinned to digests or the job runs. Optional <code>STOOP_STRICT_ACTIONS=1</code> rejects floating remote action refs at recording and planning; it is off by default.</p>
 <p class="status">Tested: the sync suite runs against a bare git remote, and the ref mechanics (push, shallow fetch, delete) were checked against GitHub. Not yet verified: a full authenticated sync run inside a hosted CI provider.</p>
 <h2 id="gha-lint">Lint GitHub Actions policy</h2>
@@ -386,10 +584,22 @@ allow = ['scripts/ci-affected.mjs']
 [scripts]
 inputs = ['example/runner:script']</code></pre>
 <p><code>version</code> must be 1. <code>action.mode</code> is the exact action input value required in every covered job; <code>action.pins</code> contains exactly one full, 40-digit hexadecimal commit SHA. A scope is a literal name of 1 to 128 letters, digits, underscores, or hyphens. The setup may use only <code>mode</code>, <code>scope</code>, <code>lookup-timeout</code>, and <code>dtrace</code>.</p>
-<p><code>coverage.pending</code> lists workflow filename and job ID pairs. A trailing <code>/*</code> covers every job in that workflow. Each <code>coverage.twins</code> entry is a list of two or more workflow/job pairs permitted to share a scope. The named jobs must use the same scope, and each scope needs a job that can record on the default branch. Local reusable-workflow callers are followed when checking permissions and recording. For conditional jobs, recording is established by a literal true condition, <code>success()</code>, <code>always()</code>, <code>!cancelled()</code>, or a simple comparison with <code>github.event_name</code>; other conditions cannot establish a recording job.</p>
-<p><code>checks.patterns</code> adds regular expressions to the built-in test, lint, typecheck, build, and validation recognizers. <code>shells.prefixes</code> lists permitted literal prefixes before a bash command that enables errexit. <code>callers.scan</code> lists repository-relative files, directories, or globs to search for calls; <code>callers.allow</code> lists file globs allowed to contain them. In a Git checkout the scan considers tracked and unignored files. <code>scripts.inputs</code> names action inputs containing scripts as <code>owner/action:input</code>. Configuring an input trusts that action to run its commands and stop on failure. The linter checks the script, but cannot verify the action's interpreter or failure handling.</p>
-<p>Every job must be covered, pending, a reusable-workflow call, or have an adjacent <code># stoop: exempt -- reason</code> comment. Covered jobs need <code>id-token: write</code> and a single pinned setup before the first call. Annotate each flag immediately above the command with <code># stoop: --flag -- fact with a path</code>. An unwrapped check needs <code># stoop: unwrapped -- reason</code> or <code># stoop: delegated -- fact with a path</code>. Remove annotations when their command or flag is removed.</p>
-<p>Scripts that invoke stoop use printable ASCII and one simple command per line. A workflow <code>run</code> script must use bash with errexit and literal environment, defaults, and container structure. Covered jobs cannot set <code>STOOP_*</code>, use sync transports, or cache the stoop store themselves. <code>--restore</code> cannot be combined with an environment, secrets, macOS, Windows, a probe, or network permission; the linter checks a <code>--restore</code> a script names, not the outputs stoop keeps by default. The linter rejects YAML line breaks that GitHub's YAML reader could interpret differently. These rules analyze the declared scripts and configured caller files; they do not inspect commands assembled dynamically at runtime.</p>
+<p><code>coverage.pending</code> lists workflow filename and job ID pairs. A trailing <code>/*</code> covers every job in that workflow. Each <code>coverage.twins</code> entry lists two or more workflow/job pairs permitted to share a scope. Named jobs must use the same scope, and each scope needs a job that can record on the default branch.</p>
+<p>Permission and recording checks follow local reusable-workflow callers. For conditional jobs, recording is established by a literal true condition, <code>success()</code>, <code>always()</code>, <code>!cancelled()</code>, or a simple comparison with <code>github.event_name</code>. Other conditions cannot establish a recording job.</p>
+<ul>
+  <li><code>checks.patterns</code> adds regular expressions to the built-in test, lint, typecheck, build and validation recognizers.</li>
+  <li><code>shells.prefixes</code> lists permitted literal prefixes before a bash command that enables errexit.</li>
+  <li><code>callers.scan</code> lists repository-relative files, directories or globs to search for calls; <code>callers.allow</code> lists file globs allowed to contain them. In a Git checkout the scan considers tracked and unignored files.</li>
+  <li><code>scripts.inputs</code> names action inputs containing scripts as <code>owner/action:input</code>. Configuring an input trusts that action to run its commands and stop on failure. The linter checks the script, but cannot verify the action's interpreter or failure handling.</li>
+</ul>
+<h3 id="lint-job-coverage">Cover and annotate jobs</h3>
+<p>Every job must be covered, pending, a reusable-workflow call, or carry an adjacent <code># stoop: exempt -- reason</code> comment. Covered jobs need <code>id-token: write</code> and a single pinned setup before the first call.</p>
+<p>Annotate each flag immediately above its command with <code># stoop: --flag -- fact with a path</code>. An unwrapped check needs <code># stoop: unwrapped -- reason</code> or <code># stoop: delegated -- fact with a path</code>. Remove annotations when their command or flag is removed.</p>
+<h3 id="lint-script-rules">Write scripts the linter can inspect</h3>
+<p>Scripts invoking stoop use printable ASCII and one simple command per line. A workflow <code>run</code> script must use bash with errexit and literal environment, defaults and container structure. Covered jobs cannot set <code>STOOP_*</code>, use sync transports or cache the stoop store themselves.</p>
+<p><code>--restore</code> cannot be combined with an environment, secrets, macOS, Windows, a probe or network permission. The linter checks a <code>--restore</code> named by a script, not the outputs stoop keeps by default.</p>
+<p>The linter rejects YAML line breaks that GitHub's YAML reader could interpret differently. It analyzes declared scripts and configured caller files, not commands assembled dynamically at runtime.</p>
+<h3 id="lint-json">Read JSON findings</h3>
 <p>The JSON result has <code>schema: \"stoop.gha.lint/1\"</code> and a <code>findings</code> array. Each finding contains <code>path</code>, one-based <code>line</code>, <code>rule</code>, and <code>message</code>.</p>
 
 

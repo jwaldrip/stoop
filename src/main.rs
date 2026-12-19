@@ -9,6 +9,7 @@ mod ci_env;
 mod env_relevance;
 mod envopts;
 mod gc;
+mod gh;
 #[allow(dead_code)]
 mod gha;
 #[allow(dead_code)]
@@ -46,6 +47,8 @@ mod proof;
 mod relay;
 mod report;
 mod run;
+#[cfg_attr(not(unix), allow(dead_code))]
+mod seal;
 mod stepkey;
 mod summary;
 mod sync;
@@ -113,12 +116,15 @@ USAGE
     --workflow PATH [--repository OWNER/REPO]   inspect a workflow and its Actions keys
     --matrix JOB=FILE                           inspect a supplied matrix without running its producer
     --optional-matrix JOB                       allow pruning only when no leg is required
+    --shared-passes managed                     use encrypted storage on an admitted GitHub repo
+    --key-only --write --repository OWNER/REPO  initialize its managed key without editing workflows
   stoop ci verify --needs FILE                 verify the plan and required job coverage
-  stoop plan --ci [--what-if] [--format github] select checks before runner allocation
+  stoop plan --ci [--format github] select checks before runner allocation
   stoop plan [options]                          plan experimental job skips
   stoop gha lint [--config FILE] [--format text|json]  check workflow policy
   stoop mcp [--allow-run] [--root DIR]          serve stoop to AI agents (stoop mcp --help)
   stoop pull | prune [--sync git[:remote]]       fetch or expire shared proofs
+  stoop relay start --managed                   connect to managed shared passes
   stoop relay start --url ORIGIN                connect to your shared pass service
   stoop relay flush|stop                        finish uploads or stop the relay
   stoop outputs list [--store DIR] [--outputs-store DIR]  list the output bundles a job can publish
@@ -183,7 +189,6 @@ LEGACY PLACEHOLDERS
 ENVIRONMENT
   STOOP_FULL=1      never skip; still record (nightly runs)
   STOOP_NO_RECORD=1 check proofs without recording or tracing a miss
-  STOOP_SHADOW=1    run even when a proof matches
   STOOP_LOOKUP_TIMEOUT=300s  Limit proof loading, hashing, sync fetch and probes
                     (0 disables). A timeout runs plainly without recording.
                     Output restore planning and sync import run outside this
@@ -827,7 +832,8 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
                 };
                 metrics::note(
                     &metrics::stats::store_path(&o),
-                    metrics::measure::Measure::Overhead.contribution(metrics::elapsed_ms(started)),
+                    metrics::measure::Measure::Overhead
+                        .timed_contribution(metrics::elapsed_ms(started)),
                 );
                 result
             }
@@ -908,7 +914,9 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
                     if !no_metrics {
                         metrics::note(
                             &store,
-                            outcome.measure.contribution(metrics::elapsed_ms(started)),
+                            outcome
+                                .measure
+                                .timed_contribution(metrics::elapsed_ms(started)),
                         );
                     }
                     outcome.status
@@ -1038,7 +1046,13 @@ fn run_and_record(o: Opts, enable_hooks: bool, started: std::time::Instant) -> i
         ci::plan::receipt(&outcome);
     }
     let contribution = metrics::settle(&outcome, started, quiet);
-    ledger::append(&outcome, &argv, &root, &cwd, contribution.as_ref());
+    ledger::append(
+        &outcome,
+        &argv,
+        &root,
+        &cwd,
+        contribution.as_ref().map(|c| &c.counters),
+    );
     if always {
         metrics::note_job(contribution);
     } else {
@@ -1875,6 +1889,9 @@ fn local_prune(args: &[OsString]) -> i32 {
 }
 
 fn sync_for(o: &Opts) -> Result<sync::Remote, String> {
+    if std::env::var("STOOP_PASS_SEALED").as_deref() == Ok("1") {
+        return Err("git sync is disabled for managed shared passes".into());
+    }
     let cwd = std::env::current_dir().unwrap_or_default();
     let root = run::root_for(o, &cwd);
     let spec = o
@@ -2062,7 +2079,6 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString], started: std::tim
         && !o.no_record
         && !run::env_switch("STOOP_NO_RECORD", true)
         && !run::env_switch("STOOP_OFF", true)
-        && !run::env_switch("STOOP_SHADOW", true)
         && remote.as_ref().is_some_and(|remote| remote.write);
     if !publishing {
         set_panic_intent(PanicIntent::Run);
@@ -2231,8 +2247,8 @@ fn shell_publishing(
                 report: run::Report {
                     decision: Some(run::Decision::Plain),
                     record: false,
-                    shadow: run::env_switch("STOOP_SHADOW", true),
-                    full: run::env_switch("STOOP_FULL", true),
+                    full: run::env_switch("STOOP_FULL", true)
+                        || run::env_switch("STOOP_SHADOW", true),
                     command_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
                     reason: reason.into(),
                     reason_code: "other",
@@ -2257,7 +2273,13 @@ fn shell_publishing(
     #[cfg(feature = "fault-injection")]
     inject_after();
     let contribution = metrics::settle(&outcome, started, quiet);
-    ledger::append(&outcome, &argv, root, &cwd, contribution.as_ref());
+    ledger::append(
+        &outcome,
+        &argv,
+        root,
+        &cwd,
+        contribution.as_ref().map(|c| &c.counters),
+    );
     let finished = (|| -> Result<(), String> {
         let _lock = state.lock()?;
         if state.blocked()? {

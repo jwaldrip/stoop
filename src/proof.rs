@@ -97,16 +97,25 @@ pub struct Proof {
     pub log: Option<crate::log::LogRef>,
 }
 
+/// Transport details travel with this particular shared recording. They do
+/// not change the command signature, the local proof or its manifest.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SharedProof<P = Proof> {
+    v: u32,
+    pub proof: P,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoded_argv: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_packs: Option<crate::outputs::OutputPacks>,
+}
+
 impl Proof {
     #[cfg_attr(not(unix), allow(dead_code))]
-    pub(crate) fn shared_bytes(&self, argv: &[std::ffi::OsString]) -> Vec<u8> {
-        #[derive(Serialize)]
-        struct SharedProof<'a> {
-            v: u32,
-            proof: &'a Proof,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            encoded_argv: Option<Vec<String>>,
-        }
+    pub(crate) fn shared_bytes(
+        &self,
+        argv: &[std::ffi::OsString],
+        output_packs: Option<crate::outputs::OutputPacks>,
+    ) -> Vec<u8> {
         let encoded_argv = (self.shell_identity.is_none()
             && argv.iter().any(|arg| arg.to_str().is_none()))
         .then(|| {
@@ -118,22 +127,20 @@ impl Proof {
             v: PROOF_VERSION,
             proof: self,
             encoded_argv,
+            output_packs,
         })
         .expect("proof serializes")
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
-    pub(crate) fn from_shared(bytes: &[u8]) -> Option<(Self, Option<Vec<String>>)> {
-        #[derive(Deserialize)]
-        struct SharedProof {
-            v: u32,
-            proof: Proof,
-            #[serde(default)]
-            encoded_argv: Option<Vec<String>>,
-        }
+    pub(crate) fn from_shared(bytes: &[u8]) -> Option<SharedProof> {
         let shared: SharedProof = serde_json::from_slice(bytes).ok()?;
-        (shared.v == PROOF_VERSION && !shared.proof.has_unverifiable_evidence())
-            .then_some((shared.proof, shared.encoded_argv))
+        if let Some(packs) = &shared.output_packs {
+            if !packs.valid_for(shared.proof.restore.as_ref()?) {
+                return None;
+            }
+        }
+        (shared.v == PROOF_VERSION && !shared.proof.has_unverifiable_evidence()).then_some(shared)
     }
 
     /// A legacy Git marker can stand for a real untracked read. It cannot
@@ -1220,6 +1227,22 @@ impl Store {
         fs::rename(tmp, path)
     }
 
+    /// Remove only the identity contradicted by a failed command. The caller holds the key lock.
+    pub(crate) fn forget_signature_locked(&self, key: &str, signature: &str) -> io::Result<usize> {
+        let mut proofs = self.load_checked(key)?;
+        let before = proofs.len();
+        proofs.retain(|proof| proof.signature(key) != signature);
+        let removed = before - proofs.len();
+        if removed != 0 {
+            if proofs.is_empty() {
+                self.forget_checked_locked(key)?;
+            } else {
+                self.write_proofs(key, proofs)?;
+            }
+        }
+        Ok(removed)
+    }
+
     /// The stored file, as published to a remote.
     pub fn export(&self, key: &str) -> Option<Vec<u8>> {
         if self.is_refused(key).unwrap_or(true) {
@@ -1531,6 +1554,29 @@ impl Store {
             return Err(invalid());
         }
         let candidate = file.proofs.pop().ok_or_else(invalid)?;
+        self.merge_candidate(key, candidate)
+    }
+
+    /// The caller has checked the managed object's digest, signature and source.
+    /// A remote read never clears a local failure, even if it raced the import.
+    #[cfg(any(unix, test))]
+    pub(crate) fn import_verified(&self, key: &str, proof: Proof) -> io::Result<()> {
+        if proof.has_unverifiable_evidence() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unverifiable proof",
+            ));
+        }
+        if self.merge_candidate(key, proof)?.refused != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "command pass refused",
+            ));
+        }
+        Ok(())
+    }
+
+    fn merge_candidate(&self, key: &str, candidate: Proof) -> io::Result<RelayMerge> {
         let _guard = self.lock_key(key)?;
         if self.is_refused(key)? {
             return Ok(RelayMerge {
@@ -1821,6 +1867,42 @@ mod tests {
             restore: None,
             log: None,
         }
+    }
+
+    #[test]
+    fn contradiction_removes_only_the_same_signature() {
+        let store = store("contradicted-signature");
+        let a = proof("f:a");
+        let b = proof("f:b");
+        store.save("key", a.clone()).unwrap();
+        store.save("key", b.clone()).unwrap();
+        store.save("sibling", b.clone()).unwrap();
+
+        let guard = store.lock_key("key").unwrap();
+        assert_eq!(
+            store
+                .forget_signature_locked("key", &b.signature("key"))
+                .unwrap(),
+            1
+        );
+        drop(guard);
+        assert_eq!(
+            store.load_checked("key").unwrap()[0].signature("key"),
+            a.signature("key")
+        );
+        assert_eq!(store.load_checked("sibling").unwrap().len(), 1);
+
+        let guard = store.lock_key("key").unwrap();
+        assert_eq!(
+            store
+                .forget_signature_locked("key", &a.signature("key"))
+                .unwrap(),
+            1
+        );
+        drop(guard);
+        assert!(store.load_checked("key").unwrap().is_empty());
+        assert_eq!(store.load_checked("sibling").unwrap().len(), 1);
+        let _ = fs::remove_dir_all(store.path());
     }
 
     /// A proof is named by when it was made and what its first input held.
@@ -2266,6 +2348,10 @@ mod tests {
         assert_eq!(receiver.merge_peer(sender.path(), "k").unwrap().proofs, 0);
         receiver.mark_refused("k").unwrap();
         assert_eq!(receiver.merge_peer(sender.path(), "k").unwrap().refused, 1);
+        assert_eq!(
+            receiver.import_verified("k", incoming).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
         assert!(receiver.is_refused("k").unwrap());
         sender.save("k", proof("additional")).unwrap();
         assert!(receiver.merge_peer(sender.path(), "k").is_err());
@@ -2469,9 +2555,15 @@ mod tests {
     #[test]
     fn shared_blob_requires_the_current_proof_version() {
         let original = proof("a");
-        let bytes = original.shared_bytes(&[std::ffi::OsString::from("x")]);
+        let bytes = original.shared_bytes(&[std::ffi::OsString::from("x")], None);
         assert!(Proof::from_shared(&bytes).is_some());
         let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(value.get("output_packs").is_none());
+        let mut no_restore = value.clone();
+        no_restore["output_packs"] = serde_json::json!({
+            "limit": 32, "packs": [{"members": 1, "hash": "a".repeat(64)}]
+        });
+        assert!(Proof::from_shared(&serde_json::to_vec(&no_restore).unwrap()).is_none());
         value["v"] = (PROOF_VERSION + 1).into();
         assert!(Proof::from_shared(&serde_json::to_vec(&value).unwrap()).is_none());
     }
