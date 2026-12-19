@@ -7,6 +7,7 @@ import sys
 
 ZONE = "google_dns_managed_zone.stoop_build"
 METRICS = "google_dns_record_set.metrics"
+REPORTS = "google_dns_record_set.reports"
 IMPORTS = {
     ZONE: "projects/waldrip-net/managedZones/stoop-build",
     "google_dns_record_set.stoop_apex_a": "projects/waldrip-net/managedZones/stoop-build/rrsets/stoop.build./A",
@@ -122,6 +123,11 @@ def check(plan):
         require(isinstance(value, dict) and value.get("project") == "waldrip-net", f"wrong project: {address}")
         if kind == "google_dns_record_set":
             key = record_key(value, address)
+            if address == REPORTS or key[2] == "reports.stoop.build.":
+                require(address == REPORTS and value.get("name") == "reports.stoop.build." and
+                        value.get("type") == "CNAME" and
+                        value.get("rrdatas") == ["stoop-metrics-reports.web.app."] and
+                        value.get("ttl") == 300, "reports record differs from the required CNAME")
             require(key not in record_keys, f"duplicate DNS record identity: {address}")
             record_keys.add(key)
             if address in PROTECTED_RECORDS:
@@ -140,6 +146,10 @@ def check(plan):
         values_by_address[address] = value
     require(set(expected).issubset(seen), "configured and planned resources differ")
     require(set(IMPORTS).issubset(seen), "protected resource changes missing")
+    if actions_by_address.get(REPORTS) == ("create",):
+        require(not imports and actions_by_address.get(METRICS) == ("no-op",) and
+                all(actions == ("no-op",) for address, actions in actions_by_address.items() if address != REPORTS),
+                "reports CNAME creation must be the only change in an established zone")
     for drift in plan.get("resource_drift", []):
         require(isinstance(drift, dict), "malformed resource drift")
         if drift.get("address") in IMPORTS:

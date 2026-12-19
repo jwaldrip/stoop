@@ -26,7 +26,10 @@ def check(plan, records):
             creates.add(key(change.get("after")))
     for record in records:
         identity = key(record)
-        if identity in creates:
+        if identity in creates or (
+            identity[0] == "reports.stoop.build."
+            and ("reports.stoop.build.", "CNAME") in creates
+        ):
             raise ValueError(f"DNS record set {identity[0]} {identity[1]} already exists; refusing create")
     print("DNS creation collision check passed")
 

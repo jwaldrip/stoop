@@ -25,6 +25,16 @@ class CollisionTest(unittest.TestCase):
             with self.subTest(record=record), self.assertRaisesRegex(ValueError, "already exists"):
                 collision.check(plan, [record])
 
+    def test_reports_create_rejects_existing_cname_or_other_type(self):
+        plan = {"resource_changes": [change("reports.stoop.build.", "CNAME", ["create"])]}
+        for kind in ("CNAME", "A", "AAAA", "TXT"):
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "already exists"):
+                collision.check(plan, [{"name": "REPORTS.stoop.build.", "type": kind}])
+
+    def test_reports_update_does_not_collide(self):
+        plan = {"resource_changes": [change("reports.stoop.build.", "CNAME", ["update"])]}
+        collision.check(plan, [{"name": "reports.stoop.build.", "type": "CNAME"}])
+
     def test_other_type_and_in_place_update_do_not_block(self):
         plan = {"resource_changes": [change("metrics.stoop.build.", "CNAME", ["create"]),
                                      change("api.stoop.build.", "A", ["update"])]}
