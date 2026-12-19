@@ -231,8 +231,24 @@ run "hosted_reports_isolated" {
     error_message = "The provisioned reports module must expose its service URI."
   }
   assert {
-    condition     = !output.hosted_reports_publish_accepted && !output.hosted_reports_views_accepted
-    error_message = "Both hosted reports switches must default off."
+    condition     = output.hosted_reports_publish_accepted && output.hosted_reports_views_accepted
+    error_message = "The provisioned service must accept reports and serve history."
+  }
+}
+
+run "hosted_reports_disabled" {
+  command = plan
+  variables {
+    reports_provisioned      = true
+    reports_github_app_id    = "123"
+    reports_github_client_id = "Iv1.example"
+    reports_owners           = "9999999999999999"
+    reports_publish_accepted = false
+    reports_views_accepted   = false
+  }
+  assert {
+    condition     = length(module.hosted_reports) == 1 && !output.hosted_reports_publish_accepted && !output.hosted_reports_views_accepted
+    error_message = "Disabling both routes must leave the isolated service provisioned."
   }
 }
 

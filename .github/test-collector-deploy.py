@@ -278,6 +278,48 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(marker.exists())
 
+    def test_runtime_rechecks_reports_domain_before_active_apply(self):
+        spec = importlib.util.spec_from_file_location("plan_fixtures", ROOT / "collector/terraform/check_plan_test.py")
+        fixtures = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixtures)
+        plan = fixtures.HostedReportsPlanGuardTest().candidate(publish=True, views=True, actions=["update"])
+        plan_file = self.directory / "active-plan.json"
+        plan_file.write_text(json.dumps(plan))
+        applied = self.directory / "applied"
+        self._fake("terraform", r'''#!/usr/bin/env bash
+set -eu
+case "$2" in
+  init|plan) exit 0 ;;
+  show) cat "$MOCK_PLAN" ;;
+  apply) touch "$MARKER" ;;
+  *) exit 9 ;;
+esac
+''')
+        self._fake("gcloud", '#!/usr/bin/env bash\n[[ "$*" == "auth print-access-token" ]] && echo test\n')
+        self._fake("curl", r'''#!/usr/bin/env bash
+set -eu
+[[ "$*" == *"/sites/stoop-example-reports/customDomains/reports.stoop.build" ]]
+printf '%s\n' "$MOCK_DOMAIN"
+''')
+        for state in ("CERT_PROPAGATING", "CERT_ACTIVE"):
+            with self.subTest(state=state):
+                applied.unlink(missing_ok=True)
+                result = self.run_step(
+                    "Apply runtime plan", MOCK_PLAN=str(plan_file), MARKER=str(applied),
+                    RUNNER_TEMP=str(self.directory), GITHUB_STEP_SUMMARY=str(self.directory / "summary"),
+                    IMAGE="ignored", TF_VAR_reports_provisioned="true", TF_VAR_reports_owners="1,2",
+                    PREVIEW_REPORTS_ACTIVE="true",
+                    PREVIEW_ACTIONS="actions: create=2, update=1, replace=0, delete=0, no-op=5",
+                    MOCK_DOMAIN=json.dumps(self.ready_domain(cert={"state": state})),
+                )
+                if state == "CERT_ACTIVE":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(applied.exists())
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("CERT_PROPAGATING", result.stderr)
+                    self.assertFalse(applied.exists())
+
     def test_runtime_apply_reports_failures_and_post_apply_drift(self):
         spec = importlib.util.spec_from_file_location(
             "plan_fixtures", ROOT / "collector/terraform/check_plan_test.py"
@@ -381,6 +423,9 @@ elif args[1] not in ("init", "apply"):
             [(path, text)] = call["files"].items()
             self.assertTrue(Path(path).is_absolute(), path)
             values = json.loads(text)
+            if not reports:
+                self.assertIs(values.pop("reports_publish_accepted"), False)
+                self.assertIs(values.pop("reports_views_accepted"), False)
             self.assertEqual(set(values), {"passes_provisioned", "passes_enabled", "reports_provisioned"})
             self.assertIs(values["passes_enabled"], enabled)
             self.assertIs(values["passes_provisioned"], value == "true")
@@ -463,6 +508,7 @@ elif args[1] not in ("init", "apply"):
     def test_readonly_runtime_preview_takes_boolean_provisioning_var_file(self):
         repo = self.directory / "repo"
         for name in ("collector/scripts/plan-readonly.sh", "collector/scripts/validate-ci-context.sh",
+                     "collector/scripts/runtime-inputs.sh",
                      "collector/terraform/check-plan.py", "collector/terraform/plan-report.py",
                      "collector/internal/store/firestore/indexes.json"):
             (repo / name).parent.mkdir(parents=True, exist_ok=True)

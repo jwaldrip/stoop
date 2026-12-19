@@ -85,6 +85,10 @@ func TestLegacyReportAndJSONNeverReadPrivateData(t *testing.T) {
 	if baselineJSON.Body.Len() != 0 {
 		t.Fatal("retired JSON response must be empty")
 	}
+	if !strings.Contains(baselineHTML.Body.String(), `href="https://reports.stoop.build/"`) ||
+		!strings.Contains(baselineHTML.Header().Get("Content-Security-Policy"), "form-action 'none'") {
+		t.Fatal("legacy badges must link to the hosted chooser without accepting repository names here")
+	}
 	if !strings.Contains(baselineHTML.Body.String(), "Stoop") || !strings.Contains(baselineHTML.Header().Get("Content-Type"), "text/html") || baselineHTML.Header().Get("X-Robots-Tag") == "" || baselineHTML.Header().Get("Referrer-Policy") != "no-referrer" || baselineHTML.Header().Get("Content-Security-Policy") == "" || baselineHTML.Header().Get("Location") != "" {
 		t.Fatalf("entry security headers missing: %v", baselineHTML.Header())
 	}

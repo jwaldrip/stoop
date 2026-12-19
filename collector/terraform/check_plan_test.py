@@ -1,13 +1,10 @@
 import copy
-import importlib.util
-import io
 import json
 import os
 import pathlib
 import subprocess
 import sys
 import unittest
-from unittest.mock import patch
 
 
 GUARD = pathlib.Path(__file__).with_name("check-plan.py")
@@ -955,30 +952,13 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("invalid reports owner allowlist", result.stderr)
 
-    def test_existing_service_cannot_enable_until_logging_and_dns_are_verified(self):
+    def test_existing_service_activation_and_rollback(self):
         for actions in (["update"], ["no-op"]):
-            for switch in ("publish", "views"):
-                with self.subTest(actions=actions, switch=switch):
-                    result = check("runtime", self.candidate(actions=actions, **{switch: True}))
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("activation is blocked", result.stderr)
-                    self.assertEqual(result.stdout, "")
-
-    def test_existing_service_summary_after_reviewed_activation(self):
-        spec = importlib.util.spec_from_file_location("plan_guard", GUARD)
-        guard = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(guard)
-        for actions in (["update"], ["no-op"]):
-            for publish, views in ((True, False), (False, True), (True, True)):
+            for publish, views in ((True, False), (False, True), (True, True), (False, False)):
                 with self.subTest(actions=actions, publish=publish, views=views):
-                    candidate = self.candidate(actions=actions, publish=publish, views=views)
-                    with patch.object(guard, "REPORTS_ACTIVATION_ALLOWED", True), \
-                            patch.object(sys, "argv", [str(GUARD), "runtime", "-"]), \
-                            patch.object(sys, "stdin", io.StringIO(json.dumps(candidate))), \
-                            patch.object(sys, "stdout", io.StringIO()) as stdout, \
-                            patch.dict(os.environ, TF_VAR_report_denied=""):
-                        self.assertEqual(guard.main(), 0)
-                    self.assert_summary(stdout.getvalue(), True)
+                    result = check("runtime", self.candidate(actions=actions, publish=publish, views=views))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assert_summary(result.stdout, publish or views)
 
     def test_denies_wrong_rewrite_or_provisioning_state(self):
         candidate = self.candidate()

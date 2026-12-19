@@ -255,7 +255,7 @@ steps:
           retention-days: '7'</code></pre>
 <p>Open the job summary or download <code>stoop-ci-report-ATTEMPT</code> under Artifacts. Open the HTML file locally, or use the <a href="cli.html#ci-report">JSON evidence</a> to render it again. The reporting job itself can still be running. The report marks pending work and gaps in the logs. GitHub controls who can download artifacts.</p>
 <h3 id="hosted-history">Publish a run history (opt-in)</h3>
-<p>Hosted history is off by default, including for public repositories. It requires an enrolled GitHub account, the Stoop Reports App installed for this repository with read access to metadata and Actions, and a reporting workflow. Installing the App alone publishes nothing.</p>
+<p>Hosted history is off by default, including for public repositories. If your GitHub account or organization is enrolled, <a href="https://github.com/apps/stoop-reports/installations/new">install Stoop Reports</a> for the repositories you want to publish. The App needs read access to metadata and Actions. Installing it alone publishes nothing.</p>
 <ol class="steps">
   <li>In the enrolled repository's default branch, add the <code>ci-report</code> action to <code>.github/workflows/stoop-report.yml</code>. Run it on <code>workflow_run</code> completion, as in the <a href="#report-action">reporter workflow</a>.</li>
   <li>Grant <code>actions: read</code>, <code>contents: read</code> and <code>id-token: write</code>. Never check out or run code from the source workflow.</li>
@@ -311,9 +311,9 @@ jobs:
       - uses: jwaldrip/stoop/report@v0
         with:
           claim: true</code></pre>
-<p>Download the <code>stoop-badge</code> artifact and remove <code>claim: true</code>. Use the <code>svg</code> value from <code>badge.json</code> as the image. Link the image to your repository's reporting workflow, replacing <code>OWNER</code> and <code>REPO</code> with the GitHub names:</p>
-<pre><code>[![Net CI time saved](SVG_URL)](https://github.com/OWNER/REPO/actions/workflows/stoop-report.yml)</code></pre>
-<p>Open a completed run for its summary. Add <a href="#ci-report-action">ci-report</a> to attach the HTML and JSON. If you <a href="#hosted-history">publish a history</a>, use the <strong>Hosted history</strong> link from a successful report as the badge destination instead.</p>
+<p>Download the <code>stoop-badge</code> artifact and remove <code>claim: true</code>. Use the <code>svg</code> value from <code>badge.json</code> as the image. After you <a href="#hosted-history">publish a history</a>, copy the repository link under <strong>Hosted history</strong> from a successful report. For most repositories the Markdown looks like this:</p>
+<pre><code>[![Net CI time saved](SVG_URL)](https://reports.stoop.build/OWNER/REPO)</code></pre>
+<p>Use the GitHub owner and repository names, including their capitalization. If you only publish the badge, leave the image unlinked until the first hosted report is available.</p>
 <p>Anyone with the image link can see the net time saved, even for a private repository. The image grants no access to run history.</p>
 <h3 id="shadow-trial">Job totals</h3>
 <p>Each available post-step <code>stoop: totals</code> line reports the role, store state and decisions. Ledger totals are advisory; use the required aggregate to verify scheduled checks and planned omissions.</p>

@@ -52,15 +52,8 @@ terraform -chdir="$module" init -input=false -no-color -lockfile=readonly > "$lo
 }
 args=(-var="project_id=$METRICS_GCP_PROJECT")
 if [[ $root == runtime ]]; then
-  [[ ${STOOP_PASSES_PROVISIONED:-false} == true || ${STOOP_PASSES_PROVISIONED:-false} == false ]] || { echo 'Invalid passes provisioning switch.' >&2; exit 1; }
-  [[ ${STOOP_PASSES_ENABLED:-false} == true || ${STOOP_PASSES_ENABLED:-false} == false ]] || { echo 'Invalid passes activation switch.' >&2; exit 1; }
-  [[ ${TF_VAR_reports_provisioned:-false} == true || ${TF_VAR_reports_provisioned:-false} == false ]] || { echo 'Invalid reports provisioning switch.' >&2; exit 1; }
-  if [[ ${TF_VAR_reports_provisioned:-false} == false ]]; then
-    export TF_VAR_reports_owners=""
-  fi
-  # Terraform records environment inputs as strings in the plan JSON.
-  printf '{"passes_provisioned": %s, "passes_enabled": %s, "reports_provisioned": %s}\n' \
-    "${STOOP_PASSES_PROVISIONED:-false}" "${STOOP_PASSES_ENABLED:-false}" "${TF_VAR_reports_provisioned:-false}" > "$dir/provisioning.tfvars.json"
+  source collector/scripts/runtime-inputs.sh
+  write_runtime_inputs "$dir/provisioning.tfvars.json"
   # No image has been pushed yet. This sentinel is never deployed.
   args+=(-var="image=us-central1-docker.pkg.dev/$METRICS_GCP_PROJECT/collector/stoop-metrics@sha256:0000000000000000000000000000000000000000000000000000000000000000" -var="commit_sha=$GITHUB_SHA"
          -var="project_number=$METRICS_GCP_PROJECT_NUMBER" -var-file="$dir/provisioning.tfvars.json")
@@ -77,7 +70,7 @@ python3 collector/terraform/check-plan.py "$root" "$dir/plan.json" > "$dir/summa
 python3 collector/terraform/plan-report.py changes "$dir/plan.json" >> "$GITHUB_STEP_SUMMARY"
 cat "$dir/summary.txt" | tee -a "$GITHUB_STEP_SUMMARY"
 actions=$(grep -E '^actions: create=[0-9]+, update=[0-9]+, replace=[0-9]+, delete=[0-9]+, no-op=[0-9]+$' "$dir/summary.txt")
- if [[ $root == runtime ]]; then
+if [[ $root == runtime ]]; then
   activation=$(grep '^reports_active' "$dir/summary.txt") || { echo 'Missing reports activation state.' >&2; exit 1; }
   case "$activation" in
     reports_active=true) collector/scripts/check-domain-ready.sh "$METRICS_GCP_PROJECT" reports ;;
