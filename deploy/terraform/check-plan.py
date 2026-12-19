@@ -146,6 +146,10 @@ def check(plan):
         values_by_address[address] = value
     require(set(expected).issubset(seen), "configured and planned resources differ")
     require(set(IMPORTS).issubset(seen), "protected resource changes missing")
+    if actions_by_address.get(REPORTS) == ("create",):
+        require(not imports and actions_by_address.get(METRICS) == ("no-op",) and
+                all(actions == ("no-op",) for address, actions in actions_by_address.items() if address != REPORTS),
+                "reports CNAME creation must be the only change in an established zone")
     for drift in plan.get("resource_drift", []):
         require(isinstance(drift, dict), "malformed resource drift")
         if drift.get("address") in IMPORTS:
