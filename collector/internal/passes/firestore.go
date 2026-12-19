@@ -15,7 +15,10 @@ import (
 )
 
 type (
-	Firestore     struct{ Client *firestore.Client }
+	Firestore struct {
+		Client            *firestore.Client
+		RequestsPerSecond int
+	}
 	storedPathset struct {
 		Pathset  Pathset   `firestore:"pathset"`
 		ExpireAt time.Time `firestore:"expire_at"`
@@ -71,7 +74,14 @@ func (s *Firestore) reserveRate(ctx context.Context, repo string, now time.Time,
 // A future Last with zero tokens reserves all refills through Last. Older
 // revisions already treat this state as empty and cannot spend those slots.
 func (s *Firestore) take(ctx context.Context, repo, bucketID string, now time.Time, limit time.Duration, claim func() bool) (time.Time, bool, error) {
-	const burst, interval = 60, time.Second / 10
+	const burst = 60
+	rate := 10
+	if bucketID == "rate" && s.RequestsPerSecond != 0 {
+		rate = s.RequestsPerSecond
+	}
+	// Keep fractional nanoseconds until scheduling. Truncating the
+	// interval for rates such as 30/s would grant the next token early.
+	interval := float64(time.Second) / float64(rate)
 	ref := s.repo(repo).Collection("quota").Doc(bucketID)
 	type bucket struct {
 		Tokens float64   `firestore:"tokens"`
@@ -95,7 +105,7 @@ func (s *Firestore) take(ctx context.Context, repo, bucketID string, now time.Ti
 				return ErrInvalid
 			}
 			if elapsed := now.Sub(b.Last); elapsed > 0 {
-				b.Tokens = min(burst, b.Tokens+float64(elapsed)/float64(interval))
+				b.Tokens = min(burst, b.Tokens+float64(elapsed)/interval)
 				b.Last = now
 			}
 		}
@@ -107,7 +117,7 @@ func (s *Firestore) take(ctx context.Context, repo, bucketID string, now time.Ti
 			}
 			// Firestore timestamps have microsecond precision. Never round
 			// down a partial refill and let another request spend it early.
-			next := b.Last.Add(time.Duration(math.Ceil((1 - b.Tokens) * float64(interval))))
+			next := b.Last.Add(time.Duration(math.Ceil((1 - b.Tokens) * interval)))
 			next = next.Add(time.Microsecond - 1).Truncate(time.Microsecond)
 			if next.Sub(now) > limit || (claim != nil && !claim()) {
 				return nil

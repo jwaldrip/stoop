@@ -1346,6 +1346,7 @@ printf '%s\n' "$MOCK_DOMAIN"
             {"name": "PASSES_ENABLED", "value": "false"},
             {"name": "PASSES_SEALED", "value": "true"},
             {"name": "PASSES_REPOSITORIES", "value": quotas},
+            {"name": "PASSES_REQUESTS_PER_SECOND", "value": "30"},
             {"name": "PASSES_IDLE_DAYS", "value": "5"},
         ]}]}}
         self._fake("terraform", r'''#!/usr/bin/env bash
@@ -1401,6 +1402,11 @@ fi
             self.assertNotEqual(run(enabled="true", status="401").returncode, 0)
         described["spec"]["containers"][0]["env"][2]["value"] = quotas
         env = described["spec"]["containers"][0]["env"]
+        rate = env.pop(-2)
+        self.assertNotEqual(run(enabled="true", status="401").returncode, 0)
+        env.insert(-1, rate | {"value": "10"})
+        self.assertNotEqual(run(enabled="true", status="401").returncode, 0)
+        env[-2] = rate
         idle = env.pop()
         self.assertNotEqual(run(enabled="true", status="401").returncode, 0)
         env.append(idle | {"value": "7"})

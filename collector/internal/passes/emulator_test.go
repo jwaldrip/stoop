@@ -61,6 +61,59 @@ func loopback(t *testing.T, addr string, isURL bool) {
 	}
 }
 
+func TestFirestoreManagedRefill(t *testing.T) {
+	fire := os.Getenv("FIRESTORE_EMULATOR_HOST")
+	if fire == "" {
+		t.Skip("Firestore emulator is required")
+	}
+	loopback(t, fire, false)
+	ctx := context.Background()
+	db, err := firestore.NewClient(ctx, fmt.Sprintf("stoop-rate-%d", time.Now().UnixNano()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	managed := &Firestore{Client: db, RequestsPerSecond: 30}
+	previous := &Firestore{Client: db}
+	start := time.Now().UTC().Truncate(time.Second)
+	check := func(ok bool, err error, want bool) {
+		t.Helper()
+		if err != nil || ok != want {
+			t.Fatalf("admitted=%v, want=%v, error=%v", ok, want, err)
+		}
+	}
+	for i := range 61 {
+		ok, err := managed.Allow(ctx, "100", start)
+		check(ok, err, i < 60)
+	}
+	ok, err := managed.Allow(ctx, "200", start)
+	check(ok, err, true)
+	ok, err = managed.Allow(ctx, "100", start.Add(33333*time.Microsecond))
+	check(ok, err, false)
+	slot, ok, err := managed.reserveRate(ctx, "100", start, ordinaryWait, nil)
+	check(ok, err, true)
+	if !slot.Equal(start.Add(33334 * time.Microsecond)) {
+		t.Fatalf("unexpected first reservation: %v", slot.Sub(start))
+	}
+	ok, err = previous.Allow(ctx, "100", slot)
+	check(ok, err, false)
+	ok, err = managed.Allow(ctx, "100", slot.Add(time.Second))
+	check(ok, err, true)
+	for i := range 30 {
+		ok, err = managed.Allow(ctx, "100", slot.Add(time.Second))
+		check(ok, err, i < 29)
+	}
+	// A skip notice still has its independent 10/s bucket.
+	for i := range 61 {
+		ok, err = managed.AllowUse(ctx, "100", start)
+		check(ok, err, i < 60)
+	}
+	ok, err = managed.AllowUse(ctx, "100", start.Add(99*time.Millisecond))
+	check(ok, err, false)
+	ok, err = managed.AllowUse(ctx, "100", start.Add(100*time.Millisecond))
+	check(ok, err, true)
+}
+
 func TestFirestoreContradictionOrdering(t *testing.T) {
 	fire := os.Getenv("FIRESTORE_EMULATOR_HOST")
 	if fire == "" {

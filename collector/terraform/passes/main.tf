@@ -13,6 +13,16 @@ variable "sealed" {
   type    = bool
   default = false
 }
+variable "requests_per_second" {
+  description = "Refills per second for each repository's shared pass request bucket."
+  type        = number
+  default     = 10
+  nullable    = false
+  validation {
+    condition     = var.requests_per_second >= 1 && var.requests_per_second <= 30 && floor(var.requests_per_second) == var.requests_per_second
+    error_message = "The pass request rate must be an integer from 1 through 30."
+  }
+}
 variable "idle_days" {
   description = "Expire an unused pass this many days after publication or the last reported skip."
   type        = number
@@ -102,6 +112,10 @@ resource "google_cloud_run_v2_service" "passes" {
         value = jsonencode({ for id, repo in var.repositories : id => repo.quota_bytes })
       }
       env {
+        name  = "PASSES_REQUESTS_PER_SECOND"
+        value = tostring(var.requests_per_second)
+      }
+      env {
         name  = "PASSES_IDLE_DAYS"
         value = tostring(var.idle_days)
       }
@@ -127,6 +141,9 @@ resource "google_cloud_run_v2_service" "passes" {
 
 output "uri" { value = google_cloud_run_v2_service.passes.uri }
 output "origin" { value = local.origin }
+output "requests_per_second_env" {
+  value = one([for env in one(one(google_cloud_run_v2_service.passes.template).containers).env : env.value if env.name == "PASSES_REQUESTS_PER_SECOND"])
+}
 output "idle_days_env" {
   value = one([for env in one(one(google_cloud_run_v2_service.passes.template).containers).env : env.value if env.name == "PASSES_IDLE_DAYS"])
 }
