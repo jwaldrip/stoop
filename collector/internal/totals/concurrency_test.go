@@ -26,10 +26,9 @@ func (s *observedStore) HasProject(_ context.Context, id string) (bool, error) {
 	return id != "missing", nil
 }
 
-func (s *observedStore) Aggregate(ctx context.Context, f store.Filter) (store.Agg, error) {
-	if f.PKey == "" {
-		return s.Store.Aggregate(ctx, f)
-	}
+// Sums is the badge read. The global totals aggregate falls through to the
+// embedded store.
+func (s *observedStore) Sums(ctx context.Context, f store.Filter) (store.Sums, error) {
 	s.mu.Lock()
 	s.calls[f.PKey]++
 	s.active++
@@ -43,10 +42,10 @@ func (s *observedStore) Aggregate(ctx context.Context, f store.Filter) (store.Ag
 		select {
 		case <-s.release:
 		case <-ctx.Done():
-			return store.Agg{}, ctx.Err()
+			return store.Sums{}, ctx.Err()
 		}
 	}
-	return s.Store.Aggregate(ctx, f)
+	return s.Store.Sums(ctx, f)
 }
 
 func TestConcurrentBadgeReadsUseBoundedWaves(t *testing.T) {
@@ -82,7 +81,7 @@ func TestConcurrentBadgeReadsUseBoundedWaves(t *testing.T) {
 		t.Fatalf("permits=%d peak=%d calls=%v", permits.Load(), backend.peak, backend.calls)
 	}
 	for _, id := range []string{"a", "b"} {
-		if backend.calls[id] != 2 {
+		if backend.calls[id] != 1 {
 			t.Fatalf("%s: calls=%d", id, backend.calls[id])
 		}
 	}
@@ -103,10 +102,10 @@ func TestMissingAndEmptyBadgesUseSameLookup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(a.SVG) != string(b.SVG) || string(a.JSON) != string(b.JSON) {
+	if string(a.SVG) != string(b.SVG) {
 		t.Fatal("empty results differ")
 	}
-	if backend.calls["known"] != 2 || backend.calls["missing"] != 0 {
+	if backend.calls["known"] != 1 || backend.calls["missing"] != 0 {
 		t.Fatalf("unexpected backend calls: %v", backend.calls)
 	}
 }
@@ -204,8 +203,8 @@ func TestCanceledBadgeLeaderDoesNotPoisonFollowers(t *testing.T) {
 	backend.mu.Lock()
 	calls := backend.calls["slow"]
 	backend.mu.Unlock()
-	if calls != 2 {
-		t.Fatalf("aggregate calls=%d", calls)
+	if calls != 1 {
+		t.Fatalf("sums calls=%d", calls)
 	}
 }
 
@@ -347,7 +346,7 @@ func TestDisabledBadgeDoesNotJoinRefresh(t *testing.T) {
 	backend.mu.Lock()
 	calls = backend.calls["slow"]
 	backend.mu.Unlock()
-	if !errors.Is(err, ErrDisabled) || calls != 2 || permits.Load() != 1 {
+	if !errors.Is(err, ErrDisabled) || calls != 1 || permits.Load() != 1 {
 		t.Fatalf("disabled after refresh: err=%v calls=%d permits=%d", err, calls, permits.Load())
 	}
 }

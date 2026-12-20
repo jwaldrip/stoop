@@ -1,6 +1,7 @@
 package totals
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -75,6 +76,71 @@ func TestFirestoreWorstCaseRefreshDeadline(t *testing.T) {
 	}
 	if elapsed >= 2500*time.Millisecond {
 		t.Fatalf("refresh took %s", elapsed)
+	}
+}
+
+// A badge refresh is one project read and four aggregation reads: the two SUM
+// groups Aggregate already reads, over each of two 15-day chunks, in one
+// read-only transaction. The reads are counted on the wire against a fake
+// server, so this runs without the emulator. Before Sums a refresh made one
+// project read and twenty aggregation and document reads, which does not fit
+// the 2.5 s the flight is given.
+func TestBadgeRefreshReadBudget(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	jobs, projects, _ := badgeFixture(now)
+	db, fake := startFakeFirestore(t, rowsOf(jobs), projects...)
+	if _, err := New(db, func() time.Time { return now }, nil).Badge(ctx, "boundary", true, func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	refresh := fake.take()
+	if refresh.lookups != 1 || len(refresh.aggs) != 4 || refresh.queries != 0 {
+		t.Fatalf("a refresh made %d project reads, %d aggregation reads and %d document queries; want 1, 4 and 0", refresh.lookups, len(refresh.aggs), refresh.queries)
+	}
+	if len(refresh.begins) != 1 || refresh.begins[0].GetOptions().GetReadOnly() == nil || refresh.commits != 1 {
+		t.Fatalf("a refresh did not read in one read-only transaction: %d begun, %d committed", len(refresh.begins), refresh.commits)
+	}
+	for i, req := range refresh.aggs {
+		if len(req.GetTransaction()) == 0 || !bytes.Equal(req.GetTransaction(), refresh.aggs[0].GetTransaction()) {
+			t.Fatalf("aggregation read %d is not in the transaction the others used", i)
+		}
+	}
+
+	// Each of the four is a query Aggregate sends for the same project and
+	// days: the same filters, the same 15-day chunks, the same field paths.
+	if _, err := db.Aggregate(ctx, store.Filter{PKey: "boundary", Source: store.CI, Days: days(midnight(now), 30)}); err != nil {
+		t.Fatal(err)
+	}
+	aggregate := map[string]bool{}
+	for _, req := range fake.take().aggs {
+		aggregate[describeQuery(req)] = true
+	}
+	sent := map[string]bool{}
+	perDay := map[string]int{}
+	for _, req := range refresh.aggs {
+		query := describeQuery(req)
+		if !aggregate[query] {
+			t.Fatalf("Aggregate never sends this query:\n%s", query)
+		}
+		if sent[query] {
+			t.Fatalf("the badge sent a query twice:\n%s", query)
+		}
+		sent[query] = true
+		chunk := requestDays(req)
+		if len(chunk) == 0 || len(chunk) > 15 {
+			t.Fatalf("a chunk of %d days: %s", len(chunk), query)
+		}
+		for _, day := range chunk {
+			perDay[day]++
+		}
+	}
+	if len(perDay) != 30 {
+		t.Fatalf("the badge read %d days, want 30", len(perDay))
+	}
+	for day, n := range perDay {
+		if n != 2 {
+			t.Fatalf("%s is read %d times, want once for each of the two SUM groups", day, n)
+		}
 	}
 }
 

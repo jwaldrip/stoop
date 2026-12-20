@@ -276,6 +276,7 @@ type readSwitchStore struct {
 	store.Store
 	launches   atomic.Int64
 	aggregates atomic.Int64
+	sums       atomic.Int64
 	lookups    atomic.Int64
 }
 
@@ -292,6 +293,11 @@ func (s *readSwitchStore) Launch(ctx context.Context) (string, string, error) {
 func (s *readSwitchStore) Aggregate(ctx context.Context, f store.Filter) (store.Agg, error) {
 	s.aggregates.Add(1)
 	return s.Store.Aggregate(ctx, f)
+}
+
+func (s *readSwitchStore) Sums(ctx context.Context, f store.Filter) (store.Sums, error) {
+	s.sums.Add(1)
+	return s.Store.Sums(ctx, f)
 }
 
 func TestHTTPReadSwitchTakesEffectAfterSuccessfulReads(t *testing.T) {
@@ -344,7 +350,7 @@ func TestHTTPReadSwitchTakesEffectAfterSuccessfulReads(t *testing.T) {
 	}
 	assertError(request(disabled, http.MethodGet, "/b/invalid.svg"), http.StatusNotFound)
 	assertError(request(disabled, http.MethodPost, "/b/invalid.svg"), http.StatusNotFound)
-	if db.launches.Load() != 0 || db.aggregates.Load() != 0 || db.lookups.Load() != 0 {
+	if db.launches.Load() != 0 || db.aggregates.Load() != 0 || db.sums.Load() != 0 || db.lookups.Load() != 0 {
 		t.Fatal("disabled cold reads reached backend")
 	}
 	for _, path := range []string{"/v1/totals", badge + ".svg"} {
@@ -353,14 +359,14 @@ func TestHTTPReadSwitchTakesEffectAfterSuccessfulReads(t *testing.T) {
 			t.Fatalf("enabled %s: status=%d cache=%q", path, got.status, got.header.Get("Cache-Control"))
 		}
 	}
-	launches, aggregates, lookups := db.launches.Load(), db.aggregates.Load(), db.lookups.Load()
-	if launches == 0 || lookups != 1 || aggregates != 0 {
-		t.Fatalf("reads did not reach backend: launches=%d aggregates=%d lookups=%d", launches, aggregates, lookups)
+	launches, aggregates, sums, lookups := db.launches.Load(), db.aggregates.Load(), db.sums.Load(), db.lookups.Load()
+	if launches == 0 || lookups != 1 || aggregates != 0 || sums != 0 {
+		t.Fatalf("reads did not reach backend: launches=%d aggregates=%d sums=%d lookups=%d", launches, aggregates, sums, lookups)
 	}
 	for _, path := range []string{"/v1/totals", badge + ".svg", badge + ".json"} {
 		assertError(request(disabled, http.MethodGet, path), http.StatusGone)
 	}
-	if db.launches.Load() != launches || db.aggregates.Load() != aggregates || db.lookups.Load() != lookups {
+	if db.launches.Load() != launches || db.aggregates.Load() != aggregates || db.sums.Load() != sums || db.lookups.Load() != lookups {
 		t.Fatal("disabled reads reached backend")
 	}
 	for _, take := range []func() bool{limiter.Totals, limiter.Badge} {

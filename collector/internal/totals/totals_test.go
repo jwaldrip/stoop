@@ -1,7 +1,6 @@
 package totals
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -28,7 +27,7 @@ func TestClampingKeepsNetBeforeClamping(t *testing.T) {
 	}
 }
 
-func TestTimedMixedWindowsAndBadgeShape(t *testing.T) {
+func TestTimedMixedWindows(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	db := memory.New()
@@ -79,14 +78,6 @@ func TestTimedMixedWindowsAndBadgeShape(t *testing.T) {
 	}
 	if *after.Last30.Timed != *result.Last30.Timed || *after.Since.Timed != *result.Since.Timed {
 		t.Fatalf("checkpoint changed timing: before=%+v after=%+v", result, after)
-	}
-	var a, dev accumulator
-	badge, err := renderBadge(a.window("", "", nil, &dev), now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(badge.JSON, []byte(`"timed"`)) {
-		t.Fatalf("badge exposed timing: %s", badge.JSON)
 	}
 }
 
@@ -175,6 +166,7 @@ type readTrackedStore struct {
 	store.Store
 	launches   atomic.Int64
 	aggregates atomic.Int64
+	sums       atomic.Int64
 }
 
 func (s *readTrackedStore) Launch(ctx context.Context) (string, string, error) {
@@ -185,6 +177,11 @@ func (s *readTrackedStore) Launch(ctx context.Context) (string, string, error) {
 func (s *readTrackedStore) Aggregate(ctx context.Context, f store.Filter) (store.Agg, error) {
 	s.aggregates.Add(1)
 	return s.Store.Aggregate(ctx, f)
+}
+
+func (s *readTrackedStore) Sums(ctx context.Context, f store.Filter) (store.Sums, error) {
+	s.sums.Add(1)
+	return s.Store.Sums(ctx, f)
 }
 
 func TestDisabledReadsNeverReachBackend(t *testing.T) {
@@ -207,7 +204,7 @@ func TestDisabledReadsNeverReachBackend(t *testing.T) {
 	if _, err := s.Badge(ctx, "badge", false, allow); !errors.Is(err, ErrDisabled) {
 		t.Fatalf("cold badge: %v", err)
 	}
-	if db.launches.Load() != 0 || db.aggregates.Load() != 0 || permits.Load() != 0 {
+	if db.launches.Load() != 0 || db.aggregates.Load() != 0 || db.sums.Load() != 0 || permits.Load() != 0 {
 		t.Fatal("disabled cold reads reached the backend or limiter")
 	}
 
@@ -217,9 +214,9 @@ func TestDisabledReadsNeverReachBackend(t *testing.T) {
 	if _, err := s.Badge(ctx, "badge", true, allow); err != nil {
 		t.Fatal(err)
 	}
-	launches, aggregates, allowed := db.launches.Load(), db.aggregates.Load(), permits.Load()
-	if launches == 0 || aggregates == 0 || allowed != 2 {
-		t.Fatalf("enabled reads did not count: launches=%d aggregates=%d permits=%d", launches, aggregates, allowed)
+	launches, aggregates, sums, allowed := db.launches.Load(), db.aggregates.Load(), db.sums.Load(), permits.Load()
+	if launches == 0 || sums != 1 || allowed != 2 {
+		t.Fatalf("enabled reads did not count: launches=%d aggregates=%d sums=%d permits=%d", launches, aggregates, sums, allowed)
 	}
 	if _, err := s.Totals(ctx, false, allow); !errors.Is(err, ErrDisabled) {
 		t.Fatalf("disabled totals: %v", err)
@@ -227,7 +224,7 @@ func TestDisabledReadsNeverReachBackend(t *testing.T) {
 	if _, err := s.Badge(ctx, "badge", false, allow); !errors.Is(err, ErrDisabled) {
 		t.Fatalf("disabled badge: %v", err)
 	}
-	if db.launches.Load() != launches || db.aggregates.Load() != aggregates || permits.Load() != allowed {
+	if db.launches.Load() != launches || db.aggregates.Load() != aggregates || db.sums.Load() != sums || permits.Load() != allowed {
 		t.Fatal("disabled reads reached the backend or limiter")
 	}
 }

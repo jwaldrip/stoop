@@ -20,10 +20,10 @@ type stalledReadStore struct {
 	cancelled chan struct{}
 }
 
-func (s stalledReadStore) Aggregate(ctx context.Context, _ store.Filter) (store.Agg, error) {
+func (s stalledReadStore) Sums(ctx context.Context, _ store.Filter) (store.Sums, error) {
 	<-ctx.Done()
 	close(s.cancelled)
-	return store.Agg{}, store.ErrUnavailable
+	return store.Sums{}, store.ErrUnavailable
 }
 
 func TestReadDeadlineCancelsStalledBackend(t *testing.T) {
