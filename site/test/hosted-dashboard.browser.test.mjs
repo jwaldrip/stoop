@@ -2,7 +2,8 @@
 // Pages come from the Go presenter itself when a Go toolchain that can build the collector is on
 // PATH, offline; otherwise from a mirror of its token assembly, and when Go is present the two are
 // compared. Each page is served from inside the browser with its own Content-Security-Policy, and
-// every other request is answered here or refused, so a load from the network fails the test.
+// every other request is answered here or refused, so a load from the network fails the test. The page's
+// clock is fixed, and its requests for older history are counted inside the page.
 // Totals are compared exactly with sums computed here from the invented fixtures.
 //
 // STOOP_DASHBOARD_SHOTS=<directory outside the repository> also saves screenshots and the pages for
@@ -26,6 +27,9 @@ const HISTORY = `${ORIGIN}/${REPO}`;
 const RESERVED_REPO = "github/widgets";
 const RESERVED = `${ORIGIN}/github/${RESERVED_REPO}`;
 const NEXT = "c2+older/=";
+// The page reads the clock for its last-30-days figure. Every page here sees this instant, so the window
+// is the same whenever the suite runs: 21 Nov to 20 Dec 2026 (UTC).
+const NOW = "2026-12-20T12:00:00Z";
 const DESKTOP = { width: 1440, height: 900, mobile: false };
 const MOBILE = { width: 390, height: 844, mobile: true };
 const SMALL = { width: 320, height: 640, mobile: true };
@@ -293,6 +297,40 @@ const noShadow = (r) => {
   return r.cost ? { ...r, savings, cost: { ...r.cost, projected_usd_micros: 0, projected_priced_ms: 0, projected_unpriced_ms: 0 } } : { ...r, savings };
 };
 const CURRENT = PAGE1.slice(0, 30).map(noShadow);
+// ---------- older pages, as the service serves them: newest first, twenty to a page, each page's cursor
+// naming the next. The first page is the page's own data island; the rest are asked for by cursor.
+const CHAIN = Array.from({ length: Math.ceil(SORTED.length / 20) }, (_, i) => SORTED.slice(i * 20, i * 20 + 20));
+const chainPage = (i) => page(CHAIN[i], i + 1 < CHAIN.length ? `p${i + 1}` : null);
+// The chain page a request asks for by cursor, or -1 for any other request.
+const chainIndex = (url) => (url.startsWith(`${HISTORY}/data.json?before=p`) ? Number(url.slice(`${HISTORY}/data.json?before=p`.length)) : -1);
+// A read of the first page after a cursor went stale: one run newer than any above, and the last of the first page gone.
+const FRESH_CHAIN = page([NEWER, ...CHAIN[0].slice(0, 19)], "p1");
+const PRIVATE_CHAIN = CHAIN.map((rows) => rows.map((r) => ({ ...r, mode: "private", branch: r.branch === HOSTILE ? "feature/private" : r.branch, workflow: "CI" })));
+// Pages that never end: one run attempt to a page, every page naming another.
+const endlessRow = (i) => record({
+  id: 7200000000 + i, start: T0 + 86400 * 10 - i * 600, ref: "branch", event: "push", workflowId: 101, branch: "main", workflow: "CI",
+  totals: { tracked: 1, commands: 1, skipped: 1, lookup_ms: 40 }, savings: { post_launch_ms: 1000 + i }, price: { share: 1, rate: 2000 },
+});
+const endlessPage = (i) => page([endlessRow(i)], `e${i + 1}`);
+// The last 30 UTC days are the 30 dates that end today by the page's own clock (NOW), and an attempt belongs
+// to the day it started. These sit at the window's edges, each with a Saved of its own, so a sum names
+// the attempts it holds.
+const TODAY = Math.floor(Date.parse(NOW) / 86400000);
+const FIRST = TODAY - 29;
+const edge = (id, start, saved) => record({
+  id, start, ref: "branch", event: "push", workflowId: 101, branch: "main", workflow: "CI",
+  totals: { tracked: 1, commands: 4, skipped: 2, ran: 2, command_ms: 20000, lookup_ms: 100, runner_ms: 600000 },
+  savings: { post_launch_ms: saved }, price: { share: 1, rate: 2000 },
+});
+const EDGE = {
+  tomorrow: edge(7300000001, (TODAY + 1) * 86400 + 3600, 11000),
+  today: edge(7300000002, TODAY * 86400 + 7200, 22000),
+  first: edge(7300000003, FIRST * 86400 + 60, 33000),
+  before: edge(7300000004, FIRST * 86400 - 60, 44000),
+  // Exactly the window's first second: not before it.
+  onTheEdge: edge(7300000005, FIRST * 86400, 55000),
+};
+const EDGES = [EDGE.tomorrow, EDGE.today, EDGE.first, EDGE.before].sort(newest);
 const FIXTURES = {
   history: page(PAGE1, NEXT),
   current: page(CURRENT, null),
@@ -305,6 +343,17 @@ const FIXTURES = {
   tiny: page([TINY], null),
   free: page([{ ...TINY, cost: { ...TINY.cost, usd_micros: 0 } }], null),
   untimed: page(UNTIMED, null),
+  paged: chainPage(0),
+  privatePaged: page(PRIVATE_CHAIN[0], "p1", { mode: "private" }),
+  endless: endlessPage(0),
+  // Everything the report keeps is loaded.
+  windowAll: page(EDGES, null),
+  // More is left, but one attempt started before the window, and the report lists newest first.
+  windowOlder: page(EDGES, "w1"),
+  // More is left, and the oldest attempt held started inside the window.
+  windowRecent: page(EDGES.filter((r) => r !== EDGE.before), "w1"),
+  // More is left, and the oldest attempt held started on the window's first second.
+  windowEdge: page([EDGE.today, EDGE.onTheEdge].sort(newest), "w1"),
 };
 const keyOf = (r) => `${r.run.id}/${r.run.attempt}`;
 // Saved counts only measured records, version 2 with Full and Stooped; older records are left out.
@@ -352,7 +401,31 @@ const settle = (cdp) => cdp.evaluate("document.fonts.ready.then(() => new Promis
 // Waits inside the page until fn returns true, for a fetch the page answers asynchronously.
 const until = (cdp, fn, ...args) => cdp.evaluate(`new Promise((resolve, reject) => { const t0 = performance.now(); const tick = () => { let ok = false; try { ok = (${fn})(${args.map((a) => JSON.stringify(a)).join(", ")}); } catch {} if (ok) resolve(true); else if (performance.now() - t0 > 10000) reject(new Error("condition not met")); else requestAnimationFrame(tick); }; tick(); })`);
 
-async function open({ html, csp }, url = HISTORY, view = DESKTOP, { dark = false, answer = () => null } = {}) {
+// By default a page's request for older history is left pending, so a page with a cursor stays as it was
+// drawn: its first page, loading. Tests that want older pages answer them.
+const holdOlder = (request) => (/\/data\.json\?before=/.test(request.url) ? undefined : null);
+// Installed before the page's own script runs: the clock the page reads, and a count of its history
+// requests in flight at once. With hold, those requests wait inside the page until window.__release().
+const probe = (iso, hold) => `(() => {
+  const Real = Date;
+  const shift = Real.parse(${JSON.stringify(iso)}) - Real.now();
+  window.Date = class extends Real {
+    constructor(...args) { if (args.length) super(...args); else super(Real.now() + shift); }
+    static now() { return Real.now() + shift; }
+  };
+  const flight = { now: 0, most: 0, asked: [] };
+  let gate = ${hold ? "new Promise((resolve) => { window.__release = () => { gate = null; resolve(); }; })" : "null"};
+  const real = window.fetch.bind(window);
+  window.fetch = (...args) => {
+    const url = String(args[0]);
+    const history = url.includes("/data.json");
+    if (history) { flight.now += 1; flight.most = Math.max(flight.most, flight.now); flight.asked.push(url); }
+    return Promise.resolve(history ? gate : null).then(() => real(...args)).finally(() => { if (history) flight.now -= 1; });
+  };
+  window.__flight = flight;
+})()`;
+
+async function open({ html, csp }, url = HISTORY, view = DESKTOP, { dark = false, answer = holdOlder, now = NOW, hold = false } = {}) {
   const cdp = await newTarget(chrome);
   await cdp.send("Page.enable");
   await cdp.send("Runtime.enable");
@@ -364,6 +437,7 @@ async function open({ html, csp }, url = HISTORY, view = DESKTOP, { dark = false
     if (message.method === "Runtime.consoleAPICalled" && ["error", "warning"].includes(message.params.type)) logged.push(message.params.args.map((a) => a.value).join(" "));
   });
   await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: "window.__violations = []; document.addEventListener('securitypolicyviolation', (e) => window.__violations.push(`${e.violatedDirective} ${e.blockedURI}`));" });
+  await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: probe(now, hold) });
   // A fragment never reaches the server, so the page is served for the address without it.
   const served = url.split("#")[0];
   const requests = await cdp.intercept("*", (request) => {
@@ -470,9 +544,33 @@ async function clean(cdp, problems, logged, requests, allowed = []) {
   assert.deepEqual(problems, [], "the page threw");
   assert.deepEqual(await run(cdp, () => window.__violations), [], "the page broke its own policy");
   assert.deepEqual(logged.filter((l) => /Content Security Policy|Refused|Trusted Type/i.test(l)), []);
-  const outside = requests.filter((r) => !allowed.some((a) => r.url.startsWith(a)) && r.url !== requests[0].url);
+  // A page whose data island holds a cursor asks its own address for older pages, and for nothing else.
+  const cursor = await run(cdp, () => JSON.parse(document.getElementById("stoop-data")?.textContent ?? "null")?.next ?? null);
+  const own = cursor === null ? [] : [`${requests[0].url}/data.json?before=`];
+  const outside = requests.filter((r) => ![...allowed, ...own].some((a) => r.url.startsWith(a)) && r.url !== requests[0].url);
   assert.deepEqual(outside.map((r) => r.url), [], "the page asked for something it should not");
 }
+// ---------- what the loading did, read back from the page
+const quiet = (ms = 400) => new Promise((resolve) => setTimeout(resolve, ms));
+const flightOf = (cdp) => run(cdp, () => JSON.parse(JSON.stringify(window.__flight)));
+const scopeOf = (cdp) => run(cdp, () => document.getElementById("scope").textContent);
+// The statement of what the totals cover, as every block of totals repeats it: [the block, its words].
+const coversOf = (cdp) => run(cdp, () => [...document.querySelectorAll(".covers")].map((p) => [p.parentElement.id, p.textContent]));
+const coverageOf = (cdp) => run(cdp, () => document.getElementById("coverage").textContent);
+const buttonsOf = (cdp) => run(cdp, () => [...document.querySelectorAll("#coverage button")].map((b) => b.textContent));
+const complete = (cdp) => until(cdp, () => /Coverage: complete/.test(document.getElementById("scope").textContent));
+// Everything a reader can read: the page's text, and its titles, labels and alternative text.
+const wordsOf = (cdp) => run(cdp, () => {
+  const out = [document.title];
+  const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) if (!n.parentElement.closest("script, style")) out.push(n.nodeValue);
+  for (const el of document.querySelectorAll("[title], [aria-label], [alt]")) out.push(el.getAttribute("title") ?? "", el.getAttribute("aria-label") ?? "", el.getAttribute("alt") ?? "");
+  return out.join(" ");
+});
+const NET = /\bnet\b/i;
+const json = (body) => ({ status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+const plain = (status, body) => ({ status, headers: { "content-type": "text/plain" }, body });
+const PATH = `/${REPO}`;
 
 test("the Go presenter and the mirror this test falls back on make the same page", { skip: pages.history.by !== "go" && "no Go toolchain here can build the collector offline" }, () => {
   for (const [name, history] of Object.entries(FIXTURES)) {
@@ -487,7 +585,7 @@ test("the Go presenter and the mirror this test falls back on make the same page
   }
 });
 
-test("the history page draws its totals under its own policy, asking for nothing", async () => {
+test("the history page draws its totals under its own policy, asking only for its own older pages", async () => {
   const { cdp, problems, logged, requests } = await open(pages.history);
   await clean(cdp, problems, logged, requests);
   assert.equal(await exactOf(cdp, "#saved"), realized(PAGE1));
@@ -735,17 +833,14 @@ test("an owner named like the service's own paths keeps the /github prefix in ev
   await clean(page.cdp, page.problems, page.logged, page.requests);
 });
 
-test("older pages load through data.json and each attempt counts once", async () => {
+test("older pages load by themselves through data.json, and each attempt counts once", async () => {
   const asked = [];
   const answer = (request) => {
     asked.push(request);
-    if (request.url === `${HISTORY}/data.json?before=${encodeURIComponent(NEXT)}`) {
-      return { status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(page(PAGE2, null)) };
-    }
+    if (request.url === `${HISTORY}/data.json?before=${encodeURIComponent(NEXT)}`) return json(page(PAGE2, null));
     return null;
   };
   const { cdp, problems, logged, requests } = await open(pages.history, HISTORY, DESKTOP, { answer });
-  await press(cdp, "#coverage button");
   await until(cdp, () => document.querySelectorAll("#rows tr.run").length === 124);
   const everything = unique([...PAGE1, ...PAGE2]);
   assert.equal(everything.length, 124);
@@ -755,7 +850,7 @@ test("older pages load through data.json and each attempt counts once", async ()
   assert.ok(realized(everything) !== realized(PAGE1));
   assert.deepEqual([s.Energy[0], s.Carbon[0]], [kwhText(kwhOf(realized(everything))), co2Text(kwhOf(realized(everything)) * GRID_G)]);
   assert.equal(await run(cdp, () => document.querySelector("#coverage button")), null, "no more pages to load");
-  assert.match(await run(cdp, () => document.getElementById("coverage").textContent), /124 run attempts loaded, newest first\. That is every attempt the report keeps/);
+  assert.match(await coverageOf(cdp), /124 run attempts loaded, newest first\. That is every attempt the report keeps/);
   assert.equal(asked.length, 1);
   assert.equal(asked[0].method, "GET");
   // The older rows' missing workflow names fall back to the name the newer rows carry.
@@ -764,60 +859,184 @@ test("older pages load through data.json and each attempt counts once", async ()
   await clean(cdp, problems, logged, requests, [`${HISTORY}/data.json`]);
 });
 
-test("an expired session or a bad page leaves the totals as they were", async () => {
-  for (const [reply, text] of [
-    [{ status: 401, headers: { "content-type": "text/plain" }, body: "Unauthorized" }, /Your session ended\. Sign in again/],
-    [{ status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(page([{ ...PAGE2[0], job_names: ["build"] }], null)) }, /did not match the expected format/],
-    [{ status: 503, headers: { "content-type": "text/plain" }, body: "unavailable" }, /server answered 503/],
+test("every older page loads on its own, one request at a time, and the headline says complete with the exact count", async () => {
+  const asked = [];
+  const answer = (request) => {
+    const i = chainIndex(request.url);
+    if (i < 1) return null;
+    asked.push(i);
+    return json(chainPage(i));
+  };
+  // The first older request waits inside the page, so the headline can be read while loading is under way.
+  const { cdp, problems, logged, requests } = await open(pages.paged, HISTORY, DESKTOP, { answer, hold: true });
+  await quiet();
+  assert.deepEqual(await flightOf(cdp), { now: 1, most: 1, asked: [`${PATH}/data.json?before=p1`] }, "one request, and no second while it is in flight");
+  assert.match(await scopeOf(cdp), /^20 run attempts started from .+ \(UTC\)\. No filters: all branches and workflows\. Coverage: partial: older attempts not loaded\. Gross: /);
+  assert.deepEqual(await buttonsOf(cdp), ["Loading older runs…"]);
+  assert.equal(await run(cdp, () => document.querySelector("#coverage button").disabled), true);
+  assert.equal(await exactOf(cdp, "#saved"), realized(CHAIN[0]));
+  assert.equal(await run(cdp, () => document.getElementById("saved-note").textContent), "Saved, gross");
+  assert.doesNotMatch(await wordsOf(cdp), NET);
+  await shot(cdp, "history-loading");
+  await run(cdp, () => window.__release());
+  await complete(cdp);
+  await quiet();
+  assert.deepEqual(asked, [1, 2, 3, 4, 5, 6], "each older page once, in order");
+  assert.deepEqual(await flightOf(cdp), { now: 0, most: 1, asked: [1, 2, 3, 4, 5, 6].map((i) => `${PATH}/data.json?before=p${i}`) }, "never two requests at once");
+  assert.match(await scopeOf(cdp), /^124 run attempts started from .+ to .+ 2026 \(UTC\)\. No filters: all branches and workflows\. Coverage: complete, every attempt the report keeps\. Gross: Stoop's own checking, restoring and replay time is not taken off\./);
+  // Every block of totals carries the same statement of what it covers, and the headline says it first.
+  const covers = await coversOf(cdp);
+  assert.deepEqual(covers.map(([block]) => block), ["statement", "where", "trend", "worth"]);
+  assert.ok(covers.every(([, words]) => words === covers[0][1]), JSON.stringify(covers));
+  assert.match(covers[0][1], /^124 run attempts started from .+ to .+ 2026 \(UTC\)\. No filters: all branches and workflows\. Coverage: complete, every attempt the report keeps\.$/);
+  assert.ok((await scopeOf(cdp)).startsWith(covers[0][1]));
+  assert.equal(await exactOf(cdp, "#saved"), realized(ALL), "the headline totals every attempt the report keeps");
+  assert.equal(await exactOf(cdp, ".tally .total .amt"), realized(ALL));
+  assert.deepEqual((await keysShown(cdp)).sort(), ALL.map(keyOf).sort());
+  assert.equal(await run(cdp, () => document.querySelectorAll("#coverage button").length), 0, "nothing is left to load");
+  assert.match(await coverageOf(cdp), /^124 run attempts loaded, newest first\. That is every attempt the report keeps/);
+  // The whole window is held now, so the last 30 UTC days show: the attempts that started on those dates.
+  const inside = ALL.filter((r) => Math.floor(r.run.started_at / 86400) >= FIRST && Math.floor(r.run.started_at / 86400) <= TODAY);
+  assert.ok(inside.length > 0 && inside.length < ALL.length, "the fixtures start both before and inside the window");
+  assert.equal(await msOf(cdp, "#window-saved"), realized(inside));
+  const figure = await run(cdp, () => document.getElementById("window-saved").textContent);
+  assert.equal(await run(cdp, () => document.querySelector("#window p").textContent), `Last 30 UTC days, from 21 Nov to 20 Dec 2026: ${figure} saved, gross, across ${inside.length} run attempts.`);
+  assert.doesNotMatch(await wordsOf(cdp), NET);
+  await clean(cdp, problems, logged, requests, [`${HISTORY}/data.json`]);
+  await shot(cdp, "history-complete");
+});
+
+test("the headline names the filters it covers, and says whether everything is loaded", async () => {
+  const { cdp, problems, logged, requests } = await open(pages.history);
+  assert.match(await scopeOf(cdp), /^84 run attempts started from .+ \(UTC\)\. No filters: all branches and workflows\. Coverage: partial: older attempts not loaded\. Gross: /);
+  await setField(cdp, "#f-source", "pull_request");
+  const prs = PAGE1.filter((r) => r.run.ref_kind === "pull_request");
+  assert.match(await scopeOf(cdp), new RegExp(`^${prs.length} of 84 loaded run attempts match the filters, started from .+ \\(UTC\\)\\. Filters: Pull requests\\. Coverage: partial: older attempts not loaded\\.`));
+  await setField(cdp, "#f-workflow", "101");
+  await setField(cdp, "#f-query", "feature");
+  const some = prs.filter((r) => r.run.workflow_id === 101 && r.branch !== null && r.branch.toLowerCase().includes("feature"));
+  assert.ok(some.length > 0 && some.length < prs.length);
+  assert.match(await scopeOf(cdp), new RegExp(`^${some.length} of 84 loaded run attempts match the filters, started .+ \\(UTC\\)\\. Filters: Pull requests, workflow CI, “feature”\\. Coverage: partial: older attempts not loaded\\. Gross: `));
+  // The blocks of totals below say the same: which attempts, under which filters, and that more is unloaded.
+  const covers = await coversOf(cdp);
+  assert.equal(covers.length, 4);
+  assert.ok(covers.every(([, words]) => words === covers[0][1]), JSON.stringify(covers));
+  assert.match(covers[0][1], new RegExp(`^${some.length} of 84 loaded run attempts match the filters, started .+ \\(UTC\\)\\. Filters: Pull requests, workflow CI, “feature”\\. Coverage: partial: older attempts not loaded\\.$`));
+  // With nothing matching, it still says what was asked for, and how much is loaded.
+  await setField(cdp, "#f-query", "no-such-branch");
+  assert.equal(await scopeOf(cdp), "No loaded run attempt matches the filters. 84 run attempts are loaded. Filters: Pull requests, workflow CI, “no-such-branch”. Coverage: partial: older attempts not loaded.");
+  assert.doesNotMatch(await wordsOf(cdp), NET);
+  await press(cdp, "#f-clear");
+  assert.match(await scopeOf(cdp), /^84 run attempts started from .+\. No filters: all branches and workflows\. Coverage: partial/);
+  await clean(cdp, problems, logged, requests);
+});
+
+test("an expired session, a bad page or a failure stops the loading and leaves the totals as they were", async () => {
+  for (const [reply, text, button] of [
+    [plain(401, "Unauthorized"), /Your session ended\. Sign in again/, "Load older runs"],
+    [json(page([{ ...PAGE2[0], job_names: ["build"] }], null)), /did not match the expected format/, "Try again"],
+    [plain(503, "unavailable"), /server answered 503/, "Try again"],
+    [null, /could not be loaded\. Check the connection and try again\./, "Try again"],
   ]) {
-    const { cdp, problems } = await open(pages.history, HISTORY, DESKTOP, { answer: (r) => (r.url.includes("/data.json") ? reply : null) });
-    await press(cdp, "#coverage button");
+    const asked = [];
+    const answer = (request) => {
+      if (!request.url.includes("/data.json")) return null;
+      asked.push(request.url);
+      return reply;
+    };
+    const { cdp, problems, requests } = await open(pages.history, HISTORY, DESKTOP, { answer });
     await until(cdp, (s) => new RegExp(s).test(document.getElementById("coverage").textContent), text.source);
+    await quiet(200);
+    assert.deepEqual(asked, [`${HISTORY}/data.json?before=${encodeURIComponent(NEXT)}`], "asked once, and never again by itself");
     assert.equal(await exactOf(cdp, "#saved"), realized(PAGE1));
     assert.equal(await run(cdp, () => document.querySelectorAll("#rows tr.run").length), 84);
-    if (reply.status === 401) {
-      assert.equal(await run(cdp, () => document.querySelector("#coverage a[href^='/auth/login']").getAttribute("href")), `/auth/login?return=${encodeURIComponent(`/${REPO}`)}`);
+    assert.deepEqual(await buttonsOf(cdp), [button], "the existing button stays");
+    assert.match(await scopeOf(cdp), /Coverage: partial: older attempts not loaded\./);
+    if (reply?.status === 401) {
+      assert.equal(await run(cdp, () => document.querySelector("#coverage a[href^='/auth/login']").getAttribute("href")), `/auth/login?return=${encodeURIComponent(PATH)}`);
+      assert.equal(await run(cdp, () => location.pathname), PATH, "the page never sends itself to sign in");
+      assert.deepEqual(requests.filter((r) => r.url.includes("/auth/login")), [], "and never asks for the sign-in page");
     }
     assert.deepEqual(problems, []);
   }
 });
 
-test("a refused older-history cursor keeps the totals, then starts again from the newest runs without mixing reads", async () => {
+test("a refused cursor stops the loading at once, and Reload takes the newest page and loads on from it without mixing reads", async () => {
   const asked = [];
+  const state = { refuse: true };
   const answer = (request) => {
-    if (!request.url.startsWith(`${HISTORY}/data.json`)) return null;
-    asked.push(request.url);
-    if (request.url === `${HISTORY}/data.json?before=${encodeURIComponent(NEXT)}`) return { status: 400, headers: { "content-type": "text/plain" }, body: "Bad Request" };
-    if (request.url === `${HISTORY}/data.json`) return { status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(FRESH) };
-    return null;
+    if (request.url === `${HISTORY}/data.json`) {
+      asked.push(0);
+      return json(FRESH_CHAIN);
+    }
+    const i = chainIndex(request.url);
+    if (i < 1) return null;
+    asked.push(i);
+    return i === 3 && state.refuse ? plain(400, "Bad Request") : json(chainPage(i));
   };
-  const { cdp, problems, logged, requests } = await open(pages.history, HISTORY, DESKTOP, { answer });
-  const buttons = () => run(cdp, () => [...document.querySelectorAll("#coverage button")].map((b) => b.textContent));
-  await press(cdp, "#coverage button");
+  const { cdp, problems, logged, requests } = await open(pages.paged, HISTORY, DESKTOP, { answer });
   await until(cdp, () => /can no longer continue from where this page left off/.test(document.getElementById("coverage").textContent));
-  assert.equal(await exactOf(cdp, "#saved"), realized(PAGE1), "the totals stay as they were");
-  assert.deepEqual(await keysShown(cdp), PAGE1.map(keyOf));
-  assert.deepEqual(await buttons(), ["Reload from the newest runs"], "the stale cursor is not offered again");
+  await quiet();
+  assert.deepEqual(asked, [1, 2, 3], "the refused page is asked for once, and nothing retries");
+  const held = CHAIN.slice(0, 3).flat();
+  assert.deepEqual((await keysShown(cdp)).sort(), held.map(keyOf).sort(), "what was loaded stays");
+  assert.equal(await exactOf(cdp, "#saved"), realized(held), "the totals stay as they were");
+  assert.match(await scopeOf(cdp), /Coverage: partial: older attempts not loaded\./);
+  assert.deepEqual(await buttonsOf(cdp), ["Reload from the newest runs"], "the stale cursor is not offered again");
   assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#more button")].map((b) => b.textContent)), ["Reload from the newest runs"]);
+  assert.doesNotMatch(await wordsOf(cdp), NET);
   await run(cdp, () => window.scrollTo(0, 0));
   await shot(cdp, "history-cursor-refused");
+  // Reload starts again from the newest page, and older pages follow from it.
+  state.refuse = false;
   await press(cdp, "#coverage button");
-  await until(cdp, (k) => Boolean(document.querySelector(`#rows tr.run[data-key="${k}"]`)), keyOf(NEWER));
-  assert.deepEqual(await keysShown(cdp), FRESH.rows.map(keyOf), "only the new read is held");
-  assert.equal(await exactOf(cdp, "#saved"), realized(FRESH.rows));
-  assert.equal(await exactOf(cdp, ".tally .total .amt"), realized(FRESH.rows));
-  assert.equal(await run(cdp, () => document.querySelectorAll("#plot-runs .slot").length), FRESH.rows.length);
-  assert.deepEqual(await buttons(), ["Load older runs"], "the new read's own cursor takes over");
-  assert.deepEqual(asked, [`${HISTORY}/data.json?before=${encodeURIComponent(NEXT)}`, `${HISTORY}/data.json`]);
+  await complete(cdp);
+  await quiet();
+  assert.deepEqual(asked, [1, 2, 3, 0, 1, 2, 3, 4, 5, 6]);
+  const fresh = [NEWER, ...CHAIN[0].slice(0, 19), ...CHAIN.slice(1).flat()];
+  assert.deepEqual((await keysShown(cdp)).sort(), fresh.map(keyOf).sort(), "only the new read is held");
+  assert.ok(!(await keysShown(cdp)).includes(keyOf(CHAIN[0][19])), "nothing from the read before the cursor went stale");
+  assert.equal(await exactOf(cdp, "#saved"), realized(fresh));
+  assert.equal((await flightOf(cdp)).most, 1);
   await clean(cdp, problems, logged, requests, [`${HISTORY}/data.json`]);
 });
 
-test("a failure that may pass keeps the cursor and tries the same one again", async () => {
-  const replies = [
-    null,
-    { status: 503, headers: { "content-type": "text/plain" }, body: "unavailable" },
-    { status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(page(PAGE2, null)) },
-  ];
+test("a 429 stops the loading where it is, and the button asks again from there", async () => {
+  const asked = [];
+  const state = { limited: true };
+  const answer = (request) => {
+    const i = chainIndex(request.url);
+    if (i < 1) return null;
+    asked.push(i);
+    return i === 3 && state.limited ? plain(429, "Too Many Requests") : json(chainPage(i));
+  };
+  const { cdp, problems, logged, requests } = await open(pages.paged, HISTORY, DESKTOP, { answer });
+  await until(cdp, () => /the server answered 429/.test(document.getElementById("coverage").textContent));
+  await quiet();
+  assert.deepEqual(asked, [1, 2, 3], "the limited page is asked for once, and nothing retries");
+  const held = CHAIN.slice(0, 3).flat();
+  assert.equal(await exactOf(cdp, "#saved"), realized(held));
+  assert.deepEqual((await keysShown(cdp)).sort(), held.map(keyOf).sort());
+  assert.match(await coverageOf(cdp), /The older runs could not be loaded: the server answered 429\./);
+  assert.deepEqual(await buttonsOf(cdp), ["Try again"], "the existing button stays");
+  assert.match(await scopeOf(cdp), /Coverage: partial: older attempts not loaded\./);
+  assert.equal(await run(cdp, () => location.pathname), PATH, "the page stays where it is");
+  assert.doesNotMatch(await wordsOf(cdp), NET);
+  await run(cdp, () => window.scrollTo(0, 0));
+  await shot(cdp, "history-limited");
+  // Asking again goes on from the same page, to the end.
+  state.limited = false;
+  await press(cdp, "#coverage button");
+  await complete(cdp);
+  await quiet();
+  assert.deepEqual(asked, [1, 2, 3, 3, 4, 5, 6]);
+  assert.equal(await exactOf(cdp, "#saved"), realized(ALL));
+  assert.equal((await flightOf(cdp)).most, 1);
+  await clean(cdp, problems, logged, requests, [`${HISTORY}/data.json`]);
+});
+
+test("a failure that may pass keeps the cursor, and the button tries the same page again", async () => {
+  const replies = [null, plain(503, "unavailable"), json(page(PAGE2, null))];
   const asked = [];
   const answer = (request) => {
     if (!request.url.startsWith(`${HISTORY}/data.json`)) return null;
@@ -825,11 +1044,9 @@ test("a failure that may pass keeps the cursor and tries the same one again", as
     return replies[asked.length - 1] ?? null;
   };
   const { cdp, problems } = await open(pages.history, HISTORY, DESKTOP, { answer });
-  const coverage = () => run(cdp, () => document.getElementById("coverage").textContent);
-  await press(cdp, "#coverage button");
   await until(cdp, () => /could not be loaded\. Check the connection and try again\./.test(document.getElementById("coverage").textContent));
   assert.equal(await exactOf(cdp, "#saved"), realized(PAGE1));
-  assert.match(await coverage(), /Try again/);
+  assert.match(await coverageOf(cdp), /Try again/);
   await press(cdp, "#coverage button");
   await until(cdp, () => /server answered 503\./.test(document.getElementById("coverage").textContent));
   assert.equal(await exactOf(cdp, "#saved"), realized(PAGE1));
@@ -837,7 +1054,114 @@ test("a failure that may pass keeps the cursor and tries the same one again", as
   await until(cdp, () => document.querySelectorAll("#rows tr.run").length === 124);
   assert.equal(await exactOf(cdp, "#saved"), realized(unique([...PAGE1, ...PAGE2])));
   assert.deepEqual(asked, Array(3).fill(`${HISTORY}/data.json?before=${encodeURIComponent(NEXT)}`));
-  assert.doesNotMatch(await coverage(), /Try again|could not be loaded/);
+  assert.doesNotMatch(await coverageOf(cdp), /Try again|could not be loaded/);
+  assert.deepEqual(problems, []);
+});
+
+test("loading on its own stops after 25 older pages, says so, and the button goes on", async () => {
+  const asked = [];
+  const answer = (request) => {
+    const m = /\/data\.json\?before=e([0-9]+)$/.exec(request.url);
+    if (!m) return null;
+    asked.push(Number(m[1]));
+    return json(endlessPage(Number(m[1])));
+  };
+  const { cdp, problems, logged, requests } = await open(pages.endless, HISTORY, DESKTOP, { answer });
+  const stopped = () => until(cdp, () => /Loading on its own stopped after 25 older pages\./.test(document.getElementById("coverage").textContent));
+  await stopped();
+  await quiet();
+  assert.deepEqual(asked, Array.from({ length: 25 }, (_, i) => i + 1), "twenty-five older pages, one after the other, and no more");
+  assert.equal((await flightOf(cdp)).most, 1);
+  assert.equal(await run(cdp, () => document.querySelectorAll("#rows tr.run").length), 26);
+  assert.match(await scopeOf(cdp), /Coverage: partial: older attempts not loaded\./);
+  assert.match(await coverageOf(cdp), /^26 run attempts loaded, newest first\. Older attempts are not loaded yet, and no total includes them\. Loading on its own stopped after 25 older pages\./);
+  assert.deepEqual(await buttonsOf(cdp), ["Load older runs"], "the existing button stays");
+  assert.doesNotMatch(await wordsOf(cdp), NET);
+  // The button goes on from there, another 25 at most.
+  await press(cdp, "#coverage button");
+  await until(cdp, () => document.querySelectorAll("#rows tr.run").length === 51 && /stopped after 25 older pages/.test(document.getElementById("coverage").textContent));
+  await quiet();
+  assert.deepEqual(asked, Array.from({ length: 50 }, (_, i) => i + 1));
+  assert.equal((await flightOf(cdp)).most, 1);
+  await clean(cdp, problems, logged, requests, [`${HISTORY}/data.json`]);
+});
+
+test("the last 30 UTC days show only when the whole window is held, on the README badge's own 30 dates", async () => {
+  const lines = (cdp) => run(cdp, () => [...document.querySelectorAll("#window p")].map((p) => p.textContent));
+  const WINDOW = "Last 30 UTC days, from 21 Nov to 20 Dec 2026: ";
+  const BADGE = "The README badge is a different measurement: saved time after Stoop's own overhead is taken off, from Stoop Metrics, over CI jobs only.";
+  // The window is the 30 dates that end today, and an attempt belongs to the day it started: a day and a
+  // minute before the first date is outside it, and so is tomorrow.
+  assert.equal(FIRST * 86400, Date.parse("2026-11-21T00:00:00Z") / 1000);
+  assert.equal(realized([EDGE.today, EDGE.first]), 55000);
+  for (const name of ["windowAll", "windowOlder"]) {
+    const { cdp, problems, logged, requests } = await open(pages[name]);
+    assert.equal(await run(cdp, () => document.getElementById("window").hidden), false, name);
+    assert.deepEqual(await lines(cdp), [`${WINDOW}55 s saved, gross, across 2 run attempts.`, BADGE], name);
+    assert.equal(await msOf(cdp, "#window-saved"), 55000, name);
+    assert.equal(await exactOf(cdp, "#window-saved"), 55000, name);
+    assert.match(await scopeOf(cdp), name === "windowAll" ? /Coverage: complete, every attempt the report keeps\./ : /Coverage: partial: older attempts not loaded\./);
+    assert.doesNotMatch(await wordsOf(cdp), NET);
+    await clean(cdp, problems, logged, requests);
+  }
+  // Held attempts that cannot show nothing older is missing: the oldest started inside the window, or on its
+  // first second, where an unloaded attempt could share it.
+  for (const name of ["windowRecent", "windowEdge"]) {
+    const { cdp } = await open(pages[name]);
+    assert.equal(await run(cdp, () => document.getElementById("window").hidden), true, name);
+    assert.deepEqual(await lines(cdp), [], name);
+  }
+  // It follows the filters: the same attempts with a filter that keeps them, then one that keeps none.
+  const { cdp } = await open(pages.windowAll);
+  await setField(cdp, "#f-source", "branch");
+  assert.deepEqual(await lines(cdp), [`${WINDOW}55 s saved, gross, across 2 run attempts.`, BADGE]);
+  await setField(cdp, "#f-source", "merge_queue");
+  assert.deepEqual(await lines(cdp), [`${WINDOW}no run attempt matches the filters.`, BADGE]);
+  assert.match(await scopeOf(cdp), /Filters: Merge queue\./);
+  // The first page of the big history reaches back only as far as it does; a run's own page has none.
+  const first = await open(pages.history);
+  const oldest = Math.min(...PAGE1.map((r) => r.run.started_at));
+  assert.equal(await run(first.cdp, () => document.getElementById("window").hidden), !(oldest < FIRST * 86400));
+  const single = await open(pages.single, `${HISTORY}/runs/${SINGLE.run.id}/attempts/1`);
+  assert.equal(await run(single.cdp, () => document.getElementById("window").hidden), true);
+});
+
+test("nothing on any page says net", async () => {
+  const where = { single: `${HISTORY}/runs/${SINGLE.run.id}/attempts/1`, reserved: RESERVED, reservedRun: `${RESERVED}/runs/${PAGE1[3].run.id}/attempts/${PAGE1[3].run.attempt}` };
+  for (const name of Object.keys(pages)) {
+    const { cdp, problems } = await open(pages[name], where[name] ?? HISTORY);
+    assert.doesNotMatch(await wordsOf(cdp), NET, name);
+    assert.deepEqual(problems, [], name);
+  }
+});
+
+test("signing out while older pages are loading leaves nothing to draw on, and no error", async () => {
+  const answer = (request) => {
+    if (request.url === `${ORIGIN}/auth/logout`) return { status: 303, headers: { location: "/" }, body: "" };
+    return chainIndex(request.url) === 1 ? json(page(PRIVATE_CHAIN[1], "p2", { mode: "private" })) : null;
+  };
+  const { cdp, problems } = await open(pages.privatePaged, HISTORY, DESKTOP, { answer, hold: true });
+  await quiet(200);
+  assert.equal((await flightOf(cdp)).now, 1, "the first older page is in flight");
+  await press(cdp, "#signout");
+  await until(cdp, () => /You are signed out/.test(document.getElementById("main").textContent));
+  await run(cdp, () => window.__release());
+  await quiet();
+  assert.deepEqual(problems, [], "the late page did not throw");
+  assert.match(await run(cdp, () => document.getElementById("main").textContent), /You are signed out/);
+  assert.equal(await run(cdp, () => document.getElementById("stoop-data")), null);
+  assert.deepEqual((await flightOf(cdp)).asked, [`${PATH}/data.json?before=p1`], "nothing more was asked for once signed out");
+});
+
+test("a page of older runs arriving does not take focus from a row's control", async () => {
+  const answer = (request) => (chainIndex(request.url) >= 1 ? json(chainPage(chainIndex(request.url))) : null);
+  const { cdp, problems } = await open(pages.paged, HISTORY, DESKTOP, { answer, hold: true });
+  const key = keyOf(CHAIN[0][3]);
+  await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .toggle`).focus(), key);
+  await run(cdp, () => window.__release());
+  await complete(cdp);
+  assert.equal(await run(cdp, () => document.activeElement?.closest("tr")?.dataset.key ?? null), key);
+  assert.equal(await run(cdp, () => document.activeElement?.classList.contains("toggle")), true);
   assert.deepEqual(problems, []);
 });
 

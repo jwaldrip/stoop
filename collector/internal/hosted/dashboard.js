@@ -1,9 +1,10 @@
 "use strict";
 // stoop reports. The first page of history arrives in the page's own JSON island; older pages come
-// from the same path's data.json. Everything is drawn with DOM and SVG nodes, never markup strings,
-// and every page of data is checked against the closed record shape before it is used. The page's
-// fragment ("#ledger?source=merge_queue") holds the section in view and the filters, so a drilldown is
-// a link the browser's Back button undoes; the fragment never leaves the browser.
+// from the same path's data.json, loaded on their own one request at a time. Everything is drawn with
+// DOM and SVG nodes, never markup strings, and every page of data is checked against the closed record
+// shape before it is used. The page's fragment ("#ledger?source=merge_queue") holds the section in view
+// and the filters, so a drilldown is a link the browser's Back button undoes; the fragment never leaves
+// the browser.
 (() => {
   const SCHEMA = "stoop.hosted.history/1";
   const MAX_ROWS = 100;
@@ -14,6 +15,11 @@
   const TOP = 8;
   const HOUR_MS = 3600000;
   const DAY = 86400;
+  // After the first page, older pages load on their own, one request at a time, up to this many of them.
+  const AUTO_PAGES = 25;
+  // The README badge counts the 30 UTC dates that end today (computeBadge in collector/internal/totals).
+  // The 30-day figure here uses those dates, applied to the day each attempt started.
+  const WINDOW_DAYS = 30;
   const SVGNS = "http://www.w3.org/2000/svg";
   const EVENTS = ["push", "pull_request", "pull_request_target", "merge_group", "schedule", "workflow_dispatch", "other"];
   const REFS = ["pull_request", "merge_queue", "branch", "tag", "other"];
@@ -260,6 +266,8 @@
   let stale = false;
   let loading = false;
   let loadError = null;
+  // capped: loading on its own stopped at AUTO_PAGES pages with older ones left, and the page says so.
+  let capped = false;
   let open = null;
   let order = { key: "started", dir: -1 };
   const blank = () => ({ source: "all", workflow: "all", query: "", gaps: false, unpriced: false });
@@ -313,6 +321,19 @@
     return r.branch !== null && r.branch.toLowerCase().includes(q);
   }
   const filtering = () => filter.source !== "all" || filter.workflow !== "all" || filter.query.trim() !== "" || filter.gaps || filter.unpriced;
+  // The filters held now, in words. The strip names them, and so does every statement of what a total covers.
+  function filterWords() {
+    const what = [];
+    if (filter.source !== "all") what.push(SOURCES.find(([v]) => v === filter.source)[1]);
+    if (filter.workflow !== "all") {
+      const name = workflowNames().get(Number(filter.workflow));
+      what.push(name === undefined ? `workflow ${filter.workflow}` : `workflow ${clip(name)}`);
+    }
+    if (filter.query.trim() !== "") what.push(`“${clip(filter.query.trim())}”`);
+    if (filter.gaps) what.push("with evidence gaps");
+    if (filter.unpriced) what.push("with time not priced");
+    return what;
+  }
 
   function sum(rows) {
     const t = {
@@ -562,6 +583,54 @@
     if (t.left) parts.push(`${plural(t.left, single ? "older record" : "older run")} left out`);
     return parts.join("; ");
   }
+  // The rows the totals cover: how many attempts, when they started, the filters held, and whether this
+  // page holds every attempt the report keeps.
+  function rowsCovered(rows, t) {
+    const all = store.size;
+    const words = filterWords();
+    let lead;
+    if (!rows.length) lead = `No loaded run attempt matches the filters. ${plural(all, "run attempt")} ${all === 1 ? "is" : "are"} loaded.`;
+    else if (words.length) lead = `${count(rows.length)} of ${plural(all, "loaded run attempt")} match the filters, started ${span(t.first, t.last)} (UTC).`;
+    else lead = `${plural(rows.length, "run attempt")} started ${span(t.first, t.last)} (UTC).`;
+    return [
+      lead,
+      [el("b", { text: words.length ? "Filters:" : "No filters:" }), ` ${words.length ? `${words.join(", ")}.` : "all branches and workflows."}`],
+      [el("b", { text: "Coverage:" }), ` ${next === null ? "complete, every attempt the report keeps." : "partial: older attempts not loaded."}`],
+    ];
+  }
+  // The same statement above every block of totals, so none is read without it.
+  function renderCovers(rows, t) {
+    for (const host of document.querySelectorAll(".covers")) {
+      host.replaceChildren();
+      if (!single && store.size > 0) kids(host, spaced(rowsCovered(rows, t)));
+    }
+  }
+  // The last 30 UTC dates, the dates the README badge counts, applied to the day each attempt started. It
+  // is drawn only when the page can show it holds every attempt of those dates: it holds all the report
+  // keeps, or one that started before the window, since the report lists attempts newest first.
+  function renderWindow(rows) {
+    const box = byId("window");
+    const today = dayOf(Math.floor(Date.now() / 1000));
+    const from = today - (WINDOW_DAYS - 1);
+    const whole = store.size > 0 && (next === null || [...store.values()].some((r) => r.run.started_at < from * DAY));
+    box.hidden = Boolean(single) || !whole;
+    if (box.hidden) {
+      box.replaceChildren();
+      return;
+    }
+    const inside = rows.filter((r) => {
+      const d = dayOf(r.run.started_at);
+      return d >= from && d <= today;
+    });
+    const t = sum(inside);
+    let what;
+    if (!inside.length) what = filtering() ? "no run attempt matches the filters." : "no run attempts started.";
+    else if (!t.measured) what = `not measured, across ${plural(inside.length, "run attempt")}.`;
+    else what = [el("span", { id: "window-saved", class: "num", title: exact(t.realized), data: { ms: t.realized }, text: dur(t.realized) }), ` saved, gross, across ${plural(inside.length, "run attempt")}.`];
+    box.replaceChildren(
+      el("p", null, el("b", { text: `Last ${WINDOW_DAYS} UTC days` }), `, ${span(from * DAY, today * DAY)}: `, what),
+      el("p", { id: "badge-note", text: "The README badge is a different measurement: saved time after Stoop's own overhead is taken off, from Stoop Metrics, over CI jobs only." }));
+  }
   function renderBand(t, rows) {
     const all = store.size;
     const shown = single ? rows.length > 0 : all > 0;
@@ -576,7 +645,7 @@
     saved.classList.toggle("word", !t.measured);
     saved.title = t.measured ? `${exact(t.realized)}: Full minus Stooped` : "";
     saved.dataset.ms = t.measured ? String(t.realized) : "";
-    byId("saved-note").textContent = t.measured ? "Saved" : t.left ? "these records carry no Full and Stooped timings" : "";
+    byId("saved-note").textContent = t.measured ? (single ? "Saved" : "Saved, gross") : t.left ? "these records carry no Full and Stooped timings" : "";
     byId("cmp-pct").textContent = t.measured ? ofFull(t.realized, t.without) : "";
     byId("cmp-cover").textContent = coverText(t);
     byId("cmp-meter").hidden = !t.measured;
@@ -602,20 +671,24 @@
       : flagged ? `of ${plural(t.runs, "run")}: ${causes}` : t.unpricedRuns ? "no gaps; some of Saved not priced" : "every run in view timed, matched and priced";
     byId("attention-list").replaceChildren(...items.map((item) => el("li", null, item)));
     renderSpark(rows, t);
-    let text;
-    if (single) text = rows.length ? `Started ${stamp(rows[0].run.started_at, true)} UTC, last updated ${stamp(rows[0].run.updated_at, true)} UTC.` : "This run attempt is not in the data.";
-    else if (all === 0) text = "No run attempts have been published for this repository in the last 90 days.";
-    else if (!rows.length) text = `No loaded run attempt matches the filters. ${plural(all, "run attempt")} ${all === 1 ? "is" : "are"} loaded.`;
-    else if (filtering()) text = `${count(rows.length)} of ${plural(all, "loaded run attempt")} match the filters, started ${span(t.first, t.last)} (UTC).`;
-    else text = `${plural(rows.length, "run attempt")} started ${span(t.first, t.last)} (UTC).`;
+    let parts;
+    if (single) parts = [rows.length ? `Started ${stamp(rows[0].run.started_at, true)} UTC, last updated ${stamp(rows[0].run.updated_at, true)} UTC.` : "This run attempt is not in the data."];
+    else if (all === 0) parts = ["No run attempts have been published for this repository in the last 90 days."];
+    else {
+      // Saved is gross: Stoop's own time is left on, not taken off.
+      parts = rowsCovered(rows, t);
+      if (t.measured) parts.push([el("b", { text: "Gross:" }), " Stoop's own checking, restoring and replay time is not taken off."]);
+    }
     // A command without both timings may have run, been skipped, or sat in a job the planner left out.
     // Only its own time is unknown, so only it is left out.
     if (rows.length && t.unknown) {
-      text += t.unknown === 1
-        ? " 1 command without both timings is left out of the totals; the rest of its run still counts."
-        : ` ${count(t.unknown)} commands without both timings are left out of the totals; the rest of each run still counts.`;
+      parts.push(t.unknown === 1
+        ? "1 command without both timings is left out of the totals; the rest of its run still counts."
+        : `${count(t.unknown)} commands without both timings are left out of the totals; the rest of each run still counts.`);
     }
-    byId("scope").textContent = text;
+    const scope = byId("scope");
+    scope.replaceChildren();
+    kids(scope, spaced(parts));
   }
 
   // ---------- the strip: the sections, and the filters when there are any ----------
@@ -657,13 +730,7 @@
       box.replaceChildren();
       return;
     }
-    const names = workflowNames();
-    const what = [];
-    if (filter.source !== "all") what.push(SOURCES.find(([v]) => v === filter.source)[1]);
-    if (filter.workflow !== "all") what.push(clip(names.get(Number(filter.workflow)) ?? `workflow ${filter.workflow}`));
-    if (filter.query.trim() !== "") what.push(`“${clip(filter.query.trim())}”`);
-    if (filter.gaps) what.push("with evidence gaps");
-    if (filter.unpriced) what.push("with time not priced");
+    const what = filterWords();
     box.replaceChildren(
       el("p", null, el("b", { text: "Filtered" }), `: ${what.join(", ")}. ${count(rows.length)} of ${plural(store.size, "loaded run attempt")}.`),
       el("button", { type: "button", class: "quiet", on: { click: clearFilters } }, "Clear filters"));
@@ -741,16 +808,17 @@
     const problem = loadError && loadError !== "signin" ? el("span", { role: "status", text: loadError }) : null;
     parts.push(`${plural(store.size, "run attempt")} loaded, newest first.`);
     if (stale) {
-      parts.push("The report can no longer continue from where this page left off, so no older runs were added and the totals above are unchanged. Reloading replaces them with the newest runs, from which older pages load again.");
+      parts.push("The report can no longer continue from where this page left off, so that page of older runs was not added and the totals above are as they were. Reloading replaces what is held with the newest runs, from which older pages load again.");
       parts.push(problem);
-      if (base) parts.push(button(loading ? "Loading the newest runs…" : "Reload from the newest runs", reloadNewest));
+      if (base) parts.push(button(loading ? "Loading the newest runs…" : "Reload from the newest runs", reloadAndLoad));
     } else if (next === null) {
       parts.push("That is every attempt the report keeps (90 days).");
       parts.push(problem);
     } else {
       parts.push("Older attempts are not loaded yet, and no total includes them.");
+      if (capped) parts.push(`Loading on its own stopped after ${AUTO_PAGES} older pages.`);
       parts.push(problem);
-      if (base) parts.push(button(loading ? "Loading older runs…" : problem ? "Try again" : "Load older runs", loadOlder));
+      if (base) parts.push(button(loading ? "Loading older runs…" : problem ? "Try again" : "Load older runs", autoLoad));
     }
     if (loadError === "signin") {
       parts.push(el("span", { role: "status" }, "Your session ended. ", el("a", { href: `/auth/login?return=${encodeURIComponent(location.pathname)}`, text: "Sign in again" })));
@@ -795,6 +863,8 @@
     renderCoverage();
     const page = await fetchPage(`${base}/data.json?before=${encodeURIComponent(next)}`, "older runs");
     loading = false;
+    // Signing out emptied the page while this was in flight, so there is nothing left to draw on.
+    if (gone) return;
     if (page === "refused") stale = true;
     else if (page) {
       add(page.rows);
@@ -802,6 +872,28 @@
       renderFilterOptions();
     }
     renderAll();
+  }
+
+  // Older pages load on their own, one request at a time, through loadOlder. The last page, a refused
+  // cursor, a lost sign-in, any failure or AUTO_PAGES pages ends it, and nothing retries by itself: a stop
+  // leaves the button where it was, and the reader asks again with it, which starts this over.
+  async function autoLoad() {
+    capped = false;
+    for (let n = 0; n < AUTO_PAGES; n += 1) {
+      if (gone || next === null || stale || loading) return;
+      await loadOlder();
+      if (loadError !== null) return;
+    }
+    if (!gone && next !== null && !stale) {
+      capped = true;
+      renderCoverage();
+    }
+  }
+
+  // The reader asked for the newest runs again, so older ones follow on their own, as they did the first time.
+  async function reloadAndLoad() {
+    await reloadNewest();
+    await autoLoad();
   }
 
   // Starting again replaces everything held with the newest page, so no total mixes what was read
@@ -813,6 +905,7 @@
     renderCoverage();
     const page = await fetchPage(`${base}/data.json`, "newest runs");
     loading = false;
+    if (gone) return;
     if (page === "refused") loadError = "The newest runs could not be loaded: the server answered 400.";
     else if (page) {
       store.clear();
@@ -1454,7 +1547,10 @@
       frag.append(rowFor(r, max, names));
       if (keyOf(r) === open) frag.append(detailFor(r));
     }
+    // A page of older runs can arrive while a row's control has focus: keep it there.
+    const heldKey = document.activeElement?.closest?.("#rows .toggle")?.dataset.key ?? null;
     byId("rows").replaceChildren(frag);
+    if (heldKey !== null) byId("rows").querySelector(`.toggle[data-key="${heldKey}"]`)?.focus({ preventScroll: true });
     for (const th of document.querySelectorAll("#runs th")) {
       const button = th.querySelector(".sort");
       if (!button) continue;
@@ -1496,6 +1592,8 @@
     byId("f-clear").disabled = !filtering();
     byId("statement").hidden = !has;
     renderBand(t, rows);
+    renderWindow(rows);
+    renderCovers(rows, t);
     renderTally(t);
     renderCoverage();
     renderFiltered(rows);
@@ -1582,4 +1680,6 @@
   window.addEventListener("popstate", arrive);
   window.addEventListener("hashchange", arrive);
   if (start.section) requestAnimationFrame(() => show(start.section));
+  // The first page is drawn. Older ones follow on their own.
+  if (!single && base) autoLoad();
 })();
