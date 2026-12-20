@@ -2020,7 +2020,12 @@ exec cat "$HOME/$name"
         let state = managed_state.lock().unwrap();
         assert_eq!(state.batches.len(), 4);
         assert!(state.batches.iter().all(|batch| *batch == keys));
-        assert_eq!(state.uses, expected_uses);
+        // Requests follow matrix order; use notices come from a set of
+        // verified recordings. Require each exact notice once in any order.
+        assert_eq!(state.uses.len(), expected_uses.len());
+        for notice in &expected_uses {
+            assert_eq!(state.uses.iter().filter(|item| *item == notice).count(), 1);
+        }
     }
 
     // An ambiguous service 404 must be confirmed by one real demand read.
