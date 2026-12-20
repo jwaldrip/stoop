@@ -796,15 +796,23 @@ fn a_tracked_file_miss_does_not_hide_an_older_git_absence() {
         .origin
         .run_id = "41".into();
     recorded(&output(&newer, &relay.path, script, &[]));
-    {
-        let state = relay.state.lock().unwrap();
-        let mut records = state.records.values();
-        let first = &records.next().unwrap().envelope;
-        let second = &records.next().unwrap().envelope;
-        assert_eq!(first.pathset.id, second.pathset.id);
-        assert_ne!(first.content, second.content);
-    }
+    let expected_reads = {
+        let mut state = relay.state.lock().unwrap();
+        state.blob_reads.clear();
+        let mut records: Vec<_> = state.records.values().collect();
+        records.sort_by(|a, b| b.origin.run_id.cmp(&a.origin.run_id));
+        let [new, old] = records.as_slice() else {
+            panic!("expected both recordings");
+        };
+        assert_eq!(new.envelope.key, old.envelope.key);
+        assert_ne!(new.envelope.content, old.envelope.content);
+        [
+            new.envelope.proof_hash.clone(),
+            old.envelope.proof_hash.clone(),
+        ]
+    };
     let hit = output(&current, &relay.path, script, &[]);
+    assert_eq!(relay.state.lock().unwrap().blob_reads, expected_reads);
     skipped(&hit);
     assert!(
         stderr(&hit).contains("pass from run 41 attempt 1"),

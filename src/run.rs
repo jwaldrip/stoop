@@ -9729,6 +9729,16 @@ mod tests {
         use std::os::unix::net::UnixListener;
 
         fn accepted(proof: Proof, key: &str, label: &str, contested: bool) -> (usize, usize) {
+            import(proof, key, label, contested, None)
+        }
+
+        fn import(
+            proof: Proof,
+            key: &str,
+            label: &str,
+            contested: bool,
+            newer: Option<Proof>,
+        ) -> (usize, usize) {
             let root = std::env::temp_dir()
                 .join(format!("stoop-pass-import-{}-{label}", std::process::id()));
             std::fs::create_dir_all(&root).unwrap();
@@ -9771,8 +9781,34 @@ mod tests {
                 },
                 content,
             };
+            let mut candidates = vec![candidate];
+            let mut blobs = HashMap::from([(proof_hash, proof_bytes)]);
+            if let Some(other) = newer {
+                // Force an identical path list with different recorded modes.
+                // Real observers need not capture the same ancillary paths.
+                assert!(Command::new("git")
+                    .current_dir(&root)
+                    .args(["init", "-q"])
+                    .status()
+                    .unwrap()
+                    .success());
+                std::fs::write(root.join("optional"), b"local dependency").unwrap();
+                let (set, content) = other.shared_index().unwrap();
+                assert_eq!(set.id, candidates[0].pathset.id);
+                assert_ne!(content, candidates[0].content);
+                let bytes = other.shared_bytes(&argv, None);
+                let hash = blake3::hash(&bytes).to_hex().to_string();
+                let mut first = candidates[0].clone();
+                first.pass.signature = other.signature(key);
+                first.pass.proof_hash = hash.clone();
+                first.pass.origin.run_id = "43".into();
+                first.content = content;
+                blobs.insert(hash, bytes);
+                candidates.push(first);
+                candidates.sort_by(|a, b| a.pass.signature.cmp(&b.pass.signature));
+            }
             let server = std::thread::spawn(move || {
-                for phase in 0..if contested { 1 } else { 2 } {
+                for phase in 0..if contested { 1 } else { 1 + blobs.len() } {
                     let deadline = Instant::now() + Duration::from_secs(3);
                     let (mut stream, _) = loop {
                         match listener.accept() {
@@ -9797,21 +9833,24 @@ mod tests {
                             if key == expected_key =>
                         {
                             crate::pass::Response::Candidates {
-                                candidates: vec![candidate.clone()],
+                                candidates: candidates.clone(),
                                 next_cursor: None,
                             }
                         }
                         (
-                            1,
+                            1..,
                             crate::pass::Request::BlobGet {
                                 hash, offset: 0, ..
                             },
-                        ) if hash == proof_hash => crate::pass::Response::Blob {
-                            hash,
-                            offset: 0,
-                            total: proof_bytes.len() as u64,
-                            data: crate::pass::encode_chunk(&proof_bytes),
-                        },
+                        ) => {
+                            let bytes = blobs.remove(&hash).expect("unexpected blob request");
+                            crate::pass::Response::Blob {
+                                hash,
+                                offset: 0,
+                                total: bytes.len() as u64,
+                                data: crate::pass::encode_chunk(&bytes),
+                            }
+                        }
                         _ => panic!("unexpected fake relay request"),
                     };
                     crate::pass::write_frame(&mut stream, &response).unwrap();
@@ -9858,6 +9897,19 @@ mod tests {
         assert_eq!(
             accepted(plain.clone(), &plain_key, "contested", true),
             (0, 1)
+        );
+        let mut absent = plain.clone();
+        absent.inputs.push(Input {
+            path: "optional".into(),
+            id: "a".into(),
+            oid: None,
+            oid_basis: None,
+        });
+        let mut tracked = absent.clone();
+        tracked.inputs[0].id = format!("f:{}", blake3::hash(b"tracked dependency"));
+        assert_eq!(
+            import(absent, &plain_key, "git-marker", false, Some(tracked)),
+            (1, 0)
         );
         plain.argv[1] = "forged".into();
         assert_eq!(accepted(plain, &plain_key, "plain-bad", false), (0, 0));
