@@ -726,6 +726,36 @@ fn pass_reused_across_workspaces_and_byte_change_runs() {
 }
 
 #[test]
+fn missing_shared_identity_runs_without_disclosing_the_observation() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let producer = workspace(&temp.0, "producer");
+    let consumer = workspace(&temp.0, "consumer");
+    let name = "comparison-sentinel";
+    fs::write(producer.join(name), b"private-bytes").unwrap();
+    let script =
+        "if test -f comparison-sentinel; then cat comparison-sentinel >/dev/null; fi; printf ran";
+    recorded(&output(&producer, &relay.path, script, &[]));
+
+    // A socket has no comparable file identity, even when running as root.
+    let _listener = UnixListener::bind(consumer.join(name)).unwrap();
+    let miss = output(&consumer, &relay.path, script, &[]);
+    assert!(miss.status.success(), "{}", stderr(&miss));
+    assert_eq!(miss.stdout, b"ran");
+    let log = stderr(&miss);
+    let reason = log
+        .lines()
+        .find(|line| line.starts_with("stoop: run "))
+        .unwrap();
+    assert!(
+        reason.ends_with("shared input or prior could not be verified (identity-unavailable)"),
+        "{reason}"
+    );
+    assert!(!reason.contains(name) && !reason.contains("private-bytes"));
+    assert!(relay.state.lock().unwrap().uses.is_empty());
+}
+
+#[test]
 fn fresh_git_checkout_reuses_a_pass_with_untracked_dependencies() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
