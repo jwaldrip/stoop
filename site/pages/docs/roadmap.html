@@ -16,7 +16,12 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.21.15</h2>
+<h2 id="shipped">Released in 0.21.16</h2>
+<ul>
+  <li>Reports count a command that stops for a matching peer as one execution when its log and totals agree. If the peer arrived too late to save time, the report shows zero savings instead of a gap.</li>
+</ul>
+
+<h2 id="release-0-21-15">Released in 0.21.15</h2>
 <ul>
   <li>The managed planner checks jobs that took longer on their last successful run first. It keeps part of the same time budget for a final check of the passes it found. The matrix and report stay in workflow order.</li>
 </ul>
