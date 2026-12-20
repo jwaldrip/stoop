@@ -427,6 +427,16 @@ func TestViewAccessAndWithdrawal(t *testing.T) {
 		t.Fatal("expired user token not cleared")
 	}
 	g.errorActions = nil
+	s.withdrawn = false
+	for _, temporary := range []error{errGitHubQuota, errGitHubTransient} {
+		g.errorUser = temporary
+		for _, route := range []string{path, "/example/project", fmt.Sprintf("/example/project/runs/%d/attempts/%d/data.json", s.rec.Run.ID, s.rec.Run.Attempt)} {
+			w = request(h, "GET", route, nil, cookie)
+			if w.Code != 503 || w.Body.String() != "Service Unavailable\n" || len(w.Result().Cookies()) != 0 || s.withdrawn {
+				t.Fatalf("temporary identity check on %s: %d", route, w.Code)
+			}
+		}
+	}
 	g.errorUser = errDenied
 	if w = request(h, "GET", path, nil, cookie); w.Code != 404 {
 		t.Fatal("denied identity exposed records")
@@ -551,6 +561,10 @@ func TestHistoryTransientAndCursorErrors(t *testing.T) {
 	g.errorActions = errDenied
 	if w := request(h, "GET", path, nil, nil); w.Code != 404 {
 		t.Fatalf("public denied: %d", w.Code)
+	}
+	g.errorActions = errGitHubQuota
+	if w := request(h, "GET", path, nil, nil); w.Code != 503 || w.Body.String() != "Service Unavailable\n" {
+		t.Fatalf("quota refusal served public fallback: %d", w.Code)
 	}
 	g.errorActions = nil
 	key := fmt.Sprintf("%d/%d", s.rec.Run.ID, s.rec.Run.Attempt)

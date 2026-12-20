@@ -1757,6 +1757,9 @@ fn publish(o: &Options, plan: &Plan) -> Result<(), String> {
             }
             append("GITHUB_STEP_SUMMARY", &plan.summary)?;
             append("GITHUB_OUTPUT", &output)?;
+            if let Some(counts) = report.get("pass_lookup") {
+                eprintln!("stoop: ci-plan-candidates-v1 {counts}");
+            }
             for entry in &plan.log {
                 let safe = entry
                     .to_string()

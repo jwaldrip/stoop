@@ -608,7 +608,9 @@ exec cat "$HOME/$name"
             .lines()
             .find_map(|line| line.strip_prefix("report="))
             .unwrap();
-        assert!(String::from_utf8_lossy(&output.stderr).contains("stoop: ci-plan-v1 "));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("stoop: ci-plan-v1 "));
+        assert!(!stderr.contains("stoop: ci-plan-candidates-v1 "));
         serde_json::from_str::<Value>(report).unwrap()
     };
     fs::write(root.join("unrelated"), "unchanged work on another revision").unwrap();
@@ -670,6 +672,17 @@ exec cat "$HOME/$name"
             .find_map(|line| line.strip_prefix("report="))
             .unwrap();
         let report: Value = serde_json::from_str(report).unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let mut counts = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("stoop: ci-plan-candidates-v1 "))
+            .map(|line| serde_json::from_str::<Value>(line).unwrap());
+        assert_eq!(
+            counts.next().as_ref(),
+            report.get("pass_lookup"),
+            "{scenario}"
+        );
+        assert!(counts.next().is_none(), "{scenario}");
         let state = managed_state.lock().unwrap();
         if report["skip"] == ",test," {
             // The log always selects run 10, even when run 11 is the winner
