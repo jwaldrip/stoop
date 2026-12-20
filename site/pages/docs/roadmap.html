@@ -16,7 +16,12 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.21.12</h2>
+<h2 id="shipped">Released in 0.21.13</h2>
+<ul>
+  <li>The managed planner groups later pages of candidate results as well as the first page. It keeps each command’s cursor separate and checks every selected pass again before skipping a job.</li>
+</ul>
+
+<h2 id="release-0-21-12">Released in 0.21.12</h2>
 <ul>
   <li>On a busy repository, a managed push can find the successful merge queue run for the same commit beyond the usual eight runs. The planner keeps the intervening jobs and checks for failures before it skips anything.</li>
 </ul>

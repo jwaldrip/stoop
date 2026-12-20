@@ -119,11 +119,14 @@ impl<'a> Lookup<'a> {
     // unsettled keys, but always send the batch in inventory order.
     pub fn fill(&self, needed: &str, settled: impl Fn(&str) -> bool) -> Vec<&'a str> {
         let start = self.position[needed].index;
+        // A required continuation can carry one more page for nearby
+        // scans. Never start a request just to drain speculative pages.
+        let continuing = self.partial.contains_key(needed);
         let mut keys: Vec<_> = self.inventory[start..]
             .iter()
             .chain(&self.inventory[..start])
             .copied()
-            .filter(|key| !self.partial.contains_key(*key) && !settled(key))
+            .filter(|key| self.partial.contains_key(*key) == continuing && !settled(key))
             .take(MAX_BATCH_KEYS)
             .collect();
         keys.sort_unstable_by_key(|key| self.position[*key].index);
@@ -199,25 +202,16 @@ impl<'a> Lookup<'a> {
         if self.stats.fallback.is_some() {
             return self.legacy(client, needed, deadline, false);
         }
-        let (mut queries, mut previous) = match self.partial.remove_entry(needed) {
-            Some((key, scan)) => (
-                vec![CandidateQuery {
-                    key,
-                    cursor: Some(scan.cursor),
-                }],
-                Some((scan.pages, scan.rows)),
-            ),
-            None => (
-                self.fill(needed, settled)
-                    .into_iter()
-                    .map(|key| CandidateQuery {
-                        key: key.to_owned(),
-                        cursor: None,
-                    })
-                    .collect(),
-                None,
-            ),
-        };
+        // Leave each scan in place until its own response arrives. A
+        // narrower retry must not lose the other keys' cursors or rows.
+        let mut queries: Vec<_> = self
+            .fill(needed, settled)
+            .into_iter()
+            .map(|key| CandidateQuery {
+                key: key.to_owned(),
+                cursor: self.partial.get(key).map(|scan| scan.cursor.clone()),
+            })
+            .collect();
         let first = self.stats.discovery_requests == 0 && self.stats.revalidation_requests == 0;
         let start = client.now();
         if start >= deadline {
@@ -260,10 +254,7 @@ impl<'a> Lookup<'a> {
             Err(BatchError::Unsupported(Unsupported::LegacyEof)) if !first => {
                 // A relay that has already answered a request may have paid
                 // for these reads. A lost response is not a version signal.
-                return Ok(queries
-                    .into_iter()
-                    .map(|q| (q.key, Err(refusal("unavailable"))))
-                    .collect());
+                return Ok(self.reject(queries, "unavailable"));
             }
             Err(BatchError::Unsupported(Unsupported::Relay | Unsupported::LegacyEof)) => {
                 self.stats.fallback = Some("relay");
@@ -271,17 +262,14 @@ impl<'a> Lookup<'a> {
                 return self.legacy(client, needed, deadline, false);
             }
             Err(BatchError::Call(error)) if error.code == "rate_limited" => {
+                self.partial.remove(needed);
                 return Ok(vec![(needed.to_owned(), Err(error))]);
             }
-            Err(BatchError::Call(error)) => {
-                return Ok(queries
-                    .into_iter()
-                    .map(|q| (q.key, Err(refusal(&error.code))))
-                    .collect());
-            }
+            Err(BatchError::Call(error)) => return Ok(self.reject(queries, &error.code)),
         };
         let mut resolved = Vec::with_capacity(results.len());
         for result in results {
+            let previous = self.partial.remove(&result.key);
             let Some(page) = result.page else {
                 resolved.push((result.key, Err(refusal("unavailable"))));
                 continue;
@@ -289,8 +277,7 @@ impl<'a> Lookup<'a> {
             if !self.revalidating {
                 self.stats.discovery_pages += 1;
             }
-            // A continuation request contains only the demanded key.
-            let (pages, mut rows) = previous.take().unwrap_or_default();
+            let (pages, mut rows) = previous.map(|s| (s.pages, s.rows)).unwrap_or_default();
             let pages = pages + 1;
             if pages == MAX_CANDIDATE_PAGES && page.next_cursor.is_some() {
                 resolved.push((result.key, Err(refusal("too_large"))));
@@ -316,6 +303,16 @@ impl<'a> Lookup<'a> {
             }
         }
         Ok(resolved)
+    }
+
+    fn reject(&mut self, queries: Vec<CandidateQuery>, code: &str) -> Vec<Resolution> {
+        queries
+            .into_iter()
+            .map(|q| {
+                self.partial.remove(&q.key);
+                (q.key, Err(refusal(code)))
+            })
+            .collect()
     }
 
     pub fn report(&self, refused_keys: usize, throttled: bool) -> Value {
@@ -476,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn only_demanded_continuations_run_and_a_refusal_discards_prior_pages() {
+    fn continuations_share_a_demanded_read_and_a_refusal_discards_only_its_own_pages() {
         let keys = ["first", "second", "third"];
         let client = fake(|q, n| match n {
             1 => Ok(vec![
@@ -485,21 +482,20 @@ mod tests {
                 page(&q[2], 30, true),
             ]),
             2 => {
-                assert_eq!(q.len(), 1);
+                assert_eq!(q.len(), 2);
                 assert_eq!(q[0].key, "first");
                 assert_eq!(q[0].cursor, Some(format!("s-{:064x}", 10)));
-                Ok(vec![page(&q[0], 11, false)])
-            }
-            3 => {
-                assert_eq!(q.len(), 1);
-                assert_eq!(q[0].key, "third");
-                assert_eq!(q[0].cursor, Some(format!("s-{:064x}", 30)));
-                Ok(vec![BatchResult {
-                    key: q[0].key.clone(),
-                    cursor: q[0].cursor.clone(),
-                    page: None,
-                    refusal: Some(KeyRefusal::Invalid),
-                }])
+                assert_eq!(q[1].key, "third");
+                assert_eq!(q[1].cursor, Some(format!("s-{:064x}", 30)));
+                Ok(vec![
+                    page(&q[0], 11, false),
+                    BatchResult {
+                        key: q[1].key.clone(),
+                        cursor: q[1].cursor.clone(),
+                        page: None,
+                        refusal: Some(KeyRefusal::Invalid),
+                    },
+                ])
             }
             _ => panic!("unexpected request"),
         });
@@ -516,8 +512,9 @@ mod tests {
         let first = read("first");
         assert_eq!(first[0].1.as_ref().unwrap().len(), 2);
         assert_eq!(client.calls.borrow().len(), 2);
-        let third = read("third");
-        assert_eq!(third[0].1.as_ref().unwrap_err().code, "unavailable");
+        assert_eq!(first[1].0, "third");
+        assert_eq!(first[1].1.as_ref().unwrap_err().code, "unavailable");
+        assert!(lookup.partial.is_empty());
         assert_eq!(lookup.stats.discovery_keys, 3);
         assert_eq!(lookup.stats.discovery_pages, 4);
     }
@@ -564,19 +561,111 @@ mod tests {
                 })
                 .collect())
         });
-        let mut scan = |key| loop {
-            let mut rows = lookup
+        for _ in 1..MAX_CANDIDATE_PAGES {
+            assert!(lookup
+                .fetch(&client, "endless", |_| false, client.deadline)
+                .unwrap()
+                .is_empty());
+        }
+        let mut results: BTreeMap<_, _> = lookup
+            .fetch(&client, "endless", |_| false, client.deadline)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            results.remove("endless").unwrap().unwrap_err().code,
+            "too_large"
+        );
+        assert_eq!(results.remove("last-page").unwrap().unwrap().len(), 64);
+        assert_eq!(client.calls.borrow().len(), 64);
+    }
+
+    #[test]
+    fn four_pages_for_sixteen_keys_cost_four_requests_per_phase() {
+        let inventory: Vec<_> = (0..16).map(|n| format!("key-{n}")).collect();
+        let keys = || inventory.iter().map(String::as_str);
+        let mut lookup = Lookup::new(keys());
+        let client = fake(|queries, n| {
+            let round = (n - 1) % 4;
+            assert_eq!(queries.len(), 16);
+            Ok(queries
+                .iter()
+                .enumerate()
+                .map(|(i, q)| {
+                    assert_eq!(q.key, inventory[i]);
+                    let previous = i * 10 + round;
+                    assert_eq!(q.cursor, (round > 0).then(|| format!("s-{previous:064x}")));
+                    page(q, previous + 1, round < 3)
+                })
+                .collect())
+        });
+        for phase in 0..2 {
+            if phase == 1 {
+                lookup.begin_revalidation(keys());
+            }
+            for round in 1..=4 {
+                let rows = lookup
+                    .fetch(&client, "key-0", |_| false, client.deadline)
+                    .unwrap();
+                if round < 4 {
+                    assert!(rows.is_empty());
+                } else {
+                    assert_eq!(rows.len(), 16);
+                    for (i, (_, r)) in rows.into_iter().enumerate() {
+                        let signatures: Vec<_> =
+                            r.unwrap().into_iter().map(|c| c.pass.signature).collect();
+                        assert_eq!(
+                            signatures,
+                            (1..=4)
+                                .map(|v| format!("s-{:064x}", i * 10 + v))
+                                .collect::<Vec<_>>()
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(lookup.stats.discovery_requests, 4);
+        assert_eq!(lookup.stats.revalidation_requests, 4);
+        assert_eq!(lookup.stats.discovery_pages, 64);
+    }
+
+    #[test]
+    fn narrowed_retry_keeps_the_other_continuation_intact() {
+        let client = fake(|q, n| match n {
+            1 => Ok(vec![page(&q[0], 10, true), page(&q[1], 20, true)]),
+            2 => {
+                assert_eq!(q.len(), 2);
+                Err(BatchError::Call(refusal("admission_limited")))
+            }
+            3 | 4 => {
+                assert_eq!(q.len(), 1);
+                let (key, cursor) = if n == 3 {
+                    ("second", 20)
+                } else {
+                    ("first", 10)
+                };
+                assert_eq!(q[0].key, key);
+                assert_eq!(q[0].cursor, Some(format!("s-{cursor:064x}")));
+                Ok(vec![page(&q[0], cursor + 1, false)])
+            }
+            _ => panic!("unexpected request"),
+        });
+        let mut lookup = Lookup::new(["first", "second"]);
+        assert!(lookup
+            .fetch(&client, "second", |_| false, client.deadline)
+            .unwrap()
+            .is_empty());
+        for key in ["second", "first"] {
+            let rows = lookup
                 .fetch(&client, key, |_| false, client.deadline)
                 .unwrap();
-            if let Some((resolved, result)) = rows.pop() {
-                assert_eq!(key, resolved);
-                break result;
-            }
-        };
-        assert_eq!(scan("endless").unwrap_err().code, "too_large");
-        assert_eq!(client.calls.borrow().len(), 64);
-        assert_eq!(scan("last-page").unwrap().len(), 64);
-        assert_eq!(client.calls.borrow().len(), 127);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].0, key);
+            assert_eq!(rows[0].1.as_ref().unwrap().len(), 2);
+        }
+        assert_eq!(client.pauses.get(), 1);
+        assert_eq!(lookup.stats.discovery_keys, 2);
+        assert!(lookup.partial.is_empty());
     }
 
     #[test]
