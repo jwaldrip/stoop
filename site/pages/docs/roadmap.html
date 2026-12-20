@@ -16,7 +16,12 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.21.14</h2>
+<h2 id="shipped">Released in 0.21.15</h2>
+<ul>
+  <li>The managed planner checks jobs that took longer on their last successful run first. It keeps part of the same time budget for a final check of the passes it found. The matrix and report stay in workflow order.</li>
+</ul>
+
+<h2 id="release-0-21-14">Released in 0.21.14</h2>
 <ul>
   <li>When a runner can’t verify a shared input, the log now says why. It reports a category such as an unreadable file or missing directory listing without printing paths or file contents. The command still runs.</li>
 </ul>
