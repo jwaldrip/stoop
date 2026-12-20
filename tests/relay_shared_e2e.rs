@@ -36,6 +36,7 @@ struct FakeService {
     ))]
     blob_get_status: Arc<AtomicU16>,
     candidate_requests: Arc<Mutex<Vec<Value>>>,
+    forge_batch_echo: Arc<AtomicBool>,
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -88,6 +89,8 @@ impl FakeService {
         let server_blob_get_status = Arc::clone(&blob_get_status);
         let candidate_requests = Arc::new(Mutex::new(Vec::new()));
         let server_candidate_requests = Arc::clone(&candidate_requests);
+        let forge_batch_echo = Arc::new(AtomicBool::new(false));
+        let server_forge_batch_echo = Arc::clone(&forge_batch_echo);
         let candidate_events = Arc::new(Mutex::new(Vec::new()));
         let server_candidate_events = Arc::clone(&candidate_events);
         let published_passes = Arc::new(Mutex::new(Vec::new()));
@@ -139,15 +142,28 @@ impl FakeService {
                 }
                 let parsed = || serde_json::from_slice::<Value>(&body).unwrap();
                 if sealed {
-                    for private in ["stoopsk1_", "private-output-", "private-log-"] {
+                    for private in [
+                        "stoopsk1_",
+                        "private-output-",
+                        "private-log-",
+                        "private-batch-",
+                    ] {
                         assert!(!body.windows(private.len()).any(|b| b == private.as_bytes()));
                     }
                     if path.starts_with("/v1/blobs:") {
                         assert_eq!(parsed()["sealed"], true);
                     } else if path.starts_with("/v1/") {
                         let request = parsed();
-                        let index = request["key"].as_str().unwrap();
-                        assert!(index.starts_with("sk1-") && index.len() == 68);
+                        let entries = if path == "/v1/passes:batchCandidates" {
+                            assert_eq!(request.as_object().unwrap().len(), 1);
+                            request["entries"].as_array().unwrap().as_slice()
+                        } else {
+                            std::slice::from_ref(&request)
+                        };
+                        for entry in entries {
+                            let index = entry["key"].as_str().unwrap();
+                            assert!(index.starts_with("sk1-") && index.len() == 68);
+                        }
                     }
                 }
                 let (status, output) = match (method.as_str(), path.as_str()) {
@@ -221,55 +237,70 @@ impl FakeService {
                             )
                         }
                     }
-                    ("POST", "/v1/passes:candidates") => {
+                    ("POST", "/v1/passes:candidates" | "/v1/passes:batchCandidates") => {
                         let request = parsed();
                         server_candidate_requests
                             .lock()
                             .unwrap()
                             .push(request.clone());
                         let status = server_candidate_status.load(Ordering::Acquire);
-                        let key = request["key"].as_str().unwrap();
                         if status != 0 {
-                            server_candidate_events.lock().unwrap().push((
-                                key.to_owned(),
-                                status,
-                                0,
-                            ));
+                            if let Some(key) = request["key"].as_str() {
+                                server_candidate_events.lock().unwrap().push((
+                                    key.to_owned(),
+                                    status,
+                                    0,
+                                ));
+                            }
                             reply(&mut stream, status, b"");
                             continue;
                         }
-                        let after = request["cursor"].as_str();
-                        let mut rows: Vec<Value> = passes.iter()
-                            .filter(|pass| pass["key"].as_str() == Some(key))
-                            .filter(|pass| after.is_none_or(|cursor| pass["signature"].as_str().unwrap() > cursor))
-                            .map(|pass| json!({
-                                "signature":pass["signature"],"proof_hash":pass["proof_hash"],
-                                "origin":{"run_id":*server_run_id.lock().unwrap(),"run_attempt":1},
-                                "contested_by":if server_candidate_contested.load(Ordering::Acquire) {
-                                    json!({"run_id":"43","run_attempt":1})
-                                } else { Value::Null },
-                                "pathset":pass["pathset"],"content":pass["content"]
-                            }))
-                            .collect();
-                        rows.sort_by(|a, b| a["signature"].as_str().cmp(&b["signature"].as_str()));
-                        server_candidate_events.lock().unwrap().push((
-                            key.to_owned(),
-                            200,
-                            rows.len(),
-                        ));
-                        let next_cursor = if rows.len() > 16 {
-                            rows.truncate(16);
-                            rows.last().map(|row| row["signature"].clone())
-                        } else {
-                            None
+                        let page = |query: &Value| {
+                            let key = query["key"].as_str().unwrap();
+                            let after = query["cursor"].as_str();
+                            let mut rows: Vec<Value> = passes.iter()
+                                .filter(|pass| pass["key"].as_str() == Some(key))
+                                .filter(|pass| after.is_none_or(|cursor| pass["signature"].as_str().unwrap() > cursor))
+                                .map(|pass| json!({
+                                    "signature":pass["signature"],"proof_hash":pass["proof_hash"],
+                                    "origin":{"run_id":*server_run_id.lock().unwrap(),"run_attempt":1},
+                                    "contested_by":if server_candidate_contested.load(Ordering::Acquire) {
+                                        json!({"run_id":"43","run_attempt":1})
+                                    } else { Value::Null },
+                                    "pathset":pass["pathset"],"content":pass["content"]
+                                }))
+                                .collect();
+                            rows.sort_by(|a, b| {
+                                a["signature"].as_str().cmp(&b["signature"].as_str())
+                            });
+                            server_candidate_events.lock().unwrap().push((
+                                key.to_owned(),
+                                200,
+                                rows.len(),
+                            ));
+                            let next_cursor = if rows.len() > 16 {
+                                rows.truncate(16);
+                                rows.last().map(|row| row["signature"].clone())
+                            } else {
+                                None
+                            };
+                            json!({"candidates":rows,"next_cursor":next_cursor})
                         };
-                        (
-                            200,
-                            serde_json::to_vec(
-                                &json!({"candidates":rows,"next_cursor":next_cursor}),
-                            )
-                            .unwrap(),
-                        )
+                        let answer = if path == "/v1/passes:batchCandidates" {
+                            let mut results: Vec<Value> = request["entries"].as_array().unwrap()
+                                .iter()
+                                .map(|entry| json!({
+                                    "key":entry["key"], "cursor":entry["cursor"], "page":page(entry)
+                                }))
+                                .collect();
+                            if server_forge_batch_echo.load(Ordering::Acquire) {
+                                results[0]["key"] = json!("key");
+                            }
+                            json!({"results":results})
+                        } else {
+                            page(&request)
+                        };
+                        (200, serde_json::to_vec(&answer).unwrap())
                     }
                     ("POST", "/v1/contradictions") => {
                         let request = parsed();
@@ -433,6 +464,7 @@ impl FakeService {
             ))]
             blob_get_status,
             candidate_requests,
+            forge_batch_echo,
             #[cfg(all(
                 target_os = "linux",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -814,6 +846,7 @@ fn transient_service_errors_do_not_downgrade_the_publish_payload() {
     fixture.queue_pass();
     let first = fixture.request(json!({"op":"flush","deadline_ms":10000}));
     assert_eq!(first["publish_failed"], 1);
+    assert_eq!(first["stages"]["publish"], json!({"retried":0,"failed":1}));
     assert_eq!(service.pass_publish_requests.load(Ordering::Acquire), 1);
     service.reject_blobs.store(0, Ordering::Release);
     fixture.queue_pass();
@@ -906,6 +939,7 @@ fn flush_prints_service_cap_reason_without_losing_the_pass_count() {
         fixture.queue_pass();
         let flushed = fixture
             .cli()
+            .env("GITHUB_ACTIONS", "true")
             .args(["relay", "flush", "--deadline-ms", "10000"])
             .output()
             .unwrap();
@@ -917,7 +951,78 @@ fn flush_prints_service_cap_reason_without_losing_the_pass_count() {
             )),
             "{stderr}"
         );
+        let path = fixture.root.join("summary");
+        fs::write(&path, "").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let summary = fixture
+            .cli()
+            .env("GITHUB_ACTIONS", "true")
+            .env("GITHUB_STEP_SUMMARY", &path)
+            .arg("summary")
+            .output()
+            .unwrap();
+        assert!(summary.status.success());
+        let stdout = std::str::from_utf8(&summary.stdout).unwrap();
+        let totals: Value =
+            serde_json::from_str(stdout.trim().strip_prefix("stoop: totals ").unwrap()).unwrap();
+        assert_eq!(totals["stages"]["missing"], json!({"retried":0,"failed":2}));
+        assert_eq!(totals["stages"]["publish"]["failed"], 0);
+        assert_eq!(totals["publish_failed"], 1);
+        assert!(fs::read_to_string(path)
+            .unwrap()
+            .contains("Pass delivery (retries/failures): missing 0/2."));
     }
+}
+
+#[test]
+fn sealed_batch_checks_index_echoes_and_returns_fresh_pages_under_the_original_keys() {
+    let service = FakeService::with_sealing(true);
+    let key = format!("stoopsk1_{}", "A".repeat(43));
+    let relay = Fixture::configured(&service.origin, true, Some(&key));
+    let (_, hash, _) = relay.queue_pass();
+    let flush = relay.request(json!({"op":"flush","deadline_ms":10000}));
+    assert_eq!(flush["published"], 1);
+    assert!(flush.get("stages").is_none());
+
+    let cursor = format!("s-{:064x}", 1);
+    let queries = json!([
+        {"key":"key","cursor":null},
+        {"key":"private-batch-other","cursor":cursor}
+    ]);
+    let zero = relay.request(json!({"op":"batch_candidates","queries":queries,"deadline_ms":0}));
+    assert_eq!(zero["code"], "invalid");
+    assert!(service.candidate_requests.lock().unwrap().is_empty());
+    let lookup =
+        || relay.request(json!({"op":"batch_candidates","queries":queries,"deadline_ms":5000}));
+    let reply = lookup();
+    assert_eq!(reply["type"], "batch_candidates");
+    let rows = &reply["results"];
+    assert_eq!(rows[0]["key"], "key");
+    assert_eq!(rows[0]["page"]["candidates"][0]["proof_hash"], hash);
+    assert_eq!(rows[1]["key"], "private-batch-other");
+    assert_eq!(rows[1]["cursor"], cursor);
+    assert_eq!(rows[1]["page"], json!({"candidates":[],"next_cursor":null}));
+    let sent = service.candidate_requests.lock().unwrap()[0].clone();
+    let wire = &sent["entries"];
+    assert_eq!(
+        wire[0]["key"],
+        service.published_passes.lock().unwrap()[0]["key"]
+    );
+    assert!(wire[0].get("cursor").unwrap().is_null());
+    assert_ne!(wire[0]["key"], wire[1]["key"]);
+    assert_eq!(wire[1]["cursor"], cursor);
+
+    service.candidate_contested.store(true, Ordering::Release);
+    assert_eq!(
+        lookup()["results"][0]["page"]["candidates"][0]["contested_by"]["run_id"],
+        "43"
+    );
+    service.forge_batch_echo.store(true, Ordering::Release);
+    assert_eq!(
+        lookup(),
+        json!({"type":"error","code":"unavailable","message":"invalid service response"})
+    );
+    assert_eq!(service.candidate_requests.lock().unwrap().len(), 3);
 }
 
 #[test]

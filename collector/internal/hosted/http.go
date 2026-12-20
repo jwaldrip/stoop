@@ -273,7 +273,7 @@ func (h *Handler) githubFailure(w http.ResponseWriter, r *http.Request, private,
 	if private && errors.Is(err, errUnauthorized) {
 		clearSession(w)
 		unauth(w, r, jsonRoute, path)
-	} else if errors.Is(err, errGitHubTransient) {
+	} else if errors.Is(err, errGitHubTransient) || errors.Is(err, errGitHubQuota) {
 		fail(w, 503)
 	} else {
 		fail(w, 404)
@@ -390,12 +390,11 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 	}
 	if repo.Mode == "private" {
 		uid, e := h.GitHub.User(r.Context(), userSession.Token)
-		if errors.Is(e, errUnauthorized) {
-			clearSession(w)
-			unauth(w, r, isJSON, base)
+		if e != nil {
+			h.githubFailure(w, r, true, isJSON, base, e)
 			return
 		}
-		if e != nil || uid != userSession.UserID {
+		if uid != userSession.UserID {
 			fail(w, 404)
 			return
 		}

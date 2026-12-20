@@ -2978,7 +2978,7 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
             let preflight = client
                 .preflight(&preflight_key, probe_deadline())
                 .map_err(|error| (error.code, error.message));
-            if let Err((_, message)) = &preflight {
+            if let Err((code, _)) = &preflight {
                 RUNTIME.with(|runtime| {
                     let mut runtime = runtime.borrow_mut();
                     runtime.pass_unauthenticated = true;
@@ -2987,7 +2987,12 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
                     runtime.report.reason_code = "pass-store-unavailable";
                 });
                 if !o.quiet {
-                    eprintln!("stoop: pass store unavailable or unauthenticated ({}); running without a proof", safe(message));
+                    let reason = match code.as_str() {
+                        "rate_limited" => "rate limited",
+                        "unauthenticated" => "unauthenticated",
+                        _ => "unavailable",
+                    };
+                    eprintln!("stoop: pass store unavailable or unauthenticated (preflight: {reason}); running without a proof");
                 }
             }
             RUNTIME.with(|runtime| {
@@ -4597,11 +4602,20 @@ fn revalidate_after_wait(
     {
         return Err("input changed during pass lookup".into());
     }
-    if shared {
-        let (pathset, content) = proof.shared_index().ok_or("unshareable pathset")?;
-        if crate::proof::pathset_content(cx.root, &pathset).as_deref() != Some(content.as_str()) {
-            return Err("input or prior changed during pass lookup".into());
-        }
+    // A shared recording also binds the starting state of written files.
+    // Its inputs were just checked, against the same Git view as discovery.
+    if shared
+        && proof.priors.as_ref().is_some_and(|priors| {
+            !verify_with(
+                cx.root,
+                priors,
+                false,
+                &crate::ignore::Ignore::recorded(proof.ignore.as_deref()),
+            )
+            .is_empty()
+        })
+    {
+        return Err("input or prior changed during pass lookup".into());
     }
     if !restoring
         && !verify_with(
@@ -4989,7 +5003,9 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
             {
                 // A rejected log or output can become available without
                 // changing the index. Let the first poll retry that miss.
-                runtime.hosted_snapshot = result.hosted_snapshot.filter(|_| rejected.is_empty());
+                runtime.hosted_snapshot = result.hosted_snapshot.filter(|_| {
+                    rejected.is_empty() && result.lookup.reason_code != "pass-store-unavailable"
+                });
             }
             if let Some(index) = result.lookup.hit_idx {
                 let proof = &result.lookup.proofs[index];
@@ -5254,6 +5270,7 @@ fn publish_shared(
 struct SharedCandidates {
     entries: std::vec::IntoIter<crate::pass::Candidate>,
     remaining: usize,
+    rejection: Option<(&'static str, &'static str)>,
 }
 
 #[cfg(unix)]
@@ -5313,6 +5330,7 @@ impl SharedCandidates {
         Self {
             entries: candidates.into_iter(),
             remaining: (2 * crate::pass::MAX_BLOB_SIZE) as usize,
+            rejection: None,
         }
     }
 
@@ -5325,17 +5343,20 @@ impl SharedCandidates {
         deadline: Option<Instant>,
         control: &LookupControl,
     ) -> Result<Option<(Proof, SharedSource)>, crate::pass::CallError> {
-        let mut last_miss: Option<(String, Option<String>)> = None;
+        let mut last_miss: Option<(String, String)> = None;
         for candidate in &mut self.entries {
             if control.abandoned.load(Ordering::SeqCst)
                 || deadline.is_some_and(|end| Instant::now() >= end)
             {
-                break;
+                return Err(crate::pass::CallError {
+                    code: "unavailable".into(),
+                    message: "shared discovery budget exhausted".into(),
+                });
             }
-            // Learn each path list from a verified recording. A mismatch
-            // saves a download; equality never authorizes a skip.
-            if last_miss.as_ref().is_some_and(|(id, observed)| {
-                *id == candidate.pathset.id && observed.as_ref() != Some(&candidate.content)
+            // An absence marker and a byte hash can share a pathset ID.
+            // Only the same recorded content commits to the same observation.
+            if last_miss.as_ref().is_some_and(|(id, content)| {
+                *id == candidate.pathset.id && *content == candidate.content
             }) {
                 continue;
             }
@@ -5347,6 +5368,8 @@ impl SharedCandidates {
                 remaining: &mut self.remaining,
             };
             client.get_blob(&pass.proof_hash, &mut blob, deadline)?;
+            self.rejection
+                .get_or_insert(("other", "unusable shared recording"));
             let Some(recording) = Proof::from_shared(&blob.bytes) else {
                 continue;
             };
@@ -5357,9 +5380,11 @@ impl SharedCandidates {
             let Some(argv) = decode_shared_argv(&proof, recording.encoded_argv) else {
                 continue;
             };
-            if !shared_invocation_matches(o, key, &proof, &argv)
-                || proof.signature(key) != pass.signature
-            {
+            if !shared_invocation_matches(o, key, &proof, &argv) {
+                self.rejection = Some(("other", "shared command identity changed"));
+                continue;
+            }
+            if proof.signature(key) != pass.signature {
                 continue;
             }
             let Some((pathset, content)) = proof.shared_index() else {
@@ -5368,9 +5393,21 @@ impl SharedCandidates {
             if pathset.id != candidate.pathset.id || content != candidate.content {
                 continue;
             }
-            let current = crate::proof::pathset_content(root, &pathset);
+            let current = crate::proof::pathset_content(root, &proof);
             if current.as_ref() != Some(&content) {
-                last_miss = Some((pathset.id, current));
+                self.rejection = Some((
+                    "input",
+                    if current.is_some() {
+                        "shared input or prior changed"
+                    } else {
+                        "shared input or prior could not be verified"
+                    },
+                ));
+                // Listing identities also depend on the recording's ignore
+                // rules, which are absent from the candidate index.
+                if current.is_some() && !pathset.paths.iter().any(|item| item.listed) {
+                    last_miss = Some((pathset.id, content));
+                }
                 continue;
             }
             return Ok(Some((
@@ -6012,9 +6049,16 @@ fn lookup_worker(
         #[cfg(unix)]
         if !bypass && !unavailable && !unauthenticated && hit_idx.is_none() {
             if let Some(client) = &pass_client {
+                // Admission succeeded. Leave the worker enough time to return
+                // a miss and trace the real command if remote discovery stalls.
+                // The outer deadline still governs probes, restores and skips.
+                let discovery_end = deadline.map(|end| {
+                    let reserve = end.saturating_duration_since(t0) / 4;
+                    end - reserve.min(Duration::from_secs(1))
+                });
                 let next = (|| {
                     if let Some(first) = first_page.take() {
-                        let rows = client.candidates_from(key, first, deadline)?;
+                        let rows = client.candidates_from(key, first, discovery_end)?;
                         #[cfg(target_os = "linux")]
                         {
                             hosted_snapshot = Some(peer::race::snapshot(&rows));
@@ -6024,7 +6068,7 @@ fn lookup_worker(
                         proofs.retain(|p| !vetoes.contains_key(&p.signature(key)));
                     }
                     match &mut shared {
-                        Some(cursor) => cursor.next(client, key, o, root, deadline, control),
+                        Some(cursor) => cursor.next(client, key, o, root, discovery_end, control),
                         None => Ok(None),
                     }
                 })();
@@ -6037,6 +6081,14 @@ fn lookup_worker(
                         shared_origins.insert(proof.digest(), source);
                         proofs.push(proof);
                         continue;
+                    }
+                    Ok(None) if reason_code == "no-proof" => {
+                        if let Some((code, reason)) =
+                            shared.as_ref().and_then(|cursor| cursor.rejection)
+                        {
+                            why = reason.into();
+                            reason_code = code;
+                        }
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -9677,6 +9729,16 @@ mod tests {
         use std::os::unix::net::UnixListener;
 
         fn accepted(proof: Proof, key: &str, label: &str, contested: bool) -> (usize, usize) {
+            import(proof, key, label, contested, None)
+        }
+
+        fn import(
+            proof: Proof,
+            key: &str,
+            label: &str,
+            contested: bool,
+            newer: Option<Proof>,
+        ) -> (usize, usize) {
             let root = std::env::temp_dir()
                 .join(format!("stoop-pass-import-{}-{label}", std::process::id()));
             std::fs::create_dir_all(&root).unwrap();
@@ -9719,8 +9781,34 @@ mod tests {
                 },
                 content,
             };
+            let mut candidates = vec![candidate];
+            let mut blobs = HashMap::from([(proof_hash, proof_bytes)]);
+            if let Some(other) = newer {
+                // Force an identical path list with different recorded modes.
+                // Real observers need not capture the same ancillary paths.
+                assert!(Command::new("git")
+                    .current_dir(&root)
+                    .args(["init", "-q"])
+                    .status()
+                    .unwrap()
+                    .success());
+                std::fs::write(root.join("optional"), b"local dependency").unwrap();
+                let (set, content) = other.shared_index().unwrap();
+                assert_eq!(set.id, candidates[0].pathset.id);
+                assert_ne!(content, candidates[0].content);
+                let bytes = other.shared_bytes(&argv, None);
+                let hash = blake3::hash(&bytes).to_hex().to_string();
+                let mut first = candidates[0].clone();
+                first.pass.signature = other.signature(key);
+                first.pass.proof_hash = hash.clone();
+                first.pass.origin.run_id = "43".into();
+                first.content = content;
+                blobs.insert(hash, bytes);
+                candidates.push(first);
+                candidates.sort_by(|a, b| a.pass.signature.cmp(&b.pass.signature));
+            }
             let server = std::thread::spawn(move || {
-                for phase in 0..if contested { 1 } else { 2 } {
+                for phase in 0..if contested { 1 } else { 1 + blobs.len() } {
                     let deadline = Instant::now() + Duration::from_secs(3);
                     let (mut stream, _) = loop {
                         match listener.accept() {
@@ -9745,21 +9833,24 @@ mod tests {
                             if key == expected_key =>
                         {
                             crate::pass::Response::Candidates {
-                                candidates: vec![candidate.clone()],
+                                candidates: candidates.clone(),
                                 next_cursor: None,
                             }
                         }
                         (
-                            1,
+                            1..,
                             crate::pass::Request::BlobGet {
                                 hash, offset: 0, ..
                             },
-                        ) if hash == proof_hash => crate::pass::Response::Blob {
-                            hash,
-                            offset: 0,
-                            total: proof_bytes.len() as u64,
-                            data: crate::pass::encode_chunk(&proof_bytes),
-                        },
+                        ) => {
+                            let bytes = blobs.remove(&hash).expect("unexpected blob request");
+                            crate::pass::Response::Blob {
+                                hash,
+                                offset: 0,
+                                total: bytes.len() as u64,
+                                data: crate::pass::encode_chunk(&bytes),
+                            }
+                        }
                         _ => panic!("unexpected fake relay request"),
                     };
                     crate::pass::write_frame(&mut stream, &response).unwrap();
@@ -9768,6 +9859,22 @@ mod tests {
             let client = crate::pass::Client::for_test(socket);
             let mut vetoes = HashMap::new();
             let rows = client.candidates(key, None).unwrap();
+            if !contested {
+                // A previous miss must not make an interrupted scan look
+                // complete to the peer watcher, even with an unchanged index.
+                let mut delayed =
+                    SharedCandidates::new(rows.clone(), &BTreeSet::new(), &mut vetoes);
+                delayed.rejection = Some(("input", "shared input or prior changed"));
+                let scan = delayed.next(
+                    &client,
+                    key,
+                    &opts,
+                    &root,
+                    Some(Instant::now()),
+                    &LookupControl::default(),
+                );
+                assert!(matches!(scan, Err(e) if e.code == "unavailable"));
+            }
             let mut cursor = SharedCandidates::new(rows, &BTreeSet::new(), &mut vetoes);
             let result = cursor
                 .next(&client, key, &opts, &root, None, &LookupControl::default())
@@ -9790,6 +9897,19 @@ mod tests {
         assert_eq!(
             accepted(plain.clone(), &plain_key, "contested", true),
             (0, 1)
+        );
+        let mut absent = plain.clone();
+        absent.inputs.push(Input {
+            path: "optional".into(),
+            id: "a".into(),
+            oid: None,
+            oid_basis: None,
+        });
+        let mut tracked = absent.clone();
+        tracked.inputs[0].id = format!("f:{}", blake3::hash(b"tracked dependency"));
+        assert_eq!(
+            import(absent, &plain_key, "git-marker", false, Some(tracked)),
+            (1, 0)
         );
         plain.argv[1] = "forged".into();
         assert_eq!(accepted(plain, &plain_key, "plain-bad", false), (0, 0));

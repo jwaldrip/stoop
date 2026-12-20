@@ -26,6 +26,7 @@ var (
 	errDenied          = errors.New("denied")
 	errGitHubNotFound  = errors.New("not found")
 	errGitHubTransient = errors.New("temporarily unavailable")
+	errGitHubQuota     = errors.New("GitHub request budget exhausted")
 )
 
 type githubRepo struct {
@@ -119,6 +120,11 @@ func (g *githubClient) call(ctx context.Context, method, endpoint, token string,
 	if res.StatusCode == 404 {
 		return errGitHubNotFound
 	}
+	// GitHub uses 403 for both denied access and an empty request bucket.
+	// A quota refusal must not enable the public label fallback.
+	if res.StatusCode == http.StatusForbidden && res.Header.Get("X-RateLimit-Remaining") == "0" {
+		return errGitHubQuota
+	}
 	if res.StatusCode == 408 || res.StatusCode == 429 || res.StatusCode >= 500 {
 		return errGitHubTransient
 	}
@@ -127,8 +133,11 @@ func (g *githubClient) call(ctx context.Context, method, endpoint, token string,
 	}
 	if remaining := res.Header.Get("X-RateLimit-Remaining"); remaining != "" {
 		n, err := strconv.ParseInt(remaining, 10, 64)
-		if err != nil || n <= 10 {
+		if err != nil || n < 0 {
 			return errDenied
+		}
+		if n <= 10 {
+			return errGitHubQuota
 		}
 	}
 	if out == nil {

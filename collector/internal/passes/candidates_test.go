@@ -188,6 +188,14 @@ func TestCandidateDiscoveryEmulator(t *testing.T) {
 			t.Fatalf("repository data crossed boundary: %d %s", w.Code, w.Body.String())
 		}
 	})
+	t.Run("batch pages match scoped single lookups", func(t *testing.T) {
+		after := signature(15)
+		entries := []candidateQuery{{Key: "paged", Cursor: &after}, {Key: "empty"}}
+		for _, repo := range []string{"100", "200"} {
+			w := idleRequest(t, h, repo, "POST", batchCandidatesPath, map[string]any{"entries": entries}, 200)
+			compareBatchPages(t, h, repo, entries, w)
+		}
+	})
 	t.Run("sealed GitHub producers keep their own checkout evidence", func(t *testing.T) {
 		github := func(run, check, event, ref, actor, sha string) ciauth.Identity {
 			workflow := "example/widgets/.github/workflows/ci.yml@" + ref

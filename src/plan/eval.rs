@@ -1,5 +1,5 @@
 //! Symbolically evaluate step proofs without executing repository code.
-use super::spec::{Code, Decision, Evidence, JobSpec, RecordCheck, StepSpec};
+use super::spec::{Cause, CauseAt, Code, Decision, Evidence, JobSpec, RecordCheck, StepSpec};
 use crate::gittree::{Entry, GitTree};
 use crate::input::Input;
 use crate::job::{JobRecord, JobStore, RecordStatus};
@@ -54,10 +54,53 @@ fn decision(code: Code, detail: String) -> Decision {
     Decision {
         skip: false,
         code,
+        cause: None,
         detail,
         evidence: None,
         mismatches: Vec::new(),
         refusals: Vec::new(),
+    }
+}
+
+impl Decision {
+    fn with_cause(mut self, cause: Cause, step: usize, path: Option<String>) -> Self {
+        self.cause = Some(CauseAt {
+            cause,
+            step: Some(step),
+            path,
+        });
+        self
+    }
+
+    fn mismatch(mut self, cause: Cause, step: usize, path: String, why: String) -> Self {
+        self.mismatches.push((step, path.clone(), why));
+        self.with_cause(cause, step, Some(path))
+    }
+
+    /// CI reasons are built from fixed labels, never the local detail or mismatch text.
+    #[cfg(unix)]
+    pub(crate) fn safe_reason(&self, salt: Option<&[u8]>) -> String {
+        use std::fmt::Write;
+
+        let mut reason = code_name(&self.code);
+        let Some(at) = &self.cause else {
+            return reason;
+        };
+        reason.push_str(": ");
+        reason.push_str(&code_name(&at.cause));
+        if let Some(step) = at.step {
+            write!(reason, ", step {step}").unwrap();
+        }
+        if let Some((salt, path)) = salt.zip(at.path.as_deref()) {
+            if !salt.is_empty() && path != "." && valid_path(path) {
+                let key = blake3::derive_key("stoop plan reason path v1", salt);
+                let mut hasher = blake3::Hasher::new_keyed(&key);
+                hasher.update(path.as_bytes());
+                reason.push_str(", path h-");
+                reason.push_str(&hasher.finalize().to_hex()[..12]);
+            }
+        }
+        reason
     }
 }
 
@@ -671,6 +714,7 @@ fn evaluate_record(spec: &JobSpec, ctx: &mut PlanCtx<'_>, record: &JobRecord) ->
             let (a, b) = (&on.decision, &off.decision);
             if a.skip != b.skip
                 || a.code != b.code
+                || a.cause != b.cause
                 || a.detail != b.detail
                 || a.mismatches != b.mismatches
             {
@@ -712,11 +756,11 @@ fn run(spec: &JobSpec, ctx: &mut PlanCtx<'_>, record: &JobRecord, shortcut: bool
     }
 }
 
-fn code_name(code: &Code) -> String {
-    serde_json::to_value(code)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_default()
+fn code_name(code: &impl serde::Serialize) -> String {
+    match serde_json::to_value(code) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => "proof refused".into(),
+    }
 }
 
 /// The `--explain` lines for one evaluated record: its counters, why blob ids were not used,
@@ -940,10 +984,17 @@ fn evaluate(
         }
         for input in &proof.inputs {
             if crate::input::protected_id(&input.id) {
+                // Never tag a protected name, even when the caller supplies a salt.
+                let cause = if input.id == "n" {
+                    Cause::ProtectedAbsence
+                } else {
+                    Cause::ProtectedFingerprint
+                };
                 stop!(decision(
                     Code::Unplannable,
                     format!("step {index}: a protected input needs a checkout comparison"),
-                ));
+                )
+                .with_cause(cause, *index, None));
             }
             if input.path.contains('\u{fffd}')
                 || input.path.chars().any(char::is_control)
@@ -960,7 +1011,8 @@ fn evaluate(
                 stop!(decision(
                     Code::Unplannable,
                     format!("step {index}: unsupported input {}", input.path),
-                ));
+                )
+                .with_cause(Cause::UnsupportedInput, *index, None));
             }
             evidence.inputs += 1;
             if Path::new(&input.path).is_absolute() {
@@ -971,7 +1023,8 @@ fn evaluate(
                         stop!(decision(
                             Code::InputChanged,
                             format!("step {index}: event payload changed"),
-                        ));
+                        )
+                        .with_cause(Cause::EventPayload, *index, None));
                     }
                 } else {
                     evidence.assumed_outside += 1;
@@ -1013,24 +1066,21 @@ fn evaluate(
             }
             let actual = answer.id.as_str();
             if actual != input.id {
-                let why = if actual == "a" {
-                    "removed"
+                let (cause, why) = if actual == "a" {
+                    (Cause::InputRemoved, "removed")
                 } else if input.id == "a" {
-                    "appeared"
+                    (Cause::InputAppeared, "appeared")
                 } else {
-                    "changed"
+                    (Cause::InputContent, "changed")
                 };
-                let mut result = decision(
+                stop!(decision(
                     Code::InputChanged,
                     format!(
                         "step {index}: {} {why}; setup or cache files need .stoopignore",
                         input.path
                     ),
-                );
-                result
-                    .mismatches
-                    .push((*index, input.path.clone(), why.into()));
-                stop!(result);
+                )
+                .mismatch(cause, *index, input.path.clone(), why.into()));
             }
         }
         // The recorder left these names out, so the planner checks no value for them. A name in
@@ -1119,7 +1169,8 @@ fn evaluate(
                     stop!(decision(
                         Code::EnvChanged,
                         format!("step {index}: {name} changed or unavailable"),
-                    ));
+                    )
+                    .with_cause(Cause::GithubVariable, *index, None));
                 }
             } else {
                 assumed_env.insert(name.clone());
@@ -1215,9 +1266,12 @@ fn evaluate(
                     };
                     if !parent_named && !matches!(tree.state(parent), Ok(State::Dir)) {
                         let why = format!("parent of {} is not a directory", prior.path);
-                        let mut result = decision(Code::PriorChanged, why.clone());
-                        result.mismatches.push((*index, prior.path.clone(), why));
-                        stop!(result);
+                        stop!(decision(Code::PriorChanged, why.clone()).mismatch(
+                            Cause::PriorParent,
+                            *index,
+                            prior.path.clone(),
+                            why,
+                        ));
                     }
                 }
                 evidence.priors += 1;
@@ -1265,25 +1319,33 @@ fn evaluate(
                     ));
                 };
                 let exec = |id: &str| id == "xk" || id.starts_with("x:");
-                let why = if actual_kind != prior_kind {
-                    Some(format!("prior {prior_kind} now {actual_kind}"))
+                let mismatch = if actual_kind != prior_kind {
+                    Some((
+                        Cause::PriorKind,
+                        format!("prior {prior_kind} now {actual_kind}"),
+                    ))
                 } else if prior_kind == "link" && actual != expected {
-                    Some("prior link target changed".into())
+                    Some((Cause::PriorLinkTarget, "prior link target changed".into()))
                 } else if prior_kind == "file" && exec(actual) != exec(expected) {
-                    Some("prior exec bit changed".into())
+                    Some((Cause::PriorExecBit, "prior exec bit changed".into()))
                 } else if prior_kind == "file"
                     && expected != "fk"
                     && expected != "xk"
                     && actual != expected
                 {
-                    Some("prior content changed".into())
+                    Some((Cause::PriorContent, "prior content changed".into()))
                 } else {
                     None
                 };
-                if let Some(why) = why {
-                    let mut result = decision(Code::PriorChanged, format!("{}: {why}", prior.path));
-                    result.mismatches.push((*index, prior.path.clone(), why));
-                    stop!(result);
+                if let Some((cause, why)) = mismatch {
+                    stop!(
+                        decision(Code::PriorChanged, format!("{}: {why}", prior.path)).mismatch(
+                            cause,
+                            *index,
+                            prior.path.clone(),
+                            why
+                        )
+                    );
                 }
                 if expected == "d" {
                     if tree.tree.has_non_utf8_below(&prior.path) {
@@ -1310,10 +1372,8 @@ fn evaluate(
                         }
                         if !prior_paths.contains(child.as_str()) {
                             let why = "entry the run never saw".to_string();
-                            let mut result =
-                                decision(Code::PriorChanged, format!("{child}: {why}"));
-                            result.mismatches.push((*index, child, why));
-                            stop!(result);
+                            stop!(decision(Code::PriorChanged, format!("{child}: {why}"))
+                                .mismatch(Cause::PriorUnseen, *index, child, why));
                         }
                     }
                 }
@@ -1336,6 +1396,7 @@ fn evaluate(
     Decision {
         skip: true,
         code: Code::Proved,
+        cause: None,
         detail:
             "repository inputs match; outside inputs, environment, network and time are assumed"
                 .into(),
@@ -1823,6 +1884,14 @@ mod tests {
         );
     }
 
+    fn assert_cause(d: &Decision, cause: Cause, step: usize, path: Option<&str>) {
+        assert!(!d.skip);
+        let at = d.cause.as_ref().expect("missing refusal cause");
+        assert_eq!(at.cause, cause);
+        assert_eq!(at.step, Some(step));
+        assert_eq!(at.path.as_deref(), path);
+    }
+
     #[test]
     fn unknown_input_ids_are_unplannable() {
         for marker in ["future:kind", "socket:absent", "socket:root"] {
@@ -1832,7 +1901,13 @@ mod tests {
             assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
             p.inputs.push(input("unknown", marker));
             replace_first(&mut f, p);
-            assert_eq!(f.decide(BTreeMap::new()).code, Code::Unplannable);
+            let d = f.decide(BTreeMap::new());
+            assert_eq!(d.code, Code::Unplannable);
+            assert_cause(&d, Cause::UnsupportedInput, 1, None);
+            assert_eq!(
+                d.safe_reason(Some(b"salt")),
+                "unplannable: unsupported-input, step 1"
+            );
         }
     }
 
@@ -2000,12 +2075,27 @@ mod tests {
 
     #[test]
     fn a_git_tree_alone_cannot_prove_checkout_specific_protected_inputs() {
-        for id in ["n".to_owned(), format!("pf:{}", "1".repeat(64))] {
+        for (id, cause, label) in [
+            ("n".to_owned(), Cause::ProtectedAbsence, "protected-absence"),
+            (
+                format!("pf:{}", "1".repeat(64)),
+                Cause::ProtectedFingerprint,
+                "protected-fingerprint",
+            ),
+            (
+                format!("px:{}", "2".repeat(64)),
+                Cause::ProtectedFingerprint,
+                "protected-fingerprint",
+            ),
+        ] {
             let mut f = Fixture::new();
             f.install(vec![proof(vec![input(".env.local", &id)])]);
             let result = f.decide(BTreeMap::new());
             assert_eq!(result.code, Code::Unplannable);
-            assert!(!result.skip);
+            assert_cause(&result, cause, 1, None);
+            let expected = format!("unplannable: {label}, step 1");
+            assert_eq!(result.safe_reason(None), expected);
+            assert_eq!(result.safe_reason(Some(b"salt")), expected);
         }
     }
 
@@ -2027,7 +2117,9 @@ mod tests {
         fs::write(f.root.join("src/gen"), b"tracked").unwrap();
         commit_paths(&mut f, &["src/gen"]);
         f.install(vec![proof(vec![input("src/gen", "a")])]);
-        assert_eq!(f.decide(BTreeMap::new()).code, Code::InputChanged);
+        let d = f.decide(BTreeMap::new());
+        assert_eq!(d.code, Code::InputChanged);
+        assert_cause(&d, Cause::InputAppeared, 1, Some("src/gen"));
     }
 
     #[test]
@@ -2530,7 +2622,35 @@ mod tests {
         let d = f.decide(BTreeMap::new());
         assert_eq!(d.code, Code::InputChanged);
         assert_eq!(d.mismatches[0], (1, "dir/a".into(), "changed".into()));
+        assert_cause(&d, Cause::InputContent, 1, Some("dir/a"));
+
+        let plain = "input-changed: input-content, step 1";
+        assert_eq!(d.safe_reason(None), plain);
+        assert_eq!(d.safe_reason(Some(b"")), plain);
+        let key = blake3::derive_key("stoop plan reason path v1", b"one");
+        let digest = blake3::keyed_hash(&key, b"dir/a").to_hex();
+        let tagged = d.safe_reason(Some(b"one"));
+        assert_eq!(tagged, format!("{plain}, path h-{}", &digest[..12]));
+        assert_eq!(d.safe_reason(Some(b"one")), tagged);
+        assert_ne!(d.safe_reason(Some(b"two")), tagged);
     }
+
+    #[test]
+    fn safe_reason_omits_untrusted_detail_and_non_repository_paths() {
+        let mut d = decision(Code::ProofMissing, "untrusted detail".into());
+        assert_eq!(d.safe_reason(None), "proof-missing");
+        assert_eq!(d.safe_reason(Some(b"salt")), "proof-missing");
+        d.code = Code::InputChanged;
+        for path in [".", "/absolute", "../escape", "bad\npath"] {
+            d.cause = Some(CauseAt {
+                cause: Cause::InputContent,
+                step: None,
+                path: Some(path.into()),
+            });
+            assert_eq!(d.safe_reason(Some(b"salt")), "input-changed: input-content");
+        }
+    }
+
     #[test]
     fn overlay_feeds_later_step() {
         let mut f = Fixture::new();
@@ -2559,6 +2679,7 @@ mod tests {
         f.install(vec![proof(vec![input("cache", &file_id(b"cached"))])]);
         let d = f.decide(BTreeMap::new());
         assert_eq!(d.code, Code::InputChanged);
+        assert_cause(&d, Cause::InputRemoved, 1, Some("cache"));
         assert!(d.detail.contains(".stoopignore"));
     }
     #[test]
@@ -2608,10 +2729,12 @@ mod tests {
             blake3::hash(b"old").to_hex().to_string(),
         );
         f.install(vec![p]);
+        let d = f.decide(BTreeMap::from([("GITHUB_REF".into(), "new".into())]));
+        assert_eq!(d.code, Code::EnvChanged);
+        assert_cause(&d, Cause::GithubVariable, 1, None);
         assert_eq!(
-            f.decide(BTreeMap::from([("GITHUB_REF".into(), "new".into())]))
-                .code,
-            Code::EnvChanged
+            d.safe_reason(Some(b"salt")),
+            "env-changed: github-variable, step 1"
         );
     }
     #[test]
@@ -2704,6 +2827,11 @@ mod tests {
             },
         );
         assert_eq!(d.code, Code::InputChanged);
+        assert_cause(&d, Cause::EventPayload, 1, None);
+        assert_eq!(
+            d.safe_reason(Some(b"salt")),
+            "input-changed: event-payload, step 1"
+        );
     }
     #[cfg(unix)]
     #[test]
@@ -3267,6 +3395,7 @@ mod tests {
         let d = f.decide(BTreeMap::new());
         assert_eq!(d.code, Code::PriorChanged);
         assert_eq!(d.mismatches[0].2, "entry the run never saw");
+        assert_cause(&d, Cause::PriorUnseen, 1, Some("dir/a"));
         p.priors = Some(vec![input("dir", "d"), input("dir/a", "fk")]);
         replace_first(&mut f, p);
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
@@ -3830,14 +3959,24 @@ mod tests {
         p.outputs.push(input("dir/a", &file_id(b"new")));
         p.priors = Some(vec![input("dir/a", "a")]);
         f.install(vec![p.clone()]);
-        for (path, expected, why) in [
-            ("dir/a", "a", "prior absent now file"),
-            ("missing", "fk", "prior file now absent"),
-            ("dir", "fk", "prior file now dir"),
-            ("dir/a", "d", "prior dir now file"),
-            ("dir/a", "xk", "prior exec bit changed"),
-            ("dir/a", "f:wrong", "prior content changed"),
-            ("link", "l:other", "prior link target changed"),
+        for (path, expected, why, cause) in [
+            ("dir/a", "a", "prior absent now file", Cause::PriorKind),
+            ("missing", "fk", "prior file now absent", Cause::PriorKind),
+            ("dir", "fk", "prior file now dir", Cause::PriorKind),
+            ("dir/a", "d", "prior dir now file", Cause::PriorKind),
+            ("dir/a", "xk", "prior exec bit changed", Cause::PriorExecBit),
+            (
+                "dir/a",
+                "f:wrong",
+                "prior content changed",
+                Cause::PriorContent,
+            ),
+            (
+                "link",
+                "l:other",
+                "prior link target changed",
+                Cause::PriorLinkTarget,
+            ),
         ] {
             p.outputs = vec![input(path, &file_id(b"new"))];
             p.priors = Some(vec![input(path, expected)]);
@@ -3845,6 +3984,7 @@ mod tests {
             let d = f.decide(BTreeMap::new());
             assert_eq!(d.code, Code::PriorChanged);
             assert_eq!(d.mismatches[0].2, why);
+            assert_cause(&d, cause, 1, Some(path));
         }
     }
     #[test]
@@ -4126,6 +4266,7 @@ mod tests {
         f.install(vec![p, proof(vec![input("build/out", &file_id(b"ok"))])]);
         let d = f.decide(BTreeMap::new());
         assert_eq!(d.code, Code::PriorChanged);
+        assert_cause(&d, Cause::PriorParent, 1, Some("build/out"));
         assert!(d.detail.contains("parent of build/out is not a directory"));
     }
     #[test]
@@ -5305,6 +5446,8 @@ mod tests {
         let off = outcome(&mut f, Prefilter::Off).decision;
         assert_eq!(on.code, Code::PriorChanged, "{}", on.detail);
         assert_eq!(off.code, Code::PriorChanged, "{}", off.detail);
+        assert_cause(&on, Cause::PriorContent, 2, Some("dir/a"));
+        assert_eq!(on.safe_reason(None), "prior-changed: prior-content, step 2");
         assert_eq!(on.detail, off.detail);
         assert_eq!(
             on.mismatches,

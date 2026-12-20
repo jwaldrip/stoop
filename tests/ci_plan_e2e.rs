@@ -32,10 +32,175 @@ struct ManagedFixture {
     blobs: BTreeMap<String, (String, u64)>,
     scenario: String,
     pr_checkout: Option<Value>,
-    requests: usize,
+    batches: Vec<Vec<String>>,
     candidate_reads: usize,
     proof_read: bool,
     uses: Vec<Value>,
+}
+
+impl ManagedFixture {
+    fn begin_plan(&mut self, scenario: &str) {
+        self.scenario = scenario.to_owned();
+        self.proof_read = false;
+        self.candidate_reads = 0;
+        self.batches.clear();
+        self.uses.clear();
+    }
+
+    fn page(&self, key: &str, index: usize) -> Value {
+        let changed = self.proof_read;
+        let scenario = match self.scenario.as_str() {
+            "batch-expired" | "batch-older-at-refresh" => "missing-after-fetch",
+            "batch-veto" => "contest-after-fetch",
+            "batch-changed-content" => "changed-content-after-fetch",
+            "batch-later-producer-removed" => "later-producer-removed",
+            "batch-mixed" if index == 0 => "contest-after-fetch",
+            other => other,
+        };
+        let envelope = if self.pr_checkout.is_some() {
+            self.pr_envelope.as_ref()
+        } else {
+            self.envelopes.get(key)
+        };
+        let candidate = envelope.and_then(|envelope| {
+            if matches!(scenario, "force-miss" | "pr-record")
+                || (changed && scenario == "missing-after-fetch")
+            {
+                return None;
+            }
+            let repeated = matches!(scenario, "repeated-producer" | "producer-removed")
+                || (scenario == "later-producer-removed" && !changed);
+            let primary = if repeated {
+                self.second_envelope.as_ref().unwrap()
+            } else {
+                envelope
+            };
+            let mut origin = json!({"run_id":"10","run_attempt":1});
+            if scenario == "wrong-origin" || repeated {
+                origin["run_id"] = json!("11");
+            }
+            let contested = if scenario == "contested"
+                || (changed && matches!(scenario, "contest-after-fetch" | "throttle-then-contest"))
+            {
+                json!({"run_id":"12","run_attempt":1})
+            } else {
+                Value::Null
+            };
+            let content = if scenario == "altered-content"
+                || (changed && scenario == "changed-content-after-fetch")
+            {
+                json!(format!("c-{}", "a".repeat(64)))
+            } else {
+                envelope["content"].clone()
+            };
+            let proof_hash = if changed && scenario == "changed-proof-after-fetch" {
+                json!("b".repeat(64))
+            } else {
+                primary["proof_hash"].clone()
+            };
+            let producers = if repeated && !(changed && scenario == "producer-removed") {
+                json!([{"origin":{"run_id":"10","run_attempt":1},"proof_hash":envelope["proof_hash"]}])
+            } else {
+                json!([])
+            };
+            let mut candidate = json!({
+                "signature": envelope["signature"],
+                "proof_hash": proof_hash,
+                "origin": origin,
+                "contested_by": contested,
+                "pathset": envelope["pathset"],
+                "content": content,
+                "producers": producers,
+            });
+            if let Some(checkout) = &self.pr_checkout {
+                let mut checkout = checkout.clone();
+                match scenario {
+                    "pr-missing" => {}
+                    "pr-wrong-job" => {
+                        checkout["job_id"] = json!("21");
+                        candidate["pr_checkout"] = checkout;
+                    }
+                    "pr-malformed" => {
+                        checkout["sha"] = json!("NOT-A-SHA");
+                        candidate["pr_checkout"] = checkout;
+                    }
+                    "pr-head-instead-of-checkout" => {
+                        checkout["sha"] = json!("b".repeat(40));
+                        candidate["pr_checkout"] = checkout;
+                    }
+                    "pr-removed-after-fetch" if changed => {}
+                    "pr-changed-after-fetch" if changed => {
+                        checkout["job_id"] = json!("21");
+                        candidate["pr_checkout"] = checkout;
+                    }
+                    _ => candidate["pr_checkout"] = checkout,
+                }
+            }
+            Some(candidate)
+        });
+        json!({"candidates":candidate.into_iter().collect::<Vec<_>>(), "next_cursor":null})
+    }
+
+    fn batch(&mut self, queries: &[Value]) -> Option<Value> {
+        self.batches.push(
+            queries
+                .iter()
+                .map(|q| q["key"].as_str().unwrap().to_owned())
+                .collect(),
+        );
+        match (self.scenario.as_str(), self.proof_read) {
+            ("service-unsupported" | "service-denied", _) | ("batch-older-at-refresh", true) => {
+                return Some(json!({
+                    "type":"error", "code":"unsupported",
+                    "message":"pass service does not support batch lookups"
+                }));
+            }
+            ("batch-eof-after-fetch", true) => return None,
+            ("batch-admission" | "batch-admission-eof", _) if self.batches.len() == 1 => {
+                return Some(json!({
+                    "type":"error", "code":"admission_limited", "message":"admission refused"
+                }));
+            }
+            ("batch-admission-eof", _) => return None,
+            ("batch-throttle", _) => {
+                return Some(json!({
+                    "type":"error", "code":"rate_limited", "message":"rate limit exceeded"
+                }));
+            }
+            ("batch-unavailable", _) => {
+                return Some(json!({
+                    "type":"error", "code":"unavailable", "message":"fixture unavailable"
+                }));
+            }
+            // A relay from before batch support closes on an unknown op.
+            (scenario, _) if !scenario.starts_with("batch") => return None,
+            _ => {}
+        }
+        let mut results: Vec<_> = queries
+            .iter()
+            .enumerate()
+            .map(|(index, query)| {
+                assert_eq!(query.get("cursor"), Some(&Value::Null));
+                let mut result = json!({"key":query["key"], "cursor":query["cursor"]});
+                if self.scenario == "batch-mixed" && !self.proof_read && index == 0 {
+                    result["refusal"] = json!("unavailable");
+                } else {
+                    result["page"] = self.page(query["key"].as_str().unwrap(), index);
+                    if self.scenario == "batch-deferred" && index == 2 {
+                        let cursor = result["page"]["candidates"][0]["signature"].clone();
+                        result["page"]["next_cursor"] = cursor;
+                    }
+                }
+                result
+            })
+            .collect();
+        if self.scenario == "batch-bad-echo"
+            || (self.scenario == "batch-bad-refresh" && self.proof_read)
+        {
+            results[0]["key"] = json!("wrong-key");
+        }
+        Some(json!({"type":"batch_candidates", "results":results}))
+    }
 }
 
 fn use_request(envelope: &Value) -> Value {
@@ -64,12 +229,14 @@ fn managed_relay(
             stream.read_exact(&mut bytes).unwrap();
             let request: Value = serde_json::from_slice(&bytes).unwrap();
             let mut state = worker_state.lock().unwrap();
-            state.requests += 1;
             let op = request["op"].as_str().unwrap();
             if op == "candidates" {
                 state.candidate_reads += 1;
             }
             let response = match op {
+                "candidates" if state.scenario == "service-denied" => {
+                    json!({"type":"error", "code":"unavailable", "message":"access denied"})
+                }
                 "candidates"
                     if matches!(
                         (state.scenario.as_str(), state.candidate_reads),
@@ -82,83 +249,14 @@ fn managed_relay(
                     json!({"type":"error", "code":"rate_limited", "message":"rate limit exceeded"})
                 }
                 "candidates" => {
-                    let changed = state.proof_read;
-                    let envelope = if state.pr_checkout.is_some() {
-                        state.pr_envelope.as_ref()
-                    } else {
-                        state.envelopes.get(request["key"].as_str().unwrap())
-                    };
-                    let candidate = envelope.and_then(|envelope| {
-                        if matches!(state.scenario.as_str(), "force-miss" | "pr-record")
-                            || (changed && state.scenario == "missing-after-fetch") {
-                            return None;
-                        }
-                        let repeated = matches!(state.scenario.as_str(), "repeated-producer" | "producer-removed")
-                            || (state.scenario == "later-producer-removed" && !changed);
-                        let primary = if repeated { state.second_envelope.as_ref().unwrap() } else { envelope };
-                        let mut origin = json!({"run_id":"10","run_attempt":1});
-                        if state.scenario == "wrong-origin" || repeated {
-                            origin["run_id"] = json!("11");
-                        }
-                        let contested = if state.scenario == "contested"
-                            || (changed && matches!(state.scenario.as_str(), "contest-after-fetch" | "throttle-then-contest")) {
-                            json!({"run_id":"12","run_attempt":1})
-                        } else {
-                            Value::Null
-                        };
-                        let content = if state.scenario == "altered-content"
-                            || (changed && state.scenario == "changed-content-after-fetch") {
-                            json!(format!("c-{}", "a".repeat(64)))
-                        } else {
-                            envelope["content"].clone()
-                        };
-                        let proof_hash = if changed && state.scenario == "changed-proof-after-fetch" {
-                            json!("b".repeat(64))
-                        } else {
-                            primary["proof_hash"].clone()
-                        };
-                        let producers = if repeated && !(changed && state.scenario == "producer-removed") {
-                            json!([{"origin":{"run_id":"10","run_attempt":1},"proof_hash":envelope["proof_hash"]}])
-                        } else {
-                            json!([])
-                        };
-                        let mut candidate = json!({
-                            "signature": envelope["signature"],
-                            "proof_hash": proof_hash,
-                            "origin": origin,
-                            "contested_by": contested,
-                            "pathset": envelope["pathset"],
-                            "content": content,
-                            "producers": producers,
-                        });
-                        if let Some(checkout) = &state.pr_checkout {
-                            let mut checkout = checkout.clone();
-                            match state.scenario.as_str() {
-                                "pr-missing" => {}
-                                "pr-wrong-job" => {
-                                    checkout["job_id"] = json!("21");
-                                    candidate["pr_checkout"] = checkout;
-                                }
-                                "pr-malformed" => {
-                                    checkout["sha"] = json!("NOT-A-SHA");
-                                    candidate["pr_checkout"] = checkout;
-                                }
-                                "pr-head-instead-of-checkout" => {
-                                    checkout["sha"] = json!("b".repeat(40));
-                                    candidate["pr_checkout"] = checkout;
-                                }
-                                "pr-removed-after-fetch" if changed => {}
-                                "pr-changed-after-fetch" if changed => {
-                                    checkout["job_id"] = json!("21");
-                                    candidate["pr_checkout"] = checkout;
-                                }
-                                _ => candidate["pr_checkout"] = checkout,
-                            }
-                        }
-                        Some(candidate)
-                    });
-                    json!({"type":"candidates", "candidates":candidate.into_iter().collect::<Vec<_>>(), "next_cursor":null})
+                    let mut page = state.page(request["key"].as_str().unwrap(), 0);
+                    page["type"] = json!("candidates");
+                    page
                 }
+                "batch_candidates" => match state.batch(request["queries"].as_array().unwrap()) {
+                    Some(reply) => reply,
+                    None => continue,
+                },
                 "pathsets" => json!({"type":"pathsets", "pathsets":[], "next_cursor":null}),
                 "find" => json!({"type":"found", "passes":[]}),
                 "blob_put" => {
@@ -524,7 +622,9 @@ exec cat "$HOME/$name"
             .lines()
             .find_map(|line| line.strip_prefix("report="))
             .unwrap();
-        assert!(String::from_utf8_lossy(&output.stderr).contains("stoop: ci-plan-v1 "));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("stoop: ci-plan-v1 "));
+        assert!(!stderr.contains("stoop: ci-plan-candidates-v1 "));
         serde_json::from_str::<Value>(report).unwrap()
     };
     fs::write(root.join("unrelated"), "unchanged work on another revision").unwrap();
@@ -538,13 +638,7 @@ exec cat "$HOME/$name"
 
     assert!(managed_state.lock().unwrap().uses.is_empty());
     let managed_command = |scenario: &str, sha: &str| {
-        {
-            let mut state = managed_state.lock().unwrap();
-            state.scenario = scenario.to_owned();
-            state.proof_read = false;
-            state.candidate_reads = 0;
-            state.uses.clear();
-        }
+        managed_state.lock().unwrap().begin_plan(scenario);
         let output_file = dir.0.join("managed-result");
         let summary_file = dir.0.join("managed-summary");
         fs::write(&output_file, "").unwrap();
@@ -592,6 +686,17 @@ exec cat "$HOME/$name"
             .find_map(|line| line.strip_prefix("report="))
             .unwrap();
         let report: Value = serde_json::from_str(report).unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let mut counts = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("stoop: ci-plan-candidates-v1 "))
+            .map(|line| serde_json::from_str::<Value>(line).unwrap());
+        assert_eq!(
+            counts.next().as_ref(),
+            report.get("pass_lookup"),
+            "{scenario}"
+        );
+        assert!(counts.next().is_none(), "{scenario}");
         let state = managed_state.lock().unwrap();
         if report["skip"] == ",test," {
             // The log always selects run 10, even when run 11 is the winner
@@ -609,8 +714,76 @@ exec cat "$HOME/$name"
     };
     let managed_hit = managed_plan("good", &next);
     assert_eq!(managed_hit["skip"], ",test,", "{managed_hit}");
-    assert!(managed_state.lock().unwrap().candidate_reads >= 2);
+    assert!(proved.get("pass_lookup").is_none());
+    let expect_fallback = |report: &Value, source: &str| {
+        assert_eq!(report["skip"], ",test,");
+        assert_eq!(report["pass_lookup"]["mode"], "per_key");
+        assert_eq!(report["pass_lookup"]["fallback"], source);
+        assert_eq!(report["pass_lookup"]["per_key_lookups"], 2);
+        assert_eq!(report["pass_lookup"]["discovery_requests"], 1);
+        assert_eq!(report["pass_lookup"]["revalidation_requests"], 0);
+        let state = managed_state.lock().unwrap();
+        assert_eq!(state.batches.len(), 1);
+        assert_eq!(state.candidate_reads, 2);
+    };
+    expect_fallback(&managed_hit, "relay");
+    expect_fallback(&managed_plan("service-unsupported", &next), "service");
     assert_eq!(managed_plan("use-unavailable", &next), managed_hit);
+
+    let hit = managed_plan("batch", &next);
+    assert_eq!(hit["skip"], ",test,", "{hit}");
+    assert_eq!(hit["jobs"], managed_hit["jobs"]);
+    assert_eq!(
+        hit["pass_lookup"],
+        json!({
+            "mode":"batch", "fallback":null,
+            "discovery_requests":1, "discovery_keys":1, "discovery_pages":1,
+            "revalidation_requests":1, "revalidation_keys":1, "per_key_lookups":0,
+            "refused_keys":0, "throttled":false
+        })
+    );
+    {
+        let state = managed_state.lock().unwrap();
+        assert_eq!(state.batches, [vec![key], vec![key]]);
+        assert_eq!(state.candidate_reads, 0);
+    }
+    for scenario in ["batch-expired", "batch-veto", "batch-changed-content"] {
+        let report = managed_plan(scenario, &next);
+        assert_eq!(report["skip"], ",", "{scenario}: {report}");
+        assert_eq!(
+            report["jobs"][0]["legs"][0]["reason"],
+            "hosted pass unavailable or contested"
+        );
+        let state = managed_state.lock().unwrap();
+        assert!(state.proof_read);
+        assert_eq!(state.batches.len(), 2);
+        assert_eq!(state.candidate_reads, 0);
+    }
+    // A service rollback between reads can change the transport, never
+    // authorize use of the now-expired discovery result.
+    let rollback = managed_plan("batch-older-at-refresh", &next);
+    assert_eq!(rollback["skip"], ",", "{rollback}");
+    assert_eq!(rollback["pass_lookup"]["fallback"], "service");
+    assert_eq!(rollback["pass_lookup"]["per_key_lookups"], 1);
+    assert_eq!(managed_state.lock().unwrap().candidate_reads, 1);
+    for scenario in ["batch-bad-refresh", "batch-eof-after-fetch"] {
+        let invalid = managed_plan(scenario, &next);
+        assert_eq!(invalid["skip"], ",", "{invalid}");
+        assert_eq!(invalid["pass_lookup"]["mode"], "batch");
+        assert_eq!(invalid["pass_lookup"]["refused_keys"], 1);
+        assert_eq!(invalid["pass_lookup"]["revalidation_requests"], 1);
+        assert_eq!(managed_state.lock().unwrap().candidate_reads, 0);
+    }
+    for scenario in ["batch-bad-echo", "batch-unavailable"] {
+        let report = managed_plan(scenario, &next);
+        assert_eq!(report["skip"], ",", "{scenario}: {report}");
+        assert_eq!(report["pass_lookup"]["mode"], "batch");
+        assert_eq!(report["pass_lookup"]["refused_keys"], 1);
+        let state = managed_state.lock().unwrap();
+        assert!(!state.proof_read);
+        assert_eq!(state.batches.len(), 1);
+        assert_eq!(state.candidate_reads, 0);
+    }
 
     // The summary already contains a positive decision, but GitHub cannot
     // consume it because writing the scheduler outputs failed.
@@ -779,6 +952,9 @@ exec cat "$HOME/$name"
     fs::remove_file(&log).unwrap();
     let missing_log = managed_plan("pr-missing-log", &next);
     assert_eq!(missing_log["skip"], ",", "{missing_log}");
+    let missing_log = managed_plan("batch-pr-missing-log", &next);
+    assert_eq!(missing_log["skip"], ",", "{missing_log}");
+    assert_eq!(missing_log["pass_lookup"]["revalidation_requests"], 0);
     fs::write(&log, format!("2026-01-01T00:00:00.001Z {pr_receipt}\n")).unwrap();
     let saved_jobs = fs::read(dir.0.join("jobs")).unwrap();
     let mut no_step: Value = serde_json::from_slice(&saved_jobs).unwrap();
@@ -848,6 +1024,13 @@ exec cat "$HOME/$name"
     let changed_sha = commit();
     let changed_report = managed_plan("pr-changed-input", &changed_sha);
     assert_eq!(changed_report["skip"], ",", "{changed_report}");
+    assert_eq!(
+        changed_report["jobs"][0]["legs"][0]["reason"],
+        "input-changed: input-content, step 1"
+    );
+    let changed_batch = managed_plan("batch-pr-changed-input", &changed_sha);
+    assert_eq!(changed_batch["jobs"], changed_report["jobs"]);
+    assert_eq!(changed_batch["pass_lookup"]["revalidation_requests"], 0);
     fs::write(root.join("input"), first).unwrap();
     next = commit();
     assert_eq!(managed_plan("pr-restored", &next)["skip"], ",test,");
@@ -1052,6 +1235,10 @@ exec cat "$HOME/$name"
         "hosted pass unavailable or contested"
     );
     assert!(managed_state.lock().unwrap().candidate_reads >= 2);
+    let removed_batch = managed_plan("batch-later-producer-removed", &restored);
+    assert_eq!(removed_batch["jobs"], removed["jobs"]);
+    assert_eq!(removed_batch["pass_lookup"]["revalidation_keys"], 1);
+    assert_eq!(managed_state.lock().unwrap().batches.len(), 2);
     fs::write(dir.0.join("run11"), newer_run.to_string()).unwrap();
     fs::write(
         dir.0.join("runs"),
@@ -1225,6 +1412,7 @@ exec cat "$HOME/$name"
     fs::write(dir.0.join("gh-calls"), "").unwrap();
     let changed = managed_plan("good", &changed_workflow);
     assert_eq!(changed["skip"], ",", "{changed}");
+    assert!(managed_state.lock().unwrap().batches.is_empty());
     assert_eq!(
         changed["jobs"][0]["legs"][0]["reason"],
         "workflow changed or source unavailable"
@@ -1650,6 +1838,22 @@ exec cat "$HOME/$name"
         state.uses.clear();
     }
 
+    // A prefetched key without a matching job has no reason to follow a
+    // continuation. Its incomplete page must not delay either selected leg.
+    managed_state.lock().unwrap().begin_plan("batch-deferred");
+    let (deferred, emitted) = plan(&legs, false, Some(&managed_socket));
+    assert_eq!(emitted.unwrap()["include"], json!([legs[2]]));
+    assert_eq!(deferred["pass_lookup"]["discovery_requests"], 1);
+    assert_eq!(deferred["pass_lookup"]["revalidation_keys"], 2);
+    {
+        let mut state = managed_state.lock().unwrap();
+        assert_eq!(state.batches.len(), 2);
+        assert_eq!(state.batches[0].len(), 3);
+        assert_eq!(state.batches[1], state.batches[0][..2]);
+        assert_eq!(state.uses.len(), 2);
+        state.begin_plan("legacy");
+    }
+
     // Same SHA, but run 11 predates sharing. Only a and b have an older
     // candidate. Fetch their intervening logs once and no candidate blobs.
     let mut local_run = run.clone();
@@ -1719,6 +1923,104 @@ exec cat "$HOME/$name"
     let (all, emitted) = plan(&legs, false, None);
     assert_eq!(all["skip"], ",test,", "{all}");
     assert!(emitted.is_none());
+
+    // Refuse a on discovery and veto b at the final read. Only c can skip.
+    managed_state.lock().unwrap().begin_plan("batch-mixed");
+    let (mixed, emitted) = plan(&legs, false, Some(&managed_socket));
+    assert_eq!(emitted.unwrap()["include"], json!([legs[0], legs[1]]));
+    assert_eq!(mixed["pass_lookup"]["refused_keys"], 1);
+    assert_eq!(mixed["pass_lookup"]["discovery_keys"], 3);
+    assert_eq!(mixed["pass_lookup"]["revalidation_keys"], 2);
+    assert_eq!(mixed["jobs"][0]["legs"][2]["decision"], "skip");
+    let keys: Vec<_> = expected_uses
+        .iter()
+        .map(|entry| entry["key"].as_str().unwrap())
+        .collect();
+    {
+        let state = managed_state.lock().unwrap();
+        assert_eq!(state.batches, [keys.clone(), keys[1..].to_vec()]);
+        assert_eq!(state.candidate_reads, 0);
+        assert_eq!(state.uses, expected_uses[2..]);
+    }
+
+    // An ambiguous service 404 must be confirmed by one real demand read.
+    // A denied tenant stops there instead of downgrading every command.
+    managed_state.lock().unwrap().begin_plan("service-denied");
+    let (denied, emitted) = plan(&legs, false, Some(&managed_socket));
+    assert_eq!(emitted.unwrap()["include"], json!(legs));
+    assert_eq!(denied["pass_lookup"]["fallback"], Value::Null);
+    assert_eq!(denied["pass_lookup"]["mode"], "batch");
+    {
+        let state = managed_state.lock().unwrap();
+        assert_eq!(state.batches.len(), 1);
+        assert_eq!(state.candidate_reads, 1);
+        assert!(!state.proof_read);
+        assert!(state.uses.is_empty());
+    }
+
+    // Only the first demanded key gets the bounded retry. The rest are
+    // still eligible, and the final read is independent of discovery.
+    managed_state.lock().unwrap().begin_plan("batch-admission");
+    let (narrowed, emitted) = plan(&legs, false, Some(&managed_socket));
+    assert!(emitted.is_none());
+    assert_eq!(narrowed["skip"], ",test,", "{narrowed}");
+    assert_eq!(narrowed["pass_lookup"]["discovery_requests"], 3);
+    assert_eq!(narrowed["pass_lookup"]["discovery_keys"], 3);
+    assert_eq!(narrowed["pass_lookup"]["revalidation_requests"], 1);
+    assert_eq!(narrowed["pass_lookup"]["throttled"], false);
+    {
+        let state = managed_state.lock().unwrap();
+        assert_eq!(
+            state.batches,
+            [
+                keys.clone(),
+                vec![keys[0]],
+                keys[1..].to_vec(),
+                keys.clone()
+            ]
+        );
+        assert_eq!(state.candidate_reads, 0);
+        assert_eq!(state.uses.len(), 3);
+    }
+
+    managed_state
+        .lock()
+        .unwrap()
+        .begin_plan("batch-admission-eof");
+    let (failed_retry, emitted) = plan(&legs, false, Some(&managed_socket));
+    assert_eq!(emitted.unwrap()["include"], json!(legs));
+    assert_eq!(failed_retry["pass_lookup"]["throttled"], true);
+    assert_eq!(failed_retry["pass_lookup"]["fallback"], Value::Null);
+    {
+        let state = managed_state.lock().unwrap();
+        assert_eq!(state.batches, [keys.clone(), vec![keys[0]]]);
+        assert_eq!(state.candidate_reads, 0);
+        assert!(state.uses.is_empty());
+    }
+
+    managed_state.lock().unwrap().begin_plan("batch-throttle");
+    let (limited, emitted) = plan(&legs, false, Some(&managed_socket));
+    assert_eq!(emitted.unwrap()["include"], json!(legs));
+    assert_eq!(limited["pass_lookup"]["throttled"], true);
+    assert_eq!(limited["pass_lookup"]["revalidation_requests"], 0);
+    assert_eq!(
+        limited["jobs"][0]["legs"][0]["reason"],
+        "hosted pass service unavailable: rate limited"
+    );
+    for i in [1, 2] {
+        assert_eq!(
+            limited["jobs"][0]["legs"][i]["reason"],
+            "hosted pass service unavailable: rate limited earlier in this plan"
+        );
+    }
+    {
+        let mut state = managed_state.lock().unwrap();
+        assert_eq!(state.batches, [keys]);
+        assert_eq!(state.candidate_reads, 0);
+        assert!(!state.proof_read);
+        assert!(state.uses.is_empty());
+        state.begin_plan("legacy");
+    }
     let mut changed = legs.clone();
     changed[0]["leg"]["install"] = json!("changed");
     let (changed_plan, emitted) = plan(&changed, false, None);
@@ -1732,7 +2034,13 @@ exec cat "$HOME/$name"
 
     // All three commands have hosted passes. Only b and c are omitted.
     assert!(managed_state.lock().unwrap().uses.is_empty());
-    let (managed, emitted) = plan(&changed, false, Some(&managed_socket));
+    let (mut managed, emitted) = plan(&changed, false, Some(&managed_socket));
+    let lookup = managed
+        .as_object_mut()
+        .unwrap()
+        .remove("pass_lookup")
+        .unwrap();
+    assert_eq!(lookup["fallback"], "relay");
     assert_eq!(managed, changed_plan);
     assert_eq!(emitted.unwrap()["include"], json!([changed[0]]));
     {

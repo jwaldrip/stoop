@@ -1,6 +1,7 @@
 //! Actions receipts name candidate command proofs. A log is neither a pass
 //! nor a substitute for checking the command's actual inputs at this commit.
 use super::{
+    discovery::{BatchClient, Lookup},
     history::{self, PastJob},
     model::{self, Entry, Leg},
 };
@@ -371,12 +372,29 @@ fn wired(w: &Workflow, entries: &[Entry], plan: &str, argv: &[String]) -> bool {
     true
 }
 
+fn eligible_legs(entries: &[Entry]) -> impl Iterator<Item = (&str, &Leg)> {
+    entries
+        .iter()
+        .filter(|job| job.gated && job.reason.is_none())
+        .flat_map(|job| {
+            job.legs
+                .iter()
+                .filter(|leg| leg.unresolved.is_none())
+                .map(move |leg| (job.id.as_str(), leg))
+        })
+}
+
+fn managed_lookup(entries: &[Entry]) -> Lookup<'_> {
+    Lookup::new(eligible_legs(entries).flat_map(|(_, leg)| leg.commands.iter().map(String::as_str)))
+}
+
 struct Sources<'a> {
     repo: &'a str,
     workflow: &'a Workflow,
     history: &'a [PastJob],
     relay: Option<Client>,
     managed: Option<crate::pass::Client>,
+    lookup: Lookup<'a>,
     managed_candidates: BTreeMap<String, Vec<crate::pass::Candidate>>,
     candidate_failures: CandidateFailures,
     github: history::Budget,
@@ -390,8 +408,8 @@ struct Sources<'a> {
     ctx: PlanCtx<'a>,
 }
 
-// A malformed page or an overfull index concerns one command. Only an
-// explicit service throttle stops requests for other keys.
+// A key refusal or an overfull index concerns one command. A malformed
+// reply invalidates its request. Only a throttle stops further lookups.
 #[derive(Default)]
 struct CandidateFailures {
     throttled: bool,
@@ -434,6 +452,12 @@ struct Proven {
     managed: Vec<ManagedSelection>,
     // Revalidate these receipts for conflicts, but never count them as used.
     later_managed: Vec<ManagedSelection>,
+}
+
+impl Proven {
+    fn selections(&self) -> impl Iterator<Item = &ManagedSelection> {
+        self.managed.iter().chain(&self.later_managed)
+    }
 }
 
 struct ManagedSelection {
@@ -876,33 +900,55 @@ impl Sources<'_> {
         Err("recorded proof unavailable".into())
     }
 
+    fn ensure_candidates(&mut self, key: &str) -> Result<(), &'static str> {
+        let client = self
+            .managed
+            .as_ref()
+            .ok_or(CandidateFailures::UNAVAILABLE)?;
+        loop {
+            if Instant::now() >= self.deadline {
+                return Err("budget exhausted");
+            }
+            if let Some(reason) = self.candidate_failures.blocked(key) {
+                return Err(reason);
+            }
+            if self.managed_candidates.contains_key(key) {
+                return Ok(());
+            }
+            let rows = self.lookup.fetch(
+                client,
+                key,
+                |other| {
+                    self.managed_candidates.contains_key(other)
+                        || self.candidate_failures.blocked(other).is_some()
+                },
+                self.deadline,
+            )?;
+            for (name, result) in rows {
+                match result {
+                    Ok(rows) => {
+                        self.managed_candidates.insert(name, rows);
+                    }
+                    Err(error) => {
+                        let reason = self.candidate_failures.record(&name, &error);
+                        if self.candidate_failures.throttled {
+                            return Err(reason);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // A command with no usable candidate rules out the whole search. A
     // producer mismatch only rules out this particular run.
     fn has_producer(&mut self, leg: &Leg, job: &PastJob) -> Result<bool, String> {
-        let Some(client) = self.managed.as_ref() else {
+        if self.managed.is_none() {
             return Ok(true);
-        };
+        }
         let run_id = job.run_id.to_string();
         for key in &leg.commands {
-            if Instant::now() >= self.deadline {
-                return Err("budget exhausted".into());
-            }
-            if let Some(reason) = self.candidate_failures.blocked(key) {
-                return Err(reason.into());
-            }
-            if !self.managed_candidates.contains_key(key) {
-                let candidates = client
-                    .candidates(key, Some(self.deadline))
-                    .map_err(|error| {
-                        let reason = self.candidate_failures.record(key, &error);
-                        if Instant::now() >= self.deadline {
-                            "budget exhausted"
-                        } else {
-                            reason
-                        }
-                    })?;
-                self.managed_candidates.insert(key.clone(), candidates);
-            }
+            self.ensure_candidates(key)?;
             let mut usable = uncontested(&self.managed_candidates[key]).peekable();
             if usable.peek().is_none() {
                 return Err("no candidate: no usable hosted pass".into());
@@ -1163,11 +1209,7 @@ impl Sources<'_> {
         });
         let verdict = eval::with_job_log(&spec, &mut self.ctx, &source);
         if !verdict.skip {
-            return Err(serde_json::to_value(verdict.code)
-                .unwrap_or_default()
-                .as_str()
-                .unwrap_or("proof refused")
-                .to_owned());
+            return Err(verdict.safe_reason(self.ctx.salt.as_deref()));
         }
         if self.managed.is_none() && std::env::var("STOOP_PASS_MODE").as_deref() == Ok("on") {
             let client =
@@ -1241,38 +1283,6 @@ impl Sources<'_> {
         })
     }
 
-    // Read the service only after every job's input and later-outcome checks.
-    fn revalidate_managed(
-        &mut self,
-        proven: &Proven,
-        refreshed: &mut BTreeMap<String, Result<Vec<crate::pass::Candidate>, String>>,
-    ) -> Result<(), String> {
-        let client = self
-            .managed
-            .as_ref()
-            .ok_or("hosted pass service unavailable")?;
-        for selection in proven.managed.iter().chain(&proven.later_managed) {
-            let key = &selection.key;
-            if let Some(reason) = self.candidate_failures.blocked(key) {
-                return Err(reason.into());
-            }
-            let candidates = refreshed
-                .entry(key.clone())
-                .or_insert_with(|| {
-                    client
-                        .candidates(key, Some(self.deadline))
-                        .map_err(|error| self.candidate_failures.record(key, &error).to_owned())
-                })
-                .as_ref()
-                .map_err(Clone::clone)?;
-            selection.revalidate(candidates)?;
-        }
-        if Instant::now() >= self.deadline {
-            return Err("budget exhausted".into());
-        }
-        Ok(())
-    }
-
     // A content-hashed regular-file read from the verified pass must differ
     // at the failed checkout. An unequal failure signature alone proves nothing.
     fn changed_tracked_input(&mut self, id: &str, job: &PastJob, pass: &proof::Proof) -> bool {
@@ -1309,6 +1319,88 @@ impl Sources<'_> {
             }
         }
         false
+    }
+}
+
+// Resolve every receipt served by a fresh page before requesting another.
+// Once all of a leg's checks finish in budget, no later timeout can undo it.
+fn revalidate_managed(
+    client: &impl BatchClient,
+    lookup: &mut Lookup<'_>,
+    failures: &mut CandidateFailures,
+    decisions: &mut [Result<Proven, String>],
+    deadline: Instant,
+) {
+    let mut waiting = BTreeMap::<&str, Vec<_>>::new();
+    let mut order = Vec::new();
+    let mut remaining = vec![Ok(0usize); decisions.len()];
+    for (i, decision) in decisions.iter().enumerate() {
+        let Ok(proven) = decision else { continue };
+        remaining[i] = Ok(proven.managed.len() + proven.later_managed.len());
+        for selection in proven.selections() {
+            let key = selection.key.as_str();
+            if let Some(reason) = failures.blocked(key) {
+                remaining[i] = Err(reason);
+                break;
+            }
+            waiting
+                .entry(key)
+                .or_insert_with(|| {
+                    order.push(key);
+                    Vec::new()
+                })
+                .push((i, selection));
+        }
+    }
+    lookup.begin_revalidation(order.iter().copied());
+    let mut stopped = CandidateFailures::UNAVAILABLE;
+    'keys: for needed in order {
+        loop {
+            // Don't continue a speculative scan if every leg using that
+            // key has already been ruled out by another receipt.
+            let needed_by_leg = |key: &str| {
+                waiting
+                    .get(key)
+                    .is_some_and(|items| items.iter().any(|&(i, _)| remaining[i].is_ok()))
+            };
+            if !needed_by_leg(needed) {
+                break;
+            }
+            if let Some(reason) = failures.blocked(needed) {
+                stopped = reason;
+                break 'keys;
+            }
+            let results = match lookup.fetch(client, needed, |key| !needed_by_leg(key), deadline) {
+                Ok(results) => results,
+                Err(reason) => {
+                    stopped = reason;
+                    break 'keys;
+                }
+            };
+            for (key, rows) in results {
+                let rows = rows.map_err(|error| failures.record(&key, &error));
+                for (i, selection) in waiting.remove(key.as_str()).into_iter().flatten() {
+                    let Ok(left) = remaining[i] else { continue };
+                    let checked = rows
+                        .as_ref()
+                        .map_err(|reason| *reason)
+                        .and_then(|rows| selection.revalidate(rows));
+                    if client.now() >= deadline {
+                        stopped = "budget exhausted";
+                        break 'keys;
+                    }
+                    remaining[i] = checked.map(|()| left - 1);
+                }
+            }
+        }
+    }
+    for (decision, result) in decisions.iter_mut().zip(remaining) {
+        let reason = match result {
+            Ok(0) => continue,
+            Ok(_) => stopped,
+            Err(reason) => reason,
+        };
+        *decision = Err(reason.to_owned());
     }
 }
 
@@ -1565,6 +1657,11 @@ fn execute(o: &Options) -> Result<Plan, String> {
             workflow: &workflow,
             history: &history,
             relay,
+            lookup: if managed.is_some() {
+                managed_lookup(&entries)
+            } else {
+                Lookup::default()
+            },
             managed,
             managed_candidates: BTreeMap::new(),
             candidate_failures: CandidateFailures::default(),
@@ -1581,26 +1678,30 @@ fn execute(o: &Options) -> Result<Plan, String> {
         if sources.managed.is_none() {
             return Ok(select(&entries, |id, leg| sources.check(id, leg)));
         }
-        let mut decisions = Vec::new();
-        for job in &entries {
-            for leg in &job.legs {
-                if job.reason.is_none() && leg.unresolved.is_none() && job.gated {
-                    decisions.push(sources.check(&job.id, leg));
-                }
-            }
-        }
-        let mut refreshed = BTreeMap::new();
-        for decision in &mut decisions {
-            if let Ok(proven) = decision {
-                if let Err(reason) = sources.revalidate_managed(proven, &mut refreshed) {
-                    *decision = Err(reason);
-                }
-            }
-        }
+        let mut decisions: Vec<_> = eligible_legs(&entries)
+            .map(|(id, leg)| sources.check(id, leg))
+            .collect();
+        sources.managed_candidates.clear();
+        sources.managed_blobs.clear();
+        revalidate_managed(
+            sources
+                .managed
+                .as_ref()
+                .ok_or(CandidateFailures::UNAVAILABLE)?,
+            &mut sources.lookup,
+            &mut sources.candidate_failures,
+            &mut decisions,
+            deadline,
+        );
         let mut decisions = decisions.into_iter();
-        Ok(select(&entries, |_, _| {
+        let mut plan = select(&entries, |_, _| {
             decisions.next().expect("one decision per eligible leg")
-        }))
+        });
+        let failures = &sources.candidate_failures;
+        plan.report["pass_lookup"] = sources
+            .lookup
+            .report(failures.refused.len(), failures.throttled);
+        Ok(plan)
     })();
     let mut plan = result.unwrap_or_else(|reason| run_all(&reason));
     plan.report["repository"] = json!(repo);
@@ -1650,6 +1751,9 @@ fn publish(o: &Options, plan: &Plan) -> Result<(), String> {
             }
             append("GITHUB_STEP_SUMMARY", &plan.summary)?;
             append("GITHUB_OUTPUT", &output)?;
+            if let Some(counts) = report.get("pass_lookup") {
+                eprintln!("stoop: ci-plan-candidates-v1 {counts}");
+            }
             for entry in &plan.log {
                 let safe = entry
                     .to_string()
@@ -1880,6 +1984,139 @@ jobs:
         let none = select(&entries, |_, _| Err("inputs changed".into()));
         assert_eq!(none.outputs, "skip=,\n");
         assert!(!none.summary.contains(url));
+    }
+
+    #[test]
+    fn late_revalidation_cannot_authorize_a_skip_or_discard_completed_legs() {
+        use crate::pass::{
+            BatchError, BatchPage, BatchResult, CallError, Candidate, CandidateQuery,
+        };
+        use std::cell::Cell;
+
+        struct Timed {
+            now: Cell<Instant>,
+            candidate: Candidate,
+            calls: Cell<usize>,
+        }
+
+        impl BatchClient for Timed {
+            fn now(&self) -> Instant {
+                self.now.get()
+            }
+
+            fn candidates(&self, _: &str, _: Instant) -> Result<Vec<Candidate>, CallError> {
+                panic!("a timeout must not switch protocols")
+            }
+
+            fn batch_candidates(
+                &self,
+                queries: &[CandidateQuery],
+                deadline: Option<Instant>,
+            ) -> Result<Vec<BatchResult>, BatchError> {
+                self.calls.set(self.calls.get() + 1);
+                if self.calls.get() == 2 {
+                    assert_eq!(queries.len(), 1);
+                    assert_eq!(queries[0].key, "slow");
+                    // Even an exact match returned at the deadline is late.
+                    self.now.set(deadline.unwrap());
+                }
+                Ok(queries
+                    .iter()
+                    .map(|query| {
+                        let partial = query.key == "slow" && self.calls.get() == 1;
+                        BatchResult {
+                            key: query.key.clone(),
+                            cursor: query.cursor.clone(),
+                            page: Some(BatchPage {
+                                candidates: if partial {
+                                    Vec::new()
+                                } else {
+                                    vec![self.candidate.clone()]
+                                },
+                                next_cursor: partial.then(|| format!("s-{}", "0".repeat(64))),
+                            }),
+                            refusal: None,
+                        }
+                    })
+                    .collect())
+            }
+        }
+
+        for continuation in [true, false] {
+            let client = Timed {
+                now: Cell::new(Instant::now()),
+                candidate: serde_json::from_value(json!({
+                    "signature":format!("s-{}", "1".repeat(64)),
+                    "origin":{"run_id":"10","run_attempt":1},
+                    "proof_hash":"2".repeat(64),
+                    "contested_by":null,
+                    "pathset":{"id":format!("ps-{}", "3".repeat(64)), "blob_hash":"3".repeat(64)},
+                    "content":format!("c-{}", "4".repeat(64)),
+                }))
+                .unwrap(),
+                calls: Cell::new(0),
+            };
+            let width = if continuation { 3 } else { 17 };
+            let mut keys: Vec<_> = (0..width).map(|i| format!("key-{i}")).collect();
+            let slow = if continuation { 1 } else { 16 };
+            keys[slow] = "slow".into();
+            let mut lookup = Lookup::new(keys.iter().map(String::as_str));
+            let mut decisions: Vec<_> = keys
+                .iter()
+                .map(|key| {
+                    Ok(Proven {
+                        url: String::new(),
+                        durations: vec![None],
+                        managed: vec![ManagedSelection {
+                            key: key.clone(),
+                            run_id: "10".into(),
+                            attempt: 1,
+                            checkout: None,
+                            signature: client.candidate.pass.signature.clone(),
+                            pathset: client.candidate.pathset.clone(),
+                            content: client.candidate.content.clone(),
+                            hash: client.candidate.pass.proof_hash.clone(),
+                        }],
+                        later_managed: Vec::new(),
+                    })
+                })
+                .collect();
+            revalidate_managed(
+                &client,
+                &mut lookup,
+                &mut CandidateFailures::default(),
+                &mut decisions,
+                client.now() + Duration::from_secs(1),
+            );
+            assert_eq!(client.calls.get(), 2);
+            for (i, decision) in decisions.into_iter().enumerate() {
+                assert_eq!(
+                    decision.err().as_deref(),
+                    (i == slow).then_some("budget exhausted")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_gated_resolved_legs_supply_batch_keys_in_first_seen_order() {
+        let mut entries = inventory();
+        let legs = &mut entries[0].legs;
+        legs[0].commands = vec!["third".into(), "first".into()];
+        legs[1].unresolved = Some("unresolved".into());
+        legs[2].commands = vec!["third".into(), "second".into()];
+        legs.truncate(3);
+        let mut ungated = inventory().remove(0);
+        ungated.gated = false;
+        entries.push(ungated);
+        let mut blocked = inventory().remove(0);
+        blocked.reason = Some("not plannable".into());
+        entries.push(blocked);
+        let lookup = managed_lookup(&entries);
+        assert_eq!(
+            lookup.fill("first", |_| false),
+            ["third", "first", "second"]
+        );
     }
 
     #[test]

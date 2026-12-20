@@ -160,6 +160,7 @@ fn run_decision(code: Code, detail: impl Into<String>) -> Decision {
     Decision {
         skip: false,
         code,
+        cause: None,
         detail: detail.into(),
         evidence: None,
         mismatches: vec![],

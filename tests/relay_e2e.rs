@@ -265,6 +265,32 @@ fn same_uid_other_binary_can_publish_through_the_relay() {
 }
 
 #[test]
+fn only_an_unknown_operation_gets_an_unsupported_reply() {
+    let fixture = Fixture::new(false);
+    assert_eq!(
+        fixture.request(json!({"op":"future_candidates","queries":[]})),
+        json!({"type":"error","code":"unsupported","message":"relay does not support this request"})
+    );
+    for malformed in [
+        json!({"op":"batch_candidates","queries":[{"key":"k"}],"deadline_ms":5000}),
+        json!({"op":"batch_candidates","queries":[{"key":"k","cursor":null}]}),
+        json!({"op":"candidates","key":false}),
+        json!({"op":"flush"}),
+    ] {
+        let mut stream = UnixStream::connect(&fixture.socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let data = serde_json::to_vec(&malformed).unwrap();
+        stream
+            .write_all(&(data.len() as u32).to_be_bytes())
+            .unwrap();
+        stream.write_all(&data).unwrap();
+        assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+    }
+}
+
+#[test]
 fn incomplete_frame_has_an_absolute_deadline() {
     let fixture = Fixture::new(false);
     let mut stream = UnixStream::connect(&fixture.socket).unwrap();

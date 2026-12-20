@@ -1,0 +1,714 @@
+//! Prefetch first pages only. An unfinished scan stays private to its phase
+//! until a leg actually needs that key. The final veto check starts over.
+use crate::pass::{
+    BatchError, BatchResult, CallError, Candidate, CandidateQuery, Client, Unsupported,
+    MAX_BATCH_KEYS, MAX_CANDIDATE_PAGES,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+
+pub(super) trait BatchClient {
+    // A successful reply has already passed the client's exact echo, order,
+    // cardinality and candidate page checks.
+    fn batch_candidates(
+        &self,
+        queries: &[CandidateQuery],
+        deadline: Option<Instant>,
+    ) -> Result<Vec<BatchResult>, BatchError>;
+
+    fn candidates(&self, key: &str, deadline: Instant) -> Result<Vec<Candidate>, CallError>;
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn pause_for_retry(&self, start: Instant, end: Instant) -> bool {
+        crate::pass::pause_for_batch_retry(start, end)
+    }
+}
+
+impl BatchClient for Client {
+    fn batch_candidates(
+        &self,
+        queries: &[CandidateQuery],
+        deadline: Option<Instant>,
+    ) -> Result<Vec<BatchResult>, BatchError> {
+        Client::batch_candidates(self, queries, deadline)
+    }
+
+    fn candidates(&self, key: &str, deadline: Instant) -> Result<Vec<Candidate>, CallError> {
+        Client::candidates(self, key, Some(deadline))
+    }
+}
+
+#[derive(Default)]
+struct LookupStats {
+    fallback: Option<&'static str>,
+    discovery_requests: usize,
+    discovery_keys: usize,
+    discovery_pages: usize,
+    revalidation_requests: usize,
+    revalidation_keys: usize,
+    per_key_lookups: usize,
+}
+
+#[derive(Default)]
+pub(super) struct Lookup<'a> {
+    inventory: Vec<&'a str>,
+    position: BTreeMap<&'a str, Position>,
+    partial: BTreeMap<String, Scan>,
+    revalidating: bool,
+    access_failed: bool,
+    stats: LookupStats,
+}
+
+struct Position {
+    index: usize,
+    requested: bool,
+}
+
+struct Scan {
+    cursor: String,
+    pages: usize,
+    rows: Vec<Candidate>,
+}
+
+type Resolution = (String, Result<Vec<Candidate>, CallError>);
+
+fn refusal(code: &str) -> CallError {
+    CallError {
+        code: code.to_owned(),
+        message: String::new(),
+    }
+}
+
+impl<'a> Lookup<'a> {
+    pub fn new(keys: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut lookup = Self::default();
+        for key in keys {
+            lookup.position.entry(key).or_insert_with(|| {
+                let index = lookup.inventory.len();
+                lookup.inventory.push(key);
+                Position {
+                    index,
+                    requested: false,
+                }
+            });
+        }
+        lookup
+    }
+
+    // Only the protocol negotiation, access decision and counters survive.
+    // A selected key can first occur in a leg that did not pass discovery,
+    // so order these reads by first use, not by the original inventory.
+    pub fn begin_revalidation<'b>(&mut self, keys: impl IntoIterator<Item = &'b str>) {
+        let mut fresh = Self::new(
+            keys.into_iter()
+                .map(|key| self.inventory[self.position[key].index]),
+        );
+        fresh.stats = std::mem::take(&mut self.stats);
+        fresh.access_failed = self.access_failed;
+        fresh.revalidating = true;
+        *self = fresh;
+    }
+
+    // Only fill a batch once a leg actually needs a lookup. Wrap to earlier
+    // unsettled keys, but always send the batch in inventory order.
+    pub fn fill(&self, needed: &str, settled: impl Fn(&str) -> bool) -> Vec<&'a str> {
+        let start = self.position[needed].index;
+        let mut keys: Vec<_> = self.inventory[start..]
+            .iter()
+            .chain(&self.inventory[..start])
+            .copied()
+            .filter(|key| !self.partial.contains_key(*key) && !settled(key))
+            .take(MAX_BATCH_KEYS)
+            .collect();
+        keys.sort_unstable_by_key(|key| self.position[*key].index);
+        keys
+    }
+
+    // Count every batch request, but each key only once per phase. A
+    // refused speculative key may be submitted again on a later demand.
+    fn count_request(&mut self, queries: &[CandidateQuery]) {
+        let mut starts = 0;
+        for query in queries {
+            let position = self
+                .position
+                .get_mut(query.key.as_str())
+                .expect("inventory key");
+            if !position.requested {
+                starts += 1;
+                position.requested = true;
+            }
+        }
+        if self.revalidating {
+            self.stats.revalidation_requests += 1;
+            self.stats.revalidation_keys += starts;
+        } else {
+            self.stats.discovery_requests += 1;
+            self.stats.discovery_keys += starts;
+        }
+    }
+
+    fn legacy(
+        &mut self,
+        client: &impl BatchClient,
+        needed: &str,
+        deadline: Instant,
+        probe_service: bool,
+    ) -> Result<Vec<Resolution>, &'static str> {
+        if client.now() >= deadline {
+            return Err("budget exhausted");
+        }
+        self.stats.per_key_lookups += 1;
+        let rows = client.candidates(needed, deadline);
+        if client.now() >= deadline {
+            return Err("budget exhausted");
+        }
+        // An empty 404 can also be a denied tenant on an older service.
+        // Only a successful demand read establishes the legacy contract.
+        if probe_service {
+            if rows.is_ok() {
+                self.stats.fallback = Some("service");
+            } else {
+                self.access_failed = true;
+            }
+        }
+        Ok(vec![(needed.to_owned(), rows)])
+    }
+
+    // One request at a time so completed legs can be decided before another
+    // read spends their budget. Only a marked admission refusal permits a
+    // narrower retry, with the original cursor and transfer deadline.
+    pub fn fetch(
+        &mut self,
+        client: &impl BatchClient,
+        needed: &str,
+        settled: impl Fn(&str) -> bool,
+        deadline: Instant,
+    ) -> Result<Vec<Resolution>, &'static str> {
+        if client.now() >= deadline {
+            return Err("budget exhausted");
+        }
+        if self.access_failed {
+            return Err("hosted pass service unavailable");
+        }
+        if self.stats.fallback.is_some() {
+            return self.legacy(client, needed, deadline, false);
+        }
+        let (mut queries, mut previous) = match self.partial.remove_entry(needed) {
+            Some((key, scan)) => (
+                vec![CandidateQuery {
+                    key,
+                    cursor: Some(scan.cursor),
+                }],
+                Some((scan.pages, scan.rows)),
+            ),
+            None => (
+                self.fill(needed, settled)
+                    .into_iter()
+                    .map(|key| CandidateQuery {
+                        key: key.to_owned(),
+                        cursor: None,
+                    })
+                    .collect(),
+                None,
+            ),
+        };
+        let first = self.stats.discovery_requests == 0 && self.stats.revalidation_requests == 0;
+        let start = client.now();
+        if start >= deadline {
+            return Err("budget exhausted");
+        }
+        let end = deadline.min(start + Duration::from_secs(5));
+        self.count_request(&queries);
+        let mut response = client.batch_candidates(&queries, Some(end));
+        if matches!(&response, Err(BatchError::Call(e)) if e.code == "admission_limited") {
+            queries.retain(|q| q.key == needed);
+            // Do not downgrade or resend speculative keys on a failed retry.
+            response =
+                if client.now() < end && client.pause_for_retry(start, end) && client.now() < end {
+                    self.count_request(&queries);
+                    match client.batch_candidates(&queries, Some(end)) {
+                        Ok(rows)
+                            if client.now() < end
+                                && rows.first().is_some_and(|r| r.page.is_some()) =>
+                        {
+                            Ok(rows)
+                        }
+                        _ => Err(BatchError::Call(refusal("rate_limited"))),
+                    }
+                } else {
+                    Err(BatchError::Call(refusal("rate_limited")))
+                };
+        }
+        if client.now() >= deadline {
+            return Err("budget exhausted");
+        }
+        if client.now() >= end && !matches!(&response, Err(BatchError::Call(_))) {
+            response = Err(BatchError::Call(refusal("unavailable")));
+        }
+        let results = match response {
+            Ok(results) => results,
+            Err(BatchError::Unsupported(Unsupported::Service)) => {
+                self.partial.clear();
+                return self.legacy(client, needed, deadline, true);
+            }
+            Err(BatchError::Unsupported(Unsupported::LegacyEof)) if !first => {
+                // A relay that has already answered a request may have paid
+                // for these reads. A lost response is not a version signal.
+                return Ok(queries
+                    .into_iter()
+                    .map(|q| (q.key, Err(refusal("unavailable"))))
+                    .collect());
+            }
+            Err(BatchError::Unsupported(Unsupported::Relay | Unsupported::LegacyEof)) => {
+                self.stats.fallback = Some("relay");
+                self.partial.clear();
+                return self.legacy(client, needed, deadline, false);
+            }
+            Err(BatchError::Call(error)) if error.code == "rate_limited" => {
+                return Ok(vec![(needed.to_owned(), Err(error))]);
+            }
+            Err(BatchError::Call(error)) => {
+                return Ok(queries
+                    .into_iter()
+                    .map(|q| (q.key, Err(refusal(&error.code))))
+                    .collect());
+            }
+        };
+        let mut resolved = Vec::with_capacity(results.len());
+        for result in results {
+            let Some(page) = result.page else {
+                resolved.push((result.key, Err(refusal("unavailable"))));
+                continue;
+            };
+            if !self.revalidating {
+                self.stats.discovery_pages += 1;
+            }
+            // A continuation request contains only the demanded key.
+            let (pages, mut rows) = previous.take().unwrap_or_default();
+            let pages = pages + 1;
+            if pages == MAX_CANDIDATE_PAGES && page.next_cursor.is_some() {
+                resolved.push((result.key, Err(refusal("too_large"))));
+                continue;
+            }
+            if rows.is_empty() {
+                rows = page.candidates;
+            } else {
+                rows.extend(page.candidates);
+            }
+            match page.next_cursor {
+                Some(cursor) => {
+                    self.partial.insert(
+                        result.key,
+                        Scan {
+                            cursor,
+                            pages,
+                            rows,
+                        },
+                    );
+                }
+                None => resolved.push((result.key, Ok(rows))),
+            }
+        }
+        Ok(resolved)
+    }
+
+    pub fn report(&self, refused_keys: usize, throttled: bool) -> Value {
+        json!({
+            "mode": if self.stats.fallback.is_none() { "batch" } else { "per_key" },
+            "fallback": self.stats.fallback,
+            "discovery_requests": self.stats.discovery_requests,
+            "discovery_keys": self.stats.discovery_keys,
+            "discovery_pages": self.stats.discovery_pages,
+            "revalidation_requests": self.stats.revalidation_requests,
+            "revalidation_keys": self.stats.revalidation_keys,
+            "per_key_lookups": self.stats.per_key_lookups,
+            "refused_keys": refused_keys,
+            "throttled": throttled,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pass::{BatchPage, KeyRefusal};
+    use std::cell::{Cell, RefCell};
+
+    struct Fake<F> {
+        answer: F,
+        calls: RefCell<Vec<Vec<CandidateQuery>>>,
+        legacy: RefCell<Vec<String>>,
+        denied: bool,
+        pauses: Cell<usize>,
+        start: Instant,
+        deadline: Instant,
+    }
+
+    fn fake<F>(answer: F) -> Fake<F>
+    where
+        F: Fn(&[CandidateQuery], usize) -> Result<Vec<BatchResult>, BatchError>,
+    {
+        let start = Instant::now();
+        Fake {
+            answer,
+            calls: RefCell::default(),
+            legacy: RefCell::default(),
+            denied: false,
+            pauses: Cell::new(0),
+            start,
+            deadline: start + Duration::from_secs(60),
+        }
+    }
+
+    impl<F> BatchClient for Fake<F>
+    where
+        F: Fn(&[CandidateQuery], usize) -> Result<Vec<BatchResult>, BatchError>,
+    {
+        fn batch_candidates(
+            &self,
+            queries: &[CandidateQuery],
+            deadline: Option<Instant>,
+        ) -> Result<Vec<BatchResult>, BatchError> {
+            assert_eq!(
+                deadline,
+                Some(self.deadline.min(self.start + Duration::from_secs(5)))
+            );
+            let mut calls = self.calls.borrow_mut();
+            calls.push(queries.to_vec());
+            (self.answer)(queries, calls.len())
+        }
+
+        fn candidates(&self, key: &str, deadline: Instant) -> Result<Vec<Candidate>, CallError> {
+            assert_eq!(deadline, self.deadline);
+            self.legacy.borrow_mut().push(key.to_owned());
+            if self.denied {
+                Err(refusal("unavailable"))
+            } else {
+                Ok(Vec::new())
+            }
+        }
+
+        fn now(&self) -> Instant {
+            self.start
+        }
+
+        fn pause_for_retry(&self, start: Instant, end: Instant) -> bool {
+            assert_eq!(start, self.start);
+            assert_eq!(end, self.deadline.min(start + Duration::from_secs(5)));
+            self.pauses.set(self.pauses.get() + 1);
+            true
+        }
+    }
+
+    fn page(query: &CandidateQuery, number: usize, more: bool) -> BatchResult {
+        let signature = format!("s-{number:064x}");
+        let candidate = serde_json::from_value(json!({
+            "signature": signature, "proof_hash": "1".repeat(64),
+            "origin": {"run_id": "10", "run_attempt": 1}, "contested_by": null,
+            "pathset": {"id": format!("ps-{}", "2".repeat(64)), "blob_hash": "2".repeat(64)},
+            "content": format!("c-{}", "3".repeat(64)),
+        }))
+        .unwrap();
+        BatchResult {
+            key: query.key.clone(),
+            cursor: query.cursor.clone(),
+            page: Some(BatchPage {
+                candidates: vec![candidate],
+                next_cursor: more.then_some(signature),
+            }),
+            refusal: None,
+        }
+    }
+
+    #[test]
+    fn forty_keys_take_three_lazy_batches_then_three_fresh_batches() {
+        let inventory: Vec<_> = (0..40).map(|i| format!("key-{i}")).collect();
+        let keys: Vec<_> = inventory.iter().map(String::as_str).collect();
+        let mut lookup = Lookup::new(keys.iter().copied().chain(keys.iter().copied()));
+        let client = fake(|queries, n| Ok(queries.iter().map(|q| page(q, n, false)).collect()));
+        let collect = |lookup: &mut Lookup<'_>| {
+            let mut cache = BTreeMap::new();
+            for key in &keys {
+                if cache.contains_key(*key) {
+                    continue;
+                }
+                let fetched = lookup
+                    .fetch(&client, key, |k| cache.contains_key(k), client.deadline)
+                    .unwrap();
+                for (key, rows) in fetched {
+                    cache.insert(key, rows.unwrap());
+                }
+            }
+            cache
+        };
+        let cache = collect(&mut lookup);
+        assert_eq!(cache.len(), 40);
+        assert_eq!(client.calls.borrow().len(), 3);
+        lookup.begin_revalidation(keys.iter().copied());
+        let fresh = collect(&mut lookup);
+        assert_eq!(fresh.len(), 40);
+        for (key, rows) in fresh {
+            assert_ne!(rows, cache[&key]);
+        }
+        let calls = client.calls.borrow();
+        assert_eq!(calls.len(), 6);
+        assert_eq!(calls[..3], calls[3..]);
+        for (batch, expected) in calls[..3].iter().zip(keys.chunks(16)) {
+            assert_eq!(
+                batch.iter().map(|q| q.key.as_str()).collect::<Vec<_>>(),
+                expected
+            );
+            assert!(batch.iter().all(|q| q.cursor.is_none()));
+        }
+        assert_eq!(lookup.stats.discovery_keys, 40);
+        assert_eq!(lookup.stats.revalidation_keys, 40);
+        assert_eq!(lookup.stats.per_key_lookups, 0);
+        assert_eq!(
+            lookup.fill(keys[39], |key| key != keys[39] && key != keys[1]),
+            [keys[1], keys[39]]
+        );
+    }
+
+    #[test]
+    fn only_demanded_continuations_run_and_a_refusal_discards_prior_pages() {
+        let keys = ["first", "second", "third"];
+        let client = fake(|q, n| match n {
+            1 => Ok(vec![
+                page(&q[0], 10, true),
+                page(&q[1], 20, false),
+                page(&q[2], 30, true),
+            ]),
+            2 => {
+                assert_eq!(q.len(), 1);
+                assert_eq!(q[0].key, "first");
+                assert_eq!(q[0].cursor, Some(format!("s-{:064x}", 10)));
+                Ok(vec![page(&q[0], 11, false)])
+            }
+            3 => {
+                assert_eq!(q.len(), 1);
+                assert_eq!(q[0].key, "third");
+                assert_eq!(q[0].cursor, Some(format!("s-{:064x}", 30)));
+                Ok(vec![BatchResult {
+                    key: q[0].key.clone(),
+                    cursor: q[0].cursor.clone(),
+                    page: None,
+                    refusal: Some(KeyRefusal::Invalid),
+                }])
+            }
+            _ => panic!("unexpected request"),
+        });
+        let mut lookup = Lookup::new(keys);
+        let mut read = |key| {
+            lookup
+                .fetch(&client, key, |_| false, client.deadline)
+                .unwrap()
+        };
+        let second = read("second");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].0, "second");
+        assert_eq!(client.calls.borrow().len(), 1);
+        let first = read("first");
+        assert_eq!(first[0].1.as_ref().unwrap().len(), 2);
+        assert_eq!(client.calls.borrow().len(), 2);
+        let third = read("third");
+        assert_eq!(third[0].1.as_ref().unwrap_err().code, "unavailable");
+        assert_eq!(lookup.stats.discovery_keys, 3);
+        assert_eq!(lookup.stats.discovery_pages, 4);
+    }
+
+    #[test]
+    fn revalidation_uses_first_needed_order_and_never_inherits_pending_pages() {
+        let mut lookup = Lookup::new(["a", "b", "c"]);
+        let client = fake(|queries, n| {
+            Ok(queries
+                .iter()
+                .map(|q| page(q, n, n == 1 && q.key != "b"))
+                .collect())
+        });
+        let discovery = lookup
+            .fetch(&client, "b", |_| false, client.deadline)
+            .unwrap();
+        assert_eq!(discovery.len(), 1);
+        lookup.begin_revalidation(["c", "a", "c"]);
+        let fresh = lookup
+            .fetch(&client, "c", |_| false, client.deadline)
+            .unwrap();
+        assert_eq!(fresh.len(), 2);
+        let calls = client.calls.borrow();
+        assert_eq!(calls[1][0].key, "c");
+        assert_eq!(calls[1][1].key, "a");
+        assert!(calls[1].iter().all(|q| q.cursor.is_none()));
+        assert!(fresh
+            .iter()
+            .all(|(_, rows)| rows.as_ref().unwrap().len() == 1));
+    }
+
+    #[test]
+    fn page_limit_rejects_only_the_key_that_needs_another_page() {
+        let mut lookup = Lookup::new(["endless", "last-page"]);
+        let client = fake(|queries, _| {
+            Ok(queries
+                .iter()
+                .map(|q| {
+                    let n = q
+                        .cursor
+                        .as_ref()
+                        .map_or(1, |s| usize::from_str_radix(&s[2..], 16).unwrap() + 1);
+                    page(q, n, q.key == "endless" || n < MAX_CANDIDATE_PAGES)
+                })
+                .collect())
+        });
+        let mut scan = |key| loop {
+            let mut rows = lookup
+                .fetch(&client, key, |_| false, client.deadline)
+                .unwrap();
+            if let Some((resolved, result)) = rows.pop() {
+                assert_eq!(key, resolved);
+                break result;
+            }
+        };
+        assert_eq!(scan("endless").unwrap_err().code, "too_large");
+        assert_eq!(client.calls.borrow().len(), 64);
+        assert_eq!(scan("last-page").unwrap().len(), 64);
+        assert_eq!(client.calls.borrow().len(), 127);
+    }
+
+    #[test]
+    fn only_the_first_eof_negotiates_legacy_and_explicit_relay_refusal_still_works() {
+        let keys = ["a", "b"];
+        let client = fake(|q, n| match n {
+            1 | 3 => Err(BatchError::Unsupported(Unsupported::LegacyEof)),
+            2 => Ok(vec![page(&q[0], 1, true), page(&q[1], 1, true)]),
+            _ => Err(BatchError::Unsupported(Unsupported::Relay)),
+        });
+        let mut legacy = Lookup::new(keys);
+        legacy
+            .fetch(&client, "a", |_| false, client.deadline)
+            .unwrap();
+        assert_eq!(legacy.stats.fallback, Some("relay"));
+        let mut next = Lookup::new(keys);
+        let mut read = |key| {
+            next.fetch(&client, key, |_| false, client.deadline)
+                .unwrap()
+        };
+        assert!(read("a").is_empty());
+        assert_eq!(read("a")[0].1.as_ref().unwrap_err().code, "unavailable");
+        assert_eq!(client.legacy.borrow().as_slice(), ["a"]);
+        assert!(read("b")[0].1.is_ok());
+        assert_eq!(next.stats.fallback, Some("relay"));
+        assert_eq!(client.legacy.borrow().as_slice(), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_prior_error_also_rules_out_legacy_eof_fallback() {
+        let client = fake(|_, n| match n {
+            1 => Err(BatchError::Call(refusal("unavailable"))),
+            _ => Err(BatchError::Unsupported(Unsupported::LegacyEof)),
+        });
+        let mut lookup = Lookup::new(["a", "b"]);
+        for key in ["a", "b"] {
+            let rows = lookup
+                .fetch(&client, key, |k| k != key, client.deadline)
+                .unwrap();
+            assert_eq!(rows[0].1.as_ref().unwrap_err().code, "unavailable");
+        }
+        assert!(client.legacy.borrow().is_empty());
+        assert_eq!(lookup.stats.fallback, None);
+    }
+
+    #[test]
+    fn an_ambiguous_service_refusal_needs_a_successful_legacy_read() {
+        for denied in [true, false] {
+            let mut lookup = Lookup::new(["other", "needed"]);
+            let mut client = fake(|_, _| Err(BatchError::Unsupported(Unsupported::Service)));
+            client.denied = denied;
+            let probe = lookup
+                .fetch(&client, "needed", |_| false, client.deadline)
+                .unwrap();
+            assert_eq!(probe.len(), 1);
+            assert_eq!(probe[0].0, "needed");
+            assert_eq!(probe[0].1.is_err(), denied);
+            let next = lookup.fetch(&client, "other", |_| false, client.deadline);
+            assert_eq!(client.calls.borrow().len(), 1);
+            if denied {
+                assert_eq!(next.unwrap_err(), "hosted pass service unavailable");
+                assert_eq!(lookup.stats.fallback, None);
+                assert_eq!(client.legacy.borrow().as_slice(), ["needed"]);
+            } else {
+                assert!(next.unwrap()[0].1.is_ok());
+                assert_eq!(lookup.stats.fallback, Some("service"));
+                assert_eq!(client.legacy.borrow().as_slice(), ["needed", "other"]);
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_marked_refusal_retries_only_the_demanded_key_and_cursor() {
+        let client = fake(|q, n| match n {
+            1 | 3 => Err(BatchError::Call(refusal("admission_limited"))),
+            _ => Ok(vec![page(&q[0], n, n == 2)]),
+        });
+        let mut lookup = Lookup::new(["other", "needed"]);
+        let first = lookup
+            .fetch(&client, "needed", |_| false, client.deadline)
+            .unwrap();
+        assert!(first.is_empty());
+        let rows = lookup
+            .fetch(&client, "needed", |_| false, client.deadline)
+            .unwrap();
+        assert_eq!(rows[0].1.as_ref().unwrap().len(), 2);
+        let other = lookup
+            .fetch(&client, "other", |k| k == "needed", client.deadline)
+            .unwrap();
+        assert_eq!(other[0].0, "other");
+        let calls = client.calls.borrow();
+        assert_eq!(calls[0].len(), 2);
+        assert_eq!(calls[1].as_slice(), &calls[0][1..]);
+        assert_eq!(calls[2], calls[3]);
+        assert_eq!(calls[2][0].cursor, Some(format!("s-{:064x}", 2)));
+        assert_eq!(client.pauses.get(), 2);
+        assert_eq!(lookup.stats.discovery_requests, 5);
+        assert_eq!(lookup.stats.discovery_keys, 2);
+    }
+
+    #[test]
+    fn an_unmarked_throttle_or_failed_retry_never_replays_a_batch() {
+        for code in ["rate_limited", "admission_limited"] {
+            for failure in ["rate_limited", "unavailable", "eof"] {
+                let mut client = fake(|_, n| match (n, failure) {
+                    (1, _) => Err(BatchError::Call(refusal(code))),
+                    (_, "eof") => Err(BatchError::Unsupported(Unsupported::LegacyEof)),
+                    _ => Err(BatchError::Call(refusal(failure))),
+                });
+                client.deadline = client.start + Duration::from_secs(1);
+                let mut lookup = Lookup::new(["a", "b"]);
+                let rows = lookup
+                    .fetch(&client, "b", |_| false, client.deadline)
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].0, "b");
+                assert_eq!(rows[0].1.as_ref().unwrap_err().code, "rate_limited");
+                let retries = usize::from(code == "admission_limited");
+                assert_eq!(client.pauses.get(), retries);
+                assert_eq!(client.calls.borrow().len(), 1 + retries);
+                assert!(client.legacy.borrow().is_empty());
+                assert_eq!(lookup.stats.fallback, None);
+            }
+        }
+    }
+
+    #[test]
+    fn expired_budget_starts_no_lookup() {
+        let mut lookup = Lookup::new(["key"]);
+        let client = fake(|_, _| panic!("called beyond the planner deadline"));
+        let fetched = lookup.fetch(&client, "key", |_| false, client.start);
+        assert_eq!(fetched.unwrap_err(), "budget exhausted");
+        assert!(client.calls.borrow().is_empty());
+    }
+}

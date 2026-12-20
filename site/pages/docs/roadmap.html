@@ -16,7 +16,14 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.21.10</h2>
+<h2 id="shipped">Released in 0.21.11</h2>
+<ul>
+  <li>Shared passes check Git directory listings and untracked paths the same way as local passes. A new tracked file still invalidates a check that depended on its absence.</li>
+  <li>The planner looks up as many as 16 commands in one request, then checks the selected passes again before omitting a job. A refusal keeps the check in the run.</li>
+  <li>Job logs distinguish a refused initial lookup from a failed delivery. The relay can retry a publication step when the service confirms it refused the request before processing it.</li>
+</ul>
+
+<h2 id="release-0-21-10">Released in 0.21.10</h2>
 <ul>
   <li>CI reports distinguish cache uploads from time saved. They can also identify a failed command after a lookup timeout and a command restarted after a peer handoff when the job recorded one unambiguous execution.</li>
 </ul>

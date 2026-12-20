@@ -556,6 +556,9 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
     let mut decisions: BTreeMap<String, usize> = BTreeMap::new();
     let mut marker_lines = 0;
     let mut handoff_retry = false;
+    let mut unavailable_runs = 0;
+    let mut receipts = 0;
+    let mut retry_recorded = false;
     let mut deadlines = BTreeSet::new();
     let mut unkeyed_timeouts = 0;
     let mut recording_evidence = false;
@@ -620,6 +623,7 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
             .or_else(|| body.strip_prefix("stoop: ci-pass-v2 "))
         {
             let parts: Vec<_> = rest.split_ascii_whitespace().collect();
+            receipts += 1;
             if parts.len() >= 4
                 && key(parts[0]).is_some()
                 && valid_sha(parts[1])
@@ -628,6 +632,14 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
                     .strip_prefix("p-")
                     .is_some_and(|x| x.len() == 32 && x.bytes().all(|b| b.is_ascii_hexdigit()))
             {
+                // A failed final lookup can restart a stopped command with
+                // the same refusal as its first lookup. Require the recorded
+                // pass for this key after both starts, before either clock.
+                retry_recorded = unavailable_runs == 2
+                    && decisions.get(parts[2]) == Some(&2)
+                    && times.is_empty()
+                    && pairs.is_empty()
+                    && e.totals.is_none();
                 e.families
                     .insert((parts[0].to_string(), parts[1].to_ascii_lowercase()));
             }
@@ -795,6 +807,9 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
         {
             if let Some((k, detail)) = rest.split_once(": ") {
                 if let Some(k) = key(k) {
+                    if detail == "pass store unavailable" && body.starts_with("stoop: run ") {
+                        unavailable_runs += 1;
+                    }
                     // A peer stop whose final recheck failed restarts the
                     // same invocation. It has one ledger row and one clock.
                     handoff_retry |= detail == "inputs changed during peer handoff"
@@ -871,7 +886,7 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
             }
         }
     }
-    if handoff_retry
+    if (handoff_retry || (retry_recorded && receipts == 1))
         && marker_lines == 2
         && cmds.len() == 1
         && !e.malformed
@@ -895,6 +910,8 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
                     "untraced",
                     "exited_early",
                     "ran",
+                    "would_skip",
+                    "unrecorded",
                     "saved_ms",
                 ]
                 .iter()
@@ -902,9 +919,14 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
                 && times.get(k).is_some_and(|v| {
                     v.len() == 1 && t["command_ms"] == v[0] && v[0] <= MAX_COMPARISON_MS
                 })
-                && pairs
-                    .get(k)
-                    .is_some_and(|v| v.len() == 1 && v[0].0 == "run" && v[0].2 <= times[k][0])
+                && pairs.get(k).is_some_and(|v| {
+                    // A retried lookup without an explicit handoff marker
+                    // needs distinct cumulative and completed-command clocks.
+                    v.len() == 1
+                        && v[0].0 == "run"
+                        && v[0].2 <= times[k][0]
+                        && (handoff_retry || v[0].2 < times[k][0])
+                })
             {
                 decisions.insert(k.clone(), 1);
             }
@@ -2066,6 +2088,41 @@ mod tests {
             ),
         ] {
             assert_eq!(fallback_report(&ambiguous, &t)["comparison"]["matched"], 0);
+        }
+    }
+
+    #[test]
+    fn a_repeated_unavailable_lookup_requires_one_bound_pass_and_both_clocks() {
+        let mut totals = untraced_totals(18);
+        totals["untraced"] = json!(0);
+        totals["recorded"] = json!(1);
+        let start = "stoop: run test/abc-1: pass store unavailable\n";
+        let receipt = format!(
+            "stoop: ci-pass-v1 test {} test/abc-1 p-{}\n",
+            "a".repeat(40),
+            "b".repeat(32)
+        );
+        let clock = V1.replace(":12", ":18");
+        let log = format!("{start}{start}{receipt}{clock}{V3}");
+        let result = fallback_report(&log, &totals);
+        assert_eq!(result["comparison"]["matched"], 1);
+        assert_eq!(result["comparison"]["with_ms"], 13);
+        assert_eq!(result["comparison"]["without_ms"], 13);
+        assert_eq!(result["savings"]["realized_ms"], 0);
+        for invalid in [
+            log.replace(&receipt, ""),
+            log.replace(&receipt, &receipt.replace("test/abc-1", "test/wrong")),
+            format!("{log}{receipt}"),
+            format!("{start}{receipt}{start}{clock}{V3}"),
+            format!("{start}{start}{clock}{V3}{receipt}"),
+            log.replacen("pass store unavailable", "different input", 1),
+            log.replace(":13", ":18"),
+            log.replace(":18", ":19"),
+        ] {
+            assert_eq!(
+                fallback_report(&invalid, &totals)["comparison"]["matched"],
+                0
+            );
         }
     }
 

@@ -20,6 +20,9 @@ pub(crate) const MAX_PATHSET_PAGES: usize = 64;
 pub(crate) const MAX_CANDIDATES_PER_PAGE: usize = 16;
 pub(crate) const MAX_CANDIDATE_PAGES: usize = 64;
 pub(crate) const MAX_FIND_CANDIDATES: usize = 256;
+pub(crate) const MAX_BATCH_KEYS: usize = 16;
+pub(crate) const BATCH_UNSUPPORTED: &str = "pass service does not support batch lookups";
+pub(crate) const UNSUPPORTED_REQUEST: &str = "relay does not support this request";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct PathEntry {
@@ -199,6 +202,77 @@ pub(crate) struct CandidatePage {
     pub next_cursor: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CandidateQuery {
+    pub key: String,
+    #[serde(deserialize_with = "deserialize_required_option")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum KeyRefusal {
+    Invalid,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BatchPage {
+    pub candidates: Vec<Candidate>,
+    #[serde(deserialize_with = "deserialize_required_option")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BatchResult {
+    pub key: String,
+    #[serde(deserialize_with = "deserialize_required_option")]
+    pub cursor: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
+    pub page: Option<BatchPage>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
+    pub refusal: Option<KeyRefusal>,
+}
+
+#[cfg(unix)]
+pub(crate) fn valid_queries(queries: &[CandidateQuery]) -> bool {
+    (1..=MAX_BATCH_KEYS).contains(&queries.len())
+        && queries.iter().enumerate().all(|(i, query)| {
+            !query.key.is_empty()
+                && query.cursor.as_deref().is_none_or(valid_candidate_cursor)
+                && !queries[..i].iter().any(|other| other.key == query.key)
+        })
+}
+
+#[cfg(unix)]
+pub(crate) fn valid_batch(queries: &[CandidateQuery], results: &[BatchResult]) -> bool {
+    results.len() == queries.len()
+        && queries.iter().zip(results).all(|(query, result)| {
+            result.key == query.key
+                && result.cursor == query.cursor
+                && match (&result.page, result.refusal) {
+                    (Some(page), None) => valid_candidate_page(
+                        &page.candidates,
+                        query.cursor.as_deref(),
+                        page.next_cursor.as_deref(),
+                    ),
+                    (None, Some(_)) => true,
+                    _ => false,
+                }
+        })
+}
+
 fn deserialize_present_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -273,6 +347,53 @@ impl FailureReason {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub(crate) struct StageCount {
+    pub retried: u64,
+    pub failed: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub(crate) struct Stages {
+    pub missing: StageCount,
+    pub upload: StageCount,
+    pub finalize: StageCount,
+    pub publish: StageCount,
+    pub contradict: StageCount,
+}
+
+impl Stages {
+    pub(crate) fn is_zero(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub(crate) fn counts(&self) -> [(&'static str, &StageCount); 5] {
+        [
+            ("missing", &self.missing),
+            ("upload", &self.upload),
+            ("finalize", &self.finalize),
+            ("publish", &self.publish),
+            ("contradict", &self.contradict),
+        ]
+    }
+
+    // Snapshots from the same instance take maxima; independent work adds.
+    pub(crate) fn merge(&mut self, other: &Self, combine: fn(u64, u64) -> u64) {
+        for (current, incoming) in [
+            (&mut self.missing, &other.missing),
+            (&mut self.upload, &other.upload),
+            (&mut self.finalize, &other.finalize),
+            (&mut self.publish, &other.publish),
+            (&mut self.contradict, &other.contradict),
+        ] {
+            current.retried = combine(current.retried, incoming.retried);
+            current.failed = combine(current.failed, incoming.failed);
+        }
+    }
+}
+
 /// Cumulative delivery counts from one relay process.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct FlushSnapshot {
@@ -284,6 +405,8 @@ pub(crate) struct FlushSnapshot {
     pub pending: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<FailureReason>,
+    #[serde(default, skip_serializing_if = "Stages::is_zero")]
+    pub stages: Stages,
 }
 
 impl FlushSnapshot {
@@ -296,6 +419,14 @@ impl FlushSnapshot {
                     done <= self.publish_queued && self.publish_queued - done <= self.pending
                 })
             && self.publish_failed <= self.failed
+            && self.stages.publish.failed <= self.publish_failed
+            && self
+                .stages
+                .counts()
+                .iter()
+                .map(|(_, count)| u128::from(count.failed))
+                .sum::<u128>()
+                <= u128::from(self.failed)
             && (self.failure_reason.is_none() || self.failed > 0)
     }
 }
@@ -319,6 +450,10 @@ pub(crate) enum Request {
         key: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<String>,
+    },
+    BatchCandidates {
+        queries: Vec<CandidateQuery>,
+        deadline_ms: u64,
     },
     Find {
         key: String,
@@ -364,6 +499,8 @@ pub(crate) enum Request {
         deadline_ms: u64,
     },
     Stop,
+    #[serde(other)]
+    Unsupported,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -378,6 +515,9 @@ pub(crate) enum Response {
         candidates: Vec<Candidate>,
         #[serde(deserialize_with = "deserialize_required_option")]
         next_cursor: Option<String>,
+    },
+    BatchCandidates {
+        results: Vec<BatchResult>,
     },
     Found {
         passes: Vec<Pass>,
@@ -404,8 +544,22 @@ pub(crate) enum Response {
 }
 
 pub(crate) fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<T> {
+    read_frame_or_eof(reader)?.ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+}
+
+// A legacy relay closes on an unknown operation. Only an EOF before the
+// first byte is that compatibility signal; a truncated frame is an error.
+fn read_frame_or_eof<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<Option<T>> {
     let mut prefix = [0; 4];
-    reader.read_exact(&mut prefix)?;
+    let read = loop {
+        match reader.read(&mut prefix) {
+            Ok(0) => return Ok(None),
+            Ok(n) => break n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    reader.read_exact(&mut prefix[read..])?;
     let len = u32::from_be_bytes(prefix) as usize;
     if len == 0 || len > MAX_FRAME {
         return Err(io::Error::new(
@@ -415,7 +569,9 @@ pub(crate) fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> io::Res
     }
     let mut bytes = vec![0; len];
     reader.read_exact(&mut bytes)?;
-    serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 pub(crate) fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> io::Result<()> {
@@ -495,6 +651,33 @@ pub(crate) struct CallError {
 }
 
 #[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Unsupported {
+    // Only the planner knows whether a previous batch already succeeded.
+    LegacyEof,
+    Relay,
+    Service,
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) enum BatchError {
+    Unsupported(Unsupported),
+    Call(CallError),
+}
+
+#[cfg(unix)]
+impl From<io::Error> for BatchError {
+    fn from(error: io::Error) -> Self {
+        Self::Call(if error.kind() == io::ErrorKind::InvalidData {
+            invalid_response()
+        } else {
+            CallError::from(error)
+        })
+    }
+}
+
+#[cfg(unix)]
 impl std::fmt::Display for CallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {}", self.code, self.message)
@@ -522,15 +705,37 @@ enum CandidateRead {
     Watch,
 }
 
+// Spread competing jobs across the next second of refills (30/s). Leave
+// enough of the original call budget for another round trip at the same cost.
+#[cfg(unix)]
+pub(crate) fn pause_for_batch_retry(start: Instant, end: Instant) -> bool {
+    use ring::rand::SecureRandom;
+
+    let end = end.min(start + CALL_TIMEOUT);
+    if Instant::now() >= end {
+        return false;
+    }
+    let mut bytes = [0; 4];
+    if ring::rand::SystemRandom::new().fill(&mut bytes).is_err() {
+        return false;
+    }
+    let wait = Duration::from_micros(100_000 + u64::from(u32::from_ne_bytes(bytes)) % 900_000);
+    let now = Instant::now();
+    let expected = now.duration_since(start);
+    if end.saturating_duration_since(now) <= wait + expected {
+        return false;
+    }
+    std::thread::sleep(wait);
+    Instant::now() < end
+}
+
 #[cfg(unix)]
 impl CandidateRead {
-    fn page(
+    fn page<T>(
         self,
         overall: Option<Instant>,
-        mut read: impl FnMut(Instant) -> Result<CandidatePage, CallError>,
-    ) -> Result<CandidatePage, CallError> {
-        use ring::rand::SecureRandom;
-
+        mut read: impl FnMut(Instant) -> Result<T, CallError>,
+    ) -> Result<T, CallError> {
         let start = Instant::now();
         let end = overall.map_or(start + CALL_TIMEOUT, |d| d.min(start + CALL_TIMEOUT));
         let mut refused = match read(end) {
@@ -538,19 +743,7 @@ impl CandidateRead {
             result => return result,
         };
 
-        // The service refills one token per 100 ms. Spread competing jobs
-        // across the next second, leaving room for another round trip.
-        let mut bytes = [0; 4];
-        if ring::rand::SystemRandom::new().fill(&mut bytes).is_err() {
-            return Err(refused);
-        }
-        let wait = Duration::from_micros(100_000 + u64::from(u32::from_ne_bytes(bytes)) % 900_000);
-        let now = Instant::now();
-        if end.saturating_duration_since(now) <= wait + now.duration_since(start) {
-            return Err(refused);
-        }
-        std::thread::sleep(wait);
-        if Instant::now() >= end {
+        if !pause_for_batch_retry(start, end) {
             return Err(refused);
         }
         match read(end) {
@@ -644,6 +837,84 @@ impl Client {
             candidates,
             next_cursor,
         })
+    }
+
+    pub(crate) fn batch_candidates(
+        &self,
+        queries: &[CandidateQuery],
+        deadline: Option<Instant>,
+    ) -> Result<Vec<BatchResult>, BatchError> {
+        #[derive(Serialize)]
+        struct BatchRequest<'a> {
+            op: &'static str,
+            queries: &'a [CandidateQuery],
+            deadline_ms: u64,
+        }
+        // Reject extra fields on these envelopes without tightening the
+        // older, extensible response types (in particular flush snapshots).
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+        enum Reply {
+            BatchCandidates { results: Vec<BatchResult> },
+            Error { code: String, message: String },
+        }
+
+        if !valid_queries(queries) {
+            return Err(BatchError::Call(invalid_response()));
+        }
+        // The planner, not this transport, can narrow a refused batch to the
+        // demanded key. Account for the connection before sending its budget.
+        let start = Instant::now();
+        let limit = start + CALL_TIMEOUT;
+        let end = deadline.map_or(limit, |d| d.min(limit));
+        if end <= start {
+            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+        }
+        let mut stream = connect_until(&self.socket, end)?;
+        let deadline_ms = end.saturating_duration_since(Instant::now()).as_millis() as u64;
+        if deadline_ms == 0 {
+            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+        }
+        let request = BatchRequest {
+            op: "batch_candidates",
+            queries,
+            deadline_ms,
+        };
+        write_frame_until(&mut stream, &request, end)?;
+        let reply = read_frame_or_eof(&mut DeadlineStream {
+            stream: &mut stream,
+            deadline: end,
+        })?;
+        match reply {
+            None => Err(BatchError::Unsupported(Unsupported::LegacyEof)),
+            Some(Reply::Error { code, message }) if code == "unsupported" => {
+                Err(BatchError::Unsupported(if message == BATCH_UNSUPPORTED {
+                    Unsupported::Service
+                } else {
+                    Unsupported::Relay
+                }))
+            }
+            Some(Reply::Error { code, .. })
+                if matches!(
+                    code.as_str(),
+                    "unauthenticated"
+                        | "invalid"
+                        | "unavailable"
+                        | "admission_limited"
+                        | "rate_limited"
+                        | "too_large"
+                ) =>
+            {
+                Err(BatchError::Call(CallError {
+                    code,
+                    message: "batch candidate lookup failed".into(),
+                }))
+            }
+            Some(Reply::BatchCandidates { results }) if valid_batch(queries, &results) => {
+                Ok(results)
+            }
+            _ => Err(BatchError::Call(invalid_response())),
+        }
     }
 
     pub(crate) fn preflight(
@@ -1276,7 +1547,7 @@ pub(crate) fn connect_until(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[cfg(unix)]
@@ -1451,6 +1722,276 @@ mod tests {
         (Client { socket: path }, server, root)
     }
 
+    // Feed the same valid and mutated documents to both transport boundaries.
+    #[cfg(unix)]
+    pub(crate) fn batch_cases() -> (
+        Vec<CandidateQuery>,
+        serde_json::Value,
+        Vec<serde_json::Value>,
+    ) {
+        use serde_json::{json, Value};
+        let before = format!("s-{:064x}", 1);
+        let queries = vec![
+            CandidateQuery {
+                key: "a".into(),
+                cursor: None,
+            },
+            CandidateQuery {
+                key: "b".into(),
+                cursor: Some(before.clone()),
+            },
+        ];
+        let reply = json!({"results":[
+            {"key":"a","cursor":null,"refusal":"unavailable"},
+            {"key":"b","cursor":before,"page":{
+                "candidates":[candidate_json(2),candidate_json(3)],"next_cursor":null
+            }}
+        ]});
+        let mut bad = Vec::new();
+        let mut change = |mutate: &dyn Fn(&mut Value)| {
+            let mut value = reply.clone();
+            mutate(&mut value);
+            bad.push(value);
+        };
+        change(&|v| {
+            v["results"].as_array_mut().unwrap().pop();
+        });
+        change(&|v| v["results"].as_array_mut().unwrap().reverse());
+        change(&|v| v["results"][1]["key"] = json!("a"));
+        change(&|v| v["results"][0]["cursor"] = json!(before));
+        change(&|v| v["results"][1]["cursor"] = Value::Null);
+        change(&|v| {
+            v["results"][0].as_object_mut().unwrap().remove("cursor");
+        });
+        change(&|v| v["results"][1]["refusal"] = json!("invalid"));
+        change(&|v| v["results"][0]["page"] = Value::Null);
+        change(&|v| v["results"][1]["refusal"] = Value::Null);
+        change(&|v| {
+            v["results"][0].as_object_mut().unwrap().remove("refusal");
+        });
+        change(&|v| v["results"][0]["refusal"] = json!("unknown"));
+        change(&|v| v["extra"] = json!(true));
+        change(&|v| v["results"][1]["extra"] = json!(true));
+        change(&|v| v["results"][1]["page"]["extra"] = json!(true));
+        change(&|v| {
+            v["results"][1]["page"]
+                .as_object_mut()
+                .unwrap()
+                .remove("next_cursor");
+        });
+        change(&|v| v["results"][1]["page"]["next_cursor"] = json!(before));
+        change(&|v| v["results"][1]["page"]["candidates"][0] = candidate_json(1));
+        change(&|v| {
+            v["results"][1]["page"]["candidates"]
+                .as_array_mut()
+                .unwrap()
+                .reverse()
+        });
+        change(&|v| {
+            v["results"][1]["page"]["candidates"] =
+                Value::Array((2..=18).map(candidate_json).collect())
+        });
+        (queries, reply, bad)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_client_checks_each_echo_and_page_before_returning_any_rows() {
+        let (queries, valid, invalid) = batch_cases();
+        let count = invalid.len() + 1;
+        let pages = std::iter::once(valid.clone())
+            .chain(invalid)
+            .map(|mut v| {
+                v["type"] = serde_json::json!("batch_candidates");
+                v
+            })
+            .collect();
+        let (client, server, root) = candidate_page_server("batch-replies", pages);
+        let rows = client.batch_candidates(&queries, None).unwrap();
+        assert_eq!(serde_json::to_value(rows).unwrap(), valid["results"]);
+        for i in 1..count {
+            assert!(
+                matches!(
+                    client.batch_candidates(&queries, None),
+                    Err(BatchError::Call(e)) if e.code == "invalid"
+                ),
+                "mutation {i}"
+            );
+        }
+        let sent = server.join().unwrap();
+        assert_eq!(sent.len(), count);
+        for request in sent {
+            assert!(matches!(
+                request,
+                Request::BatchCandidates { queries: sent, deadline_ms: 1..=5000 } if sent == queries
+            ));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_query_bounds_are_checked_before_connecting() {
+        let client = Client::for_test(std::path::PathBuf::new());
+        let q = |i: usize| CandidateQuery {
+            key: i.to_string(),
+            cursor: None,
+        };
+        assert!(valid_queries(
+            &(0..MAX_BATCH_KEYS).map(q).collect::<Vec<_>>()
+        ));
+        for invalid in [
+            vec![],
+            vec![CandidateQuery {
+                key: String::new(),
+                cursor: None,
+            }],
+            vec![CandidateQuery {
+                cursor: Some("bad".into()),
+                ..q(1)
+            }],
+            vec![q(1), q(1)],
+            (0..=MAX_BATCH_KEYS).map(q).collect(),
+        ] {
+            assert!(matches!(
+                client.batch_candidates(&invalid, None),
+                Err(BatchError::Call(e)) if e.code == "invalid"
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_deadline_travels_to_the_relay_and_expired_calls_do_not_connect() {
+        use std::os::unix::net::UnixListener;
+        let q = [CandidateQuery {
+            key: "k".into(),
+            cursor: None,
+        }];
+        let (client, server, root) = candidate_page_server(
+            "budget",
+            vec![serde_json::json!({"type":"error","code":"rate_limited","message":""})],
+        );
+        let end = Instant::now() + Duration::from_millis(750);
+        assert!(matches!(
+            client.batch_candidates(&q, Some(end)),
+            Err(BatchError::Call(error)) if error.code == "rate_limited"
+        ));
+        assert!(matches!(
+            server.join().unwrap().as_slice(),
+            [Request::BatchCandidates {
+                deadline_ms: 1..=750,
+                ..
+            }]
+        ));
+        let socket = root.join("expired.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let client = Client::for_test(socket);
+        assert!(matches!(
+            client.batch_candidates(&q, Some(Instant::now())),
+            Err(BatchError::Call(_))
+        ));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let now = Instant::now();
+        assert!(!pause_for_batch_retry(now, now));
+        assert!(!pause_for_batch_retry(
+            now - CALL_TIMEOUT,
+            now + CALL_TIMEOUT
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_fallback_requires_explicit_unsupported_or_a_clean_close() {
+        use serde_json::json;
+        use std::os::unix::net::UnixListener;
+
+        let q = [CandidateQuery {
+            key: "k".into(),
+            cursor: None,
+        }];
+        let (client, server, root) = candidate_page_server(
+            "batch-errors",
+            vec![
+                json!({"type":"error","code":"unsupported","message":BATCH_UNSUPPORTED}),
+                json!({"type":"error","code":"unsupported","message":UNSUPPORTED_REQUEST}),
+                json!({"type":"error","code":"unavailable","message":BATCH_UNSUPPORTED}),
+                json!({"type":"error","code":"unsupported","message":"","extra":true}),
+                json!({"type":"error","code":"admission_limited","message":""}),
+                json!({"type":"error","code":"rate_limited","message":""}),
+                json!({"type":"batch_candidates","results":[
+                    {"key":"k","cursor":null,"page":{"candidates":[],"next_cursor":null}}
+                ]}),
+            ],
+        );
+        for source in [Unsupported::Service, Unsupported::Relay] {
+            assert!(matches!(
+                client.batch_candidates(&q, None),
+                Err(BatchError::Unsupported(by)) if by == source
+            ));
+        }
+        for code in [
+            "unavailable",
+            "invalid",
+            "admission_limited",
+            "rate_limited",
+        ] {
+            // Even with a full retry budget, neither throttle is replayed here.
+            assert!(matches!(
+                client.batch_candidates(&q, None),
+                Err(BatchError::Call(e)) if e.code == code
+            ));
+        }
+        let next = client.batch_candidates(&q, None).unwrap();
+        assert!(next[0].page.as_ref().unwrap().candidates.is_empty());
+        assert_eq!(server.join().unwrap().len(), 7);
+        assert!(matches!(
+            client.batch_candidates(&q, None),
+            Err(BatchError::Call(_))
+        ));
+
+        let socket = root.join("old.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let client = Client::for_test(socket);
+        let (done, wait) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for partial in [b"".as_slice(), b"\0\0", b"\0\0\0\x08{"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                assert!(matches!(
+                    read_frame(&mut stream),
+                    Ok(Request::BatchCandidates { .. })
+                ));
+                stream.write_all(partial).unwrap();
+            }
+            let (mut stream, _) = listener.accept().unwrap();
+            let _: Request = read_frame(&mut stream).unwrap();
+            wait.recv_timeout(Duration::from_secs(2)).unwrap();
+        });
+        assert!(matches!(
+            client.batch_candidates(&q, None),
+            Err(BatchError::Unsupported(Unsupported::LegacyEof))
+        ));
+        for _ in 0..2 {
+            assert!(matches!(
+                client.batch_candidates(&q, None),
+                Err(BatchError::Call(_))
+            ));
+        }
+        let deadline = Instant::now() + Duration::from_millis(50);
+        assert!(matches!(
+            client.batch_candidates(&q, Some(deadline)),
+            Err(BatchError::Call(_))
+        ));
+        done.send(()).unwrap();
+        server.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn find_caps_candidates_across_all_probe_pages_without_partial_results() {
@@ -1548,7 +2089,7 @@ mod tests {
             (CandidateRead::Lookup, "unavailable", CALL_TIMEOUT),
         ] {
             let mut calls = 0;
-            let Err(err) = kind.page(Some(Instant::now() + remaining), |_| {
+            let Err(err) = kind.page::<()>(Some(Instant::now() + remaining), |_| {
                 calls += 1;
                 Err(refused(code))
             }) else {
@@ -1560,7 +2101,7 @@ mod tests {
         for next in ["rate_limited", "unavailable", "unauthenticated"] {
             let mut deadlines = Vec::new();
             let start = Instant::now();
-            let Err(err) = CandidateRead::Lookup.page(None, |end| {
+            let Err(err) = CandidateRead::Lookup.page::<()>(None, |end| {
                 deadlines.push(end);
                 assert!(deadlines.len() <= 2);
                 Err(refused(if deadlines.len() == 1 {
@@ -1755,6 +2296,31 @@ mod tests {
     }
 
     #[test]
+    fn legacy_flush_roundtrips_and_stage_failures_cannot_exceed_delivery_counts() {
+        let old = format!(
+            r#"{{"instance_id":"{}","publish_queued":1,"published":0,"publish_failed":1,"failed":1,"pending":0}}"#,
+            "1".repeat(32)
+        );
+        let mut snapshot: FlushSnapshot = serde_json::from_str(&old).unwrap();
+        assert!(snapshot.valid());
+        assert_eq!(serde_json::to_string(&snapshot).unwrap(), old);
+        snapshot.stages.publish.retried = 3;
+        snapshot.stages.publish.failed = 1;
+        assert!(snapshot.valid());
+        snapshot.stages.missing.failed = 1;
+        assert!(!snapshot.valid());
+        snapshot.failed = 2;
+        assert!(snapshot.valid());
+        snapshot.stages.missing.failed = 0;
+        snapshot.stages.publish.failed = 2;
+        assert!(!snapshot.valid());
+        snapshot.failed = u64::MAX;
+        snapshot.stages.publish.failed = 1;
+        snapshot.stages.upload.failed = u64::MAX;
+        assert!(!snapshot.valid());
+    }
+
+    #[test]
     fn flush_reason_requires_a_failed_delivery() {
         let mut snapshot = FlushSnapshot {
             instance_id: "1".repeat(32),
@@ -1764,6 +2330,7 @@ mod tests {
             failed: 0,
             pending: 0,
             failure_reason: Some(FailureReason::Quota),
+            stages: Stages::default(),
         };
         assert!(!snapshot.valid());
         snapshot.failed = 1;

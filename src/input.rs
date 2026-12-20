@@ -486,14 +486,13 @@ impl TrackedNames {
     }
 }
 
-/// Whether a candidate input `rel` counts under the tracked rule, `abs` being its path on disk. A
-/// directory counts when git tracks a file beneath it, and a listing counts only then (T2). A file
-/// counts when git tracks it (T1). A name that is absent counts when its directory holds tracked
+/// A present path counts if Git knows it as either a file or a directory.
+/// A checkout can replace one with the other without updating the index.
+/// A name that is absent counts when its directory holds tracked
 /// files, and is then compared with git (T3).
 pub(crate) fn counts_as_tracked(names: &TrackedNames, rel: &str, abs: &Path, listed: bool) -> bool {
     match fs::symlink_metadata(abs) {
-        Ok(metadata) if metadata.is_dir() => names.tracks_dir(rel, abs),
-        Ok(_) => names.tracks_file(rel, abs),
+        Ok(_) => tracks_path(names, rel, abs),
         Err(_) if listed => names.tracks_dir(rel, abs),
         Err(_) => {
             let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
@@ -547,7 +546,7 @@ fn absent_adjust(
     let Ok(names) = index.get_or_init(|| TrackedNames::read(root)).as_ref() else {
         return None;
     };
-    if counts_as_tracked(names, rel, &path, false) {
+    if tracks_path(names, rel, &path) {
         now
     } else {
         Some("a".to_owned())
@@ -896,28 +895,7 @@ pub fn verify_with(
                 why: "changed",
             });
         }
-        let inside = !inp.path.starts_with('/');
-        let listed = inp.id.starts_with("dl:");
-        let path = from_key(root, &inp.path);
-        let now = if protected_id(&inp.id) {
-            if !crate::capture_guard::protected_input(&inp.path) {
-                None
-            } else {
-                identify(&path, true, false).and_then(|raw| protected_identity(&inp.path, &raw))
-            }
-        } else if is_presence(&inp.id) {
-            if inp.oid.is_some() || inp.oid_basis.is_some() {
-                None
-            } else {
-                presence_now(root, &inp.path, &path, &names)
-            }
-        } else if listed {
-            listed_id_now(root, &path, inside, ignore, &names)
-        } else if inp.id == "a" {
-            absent_adjust(root, &inp.path, identify(&path, inside, false), &names)
-        } else {
-            identify(&path, inside, false)
-        };
+        let now = current_id(root, inp, ignore, &names);
         let diff = mismatch(inp, now.as_deref());
         if diff.is_some() {
             stop.store(true, Ordering::Relaxed);
@@ -925,6 +903,35 @@ pub fn verify_with(
         diff
     });
     results.into_iter().flatten().collect()
+}
+
+/// Use the observation the recorder made, including Git-relative absence
+/// and directory listings. A raw stat of the same path can mean something else.
+pub(crate) fn current_id(
+    root: &Path,
+    inp: &Input,
+    ignore: &crate::ignore::Ignore,
+    names: &std::sync::OnceLock<Result<TrackedNames, String>>,
+) -> Option<String> {
+    let inside = !inp.path.starts_with('/');
+    let path = from_key(root, &inp.path);
+    if protected_id(&inp.id) {
+        if !crate::capture_guard::protected_input(&inp.path) {
+            return None;
+        }
+        identify(&path, true, false).and_then(|raw| protected_identity(&inp.path, &raw))
+    } else if is_presence(&inp.id) {
+        if inp.oid.is_some() || inp.oid_basis.is_some() {
+            return None;
+        }
+        presence_now(root, &inp.path, &path, names)
+    } else if inp.id.starts_with("dl:") {
+        listed_id_now(root, &path, inside, ignore, names)
+    } else if inp.id == "a" {
+        absent_adjust(root, &inp.path, identify(&path, inside, false), names)
+    } else {
+        identify(&path, inside, false)
+    }
 }
 
 fn mismatch(inp: &Input, now: Option<&str>) -> Option<Mismatch> {
@@ -1028,6 +1035,34 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    #[test]
+    fn tracked_type_swaps_are_not_untracked_absence() {
+        let root = tmp("tracked-type-swap");
+        git(&root, &["init", "-q"]);
+        fs::create_dir(root.join("tree")).unwrap();
+        fs::write(root.join("tree/a"), b"tracked").unwrap();
+        fs::write(root.join("file"), b"tracked").unwrap();
+        git(&root, &["add", "--", "tree/a", "file"]);
+        fs::remove_dir_all(root.join("tree")).unwrap();
+        fs::write(root.join("tree"), b"replaced").unwrap();
+        fs::remove_file(root.join("file")).unwrap();
+        fs::create_dir(root.join("file")).unwrap();
+        let names = TrackedNames::read(&root).unwrap();
+        for path in ["tree", "file"] {
+            assert!(counts_as_tracked(&names, path, &root.join(path), false));
+            let marker = Input {
+                path: path.into(),
+                id: "a".into(),
+                oid: None,
+                oid_basis: None,
+            };
+            let mismatches = verify(&root, &[marker], true);
+            assert_eq!(mismatches.len(), 1);
+            assert_eq!(mismatches[0].why, "appeared");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(target_os = "linux")]

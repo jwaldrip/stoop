@@ -85,7 +85,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	quota, ok := h.Allowlist[id.Tenant]
 	if !ok {
-		w.WriteHeader(http.StatusNotFound)
+		refuse(w, http.StatusNotFound, "tenant")
 		return
 	}
 	if quota <= 0 {
@@ -96,34 +96,58 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	// Invalid requests still spend the normal budget, but must not take
-	// the extra reservation capacity reserved for a valid contradiction.
+	// Decode before admission only where the body determines its cost or
+	// queue. Invalid requests still spend one ordinary unit.
 	var veto struct {
 		Key       string `json:"key"`
 		Signature string `json:"signature"`
 	}
+	var entries []candidateQuery
+	var status int
 	isVeto := r.Method == http.MethodPost && r.URL.Path == "/v1/contradictions"
+	isBatch := r.Method == http.MethodPost && r.URL.Path == batchCandidatesPath
 	if isVeto {
-		status := decodeStatus(w, r, &veto)
+		status = decodeStatus(w, r, &veto)
 		if status == 0 && (!h.validKey(veto.Key) || !sigPattern.MatchString(veto.Signature)) {
 			status = http.StatusBadRequest
 		}
+	} else if isBatch {
+		entries, status = h.decodeBatch(w, r)
+	}
+	if isVeto || isBatch {
 		now = h.now()
 		if id.ExpiresAt <= now.Unix() {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		if status != 0 {
-			if code := admissionStatus(h.Index.Allow(ctx, id.Tenant, now)); code != 0 {
-				status = code
-			}
-			w.WriteHeader(status)
-			return
-		}
 	}
-	now, code := h.admit(ctx, r, id, now)
+	if isVeto && status != 0 {
+		// Only a valid contradiction can use the reserved wait slot.
+		if code := admissionStatus(h.Index.Allow(ctx, id.Tenant, now)); code != 0 {
+			status = code
+		}
+		w.WriteHeader(status)
+		return
+	}
+	now, code := h.admit(ctx, r, id, now, max(1, len(entries)))
+	if isBatch && ctx.Err() != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if code == http.StatusTooManyRequests {
+		refuse(w, code, "admission")
+		return
+	}
 	if code != 0 {
 		w.WriteHeader(code)
+		return
+	}
+	if status != 0 {
+		w.WriteHeader(status)
+		return
+	}
+	if isBatch {
+		h.batchCandidates(ctx, w, id.Tenant, entries, now)
 		return
 	}
 	origin := Origin{RepositoryID: id.Tenant, RunID: id.RunID, RunAttempt: id.RunAttempt, Provider: id.Provider, Issuer: id.Issuer, JobID: id.JobID, ConfigRef: id.Config, JobWorkflowRef: id.JobWorkflowRef, WorkflowSHA: id.WorkflowSHA, Event: id.Event, Ref: id.Ref, SHA: id.SHA, Actor: id.Actor}
@@ -150,7 +174,7 @@ const (
 )
 
 type rateReservations interface {
-	reserveRate(context.Context, string, time.Time, time.Duration, func() bool) (time.Time, bool, error)
+	reserveRate(context.Context, string, time.Time, int, time.Duration, func() bool) (time.Time, bool, error)
 }
 
 func queueLimit(r *http.Request) time.Duration {
@@ -161,7 +185,7 @@ func queueLimit(r *http.Request) time.Duration {
 		switch r.URL.Path {
 		case "/v1/contradictions":
 			return vetoWait
-		case "/v1/pathsets", "/v1/passes:candidates", "/v1/passes:find",
+		case "/v1/pathsets", "/v1/passes:candidates", batchCandidatesPath, "/v1/passes:find",
 			"/v1/blobs:missing", "/v1/blobs:finalize", "/v1/blobs:get":
 			return ordinaryWait
 		}
@@ -169,7 +193,7 @@ func queueLimit(r *http.Request) time.Duration {
 	return 0
 }
 
-func (h *Handler) admit(ctx context.Context, r *http.Request, id ciauth.Identity, now time.Time) (time.Time, int) {
+func (h *Handler) admit(ctx context.Context, r *http.Request, id ciauth.Identity, now time.Time, units int) (time.Time, int) {
 	if r.URL.Path == "/v1/passes:use" {
 		return now, admissionStatus(h.Index.AllowUse(ctx, id.Tenant, now))
 	}
@@ -183,8 +207,12 @@ func (h *Handler) admit(ctx context.Context, r *http.Request, id ciauth.Identity
 	if deadline, ok := ctx.Deadline(); ok {
 		limit = min(limit, time.Until(deadline))
 	}
-	if !supportsWait || limit <= 0 {
+	if units == 1 && (!supportsWait || limit <= 0) {
 		return now, admissionStatus(h.Index.Allow(ctx, id.Tenant, now))
+	}
+	if !supportsWait {
+		// A multi-key request needs one atomic reservation for every page.
+		return now, http.StatusServiceUnavailable
 	}
 	// Immediate admissions never occupy a wait slot. A transaction retry
 	// for this request reuses the same slot, including on an aborted write.
@@ -203,7 +231,7 @@ func (h *Handler) admit(ctx context.Context, r *http.Request, id ciauth.Identity
 		}
 	}()
 
-	start, allowed, err := index.reserveRate(ctx, id.Tenant, now, limit, claim)
+	start, allowed, err := index.reserveRate(ctx, id.Tenant, now, units, limit, claim)
 	if code := admissionStatus(allowed, err); code != 0 {
 		return now, code
 	}
@@ -272,6 +300,110 @@ func decodeStatus(w http.ResponseWriter, r *http.Request, target any) int {
 		return http.StatusBadRequest
 	}
 	return 0
+}
+
+const (
+	batchCandidatesPath = "/v1/passes:batchCandidates"
+	maxBatchKeys        = 16
+	batchConcurrency    = 4
+	maxBatchResponse    = 8 << 20 // Relay frame limit.
+)
+
+type candidateQuery struct {
+	Key    string  `json:"key"`
+	Cursor *string `json:"cursor"`
+}
+
+func (h *Handler) validQuery(q candidateQuery) bool {
+	return h.validKey(q.Key) && (q.Cursor == nil || sigPattern.MatchString(*q.Cursor))
+}
+
+func (h *Handler) decodeBatch(w http.ResponseWriter, r *http.Request) ([]candidateQuery, int) {
+	var req struct {
+		Entries []candidateQuery `json:"entries"`
+	}
+	if r.ContentLength > MaxBodySize {
+		return nil, http.StatusRequestEntityTooLarge
+	}
+	if status := decodeStatus(w, r, &req); status != 0 {
+		return nil, status
+	}
+	if len(req.Entries) == 0 || len(req.Entries) > maxBatchKeys {
+		return nil, http.StatusBadRequest
+	}
+	seen := make(map[string]bool, len(req.Entries))
+	for _, q := range req.Entries {
+		if !h.validQuery(q) || seen[q.Key] {
+			return nil, http.StatusBadRequest
+		}
+		seen[q.Key] = true
+	}
+	return req.Entries, 0
+}
+
+func (h *Handler) candidatePage(ctx context.Context, repo string, q candidateQuery, now time.Time) (any, error) {
+	cursor := ""
+	if q.Cursor != nil {
+		cursor = *q.Cursor
+	}
+	page, err := h.Index.Candidates(ctx, repo, q.Key, cursor, now)
+	if err != nil {
+		return nil, err
+	}
+	if h.Sealed {
+		return sealedCandidatePage(page, repo), nil
+	}
+	return page, nil
+}
+
+func (h *Handler) batchCandidates(ctx context.Context, w http.ResponseWriter, repo string, entries []candidateQuery, now time.Time) {
+	type result struct {
+		candidateQuery
+		Page    any    `json:"page,omitempty"`
+		Refusal string `json:"refusal,omitempty"`
+	}
+	results := make([]result, len(entries))
+	jobs := make(chan int, len(entries))
+	for i := range entries {
+		jobs <- i
+	}
+	close(jobs)
+	var workers sync.WaitGroup
+	for range min(batchConcurrency, len(entries)) {
+		workers.Go(func() {
+			for i := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				row := &results[i]
+				row.candidateQuery = entries[i]
+				page, err := h.candidatePage(ctx, repo, entries[i], now)
+				switch {
+				case err == nil:
+					row.Page = page
+				case errors.Is(err, ErrInvalid):
+					row.Refusal = "invalid"
+				default:
+					row.Refusal = "unavailable"
+				}
+			}
+		})
+	}
+	workers.Wait()
+	if ctx.Err() != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	// Commit no response bytes until the whole batch fits and is still live.
+	body, err := json.Marshal(struct {
+		Results []result `json:"results"`
+	}{results})
+	if err != nil || len(body) > maxBatchResponse || ctx.Err() != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(body)
 }
 
 // candidateCheckout is a response-only projection of verified producer claims.
@@ -353,6 +485,15 @@ func respond(w http.ResponseWriter, value any, err error) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(value)
+}
+
+// Mark only refusals known to precede any work by the route.
+func refuse(w http.ResponseWriter, status int, reason string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(struct {
+		Refusal string `json:"refusal"`
+	}{reason})
 }
 
 func replyError(w http.ResponseWriter, err error) {
@@ -487,27 +628,16 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		}
 		respond(w, page, err)
 	case "/v1/passes:candidates":
-		var req struct {
-			Key    string  `json:"key"`
-			Cursor *string `json:"cursor"`
-		}
+		var req candidateQuery
 		if !decode(w, r, &req) {
 			return
 		}
-		if !h.validKey(req.Key) || (req.Cursor != nil && !sigPattern.MatchString(*req.Cursor)) {
+		if !h.validQuery(req) {
 			bad(w)
 			return
 		}
-		cursor := ""
-		if req.Cursor != nil {
-			cursor = *req.Cursor
-		}
-		page, err := h.Index.Candidates(ctx, repo, req.Key, cursor, now)
-		if h.Sealed && err == nil {
-			respond(w, sealedCandidatePage(page, repo), nil)
-		} else {
-			respond(w, page, err)
-		}
+		page, err := h.candidatePage(ctx, repo, req, now)
+		respond(w, page, err)
 	case "/v1/passes:find":
 		var req struct {
 			Key    string  `json:"key"`
