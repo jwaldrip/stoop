@@ -4602,6 +4602,9 @@ fn revalidate_after_wait(
     {
         return Err("input changed during pass lookup".into());
     }
+    if !proof.protected_write_parents_match(cx.root) {
+        return Err("protected write parent changed during pass lookup".into());
+    }
     // A shared recording also binds the starting state of written files.
     // Its inputs were just checked, against the same Git view as discovery.
     if shared
@@ -5150,6 +5153,33 @@ fn publish_shared(
             "command does not match its shared key".into(),
         ));
     }
+    if !proof.protected_write_parents_match(cx.root) {
+        return Err(SharedPublishError::LocalOnly(
+            "protected write parent unavailable or changed".into(),
+        ));
+    }
+    // A raw observation of a protected name cannot pass the receiver's
+    // kind check. Report the class, never the name or the recorded value.
+    for (role, observations) in [
+        ("input", proof.inputs.as_slice()),
+        ("prior", proof.priors.as_deref().unwrap_or_default()),
+    ] {
+        if let Some(item) = observations.iter().find(|item| {
+            crate::capture_guard::protected_input(&item.path)
+                != crate::input::protected_id(&item.id)
+        }) {
+            let kind = match item.id.as_str() {
+                "d" => "directory",
+                id if id.starts_with("dl:") => "directory listing",
+                id if id.starts_with("l:") => "link",
+                "a" => "Git absence",
+                _ => "incompatible identity",
+            };
+            return Err(SharedPublishError::LocalOnly(format!(
+                "protected {role} has an unverifiable kind ({kind})"
+            )));
+        }
+    }
     let (pathset, content) = proof
         .shared_index()
         .ok_or_else(|| SharedPublishError::LocalOnly("proof has an unshareable pathset".into()))?;
@@ -5691,6 +5721,9 @@ fn lookup_worker(
             {
                 candidate_reason = "output";
                 vec![("restore roots".to_string(), "missing or changed")]
+            } else if !p.protected_write_parents_match(root) {
+                candidate_reason = "input";
+                vec![("protected write parent".to_string(), "missing or changed")]
             } else if p
                 .removed
                 .iter()
@@ -8862,13 +8895,28 @@ pub fn build_priors(trace: &Trace) -> Vec<Input> {
     build_priors_with(trace, &BTreeSet::new())
 }
 
-/// `build_priors`, with the paths in `held_absent` (T8) recorded as absent, since they bind nothing.
+/// Ordinary held paths use Git absence (T8). Protected files bind the
+/// observed state before the first write, even when Git ignores the file.
 fn build_priors_with(trace: &Trace, held_absent: &BTreeSet<String>) -> Vec<Input> {
     trace
         .priors
         .iter()
         .filter(|(path, _)| !path.split('/').any(|part| is_git_name(OsStr::new(part))))
         .map(|(path, id)| {
+            // Do this before projecting onto Git: an untracked file that
+            // really existed is not a witnessed absence.
+            if crate::capture_guard::protected_input(path) {
+                if let Some(id) = crate::input::protected_identity(path, id)
+                    .filter(|id| crate::input::protected_id(id))
+                {
+                    return Input {
+                        path: path.clone(),
+                        id,
+                        oid: None,
+                        oid_basis: None,
+                    };
+                }
+            }
             if held_absent.contains(path) {
                 return Input {
                     path: path.clone(),
@@ -9220,8 +9268,8 @@ fn build_inputs_with(
     } else {
         None
     };
-    // A path the tracked rule holds as absent from git binds no prior (T8): its prior is recorded as
-    // absent, so a restored or stale file never stops a proof from being reused. `.git` never counts.
+    // T8 holds ordinary untracked priors absent. Protected observations
+    // keep their disk identity in build_priors_with. `.git` never counts.
     let held_absent: BTreeSet<String> = match &names {
         Some(names) => trace
             .priors
@@ -10039,6 +10087,38 @@ mod tests {
         let prior = build_priors(&trace).pop().unwrap();
         assert_eq!(prior.oid, None);
         assert_eq!(prior.oid_basis, None);
+    }
+
+    #[test]
+    fn protected_priors_use_the_pre_write_observation_before_git_projection() {
+        let mut trace = Trace::default();
+        let file = format!("f:{}", "1".repeat(64));
+        let executable = format!("x:{}", "2".repeat(64));
+        for (name, raw) in [
+            ("created.key", "a"),
+            ("existing.key", file.as_str()),
+            ("tool.key", executable.as_str()),
+            ("ordinary", file.as_str()),
+            ("directory.key", "d"),
+        ] {
+            trace.priors.insert(name.into(), raw.into());
+            trace
+                .prior_oids
+                .insert(name.into(), "not-for-publication".into());
+        }
+        let held = trace.priors.keys().cloned().collect();
+        for item in build_priors_with(&trace, &held) {
+            let want = match item.path.as_str() {
+                "created.key" => "n".to_owned(),
+                "existing.key" | "tool.key" => {
+                    crate::input::protected_identity(&item.path, &trace.priors[&item.path]).unwrap()
+                }
+                "directory.key" | "ordinary" => "a".to_owned(),
+                _ => unreachable!(),
+            };
+            assert_eq!(item.id, want);
+            assert!(item.oid.is_none() && item.oid_basis.is_none());
+        }
     }
 
     #[test]

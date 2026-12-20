@@ -206,6 +206,35 @@ impl Proof {
         format!("s-{}", blake3::hash(&bytes).to_hex())
     }
 
+    // A missing leaf is not enough to repeat a successful create. Git can
+    // treat an existing, untracked parent and a missing one identically.
+    // Require a real directory at every level, never a link. At publication
+    // an ancestor the command changed cannot establish its own prior state.
+    pub(crate) fn protected_write_parents_match(&self, root: &Path) -> bool {
+        let Some(priors) = &self.priors else {
+            return true;
+        };
+        for prior in priors {
+            if prior.id != "n" || !prior.path.contains('/') {
+                continue;
+            }
+            if !crate::capture_guard::protected_input(&prior.path) {
+                return false;
+            }
+            for (end, _) in prior.path.match_indices('/') {
+                let parent = &prior.path[..end];
+                if priors
+                    .binary_search_by(|v| v.path.as_str().cmp(parent))
+                    .is_ok()
+                    || !fs::symlink_metadata(root.join(parent)).is_ok_and(|m| m.is_dir())
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Index each start-state observation once, in the exact wire order.
     fn shared_inputs(&self) -> Option<BTreeMap<(&str, bool), &Input>> {
         let mut paths = BTreeMap::new();
@@ -418,6 +447,9 @@ impl PathsetError {
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn pathset_content(root: &Path, proof: &Proof) -> Result<String, PathsetError> {
     let paths = proof.shared_inputs().ok_or(PathsetError::InvalidEvidence)?;
+    if !proof.protected_write_parents_match(root) {
+        return Err(PathsetError::ProtectedIdentity);
+    }
     let ignore = crate::ignore::Ignore::recorded(proof.ignore.as_deref());
     let names = std::sync::OnceLock::new();
     let mut ids = Vec::with_capacity(paths.len());
@@ -2596,6 +2628,30 @@ mod tests {
         fs::write(root.join(".env.private"), b"changed").unwrap();
         assert_ne!(current(".env.private", "n").unwrap(), absent);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_protected_prior_is_not_a_witnessed_absence() {
+        let root = store("protected-prior");
+        fs::create_dir_all(root.path()).unwrap();
+        let mut recording = proof("a");
+        let mut prior = recording.inputs[0].clone();
+        prior.path = "fixture.key".into();
+        for id in ["a".to_owned(), "d".into(), format!("f:{}", "f".repeat(64))] {
+            prior.id = id;
+            recording.priors = Some(vec![prior.clone()]);
+            assert_eq!(
+                pathset_content(root.path(), &recording),
+                Err(PathsetError::ProtectionMismatch)
+            );
+        }
+        prior.id = "n".into();
+        recording.priors = Some(vec![prior]);
+        let (_, content) = recording.shared_index().unwrap();
+        assert_eq!(pathset_content(root.path(), &recording).unwrap(), content);
+        fs::write(root.path().join("fixture.key"), b"appeared").unwrap();
+        assert_ne!(pathset_content(root.path(), &recording).unwrap(), content);
+        fs::remove_dir_all(root.path()).unwrap();
     }
 
     #[test]

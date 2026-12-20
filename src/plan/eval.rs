@@ -965,6 +965,22 @@ fn evaluate(
         let mut pair_priors: BTreeMap<&str, Option<&Input>> = BTreeMap::new();
         if let Some(priors) = &proof.priors {
             for prior in priors {
+                // A Git tree says nothing about the previous contents of a
+                // protected checkout file. This also covers legacy Git markers.
+                if crate::input::protected_id(&prior.id)
+                    || crate::capture_guard::protected_input(&prior.path)
+                {
+                    let cause = if matches!(prior.id.as_str(), "n" | "a") {
+                        Cause::ProtectedAbsence
+                    } else {
+                        Cause::ProtectedFingerprint
+                    };
+                    return decision(
+                        Code::Unplannable,
+                        format!("step {index}: a protected prior needs a checkout comparison"),
+                    )
+                    .with_cause(cause, *index, None);
+                }
                 if output_paths.contains(prior.path.as_str()) {
                     match pair_priors.entry(prior.path.as_str()) {
                         std::collections::btree_map::Entry::Vacant(entry) => {
@@ -983,9 +999,11 @@ fn evaluate(
             };
         }
         for input in &proof.inputs {
-            if crate::input::protected_id(&input.id) {
+            if crate::input::protected_id(&input.id)
+                || crate::capture_guard::protected_input(&input.path)
+            {
                 // Never tag a protected name, even when the caller supplies a salt.
-                let cause = if input.id == "n" {
+                let cause = if matches!(input.id.as_str(), "n" | "a") {
                     Cause::ProtectedAbsence
                 } else {
                     Cause::ProtectedFingerprint
@@ -2096,6 +2114,34 @@ mod tests {
             let expected = format!("unplannable: {label}, step 1");
             assert_eq!(result.safe_reason(None), expected);
             assert_eq!(result.safe_reason(Some(b"salt")), expected);
+        }
+    }
+
+    #[test]
+    fn a_protected_write_prior_never_uses_git_absence_or_exposes_the_path() {
+        for id in [
+            "a".to_owned(),
+            "n".to_owned(),
+            "d".to_owned(),
+            format!("f:{}", "1".repeat(64)),
+            format!("pf:{}", "2".repeat(64)),
+            format!("px:{}", "3".repeat(64)),
+        ] {
+            let mut f = Fixture::new();
+            let mut p = proof(vec![]);
+            p.removed.push(".env.local".into());
+            p.priors = Some(vec![input(".env.local", &id)]);
+            f.install(vec![p]);
+            let result = f.decide(BTreeMap::new());
+            assert_eq!(result.code, Code::Unplannable);
+            let cause = if matches!(id.as_str(), "n" | "a") {
+                Cause::ProtectedAbsence
+            } else {
+                Cause::ProtectedFingerprint
+            };
+            assert_cause(&result, cause, 1, None);
+            assert!(!result.detail.contains(".env.local"));
+            assert!(!result.safe_reason(Some(b"salt")).contains(".env.local"));
         }
     }
 

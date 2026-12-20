@@ -1793,8 +1793,80 @@ fn review_t7_a_held_path_that_disappears_from_disk_still_proves() {
     assert!(crate::input::verify(&fixture.0, &recorded.inputs, true).is_empty());
 }
 
-// Overlay decision T8: a path git does not track binds no prior. Its prior is recorded as absent, so a
-// restored or stale file never stops a proof from being reused.
+#[cfg(unix)]
+#[test]
+fn protected_transient_write_binds_real_absence_in_and_out_of_git() {
+    for fixture in [
+        Fixture::new(),
+        git_checkout(&[("source", b"tracked")], &["source"]),
+    ] {
+        let recorded = record_with(&fixture, |host| {
+            let name = OsStr::new("fixture.key");
+            host.create(
+                host.root(0),
+                name,
+                crate::overlay::NewKind::File { mode: 0o600 },
+                true,
+            )
+            .unwrap();
+            host.write(walk(host, "fixture.key"), 0, b"temporary")
+                .unwrap();
+            host.remove(host.root(0), name, false).unwrap();
+        })
+        .unwrap();
+        let prior = recorded
+            .priors
+            .iter()
+            .find(|v| v.path == "fixture.key")
+            .unwrap();
+        assert_eq!(prior.id, "n");
+        assert!(prior.oid.is_none() && prior.oid_basis.is_none());
+        assert!(crate::input::verify(&fixture.0, &recorded.priors, false).is_empty());
+        std::fs::write(fixture.0.join("fixture.key"), b"appeared").unwrap();
+        assert!(!crate::input::verify(&fixture.0, &recorded.priors, false).is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn protected_rewrite_keeps_the_original_fingerprint_even_when_untracked() {
+    for tracked in [true, false] {
+        let fixture = git_checkout(
+            &[("fixture.key", b"first"), ("source", b"tracked")],
+            if tracked {
+                &["source", "fixture.key"]
+            } else {
+                &["source"]
+            },
+        );
+        let recorded = record_with(&fixture, |host| {
+            read_path(host, "fixture.key");
+            host.write(walk(host, "fixture.key"), 0, b"other").unwrap();
+        })
+        .unwrap();
+        let prior = recorded
+            .priors
+            .iter()
+            .find(|v| v.path == "fixture.key")
+            .unwrap();
+        assert!(prior.id.starts_with("pf:"));
+        assert!(prior.oid.is_none() && prior.oid_basis.is_none());
+        if tracked {
+            assert!(recorded
+                .inputs
+                .iter()
+                .any(|v| v.path == prior.path && v.id == prior.id));
+        }
+        let path = fixture.0.join("fixture.key");
+        assert!(!crate::input::verify(&fixture.0, &recorded.priors, false).is_empty());
+        std::fs::write(&path, b"first").unwrap();
+        assert!(crate::input::verify(&fixture.0, &recorded.priors, false).is_empty());
+        std::fs::remove_file(&path).unwrap();
+        assert!(!crate::input::verify(&fixture.0, &recorded.priors, false).is_empty());
+    }
+}
+
+// Overlay decision T8: an ordinary untracked output binds no prior.
 
 #[cfg(unix)]
 #[test]

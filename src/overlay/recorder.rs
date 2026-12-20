@@ -249,6 +249,18 @@ impl Recorder {
         if created_dir && !trace.created_dirs.iter().any(|p| p == path) {
             trace.created_dirs.push(path.to_path_buf());
         }
+        // A later mutation cannot supply the missing pre-command state.
+        if first_change && prior.is_none() && !self.is_ignored(path) && trace.unsound.is_empty() {
+            if let Some(relative) = path.strip_prefix(&self.root).ok().and_then(Path::to_str) {
+                if crate::capture_guard::protected_input(
+                    &relative.replace(std::path::MAIN_SEPARATOR, "/"),
+                ) {
+                    trace
+                        .unsound
+                        .push("could not observe a protected file before its first write".into());
+                }
+            }
+        }
         if let (Ok(relative), Some(prior)) = (path.strip_prefix(&self.root), prior) {
             if let Some(key) = relative.to_str() {
                 let key = key.replace(std::path::MAIN_SEPARATOR, "/");
@@ -465,6 +477,19 @@ mod tests {
         let trace = recorder.finish();
         assert_eq!(trace.priors["input"], "f:original");
         assert!(trace.footprint.inodes.contains(&(1, 2)));
+    }
+
+    #[test]
+    fn missing_first_protected_prior_vetoes_a_later_absence() {
+        let recorder = Recorder::new(PathBuf::from("/checkout"));
+        let path = Path::new("/checkout/fixture.key");
+        recorder.change(path, None, Some((1, 2)), None, false);
+        recorder.change(path, Some("a".into()), None, None, false);
+        let trace = recorder.finish();
+        assert!(trace
+            .unsound
+            .iter()
+            .any(|message| message.contains("protected file") && !message.contains("fixture.key")));
     }
 
     #[test]
