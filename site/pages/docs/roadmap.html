@@ -16,7 +16,12 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.21.9</h2>
+<h2 id="shipped">Released in 0.21.10</h2>
+<ul>
+  <li>CI reports distinguish cache uploads from time saved. They can also identify a failed command after a lookup timeout and a command restarted after a peer handoff when the job recorded one unambiguous execution.</li>
+</ul>
+
+<h2 id="release-0-21-9">Released in 0.21.9</h2>
 <ul>
   <li>Shared lookups reuse the first page of results, check every page for contested passes and fetch recordings only as needed. A match still needs the same input, log and output checks.</li>
   <li>CI reports count commands that ran after a lookup timed out or the pass service refused a request. They contribute their measured work and no savings. Ambiguous timings stay out of the totals.</li>

@@ -318,12 +318,12 @@ fn reason(s: &str) -> &'static str {
         "no candidate"
     } else if s.contains("unavailable") || s.contains("missing") || s.contains("log") {
         "proof unavailable"
+    } else if s == "proved" || s.contains("unchanged") {
+        "proved"
     } else if s.contains("env") {
         "changed environment"
     } else if s.contains("changed") || s.contains("input") {
         "changed input"
-    } else if s == "proved" || s.contains("unchanged") {
-        "proved"
     } else {
         "other"
     }
@@ -555,6 +555,7 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
     let mut saved: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
     let mut decisions: BTreeMap<String, usize> = BTreeMap::new();
     let mut marker_lines = 0;
+    let mut handoff_retry = false;
     let mut deadlines = BTreeSet::new();
     let mut unkeyed_timeouts = 0;
     let mut recording_evidence = false;
@@ -708,7 +709,11 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
         } else if let Some(rest) = body.strip_prefix("stoop: saved ") {
             if let Some((k, before, spent)) = saved_pair(rest) {
                 saved.entry(k.to_owned()).or_default().push((before, spent));
-            } else {
+            } else if !rest.split_once(" as ").is_some_and(|(store, cache)| {
+                !store.is_empty() && !cache.is_empty() && !rest.contains(" for ")
+            }) {
+                // The cache post-step also says "saved STORE as KEY".
+                // A malformed timing must still flag the job.
                 e.malformed = true;
             }
         } else if let Some(rest) = body.strip_prefix("stoop: ci-time-v1 ") {
@@ -790,6 +795,14 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
         {
             if let Some((k, detail)) = rest.split_once(": ") {
                 if let Some(k) = key(k) {
+                    // A peer stop whose final recheck failed restarts the
+                    // same invocation. It has one ledger row and one clock.
+                    handoff_retry |= detail == "inputs changed during peer handoff"
+                        && body.starts_with("stoop: run ")
+                        && cmds.get(k).is_some_and(|c| c["decision"] == "run")
+                        && !times.contains_key(k)
+                        && !pairs.contains_key(k)
+                        && e.totals.is_none();
                     *decisions.entry(k.to_owned()).or_default() += 1;
                     let c = cmds.entry(k.to_owned()).or_insert_with(|| command(k));
                     c["decision"] = json!(if body.starts_with("stoop: skip ") {
@@ -855,6 +868,45 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
                     .all(|x| x.is_ascii_alphanumeric() || b".-+".contains(&x))
             {
                 e.version = Some(v.to_string());
+            }
+        }
+    }
+    if handoff_retry
+        && marker_lines == 2
+        && cmds.len() == 1
+        && !e.malformed
+        && !fallback_conflict
+        && saved.is_empty()
+        && times.len() == 1
+        && pairs.len() == 1
+        && deadlines.is_empty()
+        && unkeyed_timeouts == 0
+        && replay_count == 0
+    {
+        let (k, c) = cmds.first_key_value().unwrap();
+        if let Some(t) = &e.totals {
+            if decisions.get(k) == Some(&2)
+                && c["decision"] == "run"
+                && t["commands"] == 1
+                && t["recorded"] == 1
+                && [
+                    "skipped",
+                    "failed",
+                    "untraced",
+                    "exited_early",
+                    "ran",
+                    "saved_ms",
+                ]
+                .iter()
+                .all(|name| t[*name] == 0)
+                && times.get(k).is_some_and(|v| {
+                    v.len() == 1 && t["command_ms"] == v[0] && v[0] <= MAX_COMPARISON_MS
+                })
+                && pairs
+                    .get(k)
+                    .is_some_and(|v| v.len() == 1 && v[0].0 == "run" && v[0].2 <= times[k][0])
+            {
+                decisions.insert(k.clone(), 1);
             }
         }
     }
@@ -950,7 +1002,13 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
                 == gap + cmds.values().filter(|c| c["decision"] == "run").count() as u64;
         if remaining.is_some()
             && (!all_clocks || remaining == Some(0))
-            && (plain_only || (all_clocks && missing.is_none()))
+            && (plain_only
+                || (all_clocks && missing.is_none())
+                || (gap == 1
+                    && missing.is_some()
+                    && cmds.is_empty()
+                    && pairs.is_empty()
+                    && times.is_empty()))
             && (deadlines.len() + unkeyed_timeouts) as u64 <= gap
             && deadlines.iter().all(|k| !cmds.contains_key(k))
             && untimed.next().is_none()
@@ -1953,6 +2011,62 @@ mod tests {
             build_job(&raw, None, None, None).0["coverage"],
             "unavailable"
         );
+    }
+
+    #[test]
+    fn cache_post_step_is_not_a_damaged_savings_record() {
+        let mut t = untraced_totals(0);
+        t["untraced"] = json!(0);
+        t["skipped"] = json!(1);
+        let log = format!("stoop: skip verify: 8 inputs unchanged since Tuesday (9ms)\n\
+            stoop: ci-time-v3 {{\"key\":\"verify\",\"decision\":\"skip\",\"full_ms\":80,\"work_ms\":0}}\n\
+            stoop: totals {t}\n");
+        let good = report_for_log(&format!("{log}stoop: saved .stoop as ci-cache-12\n"));
+        assert_eq!(good["jobs"][0]["coverage"], "complete");
+        assert_eq!(good["jobs"][0]["commands"][0]["reason"], "proved");
+        assert_eq!(good["savings"]["realized_ms"], 80);
+        let bad = report_for_log(&format!("{log}stoop: saved 0:00.011 for verify as bad\n"));
+        assert_eq!(bad["jobs"][0]["coverage"], "partial");
+    }
+
+    #[test]
+    fn failed_legacy_deadline_keeps_the_failure_and_zero_savings() {
+        let mut t = untraced_totals(143);
+        t["untraced"] = json!(0);
+        t["failed"] = json!(1);
+        let result = fallback_report(DEADLINE, &t);
+        assert_eq!(result["jobs"][0]["coverage"], "complete");
+        assert_eq!(result["jobs"][0]["totals"]["failed"], 1);
+        assert_eq!(result["comparison"]["with_ms"], 143);
+        assert_eq!(result["savings"]["realized_ms"], 0);
+        assert_eq!(fallback_report(V3, &t)["jobs"][0]["coverage"], "partial");
+    }
+
+    #[test]
+    fn one_restarted_peer_handoff_is_one_measured_run() {
+        let mut t = untraced_totals(18);
+        t["untraced"] = json!(0);
+        t["recorded"] = json!(1);
+        let clock = V1.replace(":12", ":18");
+        let log = format!(
+            "stoop: run test/abc-1: pass store unavailable\n\
+            stoop: run test/abc-1: inputs changed during peer handoff\n{clock}{V3}"
+        );
+        let good = fallback_report(&log, &t);
+        assert_eq!(good["comparison"]["matched"], 1);
+        assert_eq!(good["comparison"]["with_ms"], 13);
+        assert_eq!(good["savings"]["realized_ms"], 0);
+        for ambiguous in [
+            log.replace("inputs changed during peer handoff", "different input"),
+            format!("{log}{V3}"),
+            log.replace(":18", ":11"),
+            log.replace(
+                "stoop: run test/abc-1: pass",
+                "stoop: skip test/abc-1: pass",
+            ),
+        ] {
+            assert_eq!(fallback_report(&ambiguous, &t)["comparison"]["matched"], 0);
+        }
     }
 
     #[test]
