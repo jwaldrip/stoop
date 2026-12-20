@@ -16,7 +16,12 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.21.16</h2>
+<h2 id="shipped">Released in 0.21.17</h2>
+<ul>
+  <li>When a command creates a protected file and removes it, a shared pass can now match another checkout where that file is also absent. The runner checks the disk. A file that was already there must match its recorded fingerprint.</li>
+</ul>
+
+<h2 id="release-0-21-16">Released in 0.21.16</h2>
 <ul>
   <li>Reports count a command that stops for a matching peer as one execution when its log and totals agree. If the peer arrived too late to save time, the report shows zero savings instead of a gap.</li>
 </ul>

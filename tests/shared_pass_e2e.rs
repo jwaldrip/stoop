@@ -726,6 +726,72 @@ fn pass_reused_across_workspaces_and_byte_change_runs() {
 }
 
 #[test]
+fn transient_protected_write_reuses_only_on_matching_disk_absence() {
+    for git in [true, false] {
+        let temp = Temp::new();
+        let relay = Relay::new(temp.0.join("relay.sock"));
+        let producer = workspace(&temp.0, "producer");
+        let clean = workspace(&temp.0, "clean");
+        let changed = workspace(&temp.0, "changed");
+        if git {
+            for root in [&producer, &clean, &changed] {
+                for args in [["init", "-q"], ["add", "input"]] {
+                    assert!(Command::new("git")
+                        .current_dir(root)
+                        .env("GIT_CONFIG_NOSYSTEM", "1")
+                        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                        .args(args)
+                        .status()
+                        .unwrap()
+                        .success());
+                }
+            }
+        }
+        let script = "printf temp > fixture.key; rm fixture.key; cat input >/dev/null; printf ran";
+        recorded(&output(&producer, &relay.path, script, &[]));
+        skipped(&output(&clean, &relay.path, script, &[]));
+        fs::write(changed.join("fixture.key"), b"present").unwrap();
+        let miss = output(&changed, &relay.path, script, &[]);
+        assert!(miss.status.success(), "{}", stderr(&miss));
+        assert_eq!(miss.stdout, b"ran");
+        let log = stderr(&miss);
+        let reason = log.lines().find(|s| s.starts_with("stoop: run ")).unwrap();
+        assert!(
+            reason.ends_with("shared input or prior changed"),
+            "{reason}"
+        );
+        assert!(!reason.contains("fixture.key"));
+        assert_eq!(relay.state.lock().unwrap().uses.len(), 1);
+    }
+}
+
+#[test]
+fn unsupported_protected_directory_is_not_uploaded_as_a_reusable_pass() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let producer = workspace(&temp.0, "producer");
+    fs::create_dir(producer.join("credentials-fixture")).unwrap();
+    let result = output(
+        &producer,
+        &relay.path,
+        "ls credentials-fixture >/dev/null; printf ran",
+        &[],
+    );
+    recorded(&result);
+    let log = stderr(&result);
+    let reason = log
+        .lines()
+        .find(|s| s.starts_with("stoop: could not publish pass:"))
+        .unwrap();
+    assert!(
+        reason.contains("protected input has an unverifiable kind (directory"),
+        "{reason}"
+    );
+    assert!(!reason.contains("credentials-fixture"));
+    assert!(relay.state.lock().unwrap().records.is_empty());
+}
+
+#[test]
 fn missing_shared_identity_runs_without_disclosing_the_observation() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));

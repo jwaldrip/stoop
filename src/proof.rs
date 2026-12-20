@@ -2599,6 +2599,30 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_protected_prior_is_not_a_witnessed_absence() {
+        let root = store("protected-prior");
+        fs::create_dir_all(root.path()).unwrap();
+        let mut recording = proof("a");
+        let mut prior = recording.inputs[0].clone();
+        prior.path = "fixture.key".into();
+        for id in ["a".to_owned(), "d".into(), format!("f:{}", "f".repeat(64))] {
+            prior.id = id;
+            recording.priors = Some(vec![prior.clone()]);
+            assert_eq!(
+                pathset_content(root.path(), &recording),
+                Err(PathsetError::ProtectionMismatch)
+            );
+        }
+        prior.id = "n".into();
+        recording.priors = Some(vec![prior]);
+        let (_, content) = recording.shared_index().unwrap();
+        assert_eq!(pathset_content(root.path(), &recording).unwrap(), content);
+        fs::write(root.path().join("fixture.key"), b"appeared").unwrap();
+        assert_ne!(pathset_content(root.path(), &recording).unwrap(), content);
+        fs::remove_dir_all(root.path()).unwrap();
+    }
+
+    #[test]
     fn old_pathsets_keep_their_canonical_serialization() {
         let old = br#"[{"path":"src/a","listed":false}]"#;
         let entries: Vec<crate::pass::PathEntry> = serde_json::from_slice(old).unwrap();
