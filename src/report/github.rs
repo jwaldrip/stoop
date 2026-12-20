@@ -554,6 +554,7 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
     let mut old_early = BTreeSet::new();
     let mut saved: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
     let mut decisions: BTreeMap<String, usize> = BTreeMap::new();
+    let mut peer_skips = BTreeSet::new();
     let mut marker_lines = 0;
     let mut handoff_retry = false;
     let mut unavailable_runs = 0;
@@ -818,6 +819,21 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
                         && !times.contains_key(k)
                         && !pairs.contains_key(k)
                         && e.totals.is_none();
+                    // A successful peer handoff logs its final lookup as a
+                    // skip before announcing the exit. This is only a possible
+                    // match until the early clock and ledger corroborate it.
+                    if body.starts_with("stoop: skip ")
+                        && decisions.get(k) == Some(&1)
+                        && cmds
+                            .get(k)
+                            .is_some_and(|c| c["decision"] == "run" && c["reason"] != "forced")
+                        && !times.contains_key(k)
+                        && !pairs.contains_key(k)
+                        && !saved.contains_key(k)
+                        && e.totals.is_none()
+                    {
+                        peer_skips.insert(k.to_owned());
+                    }
                     *decisions.entry(k.to_owned()).or_default() += 1;
                     let c = cmds.entry(k.to_owned()).or_insert_with(|| command(k));
                     c["decision"] = json!(if body.starts_with("stoop: skip ") {
@@ -857,7 +873,11 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
             .strip_prefix("stoop: exited early: a peer passed ")
             .and_then(key)
         {
-            cmds.entry(k.to_string()).or_insert_with(|| command(k))["decision"] = json!("early");
+            let c = cmds.entry(k.to_string()).or_insert_with(|| command(k));
+            if c["decision"] != "skip" || pairs.contains_key(k) || e.totals.is_some() {
+                peer_skips.remove(k);
+            }
+            c["decision"] = json!("early");
         } else if body.starts_with("stoop: ci-time-")
             || body.starts_with("stoop: totals")
             || body.starts_with("stoop: exited early")
@@ -929,6 +949,53 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
                 })
             {
                 decisions.insert(k.clone(), 1);
+            }
+        }
+    }
+    // Collapse only the ordered run -> skip -> exit -> clock sequence.
+    // Two real invocations of one key must never share a clock.
+    if !peer_skips.is_empty() && !e.malformed && !fallback_conflict {
+        if let Some(t) = &e.totals {
+            let early = cmds.values().filter(|c| c["decision"] == "early").count();
+            let skips = cmds.values().filter(|c| c["decision"] == "skip").count();
+            let runs = ["ran", "recorded", "unrecorded", "would_skip", "failed"]
+                .into_iter()
+                .try_fold(0u64, |sum, name| sum.checked_add(t[name].as_u64()?));
+            if t["commands"] == cmds.len()
+                && t["exited_early"] == early
+                && t["skipped"] == skips
+                && runs == Some((cmds.len() - early - skips) as u64)
+                && ["untraced", "plain", "off"]
+                    .iter()
+                    .all(|name| t[*name] == 0)
+                && decisions.len() == cmds.len()
+                && marker_lines == cmds.len() + peer_skips.len()
+                && replay_count <= skips + early
+                && unkeyed_timeouts == 0
+                && deadlines.is_empty()
+            {
+                for k in peer_skips {
+                    if decisions.get(&k) == Some(&2)
+                        && cmds[&k]["decision"] == "early"
+                        && !old_early.contains(&k)
+                        && !times.contains_key(&k)
+                        && saved.get(&k).is_none_or(|v| v.len() == 1)
+                        && pairs.get(&k).is_some_and(|v| {
+                            v.len() == 1
+                                && v[0].0 == "early"
+                                && v[0].1.is_some()
+                                && t["command_ms"].as_u64().is_some_and(|total| {
+                                    if cmds.len() == 1 {
+                                        v[0].2 == total
+                                    } else {
+                                        v[0].2 <= total
+                                    }
+                                })
+                        })
+                    {
+                        decisions.insert(k, 1);
+                    }
+                }
             }
         }
     }
@@ -2062,6 +2129,67 @@ mod tests {
         assert_eq!(result["comparison"]["with_ms"], 143);
         assert_eq!(result["savings"]["realized_ms"], 0);
         assert_eq!(fallback_report(V3, &t)["jobs"][0]["coverage"], "partial");
+    }
+
+    #[test]
+    fn completed_peer_handoff_has_one_clock_even_when_it_saves_nothing() {
+        let mut t = untraced_totals(123);
+        t["untraced"] = json!(0);
+        t["exited_early"] = json!(1);
+        let start = "stoop: run check: no proof yet\n";
+        let skip = "stoop: skip check: inputs unchanged (12ms)\n";
+        let replay = "stoop: replaying the log recorded 3s ago\n";
+        let exit = "stoop: exited early: a peer passed check\n";
+        let clock = "stoop: ci-time-v3 {\"key\":\"check\",\"decision\":\"early\",\"full_ms\":123,\"work_ms\":123}\n";
+        let log = format!("{start}{skip}{replay}{exit}{clock}");
+        let result = fallback_report(&log, &t);
+        assert_eq!(
+            result["comparison"],
+            json!({"matched":1,"unmatched":0,"without_ms":123,"with_ms":123})
+        );
+        assert_eq!(result["jobs"][0]["commands"][0]["decision"], "early");
+        assert_eq!(result["savings"]["realized_ms"], 0);
+        assert_eq!(result["savings"]["unknown"], 0);
+
+        let faster = log.replace("\"full_ms\":123", "\"full_ms\":200");
+        let mut mixed = t.clone();
+        mixed["commands"] = json!(2);
+        mixed["skipped"] = json!(1);
+        let other = "stoop: skip other: unchanged (1ms)\nstoop: ci-time-v3 {\"key\":\"other\",\"decision\":\"skip\",\"full_ms\":10,\"work_ms\":0}\n";
+        let both = fallback_report(&format!("{other}{faster}"), &mixed);
+        assert_eq!(both["comparison"]["matched"], 2);
+        assert_eq!(both["savings"]["realized_ms"], 87);
+
+        for bad in [
+            format!("{skip}{start}{exit}{clock}"),
+            format!("{start}{skip}{clock}{exit}"),
+            format!("{start}{skip}{clock}"),
+            format!("{start}{start}{exit}{clock}"),
+            format!("{log}{clock}"),
+            format!("{log}{exit}"),
+            format!("{start}{log}"),
+            log.replace("\"work_ms\":123", "\"work_ms\":120"),
+            log.replace("\"decision\":\"early\"", "\"decision\":\"skip\""),
+            log.replace("\"key\":\"check\"", "\"key\":\"other\""),
+        ] {
+            assert_eq!(
+                fallback_report(&bad, &t)["comparison"]["matched"],
+                0,
+                "{bad}"
+            );
+        }
+        for field in [
+            "commands",
+            "exited_early",
+            "skipped",
+            "recorded",
+            "untraced",
+        ] {
+            let mut wrong = t.clone();
+            wrong[field] = json!(2);
+            assert_eq!(fallback_report(&log, &wrong)["comparison"]["matched"], 0);
+        }
+        assert_eq!(report_for_log(&log)["comparison"]["matched"], 0);
     }
 
     #[test]
