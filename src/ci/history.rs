@@ -22,6 +22,8 @@ pub(crate) struct PastJob {
     pub pr_head: Option<String>,
     pub name: String,
     pub url: String,
+    // Scheduling hint only. Never evidence of success or of time saved.
+    pub elapsed: Option<u64>,
     pub success: bool,
     pub inert: bool,
     pub steps: Vec<String>,
@@ -703,6 +705,11 @@ fn timestamp(s: &str) -> Option<u64> {
     u64::try_from(days_since_epoch * 86400 + h * 3600 + min * 60 + sec).ok()
 }
 
+fn job_seconds(job: &Value) -> Option<u64> {
+    let start = timestamp(job.get("started_at")?.as_str()?)?;
+    timestamp(job.get("completed_at")?.as_str()?)?.checked_sub(start)
+}
+
 pub(crate) fn recent(
     repo: &str,
     workflow: &str,
@@ -933,6 +940,11 @@ where
                         pr_head: is_pr.then(|| commit.clone()),
                         name: name.to_owned(),
                         url: format!("https://github.com/{repo}/actions/runs/{id}/job/{job_id}"),
+                        elapsed: if managed && success {
+                            job_seconds(job)
+                        } else {
+                            None
+                        },
                         success,
                         inert,
                         steps: step_names,
@@ -1431,6 +1443,28 @@ mod tests {
             "/repos/{REPO}/actions/runs/10/attempts/{attempt}/jobs?per_page=50&page=1"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn optional_job_clocks_never_decide_eligibility() {
+        let mut f = fixtures();
+        let baseline = run_managed(&f, 100_000, true).unwrap().remove(0);
+        assert!(baseline.elapsed.is_none());
+        for (end, expected) in [
+            (json!("2024-01-01T00:01:02Z"), Some(62)),
+            (json!("2024-01-01T00:00:00Z"), Some(0)),
+            (json!("2023-12-31T23:59:59Z"), None),
+            (json!("2024-01-01 00:01:02"), None),
+            (Value::Null, None),
+        ] {
+            let job = &mut jobs(&mut f)["jobs"][0];
+            job["started_at"] = json!("2024-01-01T00:00:00Z");
+            job["completed_at"] = end;
+            let row = run_managed(&f, 100_000, true).unwrap().remove(0);
+            assert_eq!(row.elapsed, expected);
+            assert!(row.success && !row.inert);
+            assert_eq!(row.steps, baseline.steps);
+        }
     }
 
     #[test]

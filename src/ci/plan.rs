@@ -384,8 +384,46 @@ fn eligible_legs(entries: &[Entry]) -> impl Iterator<Item = (&str, &Leg)> {
         })
 }
 
-fn managed_lookup(entries: &[Entry]) -> Lookup<'_> {
-    Lookup::new(eligible_legs(entries).flat_map(|(_, leg)| leg.commands.iter().map(String::as_str)))
+// The last check of the selected passes has to start from fresh pages. If
+// discovery spends the entire wall budget, even completed legs must run.
+fn plan_deadlines(start: Instant, budget: Duration, managed: bool) -> (Instant, Instant) {
+    let end = start + budget;
+    (if managed { end - budget / 4 } else { end }, end)
+}
+
+struct Visit<'a> {
+    index: usize,
+    job: &'a str,
+    leg: &'a Leg,
+    seconds: Option<u64>,
+}
+
+// History is newest first. A missing clock on the latest success stays
+// unknown. The clock only changes which legs get first use of a scarce budget.
+fn managed_order<'a>(entries: &'a [Entry], history: &[PastJob]) -> Vec<Visit<'a>> {
+    let mut latest = BTreeMap::new();
+    for job in history.iter().filter(|job| job.success) {
+        latest.entry(job.name.as_str()).or_insert(job.elapsed);
+    }
+    let mut order: Vec<_> = eligible_legs(entries)
+        .enumerate()
+        .map(|(index, (job, leg))| Visit {
+            index,
+            job,
+            leg,
+            seconds: latest.get(leg.name.as_str()).copied().flatten(),
+        })
+        .collect();
+    order.sort_unstable_by_key(|v| (std::cmp::Reverse(v.seconds), v.index));
+    order
+}
+
+fn managed_lookup<'a>(order: &[Visit<'a>]) -> Lookup<'a> {
+    Lookup::new(
+        order
+            .iter()
+            .flat_map(|v| v.leg.commands.iter().map(String::as_str)),
+    )
 }
 
 struct Sources<'a> {
@@ -1329,13 +1367,14 @@ fn revalidate_managed(
     lookup: &mut Lookup<'_>,
     failures: &mut CandidateFailures,
     decisions: &mut [Result<Proven, String>],
+    visit: impl IntoIterator<Item = usize>,
     deadline: Instant,
 ) {
     let mut waiting = BTreeMap::<&str, Vec<_>>::new();
     let mut order = Vec::new();
     let mut remaining = vec![Ok(0usize); decisions.len()];
-    for (i, decision) in decisions.iter().enumerate() {
-        let Ok(proven) = decision else { continue };
+    for i in visit {
+        let Ok(proven) = &decisions[i] else { continue };
         remaining[i] = Ok(proven.managed.len() + proven.later_managed.len());
         for selection in proven.selections() {
             let key = selection.key.as_str();
@@ -1620,7 +1659,11 @@ fn execute(o: &Options) -> Result<Plan, String> {
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|attempt| *attempt > 0)
             .ok_or("invalid run attempt")?;
-        let deadline = Instant::now() + Duration::from_secs(o.budget);
+        let (deadline, final_deadline) = plan_deadlines(
+            Instant::now(),
+            Duration::from_secs(o.budget),
+            managed.is_some(),
+        );
         let github = history::Budget::new(managed.is_some(), deadline)?;
         let history = match history::recent(&repo, path, current, o.max_age, deadline, &github) {
             Ok(history) => history,
@@ -1652,16 +1695,17 @@ fn execute(o: &Options) -> Result<Plan, String> {
             explain: false,
             prefilter: Prefilter::On,
         };
+        let order = if managed.is_some() {
+            managed_order(&entries, &history)
+        } else {
+            Vec::new()
+        };
         let mut sources = Sources {
             repo: &repo,
             workflow: &workflow,
             history: &history,
             relay,
-            lookup: if managed.is_some() {
-                managed_lookup(&entries)
-            } else {
-                Lookup::default()
-            },
+            lookup: managed_lookup(&order),
             managed,
             managed_candidates: BTreeMap::new(),
             candidate_failures: CandidateFailures::default(),
@@ -1678,8 +1722,15 @@ fn execute(o: &Options) -> Result<Plan, String> {
         if sources.managed.is_none() {
             return Ok(select(&entries, |id, leg| sources.check(id, leg)));
         }
-        let mut decisions: Vec<_> = eligible_legs(&entries)
-            .map(|(id, leg)| sources.check(id, leg))
+        // Store results by the original eligible-leg position. Neither
+        // reports nor the output matrix may inherit the scheduling order.
+        let mut slots: Vec<_> = (0..order.len()).map(|_| None).collect();
+        for visit in &order {
+            slots[visit.index] = Some(sources.check(visit.job, visit.leg));
+        }
+        let mut decisions: Vec<_> = slots
+            .into_iter()
+            .map(|slot| slot.expect("each eligible leg visited once"))
             .collect();
         sources.managed_candidates.clear();
         sources.managed_blobs.clear();
@@ -1691,7 +1742,8 @@ fn execute(o: &Options) -> Result<Plan, String> {
             &mut sources.lookup,
             &mut sources.candidate_failures,
             &mut decisions,
-            deadline,
+            order.iter().map(|v| v.index),
+            final_deadline,
         );
         let mut decisions = decisions.into_iter();
         let mut plan = select(&entries, |_, _| {
@@ -1987,6 +2039,57 @@ jobs:
     }
 
     #[test]
+    fn only_managed_plans_reserve_time_inside_the_original_budget() {
+        let now = Instant::now();
+        for seconds in [1, 60, 300] {
+            let budget = Duration::from_secs(seconds);
+            let end = now + budget;
+            assert_eq!(plan_deadlines(now, budget, false), (end, end));
+            let (discovery, refresh) = plan_deadlines(now, budget, true);
+            assert_eq!(refresh, end);
+            assert!(now < discovery && discovery < refresh);
+        }
+    }
+
+    #[test]
+    fn latest_success_orders_work_without_reassigning_leg_indices() {
+        let entries = inventory();
+        let row = |i: usize, success, elapsed| PastJob {
+            run_id: 10,
+            attempt: 1,
+            job_id: 20 + i as u64,
+            sha: "a".repeat(40),
+            pr_head: None,
+            name: entries[0].legs[i].name.clone(),
+            url: String::new(),
+            elapsed,
+            success,
+            inert: false,
+            steps: Vec::new(),
+        };
+        let history = [
+            row(0, true, None),
+            row(1, false, Some(100)),
+            row(1, true, Some(10)),
+            row(2, true, Some(30)),
+            row(3, true, Some(30)),
+            row(4, true, Some(0)),
+            row(0, true, Some(300)),
+        ];
+        let order = managed_order(&entries, &history);
+        assert_eq!(
+            order.iter().map(|v| v.index).collect::<Vec<_>>(),
+            [2, 3, 1, 4, 0]
+        );
+        let keys = managed_lookup(&order);
+        let command = |i: usize| entries[0].legs[i].commands[0].as_str();
+        assert_eq!(
+            keys.fill(command(2), |_| false),
+            [2, 3, 1, 4, 0].map(command)
+        );
+    }
+
+    #[test]
     fn late_revalidation_cannot_authorize_a_skip_or_discard_completed_legs() {
         use crate::pass::{
             BatchError, BatchPage, BatchResult, CallError, Candidate, CandidateQuery,
@@ -2058,7 +2161,9 @@ jobs:
             };
             let width = if continuation { 3 } else { 17 };
             let mut keys: Vec<_> = (0..width).map(|i| format!("key-{i}")).collect();
-            let slow = if continuation { 1 } else { 16 };
+            // With reversed priority, the first canonical leg is last in
+            // the second batch. Its failed refresh must not move to leg 16.
+            let slow = if continuation { 1 } else { 0 };
             keys[slow] = "slow".into();
             let mut lookup = Lookup::new(keys.iter().map(String::as_str));
             let mut decisions: Vec<_> = keys
@@ -2081,12 +2186,15 @@ jobs:
                     })
                 })
                 .collect();
+            let (discovery, end) = plan_deadlines(client.now(), Duration::from_secs(1), true);
+            client.now.set(discovery);
             revalidate_managed(
                 &client,
                 &mut lookup,
                 &mut CandidateFailures::default(),
                 &mut decisions,
-                client.now() + Duration::from_secs(1),
+                (0..width).rev(),
+                end,
             );
             assert_eq!(client.calls.get(), 2);
             for (i, decision) in decisions.into_iter().enumerate() {
@@ -2112,7 +2220,7 @@ jobs:
         let mut blocked = inventory().remove(0);
         blocked.reason = Some("not plannable".into());
         entries.push(blocked);
-        let lookup = managed_lookup(&entries);
+        let lookup = managed_lookup(&managed_order(&entries, &[]));
         assert_eq!(
             lookup.fill("first", |_| false),
             ["third", "first", "second"]
@@ -2385,6 +2493,7 @@ jobs:
             pr_head: Some("c".repeat(40)),
             name: "mixed".into(),
             url: String::new(),
+            elapsed: None,
             success: true,
             inert: false,
             steps: Vec::new(),
@@ -2444,6 +2553,7 @@ jobs:
             sha: "a".repeat(40),
             name: "test".into(),
             url: String::new(),
+            elapsed: None,
             success: false,
             inert: false,
             steps: Vec::new(),
@@ -2512,6 +2622,7 @@ jobs:
             sha: "a".repeat(40),
             name: "Check".into(),
             url: String::new(),
+            elapsed: None,
             success: true,
             inert: false,
             steps: vec!["test".into()],

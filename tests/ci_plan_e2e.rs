@@ -1760,7 +1760,8 @@ jobs:
         r#"#!/bin/sh
 printf '%s\n' "$6" >> "$HOME/gh-calls"
 case "$6" in
-  /rate_limit) printf '{"resources":{"core":{"limit":5000,"remaining":5000}}}\n'; exit 0;;
+  /rate_limit) if [ -f "$HOME/rate" ]; then exec cat "$HOME/rate"; fi
+    printf '{"resources":{"core":{"limit":5000,"remaining":5000}}}\n'; exit 0;;
   */actions/jobs/30/logs) name=log30;;
   */actions/jobs/31/logs) name=log31;;
   */actions/jobs/32/logs) name=log32;;
@@ -1889,6 +1890,8 @@ exec cat "$HOME/$name"
     };
     // The push can be the exact commit the merge group just tested.
     // Only the two checks with source jobs may be omitted on that push.
+    let calls = dir.0.join("gh-calls");
+    fs::write(&calls, "").unwrap();
     let (on_main, remaining) = plan(&legs, false, Some(&managed_socket));
     assert_eq!(remaining.unwrap()["include"], json!([legs[2]]));
     assert_eq!(
@@ -1902,6 +1905,74 @@ exec cat "$HOME/$name"
         assert!(state.uses.contains(&expected_uses[1]));
         state.uses.clear();
     }
+
+    // Replay the same inventory with just one log read left after history.
+    // Without clocks, the first leg wins. With clocks, b gets the read and
+    // the remaining matrix still follows the original a, b, c universe.
+    let history_calls = fs::read_to_string(&calls)
+        .unwrap()
+        .lines()
+        .filter(|line| line.starts_with("/repos/") && !line.ends_with("/logs"))
+        .count();
+    let rate = dir.0.join("rate");
+    fs::write(
+        &rate,
+        json!({"resources":{"core":{"limit":5000,"remaining":2500+history_calls+1}}}).to_string(),
+    )
+    .unwrap();
+    let jobs_path = dir.0.join("jobs");
+    let mut timed: Value = serde_json::from_slice(&fs::read(&jobs_path).unwrap()).unwrap();
+    for (i, end) in ["2026-01-01T00:01:00Z", "2026-01-01T00:10:00Z"]
+        .iter()
+        .enumerate()
+    {
+        timed["jobs"][i]["started_at"] = json!("2026-01-01T00:00:00Z");
+        timed["jobs"][i]["completed_at"] = json!(end);
+    }
+    for first in [0usize, 1] {
+        if first == 1 {
+            fs::write(&jobs_path, timed.to_string()).unwrap();
+        }
+        fs::write(&calls, "").unwrap();
+        managed_state.lock().unwrap().begin_plan("batch");
+        let (limited, emitted) = plan(&legs, false, Some(&managed_socket));
+        assert_eq!(
+            emitted.unwrap()["include"],
+            json!([legs[1 - first], legs[2]])
+        );
+        let rows = &limited["jobs"][0]["legs"];
+        assert_eq!(rows[first]["decision"], "skip", "{limited}");
+        assert_eq!(rows[1 - first]["reason"], "GitHub request budget exhausted");
+        let requests = fs::read_to_string(&calls).unwrap();
+        assert_eq!(
+            requests
+                .lines()
+                .filter(|line| line.ends_with("/logs"))
+                .collect::<Vec<_>>(),
+            [format!(
+                "/repos/example/project/actions/jobs/{}/logs",
+                20 + first
+            )]
+        );
+        assert_eq!(
+            managed_state.lock().unwrap().uses,
+            [expected_uses[first].clone()]
+        );
+    }
+    fs::remove_file(&rate).unwrap();
+    managed_state.lock().unwrap().begin_plan("batch");
+    let (unlimited, emitted) = plan(&legs, false, Some(&managed_socket));
+    assert_eq!(unlimited["jobs"], on_main["jobs"]);
+    assert_eq!(emitted.unwrap()["include"], json!([legs[2]]));
+    {
+        let state = managed_state.lock().unwrap();
+        assert_eq!(
+            state.batches[0][0],
+            expected_uses[1]["key"].as_str().unwrap()
+        );
+        assert_eq!(state.batches[1], state.batches[0][..2]);
+    }
+    write_jobs(2);
 
     // A prefetched key without a matching job has no reason to follow a
     // continuation. Its incomplete page must not delay either selected leg.
@@ -1930,7 +2001,6 @@ exec cat "$HOME/$name"
         json!({"total_count":2,"workflow_runs":[local_run, run]}).to_string(),
     )
     .unwrap();
-    let calls = dir.0.join("gh-calls");
     fs::write(&calls, "").unwrap();
     managed_state.lock().unwrap().proof_read = false;
     let (blocked, emitted) = plan(&legs, false, Some(&managed_socket));
