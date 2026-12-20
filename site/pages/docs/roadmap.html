@@ -16,7 +16,12 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.21.11</h2>
+<h2 id="shipped">Released in 0.21.12</h2>
+<ul>
+  <li>On a busy repository, a managed push can find the successful merge queue run for the same commit beyond the usual eight runs. The planner keeps the intervening jobs and checks for failures before it skips anything.</li>
+</ul>
+
+<h2 id="release-0-21-11">Released in 0.21.11</h2>
 <ul>
   <li>Shared passes check Git directory listings and untracked paths the same way as local passes. A new tracked file still invalidates a check that depended on its absence.</li>
   <li>The planner looks up as many as 16 commands in one request, then checks the selected passes again before omitting a job. A refusal keeps the check in the run.</li>

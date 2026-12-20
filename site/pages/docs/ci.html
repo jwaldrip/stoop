@@ -355,6 +355,7 @@ stoop ci setup --workflow .github/workflows/ci.yml --check</code></pre>
 <p>Use <code>stoop plan --ci</code> to schedule checks from verified evidence. Public repositories must opt in to peer sharing.</p>
 <p>A failed workflow can still contain passing checks. The planner looks for successful jobs in push and merge queue history. With managed sharing it can also use jobs from pull requests in the same repository. It checks every required command against the current inputs and links the original job log. Give <code>gh</code> read access to Actions jobs, logs and repository contents.</p>
 <p>GitHub usually tests a temporary merge commit on a pull request. The managed service identifies that commit and check from GitHub's signed job identity. The planner requires a matching recording and log from that check. If it can't verify the checkout or runs out of GitHub requests, it schedules the affected job.</p>
+<p>On a managed push, the planner normally considers eight recent runs. If the same history page also lists a successful merge queue run for that exact commit, the planner can use spare history slots to reach it. It checks each intervening attempt and stays within the existing limit of 16 runs including idle runs. The GitHub request reserve and plan deadline still apply.</p>
 <p>If one required command lacks a verified match, the job starts. Other commands in it can still reuse their own passes and replay their output.</p>
 
 <h3 id="dynamic-planning">Plan a generated matrix</h3>

@@ -539,6 +539,8 @@ case "$6" in
   /rate_limit) if [ -f "$HOME/zero-rate-limit" ]; then printf '{"resources":{"core":{"limit":5000,"remaining":0}}}\n'; else printf '{"resources":{"core":{"limit":5000,"remaining":5000}}}\n'; fi; exit 0;;
   */actions/jobs/20/logs) if [ -f "$HOME/old-gh" ]; then [ -z "$7" ] || exit 2; else [ "$7" = --allow-escape-sequences ] || exit 2; fi; name=log;;
   */actions/jobs/21/logs) if [ -f "$HOME/old-gh" ]; then [ -z "$7" ] || exit 2; else [ "$7" = --allow-escape-sequences ] || exit 2; fi; name=log11;;
+  */actions/runs/3[0-8]/attempts/1/jobs\?*) id=${6##*/runs/}; name=jobs${id%%/*};;
+  */actions/runs/3[0-8]) name=run${6##*/};;
   */actions/runs/11/attempts/[12]/jobs\?*) name=jobs11;;
   */actions/runs/10/attempts/[12]/jobs\?*) name=jobs;;
   */actions/workflows/5/runs\?*) name=runs;;
@@ -826,6 +828,58 @@ exec cat "$HOME/$name"
     // recorded receipt identify M. The consumer is a merge-group run.
     let original_run = fs::read(dir.0.join("run")).unwrap();
     let original_runs = fs::read(dir.0.join("runs")).unwrap();
+    let original_current = fs::read(dir.0.join("current")).unwrap();
+    // A push's exact merge group is tenth in creation order. The ninth
+    // run cannot supply a pass, but a missing log there must still veto it.
+    let branch = git(&["symbolic-ref", "--short", "HEAD"]);
+    git(&["checkout", "-q", "--detach", &old]);
+    let mut current_run: Value = serde_json::from_slice(&original_current).unwrap();
+    current_run["event"] = json!("push");
+    current_run["head_repository"] = json!({"id":1});
+    current_run["head_sha"] = json!(old);
+    fs::write(dir.0.join("current"), current_run.to_string()).unwrap();
+    let mut queue: Value = serde_json::from_slice(&original_run).unwrap();
+    queue["event"] = json!("merge_group");
+    queue["conclusion"] = json!("success");
+    fs::write(dir.0.join("run"), queue.to_string()).unwrap();
+    let mut busy = Vec::new();
+    for id in 30..=38 {
+        let mut other = queue.clone();
+        other["id"] = json!(id);
+        other["head_sha"] = json!(next);
+        other["conclusion"] = json!("failure");
+        fs::write(dir.0.join(format!("run{id}")), other.to_string()).unwrap();
+        fs::write(dir.0.join(format!("jobs{id}")), json!({"total_count":1,"jobs":[{
+            "id":id+100,"run_id":id,"run_attempt":1,"name":"setup","status":"completed",
+            "conclusion":"failure","steps":[{"number":1,"name":"prepare","status":"completed","conclusion":"failure"}]
+        }]}).to_string()).unwrap();
+        busy.push(other);
+    }
+    busy.push(queue);
+    fs::write(
+        dir.0.join("runs"),
+        json!({"total_count":10,"workflow_runs":busy}).to_string(),
+    )
+    .unwrap();
+    let reached = managed_plan("batch", &old);
+    assert_eq!(reached["skip"], ",test,", "{reached}");
+    assert_eq!(
+        reached["jobs"][0]["legs"][0]["log"],
+        "https://github.com/example/project/actions/runs/10/job/20"
+    );
+    fs::write(dir.0.join("jobs38"), json!({"total_count":1,"jobs":[{
+        "id":21,"run_id":38,"run_attempt":1,"name":"test","status":"completed","conclusion":"failure",
+        "steps":[{"number":3,"name":"Check input","status":"completed","conclusion":"failure"}]
+    }]}).to_string()).unwrap();
+    fs::write(dir.0.join("gh-calls"), "").unwrap();
+    let vetoed = managed_plan("batch", &old);
+    assert_eq!(vetoed["skip"], ",", "{vetoed}");
+    assert!(fs::read_to_string(dir.0.join("gh-calls"))
+        .unwrap()
+        .contains("/actions/jobs/21/logs"));
+    git(&["checkout", "-q", &branch]);
+    fs::write(dir.0.join("current"), original_current).unwrap();
+
     let mut pr_run: Value = serde_json::from_slice(&original_run).unwrap();
     let head = "b".repeat(40);
     assert_ne!(old, head);
