@@ -97,10 +97,6 @@ func TestFreshReadsObserveReplacementAcrossInstancesAndDeletion(t *testing.T) {
 	if got := readFreshTotals(t, a); got.Last30.Jobs != 1 || got.Since.Jobs != 1 || got.Last30.Metrics.Checks != 1 {
 		t.Fatalf("new job: %+v", got)
 	}
-	old, err := a.Badge(ctx, "project", true, func() bool { return true })
-	if err != nil {
-		t.Fatal(err)
-	}
 	putFreshJob(t, db, "job", "project", now, 2)
 	now = now.Add(time.Minute)
 	for _, service := range []*Service{a, b} {
@@ -108,20 +104,68 @@ func TestFreshReadsObserveReplacementAcrossInstancesAndDeletion(t *testing.T) {
 		if got.Last30.Jobs != 1 || got.Since.Jobs != 1 || got.Last30.Metrics.Checks != 2 || got.Since.Metrics.Checks != 2 {
 			t.Fatalf("replacement: %+v", got)
 		}
-		badge, err := service.Badge(ctx, "project", true, func() bool { return true })
-		if err != nil {
-			t.Fatal(err)
-		}
-		var parsed badgeResponse
-		if err := json.Unmarshal(badge.JSON, &parsed); err != nil || parsed.Last30.Metrics.Checks != 2 || bytes.Equal(old.JSON, badge.JSON) {
-			t.Fatalf("badge replacement: %+v %v", parsed, err)
-		}
 	}
 	if _, done, err := db.DeleteProject(ctx, "project", 10); err != nil || !done {
 		t.Fatalf("delete: done=%v err=%v", done, err)
 	}
 	if got := readFreshTotals(t, a); got.Last30.Jobs != 0 || got.Since.Jobs != 0 || *got.Last30.Projects != 0 {
 		t.Fatalf("deleted: %+v", got)
+	}
+}
+
+// putBadgeJob stores a CI job that saved savedMS, so that a badge shows it.
+func putBadgeJob(t *testing.T, db *memory.Store, id, project string, at time.Time, savedMS int64) {
+	t.Helper()
+	job := store.Job{ID: id, PKey: project, Source: store.CI, Day: date(at), Seq: 1, AcceptedAt: at, ExpireAt: at.AddDate(0, 0, store.JobTTLDays), Counters: schema.Counters{Checks: 1, Skipped: 1, SavedMS: savedMS, LargestSavedMS: savedMS}}
+	if err := db.Update(context.Background(), func(tx store.Tx) error {
+		if err := tx.PutJob(job); err != nil {
+			return err
+		}
+		return tx.PutProject(store.Project{ID: project, LastDay: date(at)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBadgeObservesReplacementAcrossInstancesAndDeletion(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	db := memory.New()
+	a := New(db, func() time.Time { return now }, nil)
+	b := New(db, func() time.Time { return now }, nil)
+	read := func(s *Service) []byte {
+		t.Helper()
+		got, err := s.Badge(ctx, "project", true, func() bool { return true })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got.SVG
+	}
+	if got := read(a); !bytes.Equal(got, wantBadge(t, nil)) {
+		t.Fatalf("before the first report: %s", got)
+	}
+	putBadgeJob(t, db, "job", "project", now, 60_000)
+	now = now.Add(time.Minute)
+	for _, service := range []*Service{a, b} {
+		if got := read(service); !bytes.Equal(got, wantBadge(t, new(int64(60_000)))) {
+			t.Fatalf("new job: %s", got)
+		}
+	}
+	putBadgeJob(t, db, "job", "project", now, 120_000)
+	now = now.Add(time.Minute)
+	for _, service := range []*Service{a, b} {
+		if got := read(service); !bytes.Equal(got, wantBadge(t, new(int64(120_000)))) {
+			t.Fatalf("replacement: %s", got)
+		}
+	}
+	if _, done, err := db.DeleteProject(ctx, "project", 10); err != nil || !done {
+		t.Fatalf("delete: done=%v err=%v", done, err)
+	}
+	now = now.Add(time.Minute)
+	for _, service := range []*Service{a, b} {
+		if got := read(service); !bytes.Equal(got, wantBadge(t, nil)) {
+			t.Fatalf("deleted: %s", got)
+		}
 	}
 }
 
@@ -245,21 +289,23 @@ func TestCountStartsAfterCaller(t *testing.T) {
 	}
 }
 
-type blockedBadgeAggregate struct {
+type blockedBadgeSums struct {
 	store.Store
 	started chan struct{}
 	release chan struct{}
 	calls   atomic.Int64
 }
 
-func (s *blockedBadgeAggregate) Aggregate(ctx context.Context, f store.Filter) (store.Agg, error) {
-	result, err := s.Store.Aggregate(ctx, f)
+// Sums reads first and blocks after, so the first read returns what the store
+// held before the test replaced the job.
+func (s *blockedBadgeSums) Sums(ctx context.Context, f store.Filter) (store.Sums, error) {
+	result, err := s.Store.Sums(ctx, f)
 	if s.calls.Add(1) == 1 {
 		close(s.started)
 		select {
 		case <-s.release:
 		case <-ctx.Done():
-			return store.Agg{}, ctx.Err()
+			return store.Sums{}, ctx.Err()
 		}
 	}
 	return result, err
@@ -268,8 +314,8 @@ func (s *blockedBadgeAggregate) Aggregate(ctx context.Context, f store.Filter) (
 func TestBadgeCountStartsAfterReplacement(t *testing.T) {
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	db := memory.New()
-	putFreshJob(t, db, "job", "project", now, 1)
-	backend := &blockedBadgeAggregate{Store: db, started: make(chan struct{}), release: make(chan struct{})}
+	putBadgeJob(t, db, "job", "project", now, 60_000)
+	backend := &blockedBadgeSums{Store: db, started: make(chan struct{}), release: make(chan struct{})}
 	s := New(backend, func() time.Time { return now }, nil)
 	type result struct {
 		badge Badge
@@ -280,25 +326,23 @@ func TestBadgeCountStartsAfterReplacement(t *testing.T) {
 	allow := func() bool { permits.Add(1); return true }
 	go func() { badge, err := s.Badge(context.Background(), "project", true, allow); out <- result{badge, err} }()
 	<-backend.started
-	putFreshJob(t, db, "job", "project", now, 2)
+	putBadgeJob(t, db, "job", "project", now, 120_000)
 	ctx := &waitingContext{Context: context.Background(), waiting: make(chan struct{})}
 	go func() { badge, err := s.Badge(ctx, "project", true, allow); out <- result{badge, err} }()
 	<-ctx.waiting
 	close(backend.release)
-	checks := map[int64]int{}
+	before := wantBadge(t, new(int64(60_000)))
 	for range 2 {
 		got := <-out
 		if got.err != nil {
 			t.Fatal(got.err)
 		}
-		var parsed badgeResponse
-		if err := json.Unmarshal(got.badge.JSON, &parsed); err != nil {
-			t.Fatal(err)
+		if !bytes.Equal(got.badge.SVG, before) {
+			t.Fatalf("badge=%s", got.badge.SVG)
 		}
-		checks[parsed.Last30.Metrics.Checks]++
 	}
-	if checks[1] != 2 || checks[2] != 0 || permits.Load() != 1 || backend.calls.Load() != 2 {
-		t.Fatalf("checks=%v permits=%d calls=%d", checks, permits.Load(), backend.calls.Load())
+	if permits.Load() != 1 || backend.calls.Load() != 1 {
+		t.Fatalf("permits=%d calls=%d", permits.Load(), backend.calls.Load())
 	}
 }
 

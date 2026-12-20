@@ -97,15 +97,15 @@ func TestLegacyReportAndJSONNeverReadPrivateData(t *testing.T) {
 			t.Fatalf("entry contains private data %q", forbidden)
 		}
 	}
-	if db.lookups.Load() != 0 || db.aggregates.Load() != 0 || db.launches.Load() != 0 {
+	if db.lookups.Load() != 0 || db.aggregates.Load() != 0 || db.sums.Load() != 0 || db.launches.Load() != 0 {
 		t.Fatal("legacy endpoints read the store")
 	}
 	// The counter must detect a real badge read: otherwise the zero-read check is vacuous.
 	h = &Handler{Reads: totals.New(db, clock, nil), Limits: limits.New(clock), Logs: &logx.Counters{}, BadgeReadsAccepted: true}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/b/"+known+".svg", nil))
-	if w.Code != http.StatusOK || db.lookups.Load() == 0 || db.aggregates.Load() == 0 {
-		t.Fatalf("SVG negative control: status=%d lookups=%d aggregates=%d", w.Code, db.lookups.Load(), db.aggregates.Load())
+	if w.Code != http.StatusOK || db.lookups.Load() == 0 || db.sums.Load() == 0 {
+		t.Fatalf("SVG negative control: status=%d lookups=%d sums=%d", w.Code, db.lookups.Load(), db.sums.Load())
 	}
 }
 

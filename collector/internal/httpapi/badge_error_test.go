@@ -16,11 +16,11 @@ import (
 
 type failedBadgeStore struct{ store.Store }
 
-func (failedBadgeStore) Aggregate(context.Context, store.Filter) (store.Agg, error) {
-	return store.Agg{}, store.ErrUnavailable
+func (failedBadgeStore) Sums(context.Context, store.Filter) (store.Sums, error) {
+	return store.Sums{}, store.ErrUnavailable
 }
 
-func TestBadgeAggregateErrorAndUnknown(t *testing.T) {
+func TestBadgeSumsErrorAndUnknown(t *testing.T) {
 	base := memory.New()
 	known := strings.Repeat("a", 26)
 	unknown := strings.Repeat("b", 26)
@@ -35,7 +35,7 @@ func TestBadgeAggregateErrorAndUnknown(t *testing.T) {
 	}
 	a, b := request(known), request(unknown)
 	if a.Code != 503 || a.Body.Len() != 0 || a.Header().Get("Cache-Control") != "no-store" {
-		t.Fatal("known badge did not report aggregate failure")
+		t.Fatal("known badge did not report sums failure")
 	}
 	if b.Code != 200 || b.Body.Len() == 0 || b.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal("unknown badge did not return an empty badge")

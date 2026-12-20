@@ -23,16 +23,16 @@ type blockedBadges struct {
 	release chan struct{}
 }
 
-func (s *blockedBadges) Aggregate(ctx context.Context, f store.Filter) (store.Agg, error) {
-	if f.PKey != "" {
-		s.started <- struct{}{}
-		select {
-		case <-s.release:
-		case <-ctx.Done():
-			return store.Agg{}, ctx.Err()
-		}
+// Sums is the badge read, so blocking it blocks badges and leaves the global
+// totals aggregate to the embedded store.
+func (s *blockedBadges) Sums(ctx context.Context, f store.Filter) (store.Sums, error) {
+	s.started <- struct{}{}
+	select {
+	case <-s.release:
+	case <-ctx.Done():
+		return store.Sums{}, ctx.Err()
 	}
-	return s.Store.Aggregate(ctx, f)
+	return s.Store.Sums(ctx, f)
 }
 
 func TestTotalsRemainAvailableAfterAbandonedBadgeRequests(t *testing.T) {
