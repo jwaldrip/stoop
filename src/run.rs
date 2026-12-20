@@ -5393,19 +5393,18 @@ impl SharedCandidates {
             if pathset.id != candidate.pathset.id || content != candidate.content {
                 continue;
             }
-            let current = crate::proof::pathset_content(root, &proof);
-            if current.as_ref() != Some(&content) {
-                self.rejection = Some((
-                    "input",
-                    if current.is_some() {
-                        "shared input or prior changed"
-                    } else {
-                        "shared input or prior could not be verified"
-                    },
-                ));
+            let current = match crate::proof::pathset_content(root, &proof) {
+                Ok(current) => current,
+                Err(cause) => {
+                    self.rejection = Some(("input", cause.reason()));
+                    continue;
+                }
+            };
+            if current != content {
+                self.rejection = Some(("input", "shared input or prior changed"));
                 // Listing identities also depend on the recording's ignore
                 // rules, which are absent from the candidate index.
-                if current.is_some() && !pathset.paths.iter().any(|item| item.listed) {
+                if !pathset.paths.iter().any(|item| item.listed) {
                     last_miss = Some((pathset.id, content));
                 }
                 continue;

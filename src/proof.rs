@@ -364,11 +364,60 @@ fn content_id(ids: &[(&str, impl Serialize)]) -> String {
     format!("c-{}", blake3::hash(&bytes).to_hex())
 }
 
+/// Only these categories may leave the comparison. No paths, identities or OS errors.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PathsetError {
+    InvalidEvidence,
+    ParentPath,
+    ProtectionMismatch,
+    AbsolutePresence,
+    ProtectedIdentity,
+    PresenceIdentity,
+    ListingIdentity,
+    AbsenceIdentity,
+    MissingIdentity,
+    Unreadable,
+}
+
+#[cfg(unix)]
+impl PathsetError {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::InvalidEvidence => {
+                "shared input or prior could not be verified (invalid-evidence)"
+            }
+            Self::ParentPath => "shared input or prior could not be verified (parent-path)",
+            Self::ProtectionMismatch => {
+                "shared input or prior could not be verified (protected-kind-mismatch)"
+            }
+            Self::AbsolutePresence => {
+                "shared input or prior could not be verified (absolute-presence)"
+            }
+            Self::ProtectedIdentity => {
+                "shared input or prior could not be verified (protected-identity-unavailable)"
+            }
+            Self::PresenceIdentity => {
+                "shared input or prior could not be verified (presence-unavailable)"
+            }
+            Self::ListingIdentity => {
+                "shared input or prior could not be verified (listing-unavailable)"
+            }
+            Self::AbsenceIdentity => {
+                "shared input or prior could not be verified (absence-unavailable)"
+            }
+            Self::MissingIdentity => {
+                "shared input or prior could not be verified (identity-unavailable)"
+            }
+            Self::Unreadable => "shared input or prior could not be verified (unreadable)",
+        }
+    }
+}
+
 /// Only a verified recording tells us how to observe each name. The public
 /// pathset cannot distinguish a Git absence marker from a regular file.
 #[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) fn pathset_content(root: &Path, proof: &Proof) -> Option<String> {
-    let paths = proof.shared_inputs()?;
+pub(crate) fn pathset_content(root: &Path, proof: &Proof) -> Result<String, PathsetError> {
+    let paths = proof.shared_inputs().ok_or(PathsetError::InvalidEvidence)?;
     let ignore = crate::ignore::Ignore::recorded(proof.ignore.as_deref());
     let names = std::sync::OnceLock::new();
     let mut ids = Vec::with_capacity(paths.len());
@@ -376,18 +425,36 @@ pub(crate) fn pathset_content(root: &Path, proof: &Proof) -> Option<String> {
         if Path::new(path)
             .components()
             .any(|component| matches!(component, Component::ParentDir))
-            || crate::capture_guard::protected_input(path) != crate::input::protected_id(&input.id)
-            || (crate::input::is_presence(&input.id) && Path::new(path).is_absolute())
         {
-            return None;
+            return Err(PathsetError::ParentPath);
         }
-        let id = crate::input::current_id(root, input, &ignore, &names)?;
+        let protected = crate::input::protected_id(&input.id);
+        if crate::capture_guard::protected_input(path) != protected {
+            return Err(PathsetError::ProtectionMismatch);
+        }
+        let presence = crate::input::is_presence(&input.id);
+        if presence && Path::new(path).is_absolute() {
+            return Err(PathsetError::AbsolutePresence);
+        }
+        let Some(id) = crate::input::current_id(root, input, &ignore, &names) else {
+            return Err(if protected {
+                PathsetError::ProtectedIdentity
+            } else if presence {
+                PathsetError::PresenceIdentity
+            } else if input.id.starts_with("dl:") {
+                PathsetError::ListingIdentity
+            } else if input.id == "a" {
+                PathsetError::AbsenceIdentity
+            } else {
+                PathsetError::MissingIdentity
+            });
+        };
         if id == "u" {
-            return None;
+            return Err(PathsetError::Unreadable);
         }
         ids.push((path, id));
     }
-    Some(content_id(&ids))
+    Ok(content_id(&ids))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2348,7 +2415,7 @@ mod tests {
         let id = crate::input::identify(&root.join("a"), true, false).unwrap();
         let original = proof(&id);
         let (_, content) = original.shared_index().unwrap();
-        assert_eq!(pathset_content(&root, &original), Some(content));
+        assert_eq!(pathset_content(&root, &original).unwrap(), content);
         let signature = original.signature("key");
         let mut result = original.clone();
         result.created += 1;
@@ -2365,13 +2432,13 @@ mod tests {
         assert_ne!(signature, result.signature("key"));
         assert_ne!(signature, original.signature("other-key"));
         fs::write(root.join("a"), b"two").unwrap();
-        assert_ne!(
-            pathset_content(&root, &original),
-            original.shared_index().map(|(_, id)| id)
-        );
+        assert_ne!(pathset_content(&root, &original).unwrap(), content);
         let mut invalid = original.clone();
         invalid.inputs[0].path = "../outside".into();
-        assert!(pathset_content(&root, &invalid).is_none());
+        assert_eq!(
+            pathset_content(&root, &invalid),
+            Err(PathsetError::ParentPath)
+        );
         let mut ambiguous = original.clone();
         ambiguous.priors = Some(vec![Input {
             path: "a".into(),
@@ -2423,15 +2490,15 @@ mod tests {
             Some(pass.inputs[1].id.as_str())
         );
         assert!(crate::input::verify_with(&root, &pass.inputs, true, &ignore).is_empty());
-        assert_eq!(pathset_content(&root, &pass).as_ref(), Some(&content));
+        assert_eq!(pathset_content(&root, &pass).unwrap(), content);
 
         fs::write(root.join("a/file"), b"now tracked").unwrap();
         git(&["add", "--", "a/file"]);
-        assert_ne!(pathset_content(&root, &pass).as_ref(), Some(&content));
+        assert_ne!(pathset_content(&root, &pass).unwrap(), content);
         git(&["rm", "--cached", "-q", "--", "a/file"]);
-        assert_eq!(pathset_content(&root, &pass).as_ref(), Some(&content));
+        assert_eq!(pathset_content(&root, &pass).unwrap(), content);
         git(&["add", "--", "lib/generated"]);
-        assert_ne!(pathset_content(&root, &pass).as_ref(), Some(&content));
+        assert_ne!(pathset_content(&root, &pass).unwrap(), content);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2464,26 +2531,70 @@ mod tests {
         let original = proof(crate::input::presence_id(false));
         let (set, content) = original.shared_index().unwrap();
         assert!(set.paths[0].presence);
-        assert_eq!(pathset_content(&root, &original), Some(content.clone()));
+        assert_eq!(pathset_content(&root, &original).unwrap(), content);
 
         fs::write(root.join("a"), b"second").unwrap();
-        assert_ne!(pathset_content(&root, &original), Some(content.clone()));
+        assert_ne!(pathset_content(&root, &original).unwrap(), content);
         git(&["add", "--", "a"]);
-        assert_eq!(pathset_content(&root, &original), Some(content.clone()));
+        assert_eq!(pathset_content(&root, &original).unwrap(), content);
 
         fs::write(root.join("a"), b"").unwrap();
         git(&["add", "--", "a"]);
-        assert_ne!(pathset_content(&root, &original), Some(content.clone()));
+        assert_ne!(pathset_content(&root, &original).unwrap(), content);
         fs::write(root.join("a"), b"third").unwrap();
         git(&["add", "--", "a"]);
         git(&["rm", "--cached", "-q", "--", "a"]);
-        assert_ne!(pathset_content(&root, &original), Some(content.clone()));
+        assert_ne!(pathset_content(&root, &original).unwrap(), content);
         fs::remove_file(root.join("a")).unwrap();
-        assert_ne!(pathset_content(&root, &original), Some(content));
+        assert_ne!(pathset_content(&root, &original).unwrap(), content);
 
         let mut invalid = original;
         invalid.inputs[0].oid = Some("unexpected".into());
-        assert!(pathset_content(&root, &invalid).is_none());
+        assert_eq!(
+            pathset_content(&root, &invalid),
+            Err(PathsetError::InvalidEvidence)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_input_refusals_distinguish_missing_evidence_from_a_changed_identity() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("stoop-refusal-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join(".env.private")).unwrap();
+        symlink("cycle", root.join("cycle")).unwrap();
+        let current = |path: &str, id: &str| {
+            let mut p = proof(id);
+            p.inputs[0].path = path.into();
+            pathset_content(&root, &p)
+        };
+        assert_eq!(
+            current(".env.private", "d"),
+            Err(PathsetError::ProtectionMismatch)
+        );
+        assert_eq!(
+            current(".env.private", "n"),
+            Err(PathsetError::ProtectedIdentity)
+        );
+        assert_eq!(
+            current("/not-relative", "fp"),
+            Err(PathsetError::AbsolutePresence)
+        );
+        assert_eq!(
+            current("unindexed", "fp"),
+            Err(PathsetError::PresenceIdentity)
+        );
+        assert_eq!(
+            current("cycle/file", "f:prior"),
+            Err(PathsetError::Unreadable)
+        );
+        fs::remove_dir(root.join(".env.private")).unwrap();
+        let absent = current(".env.private", "n").unwrap();
+        fs::write(root.join(".env.private"), b"changed").unwrap();
+        assert_ne!(current(".env.private", "n").unwrap(), absent);
         fs::remove_dir_all(root).unwrap();
     }
 
