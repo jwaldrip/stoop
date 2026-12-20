@@ -5003,7 +5003,9 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
             {
                 // A rejected log or output can become available without
                 // changing the index. Let the first poll retry that miss.
-                runtime.hosted_snapshot = result.hosted_snapshot.filter(|_| rejected.is_empty());
+                runtime.hosted_snapshot = result.hosted_snapshot.filter(|_| {
+                    rejected.is_empty() && result.lookup.reason_code != "pass-store-unavailable"
+                });
             }
             if let Some(index) = result.lookup.hit_idx {
                 let proof = &result.lookup.proofs[index];
@@ -5268,7 +5270,7 @@ fn publish_shared(
 struct SharedCandidates {
     entries: std::vec::IntoIter<crate::pass::Candidate>,
     remaining: usize,
-    rejection: Option<&'static str>,
+    rejection: Option<(&'static str, &'static str)>,
 }
 
 #[cfg(unix)]
@@ -5341,17 +5343,20 @@ impl SharedCandidates {
         deadline: Option<Instant>,
         control: &LookupControl,
     ) -> Result<Option<(Proof, SharedSource)>, crate::pass::CallError> {
-        let mut last_miss: Option<(String, Option<String>)> = None;
+        let mut last_miss: Option<(String, String)> = None;
         for candidate in &mut self.entries {
             if control.abandoned.load(Ordering::SeqCst)
                 || deadline.is_some_and(|end| Instant::now() >= end)
             {
-                break;
+                return Err(crate::pass::CallError {
+                    code: "unavailable".into(),
+                    message: "shared discovery budget exhausted".into(),
+                });
             }
-            // Learn each path list from a verified recording. A mismatch
-            // saves a download; equality never authorizes a skip.
-            if last_miss.as_ref().is_some_and(|(id, observed)| {
-                *id == candidate.pathset.id && observed.as_ref() != Some(&candidate.content)
+            // An absence marker and a byte hash can share a pathset ID.
+            // Only the same recorded content commits to the same observation.
+            if last_miss.as_ref().is_some_and(|(id, content)| {
+                *id == candidate.pathset.id && *content == candidate.content
             }) {
                 continue;
             }
@@ -5363,7 +5368,8 @@ impl SharedCandidates {
                 remaining: &mut self.remaining,
             };
             client.get_blob(&pass.proof_hash, &mut blob, deadline)?;
-            self.rejection.get_or_insert("unusable shared recording");
+            self.rejection
+                .get_or_insert(("other", "unusable shared recording"));
             let Some(recording) = Proof::from_shared(&blob.bytes) else {
                 continue;
             };
@@ -5375,7 +5381,7 @@ impl SharedCandidates {
                 continue;
             };
             if !shared_invocation_matches(o, key, &proof, &argv) {
-                self.rejection = Some("shared command identity changed");
+                self.rejection = Some(("other", "shared command identity changed"));
                 continue;
             }
             if proof.signature(key) != pass.signature {
@@ -5389,12 +5395,19 @@ impl SharedCandidates {
             }
             let current = crate::proof::pathset_content(root, &proof);
             if current.as_ref() != Some(&content) {
-                self.rejection = Some(if current.is_some() {
-                    "shared input or prior changed"
-                } else {
-                    "shared input or prior could not be verified"
-                });
-                last_miss = Some((pathset.id, current));
+                self.rejection = Some((
+                    "input",
+                    if current.is_some() {
+                        "shared input or prior changed"
+                    } else {
+                        "shared input or prior could not be verified"
+                    },
+                ));
+                // Listing identities also depend on the recording's ignore
+                // rules, which are absent from the candidate index.
+                if current.is_some() && !pathset.paths.iter().any(|item| item.listed) {
+                    last_miss = Some((pathset.id, content));
+                }
                 continue;
             }
             return Ok(Some((
@@ -6070,16 +6083,11 @@ fn lookup_worker(
                         continue;
                     }
                     Ok(None) if reason_code == "no-proof" => {
-                        if let Some(reason) = shared.as_ref().and_then(|cursor| cursor.rejection) {
+                        if let Some((code, reason)) =
+                            shared.as_ref().and_then(|cursor| cursor.rejection)
+                        {
                             why = reason.into();
-                            reason_code = if reason.starts_with("shared input") {
-                                "input"
-                            } else {
-                                "other"
-                            };
-                        } else if discovery_end.is_some_and(|end| Instant::now() >= end) {
-                            why = "shared discovery budget exhausted".into();
-                            reason_code = "pass-store-unavailable";
+                            reason_code = code;
                         }
                     }
                     Ok(None) => {}
@@ -9812,6 +9820,22 @@ mod tests {
             let client = crate::pass::Client::for_test(socket);
             let mut vetoes = HashMap::new();
             let rows = client.candidates(key, None).unwrap();
+            if !contested {
+                // A previous miss must not make an interrupted scan look
+                // complete to the peer watcher, even with an unchanged index.
+                let mut delayed =
+                    SharedCandidates::new(rows.clone(), &BTreeSet::new(), &mut vetoes);
+                delayed.rejection = Some(("input", "shared input or prior changed"));
+                let scan = delayed.next(
+                    &client,
+                    key,
+                    &opts,
+                    &root,
+                    Some(Instant::now()),
+                    &LookupControl::default(),
+                );
+                assert!(matches!(scan, Err(e) if e.code == "unavailable"));
+            }
             let mut cursor = SharedCandidates::new(rows, &BTreeSet::new(), &mut vetoes);
             let result = cursor
                 .next(&client, key, &opts, &root, None, &LookupControl::default())

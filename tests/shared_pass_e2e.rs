@@ -767,6 +767,53 @@ fn fresh_git_checkout_reuses_a_pass_with_untracked_dependencies() {
 }
 
 #[test]
+fn a_tracked_file_miss_does_not_hide_an_older_git_absence() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let setup = |name, bytes: &[u8], tracked| {
+        let root = workspace(&temp.0, name);
+        support::git(&root, &["init", "-q"]);
+        fs::write(root.join("optional"), bytes).unwrap();
+        support::git(&root, &["add", "--", "input"]);
+        if tracked {
+            support::git(&root, &["add", "--", "optional"]);
+        }
+        root
+    };
+    let script = "cat input optional >/dev/null; printf ran";
+    let older = setup("untracked", b"local", false);
+    let newer = setup("tracked", b"tracked", true);
+    let current = setup("current", b"local", false);
+    recorded(&output(&older, &relay.path, script, &[]));
+    relay
+        .state
+        .lock()
+        .unwrap()
+        .records
+        .values_mut()
+        .next()
+        .unwrap()
+        .origin
+        .run_id = "41".into();
+    recorded(&output(&newer, &relay.path, script, &[]));
+    {
+        let state = relay.state.lock().unwrap();
+        let mut records = state.records.values();
+        let first = &records.next().unwrap().envelope;
+        let second = &records.next().unwrap().envelope;
+        assert_eq!(first.pathset.id, second.pathset.id);
+        assert_ne!(first.content, second.content);
+    }
+    let hit = output(&current, &relay.path, script, &[]);
+    skipped(&hit);
+    assert!(
+        stderr(&hit).contains("pass from run 41 attempt 1"),
+        "{}",
+        stderr(&hit)
+    );
+}
+
+#[test]
 fn slow_discovery_after_admission_runs_and_publishes_the_new_result() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));

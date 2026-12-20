@@ -272,7 +272,8 @@ fn only_an_unknown_operation_gets_an_unsupported_reply() {
         json!({"type":"error","code":"unsupported","message":"relay does not support this request"})
     );
     for malformed in [
-        json!({"op":"batch_candidates","queries":[{"key":"k"}]}),
+        json!({"op":"batch_candidates","queries":[{"key":"k"}],"deadline_ms":5000}),
+        json!({"op":"batch_candidates","queries":[{"key":"k","cursor":null}]}),
         json!({"op":"candidates","key":false}),
         json!({"op":"flush"}),
     ] {

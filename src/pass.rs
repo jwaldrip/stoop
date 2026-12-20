@@ -453,6 +453,7 @@ pub(crate) enum Request {
     },
     BatchCandidates {
         queries: Vec<CandidateQuery>,
+        deadline_ms: u64,
     },
     Find {
         key: String,
@@ -652,6 +653,8 @@ pub(crate) struct CallError {
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Unsupported {
+    // Only the planner knows whether a previous batch already succeeded.
+    LegacyEof,
     Relay,
     Service,
 }
@@ -661,6 +664,17 @@ pub(crate) enum Unsupported {
 pub(crate) enum BatchError {
     Unsupported(Unsupported),
     Call(CallError),
+}
+
+#[cfg(unix)]
+impl From<io::Error> for BatchError {
+    fn from(error: io::Error) -> Self {
+        Self::Call(if error.kind() == io::ErrorKind::InvalidData {
+            invalid_response()
+        } else {
+            CallError::from(error)
+        })
+    }
 }
 
 #[cfg(unix)]
@@ -691,6 +705,30 @@ enum CandidateRead {
     Watch,
 }
 
+// Spread competing jobs across the next second of refills (30/s). Leave
+// enough of the original call budget for another round trip at the same cost.
+#[cfg(unix)]
+pub(crate) fn pause_for_batch_retry(start: Instant, end: Instant) -> bool {
+    use ring::rand::SecureRandom;
+
+    let end = end.min(start + CALL_TIMEOUT);
+    if Instant::now() >= end {
+        return false;
+    }
+    let mut bytes = [0; 4];
+    if ring::rand::SystemRandom::new().fill(&mut bytes).is_err() {
+        return false;
+    }
+    let wait = Duration::from_micros(100_000 + u64::from(u32::from_ne_bytes(bytes)) % 900_000);
+    let now = Instant::now();
+    let expected = now.duration_since(start);
+    if end.saturating_duration_since(now) <= wait + expected {
+        return false;
+    }
+    std::thread::sleep(wait);
+    Instant::now() < end
+}
+
 #[cfg(unix)]
 impl CandidateRead {
     fn page<T>(
@@ -698,8 +736,6 @@ impl CandidateRead {
         overall: Option<Instant>,
         mut read: impl FnMut(Instant) -> Result<T, CallError>,
     ) -> Result<T, CallError> {
-        use ring::rand::SecureRandom;
-
         let start = Instant::now();
         let end = overall.map_or(start + CALL_TIMEOUT, |d| d.min(start + CALL_TIMEOUT));
         let mut refused = match read(end) {
@@ -707,19 +743,7 @@ impl CandidateRead {
             result => return result,
         };
 
-        // Spread competing jobs across the next second of refills (30/s),
-        // leaving room for another round trip.
-        let mut bytes = [0; 4];
-        if ring::rand::SystemRandom::new().fill(&mut bytes).is_err() {
-            return Err(refused);
-        }
-        let wait = Duration::from_micros(100_000 + u64::from(u32::from_ne_bytes(bytes)) % 900_000);
-        let now = Instant::now();
-        if end.saturating_duration_since(now) <= wait + now.duration_since(start) {
-            return Err(refused);
-        }
-        std::thread::sleep(wait);
-        if Instant::now() >= end {
+        if !pause_for_batch_retry(start, end) {
             return Err(refused);
         }
         match read(end) {
@@ -824,6 +848,7 @@ impl Client {
         struct BatchRequest<'a> {
             op: &'static str,
             queries: &'a [CandidateQuery],
+            deadline_ms: u64,
         }
         // Reject extra fields on these envelopes without tightening the
         // older, extensible response types (in particular flush snapshots).
@@ -837,57 +862,59 @@ impl Client {
         if !valid_queries(queries) {
             return Err(BatchError::Call(invalid_response()));
         }
+        // The planner, not this transport, can narrow a refused batch to the
+        // demanded key. Account for the connection before sending its budget.
+        let start = Instant::now();
+        let limit = start + CALL_TIMEOUT;
+        let end = deadline.map_or(limit, |d| d.min(limit));
+        if end <= start {
+            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+        }
+        let mut stream = connect_until(&self.socket, end)?;
+        let deadline_ms = end.saturating_duration_since(Instant::now()).as_millis() as u64;
+        if deadline_ms == 0 {
+            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+        }
         let request = BatchRequest {
             op: "batch_candidates",
             queries,
+            deadline_ms,
         };
-        CandidateRead::Lookup
-            .page(deadline, |end| {
-                let mut stream = connect_until(&self.socket, end)?;
-                write_frame_until(&mut stream, &request, end)?;
-                let reply = read_frame_or_eof(&mut DeadlineStream {
-                    stream: &mut stream,
-                    deadline: end,
-                })
-                .map_err(|e| {
-                    if e.kind() == io::ErrorKind::InvalidData {
-                        invalid_response()
-                    } else {
-                        CallError::from(e)
-                    }
-                })?;
-                match reply {
-                    None => Ok(Err(Unsupported::Relay)),
-                    Some(Reply::Error { code, message }) if code == "unsupported" => {
-                        Ok(Err(if message == BATCH_UNSUPPORTED {
-                            Unsupported::Service
-                        } else {
-                            Unsupported::Relay
-                        }))
-                    }
-                    Some(Reply::Error { code, .. })
-                        if matches!(
-                            code.as_str(),
-                            "unauthenticated"
-                                | "invalid"
-                                | "unavailable"
-                                | "rate_limited"
-                                | "too_large"
-                        ) =>
-                    {
-                        Err(CallError {
-                            code,
-                            message: "batch candidate lookup failed".into(),
-                        })
-                    }
-                    Some(Reply::BatchCandidates { results }) if valid_batch(queries, &results) => {
-                        Ok(Ok(results))
-                    }
-                    _ => Err(invalid_response()),
-                }
-            })
-            .map_err(BatchError::Call)?
-            .map_err(BatchError::Unsupported)
+        write_frame_until(&mut stream, &request, end)?;
+        let reply = read_frame_or_eof(&mut DeadlineStream {
+            stream: &mut stream,
+            deadline: end,
+        })?;
+        match reply {
+            None => Err(BatchError::Unsupported(Unsupported::LegacyEof)),
+            Some(Reply::Error { code, message }) if code == "unsupported" => {
+                Err(BatchError::Unsupported(if message == BATCH_UNSUPPORTED {
+                    Unsupported::Service
+                } else {
+                    Unsupported::Relay
+                }))
+            }
+            Some(Reply::Error { code, .. })
+                if matches!(
+                    code.as_str(),
+                    "unauthenticated"
+                        | "invalid"
+                        | "unavailable"
+                        | "admission_limited"
+                        | "rate_limited"
+                        | "too_large"
+                ) =>
+            {
+                Err(BatchError::Call(CallError {
+                    code,
+                    message: "batch candidate lookup failed".into(),
+                }))
+            }
+            Some(Reply::BatchCandidates { results }) if valid_batch(queries, &results) => {
+                Ok(results)
+            }
+            _ => Err(BatchError::Call(invalid_response())),
+        }
     }
 
     pub(crate) fn preflight(
@@ -1792,7 +1819,13 @@ pub(crate) mod tests {
             );
         }
         let sent = server.join().unwrap();
-        assert_eq!(sent, vec![Request::BatchCandidates { queries }; count]);
+        assert_eq!(sent.len(), count);
+        for request in sent {
+            assert!(matches!(
+                request,
+                Request::BatchCandidates { queries: sent, deadline_ms: 1..=5000 } if sent == queries
+            ));
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1829,6 +1862,51 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn batch_deadline_travels_to_the_relay_and_expired_calls_do_not_connect() {
+        use std::os::unix::net::UnixListener;
+        let q = [CandidateQuery {
+            key: "k".into(),
+            cursor: None,
+        }];
+        let (client, server, root) = candidate_page_server(
+            "budget",
+            vec![serde_json::json!({"type":"error","code":"rate_limited","message":""})],
+        );
+        let end = Instant::now() + Duration::from_millis(750);
+        assert!(matches!(
+            client.batch_candidates(&q, Some(end)),
+            Err(BatchError::Call(error)) if error.code == "rate_limited"
+        ));
+        assert!(matches!(
+            server.join().unwrap().as_slice(),
+            [Request::BatchCandidates {
+                deadline_ms: 1..=750,
+                ..
+            }]
+        ));
+        let socket = root.join("expired.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let client = Client::for_test(socket);
+        assert!(matches!(
+            client.batch_candidates(&q, Some(Instant::now())),
+            Err(BatchError::Call(_))
+        ));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let now = Instant::now();
+        assert!(!pause_for_batch_retry(now, now));
+        assert!(!pause_for_batch_retry(
+            now - CALL_TIMEOUT,
+            now + CALL_TIMEOUT
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn batch_fallback_requires_explicit_unsupported_or_a_clean_close() {
         use serde_json::json;
         use std::os::unix::net::UnixListener;
@@ -1844,7 +1922,11 @@ pub(crate) mod tests {
                 json!({"type":"error","code":"unsupported","message":UNSUPPORTED_REQUEST}),
                 json!({"type":"error","code":"unavailable","message":BATCH_UNSUPPORTED}),
                 json!({"type":"error","code":"unsupported","message":"","extra":true}),
+                json!({"type":"error","code":"admission_limited","message":""}),
                 json!({"type":"error","code":"rate_limited","message":""}),
+                json!({"type":"batch_candidates","results":[
+                    {"key":"k","cursor":null,"page":{"candidates":[],"next_cursor":null}}
+                ]}),
             ],
         );
         for source in [Unsupported::Service, Unsupported::Relay] {
@@ -1853,14 +1935,21 @@ pub(crate) mod tests {
                 Err(BatchError::Unsupported(by)) if by == source
             ));
         }
-        for code in ["unavailable", "invalid", "rate_limited"] {
-            let deadline = Instant::now() + Duration::from_millis(90);
+        for code in [
+            "unavailable",
+            "invalid",
+            "admission_limited",
+            "rate_limited",
+        ] {
+            // Even with a full retry budget, neither throttle is replayed here.
             assert!(matches!(
-                client.batch_candidates(&q, Some(deadline)),
+                client.batch_candidates(&q, None),
                 Err(BatchError::Call(e)) if e.code == code
             ));
         }
-        assert_eq!(server.join().unwrap().len(), 5);
+        let next = client.batch_candidates(&q, None).unwrap();
+        assert!(next[0].page.as_ref().unwrap().candidates.is_empty());
+        assert_eq!(server.join().unwrap().len(), 7);
         assert!(matches!(
             client.batch_candidates(&q, None),
             Err(BatchError::Call(_))
@@ -1885,7 +1974,7 @@ pub(crate) mod tests {
         });
         assert!(matches!(
             client.batch_candidates(&q, None),
-            Err(BatchError::Unsupported(Unsupported::Relay))
+            Err(BatchError::Unsupported(Unsupported::LegacyEof))
         ));
         for _ in 0..2 {
             assert!(matches!(

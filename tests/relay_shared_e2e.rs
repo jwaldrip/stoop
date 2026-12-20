@@ -989,7 +989,11 @@ fn sealed_batch_checks_index_echoes_and_returns_fresh_pages_under_the_original_k
         {"key":"key","cursor":null},
         {"key":"private-batch-other","cursor":cursor}
     ]);
-    let lookup = || relay.request(json!({"op":"batch_candidates","queries":queries}));
+    let zero = relay.request(json!({"op":"batch_candidates","queries":queries,"deadline_ms":0}));
+    assert_eq!(zero["code"], "invalid");
+    assert!(service.candidate_requests.lock().unwrap().is_empty());
+    let lookup =
+        || relay.request(json!({"op":"batch_candidates","queries":queries,"deadline_ms":5000}));
     let reply = lookup();
     assert_eq!(reply["type"], "batch_candidates");
     let rows = &reply["results"];

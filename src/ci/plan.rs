@@ -1,7 +1,7 @@
 //! Actions receipts name candidate command proofs. A log is neither a pass
 //! nor a substitute for checking the command's actual inputs at this commit.
 use super::{
-    discovery::{Lookup, Phase},
+    discovery::{BatchClient, Lookup},
     history::{self, PastJob},
     model::{self, Entry, Leg},
 };
@@ -387,8 +387,6 @@ fn eligible_legs(entries: &[Entry]) -> impl Iterator<Item = (&str, &Leg)> {
 fn managed_lookup(entries: &[Entry]) -> Lookup<'_> {
     Lookup::new(eligible_legs(entries).flat_map(|(_, leg)| leg.commands.iter().map(String::as_str)))
 }
-
-type Refreshed = BTreeMap<String, Result<Vec<crate::pass::Candidate>, &'static str>>;
 
 struct Sources<'a> {
     repo: &'a str,
@@ -902,77 +900,44 @@ impl Sources<'_> {
         Err("recorded proof unavailable".into())
     }
 
-    // Never retry a refused or unaccounted batch as a single-key read.
-    // An older relay or service starts any unfinished scan from page one.
-    fn fallback_candidates(
-        &mut self,
-        key: &str,
-    ) -> Result<Vec<crate::pass::Candidate>, &'static str> {
-        if let Some(reason) = self.candidate_failures.blocked(key) {
-            return Err(reason);
-        }
-        if self.lookup.batching() {
-            return Err(CandidateFailures::UNAVAILABLE);
-        }
+    fn ensure_candidates(&mut self, key: &str) -> Result<(), &'static str> {
         let client = self
             .managed
             .as_ref()
             .ok_or(CandidateFailures::UNAVAILABLE)?;
-        self.lookup.stats.per_key_lookups += 1;
-        let rows = client
-            .candidates(key, Some(self.deadline))
-            .map_err(|error| self.candidate_failures.record(key, &error));
-        if Instant::now() >= self.deadline {
-            return Err("budget exhausted");
-        }
-        rows
-    }
-
-    fn ensure_candidates(&mut self, key: &str) -> Result<(), &'static str> {
-        if Instant::now() >= self.deadline {
-            return Err("budget exhausted");
-        }
-        if let Some(reason) = self.candidate_failures.blocked(key) {
-            return Err(reason);
-        }
-        if self.managed_candidates.contains_key(key) {
-            return Ok(());
-        }
-        if self.lookup.batching() {
-            let client = self
-                .managed
-                .as_ref()
-                .ok_or(CandidateFailures::UNAVAILABLE)?;
-            let keys = self.lookup.fill(key, |other| {
-                self.managed_candidates.contains_key(other)
-                    || self.candidate_failures.blocked(other).is_some()
-            });
-            let fetched = self
-                .lookup
-                .fetch(client, &keys, self.deadline, Phase::Discovery);
-            for (name, result) in fetched.resolved {
+        loop {
+            if Instant::now() >= self.deadline {
+                return Err("budget exhausted");
+            }
+            if let Some(reason) = self.candidate_failures.blocked(key) {
+                return Err(reason);
+            }
+            if self.managed_candidates.contains_key(key) {
+                return Ok(());
+            }
+            let rows = self.lookup.fetch(
+                client,
+                key,
+                |other| {
+                    self.managed_candidates.contains_key(other)
+                        || self.candidate_failures.blocked(other).is_some()
+                },
+                self.deadline,
+            )?;
+            for (name, result) in rows {
                 match result {
                     Ok(rows) => {
                         self.managed_candidates.insert(name, rows);
                     }
                     Err(error) => {
-                        self.candidate_failures.record(&name, &error);
+                        let reason = self.candidate_failures.record(&name, &error);
+                        if self.candidate_failures.throttled {
+                            return Err(reason);
+                        }
                     }
                 }
             }
-            if Instant::now() >= self.deadline {
-                return Err("budget exhausted");
-            }
-            if let Some(error) = fetched.throttled {
-                return Err(CandidateFailures::reason(&error));
-            }
-            if self.managed_candidates.contains_key(key) {
-                return Ok(());
-            }
         }
-        let candidates = self.fallback_candidates(key)?;
-        self.managed_candidates.insert(key.to_owned(), candidates);
-        Ok(())
     }
 
     // A command with no usable candidate rules out the whole search. A
@@ -1318,63 +1283,6 @@ impl Sources<'_> {
         })
     }
 
-    // Start over after every job's input and later-outcome checks. Keep
-    // discovery pages out of this index, even if a batch is interrupted.
-    fn refresh_managed(&mut self, decisions: &[Result<Proven, String>]) -> Refreshed {
-        self.managed_candidates.clear();
-        self.managed_blobs.clear();
-        let Some(client) = self.managed.as_ref() else {
-            return Refreshed::new();
-        };
-        if !self.lookup.batching()
-            || self.candidate_failures.throttled
-            || Instant::now() >= self.deadline
-        {
-            return Refreshed::new();
-        }
-        let selected = decisions
-            .iter()
-            .flatten()
-            .flat_map(Proven::selections)
-            .map(|selection| selection.key.as_str())
-            .filter(|key| self.candidate_failures.blocked(key).is_none())
-            .collect();
-        let keys = self.lookup.selected(&selected);
-        self.lookup
-            .fetch(client, &keys, self.deadline, Phase::Revalidation)
-            .resolved
-            .into_iter()
-            .map(|(key, result)| {
-                let rows = result.map_err(|error| self.candidate_failures.record(&key, &error));
-                (key, rows)
-            })
-            .collect()
-    }
-
-    fn revalidate_managed(
-        &mut self,
-        proven: &Proven,
-        refreshed: &mut Refreshed,
-    ) -> Result<(), String> {
-        for selection in proven.selections() {
-            if Instant::now() >= self.deadline {
-                return Err("budget exhausted".into());
-            }
-            let key = &selection.key;
-            // A later throttle cannot invalidate a completed fresh read.
-            // Unresolved keys still require a successful read of their own.
-            if !refreshed.contains_key(key) {
-                refreshed.insert(key.clone(), self.fallback_candidates(key));
-            }
-            let candidates = refreshed[key].as_ref().map_err(|reason| *reason)?;
-            selection.revalidate(candidates)?;
-        }
-        if Instant::now() >= self.deadline {
-            return Err("budget exhausted".into());
-        }
-        Ok(())
-    }
-
     // A content-hashed regular-file read from the verified pass must differ
     // at the failed checkout. An unequal failure signature alone proves nothing.
     fn changed_tracked_input(&mut self, id: &str, job: &PastJob, pass: &proof::Proof) -> bool {
@@ -1411,6 +1319,88 @@ impl Sources<'_> {
             }
         }
         false
+    }
+}
+
+// Resolve every receipt served by a fresh page before requesting another.
+// Once all of a leg's checks finish in budget, no later timeout can undo it.
+fn revalidate_managed(
+    client: &impl BatchClient,
+    lookup: &mut Lookup<'_>,
+    failures: &mut CandidateFailures,
+    decisions: &mut [Result<Proven, String>],
+    deadline: Instant,
+) {
+    let mut waiting = BTreeMap::<&str, Vec<_>>::new();
+    let mut order = Vec::new();
+    let mut remaining = vec![Ok(0usize); decisions.len()];
+    for (i, decision) in decisions.iter().enumerate() {
+        let Ok(proven) = decision else { continue };
+        remaining[i] = Ok(proven.managed.len() + proven.later_managed.len());
+        for selection in proven.selections() {
+            let key = selection.key.as_str();
+            if let Some(reason) = failures.blocked(key) {
+                remaining[i] = Err(reason);
+                break;
+            }
+            waiting
+                .entry(key)
+                .or_insert_with(|| {
+                    order.push(key);
+                    Vec::new()
+                })
+                .push((i, selection));
+        }
+    }
+    lookup.begin_revalidation(order.iter().copied());
+    let mut stopped = CandidateFailures::UNAVAILABLE;
+    'keys: for needed in order {
+        loop {
+            // Don't continue a speculative scan if every leg using that
+            // key has already been ruled out by another receipt.
+            let needed_by_leg = |key: &str| {
+                waiting
+                    .get(key)
+                    .is_some_and(|items| items.iter().any(|&(i, _)| remaining[i].is_ok()))
+            };
+            if !needed_by_leg(needed) {
+                break;
+            }
+            if let Some(reason) = failures.blocked(needed) {
+                stopped = reason;
+                break 'keys;
+            }
+            let results = match lookup.fetch(client, needed, |key| !needed_by_leg(key), deadline) {
+                Ok(results) => results,
+                Err(reason) => {
+                    stopped = reason;
+                    break 'keys;
+                }
+            };
+            for (key, rows) in results {
+                let rows = rows.map_err(|error| failures.record(&key, &error));
+                for (i, selection) in waiting.remove(key.as_str()).into_iter().flatten() {
+                    let Ok(left) = remaining[i] else { continue };
+                    let checked = rows
+                        .as_ref()
+                        .map_err(|reason| *reason)
+                        .and_then(|rows| selection.revalidate(rows));
+                    if client.now() >= deadline {
+                        stopped = "budget exhausted";
+                        break 'keys;
+                    }
+                    remaining[i] = checked.map(|()| left - 1);
+                }
+            }
+        }
+    }
+    for (decision, result) in decisions.iter_mut().zip(remaining) {
+        let reason = match result {
+            Ok(0) => continue,
+            Ok(_) => stopped,
+            Err(reason) => reason,
+        };
+        *decision = Err(reason.to_owned());
     }
 }
 
@@ -1691,14 +1681,18 @@ fn execute(o: &Options) -> Result<Plan, String> {
         let mut decisions: Vec<_> = eligible_legs(&entries)
             .map(|(id, leg)| sources.check(id, leg))
             .collect();
-        let mut refreshed = sources.refresh_managed(&decisions);
-        for decision in &mut decisions {
-            if let Ok(proven) = decision {
-                if let Err(reason) = sources.revalidate_managed(proven, &mut refreshed) {
-                    *decision = Err(reason);
-                }
-            }
-        }
+        sources.managed_candidates.clear();
+        sources.managed_blobs.clear();
+        revalidate_managed(
+            sources
+                .managed
+                .as_ref()
+                .ok_or(CandidateFailures::UNAVAILABLE)?,
+            &mut sources.lookup,
+            &mut sources.candidate_failures,
+            &mut decisions,
+            deadline,
+        );
         let mut decisions = decisions.into_iter();
         let mut plan = select(&entries, |_, _| {
             decisions.next().expect("one decision per eligible leg")
@@ -1990,6 +1984,118 @@ jobs:
         let none = select(&entries, |_, _| Err("inputs changed".into()));
         assert_eq!(none.outputs, "skip=,\n");
         assert!(!none.summary.contains(url));
+    }
+
+    #[test]
+    fn late_revalidation_cannot_authorize_a_skip_or_discard_completed_legs() {
+        use crate::pass::{
+            BatchError, BatchPage, BatchResult, CallError, Candidate, CandidateQuery,
+        };
+        use std::cell::Cell;
+
+        struct Timed {
+            now: Cell<Instant>,
+            candidate: Candidate,
+            calls: Cell<usize>,
+        }
+
+        impl BatchClient for Timed {
+            fn now(&self) -> Instant {
+                self.now.get()
+            }
+
+            fn candidates(&self, _: &str, _: Instant) -> Result<Vec<Candidate>, CallError> {
+                panic!("a timeout must not switch protocols")
+            }
+
+            fn batch_candidates(
+                &self,
+                queries: &[CandidateQuery],
+                deadline: Option<Instant>,
+            ) -> Result<Vec<BatchResult>, BatchError> {
+                self.calls.set(self.calls.get() + 1);
+                if self.calls.get() == 2 {
+                    assert_eq!(queries.len(), 1);
+                    assert_eq!(queries[0].key, "slow");
+                    // Even an exact match returned at the deadline is late.
+                    self.now.set(deadline.unwrap());
+                }
+                Ok(queries
+                    .iter()
+                    .map(|query| {
+                        let partial = query.key == "slow" && self.calls.get() == 1;
+                        BatchResult {
+                            key: query.key.clone(),
+                            cursor: query.cursor.clone(),
+                            page: Some(BatchPage {
+                                candidates: if partial {
+                                    Vec::new()
+                                } else {
+                                    vec![self.candidate.clone()]
+                                },
+                                next_cursor: partial.then(|| format!("s-{}", "0".repeat(64))),
+                            }),
+                            refusal: None,
+                        }
+                    })
+                    .collect())
+            }
+        }
+
+        for continuation in [true, false] {
+            let client = Timed {
+                now: Cell::new(Instant::now()),
+                candidate: serde_json::from_value(json!({
+                    "signature":format!("s-{}", "1".repeat(64)),
+                    "origin":{"run_id":"10","run_attempt":1},
+                    "proof_hash":"2".repeat(64),
+                    "contested_by":null,
+                    "pathset":{"id":format!("ps-{}", "3".repeat(64)), "blob_hash":"3".repeat(64)},
+                    "content":format!("c-{}", "4".repeat(64)),
+                }))
+                .unwrap(),
+                calls: Cell::new(0),
+            };
+            let width = if continuation { 3 } else { 17 };
+            let mut keys: Vec<_> = (0..width).map(|i| format!("key-{i}")).collect();
+            let slow = if continuation { 1 } else { 16 };
+            keys[slow] = "slow".into();
+            let mut lookup = Lookup::new(keys.iter().map(String::as_str));
+            let mut decisions: Vec<_> = keys
+                .iter()
+                .map(|key| {
+                    Ok(Proven {
+                        url: String::new(),
+                        durations: vec![None],
+                        managed: vec![ManagedSelection {
+                            key: key.clone(),
+                            run_id: "10".into(),
+                            attempt: 1,
+                            checkout: None,
+                            signature: client.candidate.pass.signature.clone(),
+                            pathset: client.candidate.pathset.clone(),
+                            content: client.candidate.content.clone(),
+                            hash: client.candidate.pass.proof_hash.clone(),
+                        }],
+                        later_managed: Vec::new(),
+                    })
+                })
+                .collect();
+            revalidate_managed(
+                &client,
+                &mut lookup,
+                &mut CandidateFailures::default(),
+                &mut decisions,
+                client.now() + Duration::from_secs(1),
+            );
+            assert_eq!(client.calls.get(), 2);
+            for (i, decision) in decisions.into_iter().enumerate() {
+                assert_eq!(
+                    decision.err().as_deref(),
+                    (i == slow).then_some("budget exhausted")
+                );
+            }
+        }
     }
 
     #[test]

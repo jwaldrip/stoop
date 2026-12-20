@@ -423,26 +423,14 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
         sealed,
         token: Mutex::new(None),
     });
-    let (tx, rx) = mpsc::sync_channel(QUEUE_LIMIT);
     let progress = Arc::new(Progress::default());
     let blob_states = Arc::new(Mutex::new(HashMap::new()));
-    let worker_service = Arc::clone(&service);
-    let worker_progress = Arc::clone(&progress);
-    let worker_blobs = Arc::clone(&blob_states);
-    std::thread::spawn(move || {
-        work_queue(
-            rx,
-            worker_service,
-            worker_progress,
-            worker_blobs,
-            retry_pause,
-        )
-    });
     let instance_id = new_instance_id()?;
     let server = Arc::new(Server {
+        queue: delivery_queue(&service, &progress, &blob_states, retry_pause),
+        vetoes: delivery_queue(&service, &progress, &blob_states, retry_pause),
         uses: use_queue(&service, &progress),
         service,
-        queue: tx,
         directory,
         instance_id,
         progress,
@@ -658,11 +646,6 @@ impl Refusal {
     }
 }
 
-enum ApiError {
-    BeforeSend(&'static str),
-    Request(&'static str),
-}
-
 struct Service {
     origin: String,
     curl: PathBuf,
@@ -672,12 +655,7 @@ struct Service {
 }
 
 impl Service {
-    fn bearer(
-        &self,
-        deadline: Instant,
-        refresh: bool,
-        notice: bool,
-    ) -> Result<String, &'static str> {
+    fn bearer(&self, deadline: Instant, refresh: bool) -> Result<String, &'static str> {
         let credentials = self.credentials.as_ref().ok_or("unauthenticated")?;
         let credentials = match credentials {
             Auth::Fixed(value) => {
@@ -689,25 +667,20 @@ impl Service {
             }
             Auth::Github(credentials) => credentials,
         };
-        let mut token = self.token.lock().map_err(|_| "unavailable")?;
         if !refresh {
+            let token = self.token.lock().map_err(|_| "unavailable")?;
             if let Some((value, until)) = token.as_ref() {
                 if *until > Instant::now() {
                     return Ok(value.clone());
                 }
             }
         }
-        let fetch = || {
-            send::token_with_curl(credentials, &self.origin, deadline, &self.curl)
-                .map_err(|_| "unavailable")
-        };
-        if notice {
-            // Never hold up a publication or veto while renewing a notice's credentials.
-            drop(token);
-            return fetch();
-        }
-        let value = fetch()?;
-        *token = Some((value.clone(), Instant::now() + Duration::from_secs(180)));
+        // A slow refresh for another request must not block a veto or run
+        // out a shorter lookup budget. Only the cache access is serialized.
+        let value = send::token_with_curl(credentials, &self.origin, deadline, &self.curl)
+            .map_err(|_| "unavailable")?;
+        *self.token.lock().map_err(|_| "unavailable")? =
+            Some((value.clone(), Instant::now() + Duration::from_secs(180)));
         Ok(value)
     }
 
@@ -773,9 +746,6 @@ impl Service {
         let body = self.wire_body(endpoint, document)?;
         self.api_classified(method, endpoint, &body, deadline)
             .map(|(status, value, _)| (status, value))
-            .map_err(|e| match e {
-                ApiError::BeforeSend(reason) | ApiError::Request(reason) => reason,
-            })
     }
 
     fn request(
@@ -784,18 +754,13 @@ impl Service {
         endpoint: &str,
         body: &str,
         deadline: Instant,
-    ) -> Result<(u16, Vec<u8>, Refusal), ApiError> {
+    ) -> Result<(u16, Vec<u8>, Refusal), &'static str> {
         let url = format!("{}{endpoint}", self.origin);
         for refresh in [false, true] {
-            let bearer = self
-                .bearer(deadline, refresh, endpoint == "/v1/passes:use")
-                .map_err(|reason| {
-                    if refresh {
-                        ApiError::Request(reason)
-                    } else {
-                        ApiError::BeforeSend(reason)
-                    }
-                })?;
+            if Instant::now() >= deadline {
+                return Err("unavailable");
+            }
+            let bearer = self.bearer(deadline, refresh)?;
             let authorization = format!("Bearer {bearer}");
             let headers = [
                 ("Authorization", authorization.as_str()),
@@ -814,14 +779,14 @@ impl Service {
                 },
                 &mut response,
             )
-            .map_err(|_| ApiError::Request("unavailable"))?;
+            .map_err(|_| "unavailable")?;
             if status == 401 && !refresh {
                 continue;
             }
             let refusal = Refusal::classify(status, &response);
             return Ok((status, response, refusal));
         }
-        Err(ApiError::Request("unauthenticated"))
+        Err("unauthenticated")
     }
 
     fn api_classified(
@@ -830,7 +795,7 @@ impl Service {
         endpoint: &str,
         body: &str,
         deadline: Instant,
-    ) -> Result<(u16, Value, Refusal), ApiError> {
+    ) -> Result<(u16, Value, Refusal), &'static str> {
         let (status, response, refusal) = self.request(method, endpoint, body, deadline)?;
         let document = if status == 503
             && endpoint == "/v1/passes:find"
@@ -841,8 +806,7 @@ impl Service {
         } else if status == 204 || !(200..300).contains(&status) {
             Value::Null
         } else {
-            serde_json::from_slice(&response)
-                .map_err(|_| ApiError::Request("invalid service response"))?
+            serde_json::from_slice(&response).map_err(|_| "invalid service response")?
         };
         Ok((status, document, refusal))
     }
@@ -868,8 +832,7 @@ impl Service {
                     deadline = next;
                 }
                 Ok((status, value, _)) => return Ok((status, value)),
-                Err(ApiError::BeforeSend(reason)) => return Err(reason),
-                Err(ApiError::Request(reason)) => return Err(stage.fail(reason)),
+                Err(reason) => return Err(stage.fail(reason)),
             }
         }
     }
@@ -1150,8 +1113,9 @@ fn retry_pause() -> Option<Duration> {
 
 struct PublishBackpressure<'a> {
     progress: &'a Progress,
+    sequence: u64,
     deadline: Instant,
-    pause: fn() -> Option<Duration>,
+    pause: &'a dyn Fn() -> Option<Duration>,
 }
 
 impl PublishBackpressure<'_> {
@@ -1167,7 +1131,8 @@ impl PublishBackpressure<'_> {
             let deadline = counts
                 .flush_until
                 .iter()
-                .copied()
+                .filter(|(target, _)| self.sequence <= *target)
+                .map(|(_, deadline)| *deadline)
                 .fold(self.deadline, Instant::min);
             let now = Instant::now();
             if resume.max(now) + Duration::from_secs(2) > deadline {
@@ -1323,7 +1288,8 @@ type UseIdentity = (String, String, String);
 struct Server {
     instance_id: String,
     service: Arc<Service>,
-    queue: mpsc::SyncSender<Work>,
+    queue: mpsc::SyncSender<(u64, Work)>,
+    vetoes: mpsc::SyncSender<(u64, Work)>,
     uses: mpsc::SyncSender<Arc<UseIdentity>>,
     progress: Arc<Progress>,
     directory: File,
@@ -1354,10 +1320,37 @@ enum Work {
         signature: String,
     },
 }
+
+// The two FIFO workers can finish in either order. A later veto can never
+// stand in for an earlier publication when checking a flush's target.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+struct Delivered {
+    ordinary: u64,
+    vetoes: u64,
+}
+
+impl Delivered {
+    fn advance(&mut self, veto: bool) {
+        if veto {
+            self.vetoes += 1;
+        } else {
+            self.ordinary += 1;
+        }
+    }
+
+    fn total(self) -> u64 {
+        self.ordinary + self.vetoes
+    }
+
+    fn covers(self, target: Self) -> bool {
+        self.ordinary >= target.ordinary && self.vetoes >= target.vetoes
+    }
+}
+
 #[derive(Default)]
 struct Counts {
-    queued: u64,
-    done: u64,
+    queued: Delivered,
+    done: Delivered,
     uses_in_flight: HashSet<Arc<UseIdentity>>,
     uses_queued: u64,
     uses_done: u64,
@@ -1367,9 +1360,16 @@ struct Counts {
     failed: u64,
     failure_reason: Option<pass::FailureReason>,
     stages: pass::Stages,
-    flush_until: Vec<Instant>,
+    flush_until: Vec<(u64, Instant)>,
     stopping: bool,
 }
+
+impl Counts {
+    fn pending(&self) -> u64 {
+        self.queued.total() - self.done.total()
+    }
+}
+
 #[derive(Default)]
 struct Progress {
     counts: Mutex<Counts>,
@@ -1381,7 +1381,7 @@ fn drain_after_listener_failure(progress: &Progress) {
         return;
     };
     counts.stopping = true;
-    while counts.done < counts.queued {
+    while counts.done != counts.queued {
         let Ok(next) = progress.changed.wait(counts) else {
             return;
         };
@@ -1397,9 +1397,17 @@ fn enqueue(server: &Server, work: Work) -> Response {
         return failure("unavailable", "relay is stopping");
     }
     let is_publish = matches!(&work, Work::Publish { .. });
-    match server.queue.try_send(work) {
+    let veto = matches!(&work, Work::Contradict { .. });
+    // Keep the previous bound (one in flight plus QUEUE_LIMIT waiting),
+    // reserving the last slot for a veto even when ordinary work is full.
+    if counts.pending() >= QUEUE_LIMIT as u64 + u64::from(veto) {
+        return failure("unavailable", "publish queue is full or unavailable");
+    }
+    let queue = if veto { &server.vetoes } else { &server.queue };
+    let sequence = counts.queued.total() + 1;
+    match queue.try_send((sequence, work)) {
         Ok(()) => {
-            counts.queued += 1;
+            counts.queued.advance(veto);
             counts.publish_queued += u64::from(is_publish);
             Response::Queued {
                 instance_id: server.instance_id.clone(),
@@ -1454,7 +1462,7 @@ fn enqueue_use(server: &Server, key: String, signature: String, proof_hash: Stri
     }
     let identity = (key, signature, proof_hash);
     if !counts.uses_in_flight.contains(&identity) {
-        if counts.queued - counts.done >= USE_QUEUE_LIMIT as u64 {
+        if counts.pending() >= USE_QUEUE_LIMIT as u64 {
             return failure("unavailable", "use queue limit exceeded");
         }
         let identity = Arc::new(identity);
@@ -1605,19 +1613,35 @@ fn publish_page(
     )
 }
 
+fn delivery_queue(
+    service: &Arc<Service>,
+    progress: &Arc<Progress>,
+    blob_states: &Arc<Mutex<HashMap<String, bool>>>,
+    pause: impl Fn() -> Option<Duration> + Send + 'static,
+) -> mpsc::SyncSender<(u64, Work)> {
+    let (tx, rx) = mpsc::sync_channel(QUEUE_LIMIT);
+    let service = Arc::clone(service);
+    let progress = Arc::clone(progress);
+    let blob_states = Arc::clone(blob_states);
+    std::thread::spawn(move || work_queue(rx, service, progress, blob_states, pause));
+    tx
+}
+
 fn work_queue(
-    rx: mpsc::Receiver<Work>,
+    rx: mpsc::Receiver<(u64, Work)>,
     service: Arc<Service>,
     progress: Arc<Progress>,
     blob_states: Arc<Mutex<HashMap<String, bool>>>,
-    pause: fn() -> Option<Duration>,
+    pause: impl Fn() -> Option<Duration>,
 ) {
-    while let Ok(work) = rx.recv() {
+    while let Ok((sequence, work)) = rx.recv() {
         let is_publish = matches!(&work, Work::Publish { .. });
+        let veto = matches!(&work, Work::Contradict { .. });
         let policy = PublishBackpressure {
             progress: &progress,
+            sequence,
             deadline: Instant::now() + TRANSFER_TIMEOUT,
-            pause,
+            pause: &pause,
         };
         let mut stages = pass::Stages::default();
         let result = match work {
@@ -1654,7 +1678,7 @@ fn work_queue(
                 .and_then(|(status, _)| stages.contradict.acknowledge(status)),
         };
         if let Ok(mut counts) = progress.counts.lock() {
-            counts.done += 1;
+            counts.done.advance(veto);
             counts.stages.merge(&stages, u64::saturating_add);
             counts.published += u64::from(is_publish && result.is_ok());
             counts.publish_failed += u64::from(is_publish && result.is_err());
@@ -1697,9 +1721,10 @@ fn flush(server: &Server, ms: u64) -> Response {
     // Each worker drains the work it had accepted at the start of this flush.
     // Notices share the caller's deadline but never affect the delivery verdict.
     let uses = counts.uses_queued;
-    counts.flush_until.push(deadline);
+    let window = (target.total(), deadline);
+    counts.flush_until.push(window);
     server.progress.changed.notify_all();
-    while counts.done < target || counts.uses_done < uses {
+    while !counts.done.covers(target) || counts.uses_done < uses {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
@@ -1709,7 +1734,7 @@ fn flush(server: &Server, ms: u64) -> Response {
         };
         counts = next;
     }
-    if let Some(index) = counts.flush_until.iter().position(|end| *end == deadline) {
+    if let Some(index) = counts.flush_until.iter().position(|entry| *entry == window) {
         counts.flush_until.swap_remove(index);
     }
     Response::Flushed {
@@ -1719,7 +1744,7 @@ fn flush(server: &Server, ms: u64) -> Response {
             published: counts.published,
             publish_failed: counts.publish_failed,
             failed: counts.failed,
-            pending: counts.queued - counts.done,
+            pending: counts.pending(),
             failure_reason: counts.failure_reason,
             stages: counts.stages,
         },
@@ -1730,11 +1755,11 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
     let Some(owner) = peer(&stream) else {
         return;
     };
-    let request =
-        match pass::read_frame_until::<Request>(&mut stream, Instant::now() + CALL_TIMEOUT) {
-            Ok(request) => request,
-            Err(_) => return,
-        };
+    let started = Instant::now();
+    let request = match pass::read_frame_until::<Request>(&mut stream, started + CALL_TIMEOUT) {
+        Ok(request) => request,
+        Err(_) => return,
+    };
     let mut stop_after_reply = false;
     let response = match request {
         Request::Unsupported => failure("unsupported", pass::UNSUPPORTED_REQUEST),
@@ -1789,7 +1814,13 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
         } => blob_get(server, &hash, offset, length),
         Request::Pathsets { key, cursor } => pathsets(server, key, cursor),
         Request::Candidates { key, cursor } => candidates(server, key, cursor),
-        Request::BatchCandidates { queries } => batch_candidates(server, queries),
+        Request::BatchCandidates {
+            queries,
+            deadline_ms,
+        } => match batch_deadline(started, deadline_ms) {
+            Some(deadline) => batch_candidates(server, queries, deadline),
+            None => failure("invalid", "invalid candidate deadline"),
+        },
         Request::Find { key, probes } => find(server, key, probes),
         Request::Watch { .. } | Request::Unwatch { .. } => {
             failure("unsupported", "watch is not available")
@@ -1801,7 +1832,15 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
     }
 }
 
-fn batch_candidates(server: &Server, mut queries: Vec<pass::CandidateQuery>) -> Response {
+fn batch_deadline(started: Instant, ms: u64) -> Option<Instant> {
+    (ms > 0).then(|| started + Duration::from_millis(ms).min(CALL_TIMEOUT))
+}
+
+fn batch_candidates(
+    server: &Server,
+    mut queries: Vec<pass::CandidateQuery>,
+    deadline: Instant,
+) -> Response {
     #[derive(Serialize)]
     struct BatchRequest<'a> {
         entries: &'a [pass::CandidateQuery],
@@ -1829,12 +1868,7 @@ fn batch_candidates(server: &Server, mut queries: Vec<pass::CandidateQuery>) -> 
     let Ok(body) = serde_json::to_string(&BatchRequest { entries: &queries }) else {
         return failure("invalid", "invalid candidate batch");
     };
-    match service.request(
-        "POST",
-        "/v1/passes:batchCandidates",
-        &body,
-        Instant::now() + CALL_TIMEOUT,
-    ) {
+    match service.request("POST", "/v1/passes:batchCandidates", &body, deadline) {
         Ok((200, bytes, _)) => {
             // A Value would collapse duplicate echoes before we could check them.
             if !bytes.trim_ascii_start().starts_with(b"{") {
@@ -1850,6 +1884,9 @@ fn batch_candidates(server: &Server, mut queries: Vec<pass::CandidateQuery>) -> 
                 result.key = key;
             }
             Response::BatchCandidates { results }
+        }
+        Ok((429, _, Refusal::Admission)) => {
+            failure("admission_limited", "pass service rate limit exceeded")
         }
         Ok((429, _, _)) => failure("rate_limited", "pass service rate limit exceeded"),
         Ok((404, _, Refusal::Empty)) => failure("unsupported", pass::BATCH_UNSUPPORTED),
@@ -2389,8 +2426,9 @@ mod tests {
                         &address,
                         &PublishBackpressure {
                             progress: &Progress::default(),
+                            sequence: 1,
                             deadline: Instant::now() + Duration::from_secs(3),
-                            pause: || Some(Duration::ZERO),
+                            pause: &|| Some(Duration::ZERO),
                         },
                         &mut upload,
                     )
@@ -2423,8 +2461,9 @@ mod tests {
                 &"a".repeat(64),
                 &PublishBackpressure {
                     progress: &Progress::default(),
+                    sequence: 1,
                     deadline: Instant::now(),
-                    pause: || Some(Duration::ZERO),
+                    pause: &|| Some(Duration::ZERO),
                 },
                 &mut pass::StageCount::default(),
             ),
@@ -2483,6 +2522,13 @@ mod tests {
     }
 
     fn fixture(origin: String) -> Server {
+        fixture_with_pause(origin, || Some(Duration::ZERO))
+    }
+
+    fn fixture_with_pause(
+        origin: String,
+        pause: impl Fn() -> Option<Duration> + Send + 'static,
+    ) -> Server {
         let service = Arc::new(Service {
             sealed: None,
             origin,
@@ -2496,20 +2542,14 @@ mod tests {
                 Instant::now() + Duration::from_secs(60),
             ))),
         });
-        let (queue, rx) = mpsc::sync_channel(QUEUE_LIMIT);
         let progress = Arc::new(Progress::default());
         let blob_states = Arc::new(Mutex::new(HashMap::new()));
-        std::thread::spawn({
-            let service = Arc::clone(&service);
-            let progress = Arc::clone(&progress);
-            let blob_states = Arc::clone(&blob_states);
-            move || work_queue(rx, service, progress, blob_states, || Some(Duration::ZERO))
-        });
         Server {
             instance_id: "0".repeat(32),
+            queue: delivery_queue(&service, &progress, &blob_states, pause),
+            vetoes: delivery_queue(&service, &progress, &blob_states, || Some(Duration::ZERO)),
             uses: use_queue(&service, &progress),
             service,
-            queue,
             progress,
             directory: File::open(std::env::temp_dir()).unwrap(),
             pathsets: Mutex::new(HashMap::new()),
@@ -2963,10 +3003,41 @@ mod tests {
     }
 
     #[test]
+    fn batch_service_honors_the_frame_budget_and_never_sends_after_expiry() {
+        let start = Instant::now();
+        assert_eq!(batch_deadline(start, 0), None);
+        assert_eq!(
+            batch_deadline(start, 300),
+            Some(start + Duration::from_millis(300))
+        );
+        assert_eq!(batch_deadline(start, u64::MAX), Some(start + CALL_TIMEOUT));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = fixture(format!("http://{}", listener.local_addr().unwrap()));
+        let queries = vec![pass::CandidateQuery {
+            key: "k".into(),
+            cursor: None,
+        }];
+        assert_eq!(
+            batch_candidates(&server, queries, start),
+            failure("unavailable", "pass service unavailable")
+        );
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
     fn batch_service_checks_echoes_before_returning_any_rows() {
         let (queries, valid, invalid) = pass::tests::batch_cases();
         let (origin, service) = fake_body(200, valid.to_string());
-        let response = batch_candidates(&fixture(origin), queries.clone());
+        let response = batch_candidates(
+            &fixture(origin),
+            queries.clone(),
+            Instant::now() + CALL_TIMEOUT,
+        );
         service.join().unwrap();
         assert_eq!(
             serde_json::to_value(response).unwrap(),
@@ -2975,7 +3046,11 @@ mod tests {
         for (index, document) in invalid.into_iter().enumerate() {
             let (origin, service) = fake_body(200, document.to_string());
             assert_eq!(
-                batch_candidates(&fixture(origin), queries.clone()),
+                batch_candidates(
+                    &fixture(origin),
+                    queries.clone(),
+                    Instant::now() + CALL_TIMEOUT
+                ),
                 failure("unavailable", "invalid service response"),
                 "mutation {index}"
             );
@@ -2995,7 +3070,12 @@ mod tests {
             (404, " ", "unavailable"),
             (404, "unknown", "unavailable"),
             (429, "", "rate_limited"),
-            (429, ADMISSION, "rate_limited"),
+            (429, ADMISSION, "admission_limited"),
+            (
+                429,
+                r#"{"refusal":"admission","extra":true}"#,
+                "rate_limited",
+            ),
             (403, "", "unavailable"),
             (503, "", "unavailable"),
             (204, "", "unavailable"),
@@ -3006,7 +3086,11 @@ mod tests {
             ),
         ] {
             let (origin, service) = fake_body(status, body.into());
-            let response = batch_candidates(&fixture(origin), queries.clone());
+            let response = batch_candidates(
+                &fixture(origin),
+                queries.clone(),
+                Instant::now() + CALL_TIMEOUT,
+            );
             assert!(matches!(&response, Response::Error { code: actual, .. } if actual == code));
             if code == "unsupported" {
                 assert_eq!(response, failure("unsupported", pass::BATCH_UNSUPPORTED));
@@ -3015,7 +3099,7 @@ mod tests {
         }
         let server = fixture("http://127.0.0.1:1".into());
         assert!(
-            matches!(batch_candidates(&server, Vec::new()), Response::Error { code, .. } if code == "invalid")
+            matches!(batch_candidates(&server, Vec::new(), Instant::now() + CALL_TIMEOUT), Response::Error { code, .. } if code == "invalid")
         );
     }
 
@@ -3359,19 +3443,208 @@ mod tests {
         let progress = Progress::default();
         let mut policy = PublishBackpressure {
             progress: &progress,
+            sequence: 1,
             deadline: Instant::now() + Duration::from_millis(2200),
-            pause: || Some(Duration::from_millis(250)),
+            pause: &|| Some(Duration::from_millis(250)),
         };
         let mut stage = pass::StageCount::default();
         assert!(policy.retry(&mut stage).is_none());
         policy.deadline = Instant::now() + TRANSFER_TIMEOUT;
-        policy.pause = || None;
+        policy.pause = &|| None;
         assert!(policy.retry(&mut stage).is_none());
         assert_eq!(stage.retried, 0);
         for _ in 0..32 {
             let pause = retry_pause().unwrap().as_millis();
             assert!((250..=1000).contains(&pause));
         }
+    }
+
+    fn wait_for_counts(server: &Server, ready: impl Fn(&Counts) -> bool) {
+        let counts = server.progress.counts.lock().unwrap();
+        let (counts, _) = server
+            .progress
+            .changed
+            .wait_timeout_while(counts, Duration::from_secs(3), |counts| !ready(counts))
+            .unwrap();
+        assert!(ready(&counts));
+    }
+
+    fn veto() -> Work {
+        let pass = envelope();
+        Work::Contradict {
+            key: pass.key,
+            signature: pass.signature,
+        }
+    }
+
+    #[test]
+    fn veto_bypasses_admission_backoff_without_completing_an_earlier_flush() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (signal, paused) = mpsc::channel();
+        let server = fixture_with_pause(
+            format!("http://{}", listener.local_addr().unwrap()),
+            move || {
+                signal.send(()).unwrap();
+                Some(Duration::from_secs(5))
+            },
+        );
+        let service = scripted_service(
+            listener,
+            vec![(429, ADMISSION.into()), (204, String::new())],
+        );
+        enqueue(&server, publication(&server, envelope(), Vec::new()));
+        paused.recv_timeout(Duration::from_secs(3)).unwrap();
+        std::thread::scope(|threads| {
+            let first = threads.spawn(|| flush(&server, 10_000));
+            wait_for_counts(&server, |counts| counts.flush_until.len() == 1);
+            assert_eq!(enqueue(&server, veto()), queued(&server));
+            wait_for_counts(&server, |counts| counts.done.vetoes == 1);
+            {
+                let counts = server.progress.counts.lock().unwrap();
+                assert_eq!(counts.done.ordinary, 0);
+                assert_eq!(counts.pending(), 1);
+                assert_eq!(counts.published, 0);
+                assert!(!counts.done.covers(Delivered {
+                    ordinary: 1,
+                    vetoes: 0
+                }));
+            }
+            // Interrupt the pending pause with a covering, shorter flush.
+            let second = flush(&server, 1500);
+            let first = first.join().unwrap();
+            assert_eq!(first, second);
+            let Response::Flushed { snapshot } = first else {
+                panic!("missing delivery counts");
+            };
+            assert_eq!(
+                (
+                    snapshot.published,
+                    snapshot.publish_failed,
+                    snapshot.pending
+                ),
+                (0, 1, 0)
+            );
+            assert_eq!(
+                snapshot.stages.publish,
+                pass::StageCount {
+                    retried: 0,
+                    failed: 1
+                }
+            );
+            assert_eq!(snapshot.stages.contradict, pass::StageCount::default());
+        });
+        let requests = service.join().unwrap();
+        assert!(requests[0].starts_with(b"PUT /v1/passes "));
+        assert!(requests[1].starts_with(b"POST /v1/contradictions "));
+    }
+
+    #[test]
+    fn a_flush_waiting_on_a_notice_does_not_cut_off_a_later_retry() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = fixture(format!("http://{}", listener.local_addr().unwrap()));
+        let pass = envelope();
+        enqueue_use(&server, pass.key, pass.signature, pass.proof_hash);
+        let (mut notice, _) = listener.accept().unwrap();
+        assert!(read_request(&mut notice).starts_with(b"POST /v1/passes:use "));
+        let service = scripted_service(
+            listener,
+            vec![(429, ADMISSION.into()), (204, String::new())],
+        );
+        std::thread::scope(|threads| {
+            let short = threads.spawn(|| flush(&server, 1500));
+            wait_for_counts(&server, |counts| counts.flush_until.len() == 1);
+            enqueue(&server, publication(&server, envelope(), Vec::new()));
+            wait_for_counts(&server, |counts| counts.done.ordinary == 1);
+            reply(&mut notice, 204, "");
+            short.join().unwrap();
+        });
+        let Response::Flushed { snapshot } = flush(&server, 3000) else {
+            panic!("missing delivery counts");
+        };
+        assert_eq!((snapshot.published, snapshot.failed), (1, 0));
+        assert_eq!(
+            snapshot.stages.publish,
+            pass::StageCount {
+                retried: 1,
+                failed: 0
+            }
+        );
+        let requests = service.join().unwrap();
+        assert_eq!(requests[0], requests[1]);
+    }
+
+    #[test]
+    fn a_full_ordinary_queue_reserves_capacity_for_a_veto() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut server = fixture(format!("http://{}", listener.local_addr().unwrap()));
+        // Leave consumers parked so the test measures admission, not scheduling.
+        let (ordinary, _ordinary_rx) = mpsc::sync_channel(QUEUE_LIMIT);
+        let (vetoes, _veto_rx) = mpsc::sync_channel(QUEUE_LIMIT);
+        server.queue = ordinary;
+        server.vetoes = vetoes;
+        for _ in 0..QUEUE_LIMIT {
+            assert_eq!(
+                enqueue(&server, publication(&server, envelope(), Vec::new())),
+                queued(&server)
+            );
+        }
+        assert!(matches!(
+            enqueue(&server, publication(&server, envelope(), Vec::new())),
+            Response::Error { .. }
+        ));
+        assert_eq!(enqueue(&server, veto()), queued(&server));
+        assert!(matches!(enqueue(&server, veto()), Response::Error { .. }));
+        let counts = server.progress.counts.lock().unwrap();
+        assert_eq!(counts.pending(), QUEUE_LIMIT as u64 + 1);
+        assert_eq!(counts.publish_queued, QUEUE_LIMIT as u64);
+    }
+
+    #[test]
+    fn credential_failures_count_once_per_attempted_stage_including_a_refused_retry() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = fixture(format!("http://{}", listener.local_addr().unwrap()));
+        enqueue(&server, publication(&server, envelope(), Vec::new()));
+        let (mut first, _) = listener.accept().unwrap();
+        assert!(read_request(&mut first).starts_with(b"PUT /v1/passes "));
+        // The fixture's invalid credential URL fails local validation. Neither
+        // the retry nor subsequent operations should make another HTTP call.
+        *server.service.token.lock().unwrap() = None;
+        reply(&mut first, 429, ADMISSION);
+        let hash = blake3::hash(b"x").to_hex().to_string();
+        assert_eq!(
+            blob_put(&server, 1, hash, 0, 1, &pass::encode_chunk(b"x")),
+            Response::Ok
+        );
+        assert_eq!(enqueue(&server, veto()), queued(&server));
+        let Response::Flushed { snapshot } = flush(&server, 5000) else {
+            panic!("missing delivery counts");
+        };
+        assert_eq!(
+            (snapshot.published, snapshot.publish_failed, snapshot.failed),
+            (0, 1, 3)
+        );
+        assert_eq!(
+            snapshot.failure_reason,
+            Some(pass::FailureReason::Unavailable)
+        );
+        assert_eq!(
+            snapshot.stages.publish,
+            pass::StageCount {
+                retried: 1,
+                failed: 1
+            }
+        );
+        let failed = pass::StageCount {
+            retried: 0,
+            failed: 1,
+        };
+        assert_eq!(snapshot.stages.missing, failed);
+        assert_eq!(snapshot.stages.contradict, failed);
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

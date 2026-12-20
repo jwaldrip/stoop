@@ -149,12 +149,19 @@ impl ManagedFixture {
                 .collect(),
         );
         match (self.scenario.as_str(), self.proof_read) {
-            ("service-unsupported", _) | ("batch-older-at-refresh", true) => {
+            ("service-unsupported" | "service-denied", _) | ("batch-older-at-refresh", true) => {
                 return Some(json!({
                     "type":"error", "code":"unsupported",
                     "message":"pass service does not support batch lookups"
                 }));
             }
+            ("batch-eof-after-fetch", true) => return None,
+            ("batch-admission" | "batch-admission-eof", _) if self.batches.len() == 1 => {
+                return Some(json!({
+                    "type":"error", "code":"admission_limited", "message":"admission refused"
+                }));
+            }
+            ("batch-admission-eof", _) => return None,
             ("batch-throttle", _) => {
                 return Some(json!({
                     "type":"error", "code":"rate_limited", "message":"rate limit exceeded"
@@ -179,6 +186,10 @@ impl ManagedFixture {
                     result["refusal"] = json!("unavailable");
                 } else {
                     result["page"] = self.page(query["key"].as_str().unwrap(), index);
+                    if self.scenario == "batch-deferred" && index == 2 {
+                        let cursor = result["page"]["candidates"][0]["signature"].clone();
+                        result["page"]["next_cursor"] = cursor;
+                    }
                 }
                 result
             })
@@ -223,6 +234,9 @@ fn managed_relay(
                 state.candidate_reads += 1;
             }
             let response = match op {
+                "candidates" if state.scenario == "service-denied" => {
+                    json!({"type":"error", "code":"unavailable", "message":"access denied"})
+                }
                 "candidates"
                     if matches!(
                         (state.scenario.as_str(), state.candidate_reads),
@@ -752,12 +766,14 @@ exec cat "$HOME/$name"
     assert_eq!(rollback["pass_lookup"]["fallback"], "service");
     assert_eq!(rollback["pass_lookup"]["per_key_lookups"], 1);
     assert_eq!(managed_state.lock().unwrap().candidate_reads, 1);
-    let invalid = managed_plan("batch-bad-refresh", &next);
-    assert_eq!(invalid["skip"], ",", "{invalid}");
-    assert_eq!(invalid["pass_lookup"]["mode"], "batch");
-    assert_eq!(invalid["pass_lookup"]["refused_keys"], 1);
-    assert_eq!(invalid["pass_lookup"]["revalidation_requests"], 1);
-    assert_eq!(managed_state.lock().unwrap().candidate_reads, 0);
+    for scenario in ["batch-bad-refresh", "batch-eof-after-fetch"] {
+        let invalid = managed_plan(scenario, &next);
+        assert_eq!(invalid["skip"], ",", "{invalid}");
+        assert_eq!(invalid["pass_lookup"]["mode"], "batch");
+        assert_eq!(invalid["pass_lookup"]["refused_keys"], 1);
+        assert_eq!(invalid["pass_lookup"]["revalidation_requests"], 1);
+        assert_eq!(managed_state.lock().unwrap().candidate_reads, 0);
+    }
     for scenario in ["batch-bad-echo", "batch-unavailable"] {
         let report = managed_plan(scenario, &next);
         assert_eq!(report["skip"], ",", "{scenario}: {report}");
@@ -1822,6 +1838,22 @@ exec cat "$HOME/$name"
         state.uses.clear();
     }
 
+    // A prefetched key without a matching job has no reason to follow a
+    // continuation. Its incomplete page must not delay either selected leg.
+    managed_state.lock().unwrap().begin_plan("batch-deferred");
+    let (deferred, emitted) = plan(&legs, false, Some(&managed_socket));
+    assert_eq!(emitted.unwrap()["include"], json!([legs[2]]));
+    assert_eq!(deferred["pass_lookup"]["discovery_requests"], 1);
+    assert_eq!(deferred["pass_lookup"]["revalidation_keys"], 2);
+    {
+        let mut state = managed_state.lock().unwrap();
+        assert_eq!(state.batches.len(), 2);
+        assert_eq!(state.batches[0].len(), 3);
+        assert_eq!(state.batches[1], state.batches[0][..2]);
+        assert_eq!(state.uses.len(), 2);
+        state.begin_plan("legacy");
+    }
+
     // Same SHA, but run 11 predates sharing. Only a and b have an older
     // candidate. Fetch their intervening logs once and no candidate blobs.
     let mut local_run = run.clone();
@@ -1911,6 +1943,61 @@ exec cat "$HOME/$name"
         assert_eq!(state.uses, expected_uses[2..]);
     }
 
+    // An ambiguous service 404 must be confirmed by one real demand read.
+    // A denied tenant stops there instead of downgrading every command.
+    managed_state.lock().unwrap().begin_plan("service-denied");
+    let (denied, emitted) = plan(&legs, false, Some(&managed_socket));
+    assert_eq!(emitted.unwrap()["include"], json!(legs));
+    assert_eq!(denied["pass_lookup"]["fallback"], Value::Null);
+    assert_eq!(denied["pass_lookup"]["mode"], "batch");
+    {
+        let state = managed_state.lock().unwrap();
+        assert_eq!(state.batches.len(), 1);
+        assert_eq!(state.candidate_reads, 1);
+        assert!(!state.proof_read);
+        assert!(state.uses.is_empty());
+    }
+
+    // Only the first demanded key gets the bounded retry. The rest are
+    // still eligible, and the final read is independent of discovery.
+    managed_state.lock().unwrap().begin_plan("batch-admission");
+    let (narrowed, emitted) = plan(&legs, false, Some(&managed_socket));
+    assert!(emitted.is_none());
+    assert_eq!(narrowed["skip"], ",test,", "{narrowed}");
+    assert_eq!(narrowed["pass_lookup"]["discovery_requests"], 3);
+    assert_eq!(narrowed["pass_lookup"]["discovery_keys"], 3);
+    assert_eq!(narrowed["pass_lookup"]["revalidation_requests"], 1);
+    assert_eq!(narrowed["pass_lookup"]["throttled"], false);
+    {
+        let state = managed_state.lock().unwrap();
+        assert_eq!(
+            state.batches,
+            [
+                keys.clone(),
+                vec![keys[0]],
+                keys[1..].to_vec(),
+                keys.clone()
+            ]
+        );
+        assert_eq!(state.candidate_reads, 0);
+        assert_eq!(state.uses.len(), 3);
+    }
+
+    managed_state
+        .lock()
+        .unwrap()
+        .begin_plan("batch-admission-eof");
+    let (failed_retry, emitted) = plan(&legs, false, Some(&managed_socket));
+    assert_eq!(emitted.unwrap()["include"], json!(legs));
+    assert_eq!(failed_retry["pass_lookup"]["throttled"], true);
+    assert_eq!(failed_retry["pass_lookup"]["fallback"], Value::Null);
+    {
+        let state = managed_state.lock().unwrap();
+        assert_eq!(state.batches, [keys.clone(), vec![keys[0]]]);
+        assert_eq!(state.candidate_reads, 0);
+        assert!(state.uses.is_empty());
+    }
+
     managed_state.lock().unwrap().begin_plan("batch-throttle");
     let (limited, emitted) = plan(&legs, false, Some(&managed_socket));
     assert_eq!(emitted.unwrap()["include"], json!(legs));
@@ -1928,7 +2015,7 @@ exec cat "$HOME/$name"
     }
     {
         let mut state = managed_state.lock().unwrap();
-        assert_eq!(state.batches, [keys.clone(), keys]);
+        assert_eq!(state.batches, [keys]);
         assert_eq!(state.candidate_reads, 0);
         assert!(!state.proof_read);
         assert!(state.uses.is_empty());
