@@ -5165,8 +5165,8 @@ fn publish_shared(
         ("prior", proof.priors.as_deref().unwrap_or_default()),
     ] {
         if let Some(item) = observations.iter().find(|item| {
-            crate::capture_guard::protected_input(&item.path)
-                != crate::input::protected_id(&item.id)
+            !crate::input::protection_matches(&item.path, &item.id)
+                || (role == "prior" && item.id == "pd")
         }) {
             let kind = match item.id.as_str() {
                 "d" => "directory",
@@ -9412,6 +9412,16 @@ fn build_inputs_with(
             if protected && id != "a" {
                 if let Some(fingerprint) = crate::input::protected_identity(key, &id) {
                     return (fingerprint, None, None);
+                }
+                // A directory looked at, never listed, whose name alone the proof can compare.
+                // Everything else a protected name can be (a listing, a link, an alias) stays raw
+                // and is refused when the proof is shared.
+                if id == "d"
+                    && names_tree_path
+                    && crate::input::protected_dir_allowed(key)
+                    && crate::input::real_dir_chain(root, key)
+                {
+                    return ("pd".to_owned(), None, None);
                 }
             }
             // Evidence describes a file's attributes even when conversion or a

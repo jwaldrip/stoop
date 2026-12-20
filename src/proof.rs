@@ -237,6 +237,11 @@ impl Proof {
 
     /// Index each start-state observation once, in the exact wire order.
     fn shared_inputs(&self) -> Option<BTreeMap<(&str, bool), &Input>> {
+        // A directory witnessed by its name describes what a run looked at. A prior is the state before
+        // a write, which a name cannot establish, so a prior never holds one.
+        if self.priors.iter().flatten().any(|prior| prior.id == "pd") {
+            return None;
+        }
         let mut paths = BTreeMap::new();
         for input in self.inputs.iter().chain(self.priors.iter().flatten()) {
             if !crate::input::known_id(&input.id)
@@ -460,8 +465,8 @@ pub(crate) fn pathset_content(root: &Path, proof: &Proof) -> Result<String, Path
         {
             return Err(PathsetError::ParentPath);
         }
-        let protected = crate::input::protected_id(&input.id);
-        if crate::capture_guard::protected_input(path) != protected {
+        let protected = crate::input::protected_id(&input.id) || input.id == "pd";
+        if !crate::input::protection_matches(path, &input.id) {
             return Err(PathsetError::ProtectionMismatch);
         }
         let presence = crate::input::is_presence(&input.id);
@@ -2113,7 +2118,7 @@ mod tests {
         p.outputs.push(p.inputs[0].clone());
         assert_eq!(relay_secret(&guard, &p).unwrap(), SecretRefusal::Path);
         p.outputs.clear();
-        for id in ["f:1", "pf:1", "l:/outside", "d", "u"] {
+        for id in ["f:1", "pf:1", "l:/outside", "d", "pd", "u"] {
             p.inputs[0].id = id.into();
             assert_eq!(relay_secret(&guard, &p).unwrap(), SecretRefusal::Path);
         }
@@ -2627,6 +2632,108 @@ mod tests {
         let absent = current(".env.private", "n").unwrap();
         fs::write(root.join(".env.private"), b"changed").unwrap();
         assert_ne!(current(".env.private", "n").unwrap(), absent);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_protected_name_directory_is_shared_by_name_and_refused_in_every_other_shape() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("stoop-pd-shared-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for dir in [
+            "credentials-fixture",
+            "fixtures/credentials-fixture",
+            "plain-dir",
+            ".aws",
+            ".ssh/credentials-fixture",
+            ".docker/config.json",
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let recording = |path: &str, id: &str| {
+            let mut p = proof(id);
+            p.inputs[0].path = path.into();
+            p
+        };
+        let current = |path: &str, id: &str| pathset_content(&root, &recording(path, id));
+
+        // A real directory is held by its name, at any depth.
+        for path in ["credentials-fixture", "fixtures/credentials-fixture"] {
+            let held = recording(path, "pd");
+            let (set, content) = held.shared_index().unwrap();
+            assert!(!set.paths[0].listed);
+            assert_eq!(pathset_content(&root, &held).unwrap(), content, "{path}");
+            // A pass that holds one is not turned away as unverifiable evidence.
+            let argv = [std::ffi::OsString::from("x")];
+            assert!(Proof::from_shared(&held.shared_bytes(&argv, None)).is_some());
+        }
+
+        // The protected-kind check is one predicate. `pd` needs a protected name that no directory rule
+        // protects, and a plain `d` or a listing on a protected name is still refused.
+        let listing = format!("dl:{}", "c".repeat(64));
+        for (path, id) in [
+            ("plain-dir", "pd"),
+            (".aws", "pd"),
+            (".ssh/credentials-fixture", "pd"),
+            (".docker/config.json", "pd"),
+            ("credentials-fixture", "d"),
+            ("credentials-fixture", listing.as_str()),
+        ] {
+            assert_eq!(
+                current(path, id),
+                Err(PathsetError::ProtectionMismatch),
+                "{path} {id}"
+            );
+        }
+
+        // What the disk holds decides the rest. A missing level is not the recorded content, and
+        // anything else at any level cannot be verified at all.
+        let held = recording("credentials-fixture", "pd");
+        let (_, content) = held.shared_index().unwrap();
+        fs::remove_dir(root.join("credentials-fixture")).unwrap();
+        assert_ne!(pathset_content(&root, &held).unwrap(), content);
+        fs::write(root.join("credentials-fixture"), b"bytes").unwrap();
+        assert_eq!(
+            pathset_content(&root, &held),
+            Err(PathsetError::ProtectedIdentity)
+        );
+        fs::remove_file(root.join("credentials-fixture")).unwrap();
+        symlink(
+            "fixtures/credentials-fixture",
+            root.join("credentials-fixture"),
+        )
+        .unwrap();
+        assert_eq!(
+            pathset_content(&root, &held),
+            Err(PathsetError::ProtectedIdentity)
+        );
+        fs::remove_file(root.join("credentials-fixture")).unwrap();
+        fs::create_dir(root.join("credentials-fixture")).unwrap();
+        assert_eq!(pathset_content(&root, &held).unwrap(), content);
+
+        let nested = recording("fixtures/credentials-fixture", "pd");
+        let (_, content) = nested.shared_index().unwrap();
+        fs::rename(root.join("fixtures"), root.join("moved")).unwrap();
+        assert_ne!(pathset_content(&root, &nested).unwrap(), content);
+        symlink("moved", root.join("fixtures")).unwrap();
+        assert!(root.join("fixtures/credentials-fixture").is_dir());
+        assert_eq!(
+            pathset_content(&root, &nested),
+            Err(PathsetError::ProtectedIdentity)
+        );
+
+        // A prior is the state before a write, which a name cannot establish.
+        let mut with_prior = recording("credentials-fixture", "pd");
+        let mut prior = with_prior.inputs[0].clone();
+        prior.path = "credentials-prior".into();
+        with_prior.priors = Some(vec![prior]);
+        assert!(with_prior.shared_index().is_none());
+        assert_eq!(
+            pathset_content(&root, &with_prior),
+            Err(PathsetError::InvalidEvidence)
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

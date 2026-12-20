@@ -813,12 +813,227 @@ fn unsupported_protected_directory_is_not_uploaded_as_a_reusable_pass() {
         .lines()
         .find(|s| s.starts_with("stoop: could not publish pass:"))
         .unwrap();
+    // A listing is the negative control: it carries the names beneath the directory, so it is
+    // refused as a listing and never reduced to the directory's own name.
     assert!(
-        reason.contains("protected input has an unverifiable kind (directory"),
+        reason.contains("protected input has an unverifiable kind (directory listing)"),
         "{reason}"
     );
     assert!(!reason.contains("credentials-fixture"));
     assert!(relay.state.lock().unwrap().records.is_empty());
+}
+
+fn git_repo(root: &Path) {
+    for args in [["init", "-q"], ["add", "input"]] {
+        assert!(Command::new("git")
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+}
+
+const CHANGED: &str = "shared input or prior changed";
+const UNVERIFIED: &str =
+    "shared input or prior could not be verified (protected-identity-unavailable)";
+
+/// The inputs of the one pass the relay holds, as they were published.
+fn published_inputs(relay: &Relay) -> Vec<serde_json::Value> {
+    let state = relay.state.lock().unwrap();
+    assert_eq!(state.records.len(), 1, "one pass was published");
+    let record = state.records.values().next().unwrap();
+    let shared: serde_json::Value =
+        serde_json::from_slice(&state.blobs[&record.envelope.proof_hash]).unwrap();
+    shared["proof"]["inputs"].as_array().unwrap().clone()
+}
+
+/// Look a pass up from `root` without recording the run, and return the reason the lookup gave.
+fn lookup_miss(root: &Path, relay: &Path, script: &str) -> String {
+    let result = command(root, relay, script, &["--no-record"])
+        .output()
+        .unwrap();
+    let log = stderr(&result);
+    assert!(!log.contains("stoop: skip"), "{log}");
+    log.lines()
+        .find(|line| line.starts_with("stoop: run "))
+        .unwrap_or_else(|| panic!("the lookup gave no reason:\n{log}"))
+        .to_owned()
+}
+
+#[test]
+fn a_protected_name_directory_looked_at_not_listed_is_reused_by_name_alone() {
+    use std::os::unix::fs::symlink;
+
+    for git in [true, false] {
+        let temp = Temp::new();
+        let relay = Relay::new(temp.0.join("relay.sock"));
+        let root = |name: &str| {
+            let root = workspace(&temp.0, name);
+            if git {
+                git_repo(&root);
+            }
+            root
+        };
+        let script = "test -d credentials-fixture && printf ran";
+        let producer = root("producer");
+        fs::create_dir(producer.join("credentials-fixture")).unwrap();
+        let first = output(&producer, &relay.path, script, &[]);
+        recorded(&first);
+        assert!(
+            !stderr(&first).contains("could not publish pass"),
+            "git={git}: {}",
+            stderr(&first)
+        );
+
+        // The pass holds the directory by its name: no listing, no entries.
+        let inputs = published_inputs(&relay);
+        let held: Vec<_> = inputs
+            .iter()
+            .filter(|input| input["path"] == "credentials-fixture")
+            .collect();
+        assert_eq!(held.len(), 1, "git={git}: {inputs:?}");
+        assert_eq!(held[0]["id"], "pd", "git={git}: {inputs:?}");
+        assert!(
+            inputs
+                .iter()
+                .all(|input| !input["id"].as_str().unwrap().starts_with("dl:")),
+            "git={git}: {inputs:?}"
+        );
+
+        // A checkout that holds the same real directory reuses it.
+        let clean = root("clean");
+        fs::create_dir(clean.join("credentials-fixture")).unwrap();
+        let hit = output(&clean, &relay.path, script, &[]);
+        skipped(&hit);
+        assert!(
+            stderr(&hit).contains("pass from run 42 attempt 1"),
+            "git={git}: {}",
+            stderr(&hit)
+        );
+        assert_eq!(relay.state.lock().unwrap().uses.len(), 1);
+
+        // Every other state misses, and the reason names a class and never a name.
+        let missing = root("missing");
+        let replaced = root("replaced");
+        fs::write(replaced.join("credentials-fixture"), b"bytes").unwrap();
+        let linked = root("linked");
+        fs::create_dir(linked.join("elsewhere")).unwrap();
+        symlink("elsewhere", linked.join("credentials-fixture")).unwrap();
+        for (state, consumer, reason) in [
+            ("absent", &missing, CHANGED),
+            ("replaced by a file", &replaced, UNVERIFIED),
+            ("a link to a directory", &linked, UNVERIFIED),
+        ] {
+            let line = lookup_miss(consumer, &relay.path, script);
+            assert!(line.ends_with(reason), "git={git} {state}: {line}");
+            assert!(
+                !line.contains("credentials-fixture"),
+                "git={git} {state}: {line}"
+            );
+        }
+        assert_eq!(relay.state.lock().unwrap().uses.len(), 1);
+    }
+}
+
+#[test]
+fn a_missing_or_replaced_level_above_a_protected_name_directory_is_never_reused() {
+    use std::os::unix::fs::symlink;
+
+    for git in [true, false] {
+        let temp = Temp::new();
+        let relay = Relay::new(temp.0.join("relay.sock"));
+        let root = |name: &str| {
+            let root = workspace(&temp.0, name);
+            if git {
+                git_repo(&root);
+            }
+            root
+        };
+        let script = "test -d nest/credentials-fixture && printf ran";
+        let producer = root("producer");
+        fs::create_dir_all(producer.join("nest/credentials-fixture")).unwrap();
+        let first = output(&producer, &relay.path, script, &[]);
+        recorded(&first);
+        assert!(
+            !stderr(&first).contains("could not publish pass"),
+            "git={git}: {}",
+            stderr(&first)
+        );
+        let inputs = published_inputs(&relay);
+        let held = inputs
+            .iter()
+            .find(|input| input["path"] == "nest/credentials-fixture")
+            .unwrap_or_else(|| panic!("git={git}: {inputs:?}"));
+        assert_eq!(held["id"], "pd", "git={git}: {inputs:?}");
+
+        let clean = root("clean");
+        fs::create_dir_all(clean.join("nest/credentials-fixture")).unwrap();
+        let hit = output(&clean, &relay.path, script, &[]);
+        skipped(&hit);
+        assert!(
+            stderr(&hit).contains("pass from run 42 attempt 1"),
+            "git={git}: {}",
+            stderr(&hit)
+        );
+
+        // Neither level is a real directory below which the leaf can be trusted: a missing
+        // parent, a missing leaf, a file in the parent's place, and a link in the parent's place
+        // that leads to a leaf which really is there.
+        let no_parent = root("no-parent");
+        let no_leaf = root("no-leaf");
+        fs::create_dir(no_leaf.join("nest")).unwrap();
+        let file_parent = root("file-parent");
+        fs::write(file_parent.join("nest"), b"bytes").unwrap();
+        let link_parent = root("link-parent");
+        fs::create_dir_all(link_parent.join("beyond/credentials-fixture")).unwrap();
+        symlink("beyond", link_parent.join("nest")).unwrap();
+        assert!(link_parent.join("nest/credentials-fixture").is_dir());
+        for (state, consumer, reason) in [
+            ("no parent", &no_parent, CHANGED),
+            ("no leaf", &no_leaf, CHANGED),
+            ("a file for a parent", &file_parent, UNVERIFIED),
+            ("a link for a parent", &link_parent, UNVERIFIED),
+        ] {
+            let line = lookup_miss(consumer, &relay.path, script);
+            assert!(line.ends_with(reason), "git={git} {state}: {line}");
+            assert!(
+                !line.contains("credentials-fixture") && !line.contains("nest"),
+                "git={git} {state}: {line}"
+            );
+        }
+        assert_eq!(relay.state.lock().unwrap().uses.len(), 1);
+    }
+}
+
+#[test]
+fn a_directory_that_a_directory_rule_protects_is_still_refused_as_a_directory() {
+    for name in [".aws", ".docker/config.json"] {
+        let temp = Temp::new();
+        let relay = Relay::new(temp.0.join("relay.sock"));
+        let producer = workspace(&temp.0, "producer");
+        fs::create_dir_all(producer.join(name)).unwrap();
+        let result = output(
+            &producer,
+            &relay.path,
+            &format!("test -d {name} && printf ran"),
+            &[],
+        );
+        recorded(&result);
+        let log = stderr(&result);
+        let reason = log
+            .lines()
+            .find(|s| s.starts_with("stoop: could not publish pass:"))
+            .unwrap_or_else(|| panic!("{name}: {log}"));
+        assert!(
+            reason.contains("protected input has an unverifiable kind (directory)"),
+            "{name}: {reason}"
+        );
+        assert!(!reason.contains(name), "{name}: {reason}");
+        assert!(relay.state.lock().unwrap().records.is_empty(), "{name}");
+    }
 }
 
 #[test]
