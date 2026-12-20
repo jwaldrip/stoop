@@ -180,8 +180,19 @@ impl ManagedFixture {
             .iter()
             .enumerate()
             .map(|(index, query)| {
-                assert_eq!(query.get("cursor"), Some(&Value::Null));
                 let mut result = json!({"key":query["key"], "cursor":query["cursor"]});
+                if self.scenario == "batch-paged" {
+                    // Expired entries can leave an empty page with a cursor.
+                    let cursor = format!("s-{index:064x}");
+                    result["page"] = if query["cursor"].is_null() {
+                        json!({"candidates":[], "next_cursor":cursor})
+                    } else {
+                        assert_eq!(query["cursor"], cursor);
+                        self.page(query["key"].as_str().unwrap(), index)
+                    };
+                    return result;
+                }
+                assert_eq!(query.get("cursor"), Some(&Value::Null));
                 if self.scenario == "batch-mixed" && !self.proof_read && index == 0 {
                     result["refusal"] = json!("unavailable");
                 } else {
@@ -1995,6 +2006,21 @@ exec cat "$HOME/$name"
         assert_eq!(state.batches, [keys.clone(), keys[1..].to_vec()]);
         assert_eq!(state.candidate_reads, 0);
         assert_eq!(state.uses, expected_uses[2..]);
+    }
+
+    // Each key's first page is empty but nonterminal. The next page
+    // must be checked independently in both discovery and revalidation.
+    managed_state.lock().unwrap().begin_plan("batch-paged");
+    let (paged, emitted) = plan(&legs, false, Some(&managed_socket));
+    assert_eq!(paged["skip"], ",test,", "{paged}");
+    assert!(emitted.is_none());
+    assert_eq!(paged["pass_lookup"]["discovery_requests"], 2);
+    assert_eq!(paged["pass_lookup"]["revalidation_requests"], 2);
+    {
+        let state = managed_state.lock().unwrap();
+        assert_eq!(state.batches.len(), 4);
+        assert!(state.batches.iter().all(|batch| *batch == keys));
+        assert_eq!(state.uses, expected_uses);
     }
 
     // An ambiguous service 404 must be confirmed by one real demand read.
