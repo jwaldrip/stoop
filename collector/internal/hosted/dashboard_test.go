@@ -305,6 +305,70 @@ func TestDashboardSourcesStayInsideTheirPolicy(t *testing.T) {
 	}
 }
 
+// The page loads older pages on its own, which is bounded by what its script can do at all: history
+// comes only through the one request helper, nothing waits and tries again, and nothing navigates, so a
+// refused or limited request stops the loading and only the reader's own button asks again. Go cannot run
+// the script, so these pin its source; site/test/hosted-dashboard.browser.test.mjs drives the same rules
+// in a browser, with a refused cursor, a 429, a lost sign-in and the page cap.
+func TestDashboardLoadsOlderPagesOnlyWithinItsBounds(t *testing.T) {
+	js, _ := dashboardFiles.ReadFile("dashboard.js")
+	src := string(js)
+	if !strings.Contains(src, "const AUTO_PAGES = 25;") {
+		t.Error("loading older pages on its own is not capped at 25 pages")
+	}
+	for _, banned := range []string{"setTimeout(", "setInterval(", "location.assign", "location.replace", "location.href", "window.location", "document.location", "window.open("} {
+		if strings.Contains(src, banned) {
+			t.Errorf("script uses %s: loading must not retry by itself or send the reader anywhere", banned)
+		}
+	}
+	// One request for history pages (fetchPage, behind loadOlder and reloadNewest) and one for signing out.
+	if n := strings.Count(src, "await fetch("); n != 2 {
+		t.Errorf("script has %d fetch calls, want 2: another would be a request path that skips the loading rules", n)
+	}
+}
+
+// Every total says which rows it covers, and the facts it states live in more than one place: the page's
+// own words must name the same numbers as the constants that make them true.
+func TestDashboardStatesWhatItsTotalsCover(t *testing.T) {
+	js, _ := dashboardFiles.ReadFile("dashboard.js")
+	page, _ := dashboardFiles.ReadFile("dashboard.html")
+	src, doc := string(js), string(page)
+	for _, want := range []string{
+		"all branches and workflows.", "complete, every attempt the report keeps.", "partial: older attempts not loaded.", "Saved, gross",
+		"Last ${WINDOW_DAYS} UTC days", "is a different measurement",
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("script no longer says %q", want)
+		}
+	}
+	pages := regexp.MustCompile(`const AUTO_PAGES = ([0-9]+);`).FindStringSubmatch(src)
+	days := regexp.MustCompile(`const WINDOW_DAYS = ([0-9]+);`).FindStringSubmatch(src)
+	if pages == nil || days == nil {
+		t.Fatal("script does not name AUTO_PAGES and WINDOW_DAYS")
+	}
+	if !strings.Contains(doc, "after "+pages[1]+" older pages") {
+		t.Errorf("the page's notes do not say it stops after %s older pages", pages[1])
+	}
+	if !strings.Contains(doc, "<dt>Last "+days[1]+" UTC days</dt>") {
+		t.Errorf("the page's notes do not describe the last %s UTC days", days[1])
+	}
+}
+
+// Saved is gross, with Stoop's own time left on, and the README badge's figure is a different measurement.
+// No word on the page, in its script, its notes or its labels, calls any figure here net.
+func TestDashboardNeverCallsAFigureNet(t *testing.T) {
+	net := regexp.MustCompile(`(?i)\bnet\b`)
+	for _, name := range []string{"dashboard.html", "dashboard.js", "dashboard.css"} {
+		b, err := dashboardFiles.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m := net.Find(b); m != nil {
+			t.Errorf("%s says %q", name, m)
+		}
+	}
+}
+
 func TestDashboardBrandCopiesMatchTheirSources(t *testing.T) {
 	for copy, source := range map[string]string{
 		"dashboard-logo.svg": "../../../assets/stoop-logo-on-light.svg",
