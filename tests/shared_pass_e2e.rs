@@ -58,6 +58,7 @@ struct State {
     candidate_keys: Vec<String>,
     blob_reads: Vec<String>,
     throttle_continuation: usize,
+    stall_discovery_blob: bool,
     find_probes: Vec<Vec<wire::Probe>>,
     uses: Vec<wire::Request>,
     rewrite_during_find: Option<(PathBuf, Vec<u8>)>,
@@ -124,6 +125,14 @@ impl Relay {
                             if let Ok(request) = wire::read_frame::<wire::Request>(&mut stream) {
                                 let preflight =
                                     matches!(&request, wire::Request::Candidates { .. });
+                                if matches!(&request, wire::Request::BlobGet { .. })
+                                    && server_state.lock().unwrap().stall_discovery_blob
+                                {
+                                    // Hold just the lookup connection until its client stops
+                                    // waiting. A subsequent publication can still complete.
+                                    let _ = std::io::Read::read(&mut stream, &mut [0]);
+                                    return;
+                                }
                                 let response = serve(&server_state, request);
                                 if preflight {
                                     if let Some(gate) = gate {
@@ -717,6 +726,70 @@ fn pass_reused_across_workspaces_and_byte_change_runs() {
 }
 
 #[test]
+fn fresh_git_checkout_reuses_a_pass_with_untracked_dependencies() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let git = |root: &Path, args: &[&str]| {
+        assert!(Command::new("git")
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    };
+    let producer = workspace(&temp.0, "producer");
+    let consumer = workspace(&temp.0, "consumer");
+    for root in [&producer, &consumer] {
+        git(root, &["init", "-q"]);
+        fs::create_dir(root.join("lib")).unwrap();
+        fs::write(root.join("lib/tracked"), b"tracked").unwrap();
+        git(root, &["add", "--", "input", "lib"]);
+        fs::write(root.join("lib/local"), b"generated").unwrap();
+        fs::create_dir(root.join("deps")).unwrap();
+        fs::write(root.join("deps/installed"), b"installed").unwrap();
+    }
+    let script = "cat deps/installed input >/dev/null; ls lib >/dev/null; printf ran";
+    recorded(&output(&producer, &relay.path, script, &[]));
+    let hit = output(&consumer, &relay.path, script, &[]);
+    skipped(&hit);
+    assert!(stderr(&hit).contains("pass from run 42 attempt 1"));
+    git(&consumer, &["add", "--", "deps/installed"]);
+    let changed = output(&consumer, &relay.path, script, &[]);
+    recorded(&changed);
+    assert!(
+        !stderr(&changed).contains("no proof yet"),
+        "{}",
+        stderr(&changed)
+    );
+    assert_eq!(relay.state.lock().unwrap().uses.len(), 1);
+}
+
+#[test]
+fn slow_discovery_after_admission_runs_and_publishes_the_new_result() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let producer = workspace(&temp.0, "producer");
+    let consumer = workspace(&temp.0, "consumer");
+    recorded(&output(&producer, &relay.path, SCRIPT, &[]));
+    relay.state.lock().unwrap().stall_discovery_blob = true;
+    let result = command(&consumer, &relay.path, SCRIPT, &[])
+        .env("STOOP_LOOKUP_TIMEOUT", "1s")
+        .output()
+        .unwrap();
+    recorded(&result);
+    assert!(
+        stderr(&result).contains("relay deadline elapsed"),
+        "{}",
+        stderr(&result)
+    );
+    let state = relay.state.lock().unwrap();
+    assert_eq!(state.publish_calls, 2);
+    assert!(state.uses.is_empty());
+}
+
+#[test]
 fn a_cold_lookup_checks_all_pages_but_does_not_fetch_every_recording() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -1208,6 +1281,10 @@ fn unauthenticated_preflight_prepares_argv_and_reports_untraced() {
         let result = launcher.output().unwrap();
         assert!(result.status.success(), "{}", stderr(&result));
         assert_eq!(result.stdout, b"args=0\n", "{}", stderr(&result));
+        if mode == "denied" {
+            assert!(stderr(&result).contains("preflight: unauthenticated"));
+        }
+        assert_eq!(relay.state.lock().unwrap().publish_calls, 0);
         assert_eq!(fs::read(&hooks).unwrap(), b"unreadable hook records");
         let text = fs::read_to_string(status).unwrap();
         let decision: serde_json::Value =

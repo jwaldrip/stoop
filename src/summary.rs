@@ -39,6 +39,8 @@ struct Totals {
     queue_failed: u64,
     unconfirmed: u64,
     failure_reason: Option<crate::pass::FailureReason>,
+    #[serde(skip_serializing_if = "crate::pass::Stages::is_zero")]
+    stages: crate::pass::Stages,
     exited_early: u64,
     would_exit_early: u64,
     contested: u64,
@@ -100,6 +102,7 @@ impl Totals {
             queue_failed: 0,
             unconfirmed: 0,
             failure_reason: None,
+            stages: crate::pass::Stages::default(),
             exited_early: 0,
             would_exit_early: 0,
             contested: 0,
@@ -175,6 +178,7 @@ impl Totals {
             entry.0 = entry.0.max(snapshot.publish_queued);
             entry.1 = snapshot.published;
             entry.2 = snapshot.publish_failed;
+            self.stages.merge(&snapshot.stages, u64::saturating_add);
             if self.failure_reason.is_none() {
                 self.failure_reason = snapshot.failure_reason;
             }
@@ -247,6 +251,18 @@ fn report(rows: &[Row], totals: &Totals) -> String {
             "Shared publication: {}.\n\n",
             markdown(reason.message())
         ));
+    }
+    if !totals.stages.is_zero() {
+        use std::fmt::Write as _;
+        text.push_str("Pass delivery (retries/failures): ");
+        let mut separator = "";
+        for (name, count) in totals.stages.counts() {
+            if count.retried != 0 || count.failed != 0 {
+                write!(text, "{separator}{name} {}/{}", count.retried, count.failed).unwrap();
+                separator = ", ";
+            }
+        }
+        text.push_str(".\n\n");
     }
     if !totals.guard_refused.is_empty() {
         let counts = totals
@@ -324,6 +340,7 @@ fn merge_flush(
             old.published = old.published.max(snapshot.published);
             old.publish_failed = old.publish_failed.max(snapshot.publish_failed);
             old.failed = old.failed.max(snapshot.failed);
+            old.stages.merge(&snapshot.stages, u64::max);
             if old.failure_reason.is_none() {
                 old.failure_reason = snapshot.failure_reason;
             }
@@ -467,7 +484,7 @@ pub(crate) fn print() {}
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::pass::{FailureReason, FlushSnapshot};
+    use crate::pass::{FailureReason, FlushSnapshot, StageCount, Stages};
 
     fn row(instance: Option<&str>, failed: bool) -> Row {
         serde_json::from_value(serde_json::json!({
@@ -477,6 +494,16 @@ mod tests {
             "queued_instance": instance, "queue_failed": failed
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn summary_omits_empty_delivery_counters() {
+        let totals = Totals::new();
+        assert!(serde_json::to_value(&totals)
+            .unwrap()
+            .get("stages")
+            .is_none());
+        assert!(!report(&[], &totals).contains("Pass delivery"));
     }
 
     #[test]
@@ -498,6 +525,13 @@ mod tests {
             failed: 0,
             pending: 1,
             failure_reason: None,
+            stages: Stages {
+                publish: StageCount {
+                    retried: 2,
+                    failed: 0,
+                },
+                ..Stages::default()
+            },
         };
         assert!(later.valid());
         merge_flush(&mut flushes, later.clone());
@@ -505,6 +539,13 @@ mod tests {
             publish_queued: 1,
             published: 0,
             pending: 1,
+            stages: Stages {
+                publish: StageCount {
+                    retried: 1,
+                    failed: 0,
+                },
+                ..Stages::default()
+            },
             ..later
         };
         merge_flush(&mut flushes, earlier);
@@ -516,6 +557,13 @@ mod tests {
             failed: 1,
             pending: 0,
             failure_reason: Some(FailureReason::Quota),
+            stages: Stages {
+                publish: StageCount {
+                    retried: 3,
+                    failed: 1,
+                },
+                ..Stages::default()
+            },
         };
         assert!(failed.valid());
         merge_flush(&mut flushes, failed);
@@ -537,5 +585,10 @@ mod tests {
         let text = report(&rows, &totals);
         assert!(text.contains("Unconfirmed: 1"));
         assert!(text.contains(FailureReason::Quota.message()));
+        assert!(text.contains("Pass delivery (retries/failures): publish 5/1."));
+        assert_eq!(
+            serde_json::to_value(&totals).unwrap()["stages"]["publish"],
+            serde_json::json!({"retried":5, "failed":1})
+        );
     }
 }

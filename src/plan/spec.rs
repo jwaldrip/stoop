@@ -67,10 +67,39 @@ pub enum Code {
     ActionContentChanged,
     ActionUnverifiable,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum Cause {
+    EventPayload,
+    InputAppeared,
+    InputRemoved,
+    InputContent,
+    PriorKind,
+    PriorLinkTarget,
+    PriorExecBit,
+    PriorContent,
+    PriorParent,
+    PriorUnseen,
+    GithubVariable,
+    ProtectedAbsence,
+    ProtectedFingerprint,
+    UnsupportedInput,
+}
+
+/// The path is local to the evaluator. Only `Decision::safe_reason` may tag it for CI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CauseAt {
+    pub(super) cause: Cause,
+    pub(super) step: Option<usize>,
+    pub(super) path: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Decision {
     pub skip: bool,
     pub code: Code,
+    pub(super) cause: Option<CauseAt>,
     pub detail: String,
     pub evidence: Option<Evidence>,
     pub mismatches: Vec<(usize, String, String)>,

@@ -19,7 +19,7 @@ type overlappingIndex struct {
 	release chan struct{}
 }
 
-func (i *overlappingIndex) reserveRate(ctx context.Context, repo string, now time.Time, limit time.Duration, claim func() bool) (time.Time, bool, error) {
+func (i *overlappingIndex) reserveRate(ctx context.Context, repo string, now time.Time, units int, limit time.Duration, claim func() bool) (time.Time, bool, error) {
 	if repo == "busy" {
 		i.entered <- struct{}{}
 		select {
@@ -44,7 +44,7 @@ func TestImmediateAdmissionsDoNotUseWaitSlots(t *testing.T) {
 	done := make(chan int, ordinarySlots)
 	for range ordinarySlots {
 		go func() {
-			_, code := h.admit(ctx, r, id, now)
+			_, code := h.admit(ctx, r, id, now, 1)
 			done <- code
 		}()
 	}
@@ -56,7 +56,7 @@ func TestImmediateAdmissionsDoNotUseWaitSlots(t *testing.T) {
 		}
 	}
 	waiter := ciauth.Identity{Tenant: "empty", ExpiresAt: id.ExpiresAt}
-	at, code := h.admit(ctx, r, waiter, now)
+	at, code := h.admit(ctx, r, waiter, now, 1)
 	close(index.release)
 	for range ordinarySlots {
 		if status := <-done; status != 0 {
@@ -116,7 +116,7 @@ func checkQueuedRequests(t *testing.T, db *firestore.Client, clock time.Time) {
 			t.Fatalf("fractional refill: %v", delay)
 		}
 		// Another process can reserve the next slot during this wait.
-		when, ok, err := (&Firestore{Client: db}).reserveRate(ctx, repo, clock, ordinaryWait, nil)
+		when, ok, err := (&Firestore{Client: db}).reserveRate(ctx, repo, clock, 1, ordinaryWait, nil)
 		if err != nil || !ok || when.Sub(start) != 175*time.Millisecond {
 			t.Fatalf("second reservation: %v %v %v", when, ok, err)
 		}
@@ -181,7 +181,11 @@ func checkQueuedRequests(t *testing.T, db *firestore.Client, clock time.Time) {
 	// Leave room for a veto and keep skip notices independent.
 	h.waiters = ordinarySlots
 	idleRequest(t, h, repo, "POST", lookup, key, 429)
-	idleRequest(t, h, repo, "POST", vetoRoute, key, 429)
+	batch := map[string]any{"entries": []candidateQuery{{Key: "queued"}, {Key: "other"}}}
+	idleRequest(t, h, repo, "POST", "/v1/passes:batchCandidates", batch, 429)
+	if w := idleRequest(t, h, repo, "POST", vetoRoute, key, 429); w.Body.Len() != 0 {
+		t.Fatal("invalid veto was marked as retryable")
+	}
 	idleRequest(t, h, repo, "POST", vetoRoute, map[string]string{"unknown": "bad"}, 429)
 	checkEmpty(clock.Add(100 * time.Millisecond))
 	idleRequest(t, h, repo, "POST", "/v1/passes:use", nil, 400)

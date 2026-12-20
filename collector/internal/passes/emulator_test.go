@@ -90,7 +90,7 @@ func TestFirestoreManagedRefill(t *testing.T) {
 	check(ok, err, true)
 	ok, err = managed.Allow(ctx, "100", start.Add(33333*time.Microsecond))
 	check(ok, err, false)
-	slot, ok, err := managed.reserveRate(ctx, "100", start, ordinaryWait, nil)
+	slot, ok, err := managed.reserveRate(ctx, "100", start, 1, ordinaryWait, nil)
 	check(ok, err, true)
 	if !slot.Equal(start.Add(33334 * time.Microsecond)) {
 		t.Fatalf("unexpected first reservation: %v", slot.Sub(start))
@@ -103,6 +103,26 @@ func TestFirestoreManagedRefill(t *testing.T) {
 		ok, err = managed.Allow(ctx, "100", slot.Add(time.Second))
 		check(ok, err, i < 29)
 	}
+	// Leave one unit in a full bucket. Rejecting a batch must preserve
+	// that unit and every future refill for the next transaction.
+	at := slot.Add(3 * time.Second)
+	reserve := func(units int, limit time.Duration, want bool, delay time.Duration) {
+		t.Helper()
+		when, ok, err := managed.reserveRate(ctx, "100", at, units, limit, nil)
+		check(ok, err, want)
+		if ok && when.Sub(at) != delay {
+			t.Fatalf("%d units delayed %v, want %v", units, when.Sub(at), delay)
+		}
+	}
+	for _, units := range []int{16, 16, 16, 11} {
+		reserve(units, 0, true, 0)
+	}
+	reserve(16, 0, false, 0)
+	reserve(16, ordinaryWait, true, 500*time.Millisecond)
+	reserve(16, ordinaryWait, false, 0)
+	reserve(15, ordinaryWait, true, time.Second)
+	ok, err = previous.Allow(ctx, "100", at.Add(time.Second))
+	check(ok, err, false)
 	// A skip notice still has its independent 10/s bucket.
 	for i := range 61 {
 		ok, err = managed.AllowUse(ctx, "100", start)
@@ -777,7 +797,7 @@ func TestSharedPassEmulators(t *testing.T) {
 		if i%2 == 1 {
 			index = h.Index.(*Firestore)
 		}
-		start, ok, err := index.reserveRate(ctx, "777", now, ordinaryWait, nil)
+		start, ok, err := index.reserveRate(ctx, "777", now, 1, ordinaryWait, nil)
 		if err != nil || !ok || start.Sub(now) != time.Duration(i)*100*time.Millisecond {
 			t.Fatalf("slot %d: %v %v %v", i, start.Sub(now), ok, err)
 		}
@@ -804,7 +824,7 @@ func TestSharedPassEmulators(t *testing.T) {
 	if allowed, err := h.Index.AllowUse(ctx, "778", now.Add(100*time.Millisecond)); err != nil || !allowed {
 		t.Fatalf("use budget did not refill: %v %v", allowed, err)
 	}
-	start, ok, err := otherProcess.reserveRate(ctx, "777", now, vetoWait, nil)
+	start, ok, err := otherProcess.reserveRate(ctx, "777", now, 1, vetoWait, nil)
 	if err != nil || !ok || start.Sub(now) != 1100*time.Millisecond {
 		t.Fatalf("veto behind a full ordinary queue: %v %v %v", start.Sub(now), ok, err)
 	}

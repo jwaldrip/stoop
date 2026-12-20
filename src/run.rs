@@ -2978,7 +2978,7 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
             let preflight = client
                 .preflight(&preflight_key, probe_deadline())
                 .map_err(|error| (error.code, error.message));
-            if let Err((_, message)) = &preflight {
+            if let Err((code, _)) = &preflight {
                 RUNTIME.with(|runtime| {
                     let mut runtime = runtime.borrow_mut();
                     runtime.pass_unauthenticated = true;
@@ -2987,7 +2987,12 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
                     runtime.report.reason_code = "pass-store-unavailable";
                 });
                 if !o.quiet {
-                    eprintln!("stoop: pass store unavailable or unauthenticated ({}); running without a proof", safe(message));
+                    let reason = match code.as_str() {
+                        "rate_limited" => "rate limited",
+                        "unauthenticated" => "unauthenticated",
+                        _ => "unavailable",
+                    };
+                    eprintln!("stoop: pass store unavailable or unauthenticated (preflight: {reason}); running without a proof");
                 }
             }
             RUNTIME.with(|runtime| {
@@ -4597,11 +4602,20 @@ fn revalidate_after_wait(
     {
         return Err("input changed during pass lookup".into());
     }
-    if shared {
-        let (pathset, content) = proof.shared_index().ok_or("unshareable pathset")?;
-        if crate::proof::pathset_content(cx.root, &pathset).as_deref() != Some(content.as_str()) {
-            return Err("input or prior changed during pass lookup".into());
-        }
+    // A shared recording also binds the starting state of written files.
+    // Its inputs were just checked, against the same Git view as discovery.
+    if shared
+        && proof.priors.as_ref().is_some_and(|priors| {
+            !verify_with(
+                cx.root,
+                priors,
+                false,
+                &crate::ignore::Ignore::recorded(proof.ignore.as_deref()),
+            )
+            .is_empty()
+        })
+    {
+        return Err("input or prior changed during pass lookup".into());
     }
     if !restoring
         && !verify_with(
@@ -5254,6 +5268,7 @@ fn publish_shared(
 struct SharedCandidates {
     entries: std::vec::IntoIter<crate::pass::Candidate>,
     remaining: usize,
+    rejection: Option<&'static str>,
 }
 
 #[cfg(unix)]
@@ -5313,6 +5328,7 @@ impl SharedCandidates {
         Self {
             entries: candidates.into_iter(),
             remaining: (2 * crate::pass::MAX_BLOB_SIZE) as usize,
+            rejection: None,
         }
     }
 
@@ -5347,6 +5363,7 @@ impl SharedCandidates {
                 remaining: &mut self.remaining,
             };
             client.get_blob(&pass.proof_hash, &mut blob, deadline)?;
+            self.rejection.get_or_insert("unusable shared recording");
             let Some(recording) = Proof::from_shared(&blob.bytes) else {
                 continue;
             };
@@ -5357,9 +5374,11 @@ impl SharedCandidates {
             let Some(argv) = decode_shared_argv(&proof, recording.encoded_argv) else {
                 continue;
             };
-            if !shared_invocation_matches(o, key, &proof, &argv)
-                || proof.signature(key) != pass.signature
-            {
+            if !shared_invocation_matches(o, key, &proof, &argv) {
+                self.rejection = Some("shared command identity changed");
+                continue;
+            }
+            if proof.signature(key) != pass.signature {
                 continue;
             }
             let Some((pathset, content)) = proof.shared_index() else {
@@ -5368,8 +5387,13 @@ impl SharedCandidates {
             if pathset.id != candidate.pathset.id || content != candidate.content {
                 continue;
             }
-            let current = crate::proof::pathset_content(root, &pathset);
+            let current = crate::proof::pathset_content(root, &proof);
             if current.as_ref() != Some(&content) {
+                self.rejection = Some(if current.is_some() {
+                    "shared input or prior changed"
+                } else {
+                    "shared input or prior could not be verified"
+                });
                 last_miss = Some((pathset.id, current));
                 continue;
             }
@@ -6012,9 +6036,16 @@ fn lookup_worker(
         #[cfg(unix)]
         if !bypass && !unavailable && !unauthenticated && hit_idx.is_none() {
             if let Some(client) = &pass_client {
+                // Admission succeeded. Leave the worker enough time to return
+                // a miss and trace the real command if remote discovery stalls.
+                // The outer deadline still governs probes, restores and skips.
+                let discovery_end = deadline.map(|end| {
+                    let reserve = end.saturating_duration_since(t0) / 4;
+                    end - reserve.min(Duration::from_secs(1))
+                });
                 let next = (|| {
                     if let Some(first) = first_page.take() {
-                        let rows = client.candidates_from(key, first, deadline)?;
+                        let rows = client.candidates_from(key, first, discovery_end)?;
                         #[cfg(target_os = "linux")]
                         {
                             hosted_snapshot = Some(peer::race::snapshot(&rows));
@@ -6024,7 +6055,7 @@ fn lookup_worker(
                         proofs.retain(|p| !vetoes.contains_key(&p.signature(key)));
                     }
                     match &mut shared {
-                        Some(cursor) => cursor.next(client, key, o, root, deadline, control),
+                        Some(cursor) => cursor.next(client, key, o, root, discovery_end, control),
                         None => Ok(None),
                     }
                 })();
@@ -6037,6 +6068,19 @@ fn lookup_worker(
                         shared_origins.insert(proof.digest(), source);
                         proofs.push(proof);
                         continue;
+                    }
+                    Ok(None) if reason_code == "no-proof" => {
+                        if let Some(reason) = shared.as_ref().and_then(|cursor| cursor.rejection) {
+                            why = reason.into();
+                            reason_code = if reason.starts_with("shared input") {
+                                "input"
+                            } else {
+                                "other"
+                            };
+                        } else if discovery_end.is_some_and(|end| Instant::now() >= end) {
+                            why = "shared discovery budget exhausted".into();
+                            reason_code = "pass-store-unavailable";
+                        }
                     }
                     Ok(None) => {}
                     Err(error) => {

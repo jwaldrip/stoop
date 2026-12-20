@@ -896,28 +896,7 @@ pub fn verify_with(
                 why: "changed",
             });
         }
-        let inside = !inp.path.starts_with('/');
-        let listed = inp.id.starts_with("dl:");
-        let path = from_key(root, &inp.path);
-        let now = if protected_id(&inp.id) {
-            if !crate::capture_guard::protected_input(&inp.path) {
-                None
-            } else {
-                identify(&path, true, false).and_then(|raw| protected_identity(&inp.path, &raw))
-            }
-        } else if is_presence(&inp.id) {
-            if inp.oid.is_some() || inp.oid_basis.is_some() {
-                None
-            } else {
-                presence_now(root, &inp.path, &path, &names)
-            }
-        } else if listed {
-            listed_id_now(root, &path, inside, ignore, &names)
-        } else if inp.id == "a" {
-            absent_adjust(root, &inp.path, identify(&path, inside, false), &names)
-        } else {
-            identify(&path, inside, false)
-        };
+        let now = current_id(root, inp, ignore, &names);
         let diff = mismatch(inp, now.as_deref());
         if diff.is_some() {
             stop.store(true, Ordering::Relaxed);
@@ -925,6 +904,35 @@ pub fn verify_with(
         diff
     });
     results.into_iter().flatten().collect()
+}
+
+/// Use the observation the recorder made, including Git-relative absence
+/// and directory listings. A raw stat of the same path can mean something else.
+pub(crate) fn current_id(
+    root: &Path,
+    inp: &Input,
+    ignore: &crate::ignore::Ignore,
+    names: &std::sync::OnceLock<Result<TrackedNames, String>>,
+) -> Option<String> {
+    let inside = !inp.path.starts_with('/');
+    let path = from_key(root, &inp.path);
+    if protected_id(&inp.id) {
+        if !crate::capture_guard::protected_input(&inp.path) {
+            return None;
+        }
+        identify(&path, true, false).and_then(|raw| protected_identity(&inp.path, &raw))
+    } else if is_presence(&inp.id) {
+        if inp.oid.is_some() || inp.oid_basis.is_some() {
+            return None;
+        }
+        presence_now(root, &inp.path, &path, names)
+    } else if inp.id.starts_with("dl:") {
+        listed_id_now(root, &path, inside, ignore, names)
+    } else if inp.id == "a" {
+        absent_adjust(root, &inp.path, identify(&path, inside, false), names)
+    } else {
+        identify(&path, inside, false)
+    }
 }
 
 fn mismatch(inp: &Input, now: Option<&str>) -> Option<Mismatch> {

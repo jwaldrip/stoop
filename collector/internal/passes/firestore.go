@@ -57,24 +57,25 @@ func (s *Firestore) key(repo, key string) *firestore.DocumentRef {
 }
 
 func (s *Firestore) Allow(ctx context.Context, repo string, now time.Time) (bool, error) {
-	_, ok, err := s.reserveRate(ctx, repo, now, 0, nil)
+	_, ok, err := s.reserveRate(ctx, repo, now, 1, 0, nil)
 	return ok, err
 }
 
 // AllowUse cannot spend tokens needed by reads, publications or vetoes.
 func (s *Firestore) AllowUse(ctx context.Context, repo string, now time.Time) (bool, error) {
-	_, ok, err := s.take(ctx, repo, "use_rate", now, 0, nil)
+	_, ok, err := s.take(ctx, repo, "use_rate", now, 1, 0, nil)
 	return ok, err
 }
 
-func (s *Firestore) reserveRate(ctx context.Context, repo string, now time.Time, limit time.Duration, claim func() bool) (time.Time, bool, error) {
-	return s.take(ctx, repo, "rate", now, limit, claim)
+func (s *Firestore) reserveRate(ctx context.Context, repo string, now time.Time, units int, limit time.Duration, claim func() bool) (time.Time, bool, error) {
+	return s.take(ctx, repo, "rate", now, units, limit, claim)
 }
 
 // A future Last with zero tokens reserves all refills through Last. Older
 // revisions already treat this state as empty and cannot spend those slots.
-func (s *Firestore) take(ctx context.Context, repo, bucketID string, now time.Time, limit time.Duration, claim func() bool) (time.Time, bool, error) {
+func (s *Firestore) take(ctx context.Context, repo, bucketID string, now time.Time, units int, limit time.Duration, claim func() bool) (time.Time, bool, error) {
 	const burst = 60
+	cost := float64(units)
 	rate := 10
 	if bucketID == "rate" && s.RequestsPerSecond != 0 {
 		rate = s.RequestsPerSecond
@@ -109,15 +110,15 @@ func (s *Firestore) take(ctx context.Context, repo, bucketID string, now time.Ti
 				b.Last = now
 			}
 		}
-		if b.Tokens >= 1 {
-			b.Tokens--
+		if b.Tokens >= cost {
+			b.Tokens -= cost
 		} else {
 			if limit <= 0 {
 				return nil
 			}
 			// Firestore timestamps have microsecond precision. Never round
 			// down a partial refill and let another request spend it early.
-			next := b.Last.Add(time.Duration(math.Ceil((1 - b.Tokens) * interval)))
+			next := b.Last.Add(time.Duration(math.Ceil((cost - b.Tokens) * interval)))
 			next = next.Add(time.Microsecond - 1).Truncate(time.Microsecond)
 			if next.Sub(now) > limit || (claim != nil && !claim()) {
 				return nil

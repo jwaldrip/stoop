@@ -206,9 +206,8 @@ impl Proof {
         format!("s-{}", blake3::hash(&bytes).to_hex())
     }
 
-    /// Build the indexed start-state pathset. Ambiguous or unknown facts stay local.
-    #[cfg_attr(not(unix), allow(dead_code))]
-    pub(crate) fn shared_index(&self) -> Option<(crate::pass::Pathset, String)> {
+    /// Index each start-state observation once, in the exact wire order.
+    fn shared_inputs(&self) -> Option<BTreeMap<(&str, bool), &Input>> {
         let mut paths = BTreeMap::new();
         for input in self.inputs.iter().chain(self.priors.iter().flatten()) {
             if !crate::input::known_id(&input.id)
@@ -217,25 +216,32 @@ impl Proof {
             {
                 return None;
             }
-            let key = (input.path.clone(), input.id.starts_with("dl:"));
+            let key = (input.path.as_str(), input.id.starts_with("dl:"));
             if paths
-                .insert(key, &input.id)
-                .is_some_and(|old| old != &input.id)
+                .insert(key, input)
+                .is_some_and(|old| old.id != input.id)
             {
                 return None;
             }
         }
+        Some(paths)
+    }
+
+    /// Build the indexed start-state pathset. Ambiguous or unknown facts stay local.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn shared_index(&self) -> Option<(crate::pass::Pathset, String)> {
+        let paths = self.shared_inputs()?;
         let entries = paths
             .iter()
-            .map(|((path, listed), id)| crate::pass::PathEntry {
-                path: path.clone(),
-                listed: *listed,
-                presence: crate::input::is_presence(id),
+            .map(|(&(path, listed), input)| crate::pass::PathEntry {
+                path: path.to_owned(),
+                listed,
+                presence: crate::input::is_presence(&input.id),
             })
             .collect::<Vec<_>>();
         let ids = paths
             .iter()
-            .map(|((path, _), id)| (path.as_str(), id.as_str()))
+            .map(|(&(path, _), input)| (path, input.id.as_str()))
             .collect::<Vec<_>>();
         Some((
             crate::pass::Pathset {
@@ -353,60 +359,34 @@ pub(crate) fn pathset_id(paths: &[crate::pass::PathEntry]) -> String {
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
-fn content_id(ids: &[(&str, &str)]) -> String {
+fn content_id(ids: &[(&str, impl Serialize)]) -> String {
     let bytes = serde_json::to_vec(ids).expect("content identities serialize");
     format!("c-{}", blake3::hash(&bytes).to_hex())
 }
 
-/// Recompute the indexed content in this process, not in the host-side relay.
+/// Only a verified recording tells us how to observe each name. The public
+/// pathset cannot distinguish a Git absence marker from a regular file.
 #[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) fn pathset_content(root: &Path, set: &crate::pass::Pathset) -> Option<String> {
-    if set.id != pathset_id(&set.paths)
-        || set
-            .paths
-            .windows(2)
-            .any(|w| (&w[0].path, w[0].listed) >= (&w[1].path, w[1].listed))
-    {
-        return None;
-    }
-    let mut identities = Vec::with_capacity(set.paths.len());
+pub(crate) fn pathset_content(root: &Path, proof: &Proof) -> Option<String> {
+    let paths = proof.shared_inputs()?;
+    let ignore = crate::ignore::Ignore::recorded(proof.ignore.as_deref());
     let names = std::sync::OnceLock::new();
-    for item in &set.paths {
-        let path = crate::pathutil::from_key(root, &item.path);
-        if path
+    let mut ids = Vec::with_capacity(paths.len());
+    for ((path, _), input) in paths {
+        if Path::new(path)
             .components()
             .any(|component| matches!(component, Component::ParentDir))
+            || crate::capture_guard::protected_input(path) != crate::input::protected_id(&input.id)
+            || (crate::input::is_presence(&input.id) && Path::new(path).is_absolute())
         {
             return None;
         }
-        if item.presence
-            && (item.listed
-                || !path.starts_with(root)
-                || crate::capture_guard::protected_input(&item.path))
-        {
-            return None;
-        }
-        let id = if item.presence {
-            crate::input::presence_now(root, &item.path, &path, &names)?
-        } else {
-            crate::input::identify(&path, path.starts_with(root), item.listed)?
-        };
-        let id = if crate::capture_guard::protected_input(&item.path) {
-            crate::input::protected_identity(&item.path, &id)?
-        } else {
-            id
-        };
+        let id = crate::input::current_id(root, input, &ignore, &names)?;
         if id == "u" {
             return None;
         }
-        identities.push(id);
+        ids.push((path, id));
     }
-    let ids = set
-        .paths
-        .iter()
-        .zip(&identities)
-        .map(|(item, id)| (item.path.as_str(), id.as_str()))
-        .collect::<Vec<_>>();
     Some(content_id(&ids))
 }
 
@@ -2367,8 +2347,8 @@ mod tests {
         fs::write(root.join("a"), b"one").unwrap();
         let id = crate::input::identify(&root.join("a"), true, false).unwrap();
         let original = proof(&id);
-        let (pathset, content) = original.shared_index().unwrap();
-        assert_eq!(pathset_content(&root, &pathset), Some(content));
+        let (_, content) = original.shared_index().unwrap();
+        assert_eq!(pathset_content(&root, &original), Some(content));
         let signature = original.signature("key");
         let mut result = original.clone();
         result.created += 1;
@@ -2386,12 +2366,11 @@ mod tests {
         assert_ne!(signature, original.signature("other-key"));
         fs::write(root.join("a"), b"two").unwrap();
         assert_ne!(
-            pathset_content(&root, &pathset),
+            pathset_content(&root, &original),
             original.shared_index().map(|(_, id)| id)
         );
-        let mut invalid = pathset.clone();
-        invalid.paths[0].path = "../outside".into();
-        invalid.id = pathset_id(&invalid.paths);
+        let mut invalid = original.clone();
+        invalid.inputs[0].path = "../outside".into();
         assert!(pathset_content(&root, &invalid).is_none());
         let mut ambiguous = original.clone();
         ambiguous.priors = Some(vec![Input {
@@ -2404,6 +2383,58 @@ mod tests {
 
         fs::remove_dir_all(root).unwrap();
     }
+    #[cfg(unix)]
+    #[test]
+    fn shared_index_uses_the_recorded_git_view_for_listings_and_absence() {
+        let root = std::env::temp_dir().join(format!("stoop-view-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("lib");
+        fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .current_dir(&root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&["init", "-q"]);
+        fs::write(dir.join("tracked"), b"one").unwrap();
+        fs::write(dir.join("excluded"), b"two").unwrap();
+        git(&["add", "--", "lib"]);
+        let mut pass = proof("a");
+        pass.ignore = Some(vec!["lib/excluded".into()]);
+        let ignore = crate::ignore::Ignore::recorded(pass.ignore.as_deref());
+        let tracked = crate::input::TrackedNames::read(&root).unwrap();
+        let listing = tracked.listing_id(&root, &dir, &ignore).unwrap();
+        pass.inputs.push(Input {
+            path: "lib".into(),
+            id: listing,
+            oid: None,
+            oid_basis: None,
+        });
+        let (_, content) = pass.shared_index().unwrap();
+        fs::create_dir(root.join("a")).unwrap();
+        fs::write(dir.join("generated"), b"local build").unwrap();
+        assert_ne!(
+            crate::input::identify(&dir, true, true).as_deref(),
+            Some(pass.inputs[1].id.as_str())
+        );
+        assert!(crate::input::verify_with(&root, &pass.inputs, true, &ignore).is_empty());
+        assert_eq!(pathset_content(&root, &pass).as_ref(), Some(&content));
+
+        fs::write(root.join("a/file"), b"now tracked").unwrap();
+        git(&["add", "--", "a/file"]);
+        assert_ne!(pathset_content(&root, &pass).as_ref(), Some(&content));
+        git(&["rm", "--cached", "-q", "--", "a/file"]);
+        assert_eq!(pathset_content(&root, &pass).as_ref(), Some(&content));
+        git(&["add", "--", "lib/generated"]);
+        assert_ne!(pathset_content(&root, &pass).as_ref(), Some(&content));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn presence_pathset_replays_only_clean_tracked_nonempty_files() {
@@ -2433,26 +2464,25 @@ mod tests {
         let original = proof(crate::input::presence_id(false));
         let (set, content) = original.shared_index().unwrap();
         assert!(set.paths[0].presence);
-        assert_eq!(pathset_content(&root, &set), Some(content.clone()));
+        assert_eq!(pathset_content(&root, &original), Some(content.clone()));
 
         fs::write(root.join("a"), b"second").unwrap();
-        assert_ne!(pathset_content(&root, &set), Some(content.clone()));
+        assert_ne!(pathset_content(&root, &original), Some(content.clone()));
         git(&["add", "--", "a"]);
-        assert_eq!(pathset_content(&root, &set), Some(content.clone()));
+        assert_eq!(pathset_content(&root, &original), Some(content.clone()));
 
         fs::write(root.join("a"), b"").unwrap();
         git(&["add", "--", "a"]);
-        assert_ne!(pathset_content(&root, &set), Some(content.clone()));
+        assert_ne!(pathset_content(&root, &original), Some(content.clone()));
         fs::write(root.join("a"), b"third").unwrap();
         git(&["add", "--", "a"]);
         git(&["rm", "--cached", "-q", "--", "a"]);
-        assert_ne!(pathset_content(&root, &set), Some(content.clone()));
+        assert_ne!(pathset_content(&root, &original), Some(content.clone()));
         fs::remove_file(root.join("a")).unwrap();
-        assert_ne!(pathset_content(&root, &set), Some(content));
+        assert_ne!(pathset_content(&root, &original), Some(content));
 
-        let mut invalid = set;
-        invalid.paths[0].listed = true;
-        invalid.id = pathset_id(&invalid.paths);
+        let mut invalid = original;
+        invalid.inputs[0].oid = Some("unexpected".into());
         assert!(pathset_content(&root, &invalid).is_none());
         fs::remove_dir_all(root).unwrap();
     }
