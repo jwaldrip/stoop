@@ -766,6 +766,36 @@ fn transient_protected_write_reuses_only_on_matching_disk_absence() {
 }
 
 #[test]
+fn a_missing_protected_leaf_still_needs_its_untracked_parent() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let producer = workspace(&temp.0, "producer");
+    let consumer = workspace(&temp.0, "consumer");
+    for root in [&producer, &consumer] {
+        for args in [["init", "-q"], ["add", "input"]] {
+            assert!(Command::new("git")
+                .current_dir(root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+    }
+    let script = "printf temp > scratch/fixture.key && rm scratch/fixture.key && printf ran";
+    fs::create_dir(producer.join("scratch")).unwrap();
+    recorded(&output(&producer, &relay.path, script, &[]));
+    let missing = output(&consumer, &relay.path, script, &[]);
+    assert!(!missing.status.success(), "{}", stderr(&missing));
+    assert!(relay.state.lock().unwrap().uses.is_empty());
+    fs::create_dir(consumer.join("scratch")).unwrap();
+    skipped(&output(&consumer, &relay.path, script, &[]));
+    assert_eq!(relay.state.lock().unwrap().uses.len(), 1);
+    fs::remove_dir(consumer.join("scratch")).unwrap();
+    assert!(!output(&consumer, &relay.path, script, &[]).status.success());
+}
+#[test]
 fn unsupported_protected_directory_is_not_uploaded_as_a_reusable_pass() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));

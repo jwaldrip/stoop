@@ -49,6 +49,29 @@ fn rec_for<'a>(root: &Path, ignore: &'a Ignore) -> Rec<'a> {
     }
 }
 
+#[test]
+fn failed_first_protected_snapshot_cannot_be_retried_as_a_clean_absence() {
+    let root = scratch("protected-prior-limit");
+    let path = root.join("fixture.key");
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(MAX_FILE_BYTES + 1)
+        .unwrap();
+    let ignore = Ignore::new(&[], None, &[]);
+    let mut rec = rec_for(&root, &ignore);
+    let mut t = Trace::default();
+    rec.write(&mut t, &path, false).unwrap();
+    fs::remove_file(&path).unwrap();
+    rec.write(&mut t, &path, false).unwrap();
+    assert!(!t.priors.contains_key("fixture.key"));
+    assert!(t
+        .unsound
+        .iter()
+        .any(|message| message.contains("protected file") && !message.contains("fixture.key")));
+    assert!(crate::run::assemble(&root, &root, &t, &ignore).is_err());
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn tracer_for(rec: Rec<'_>) -> Tracer<'_> {
     Tracer {
         ops: HashMap::new(),

@@ -2534,12 +2534,16 @@ impl Rec<'_> {
             record_touch(t, Some(self), link, true, false, false, true, true);
             push_reason(t, format!("it wrote through the symlink {name}"));
         }
-        if !t.priors.contains_key(&key) {
+        if !t.priors.contains_key(&key) && !t.keys.contains_key(&loc.path) {
             // A create fails when its parent is missing or is not a directory. A later commit
             // that adds the parent would change that outcome, so the parent's state is recorded.
             self.parent_prior(t, &loc.path);
             if let Some(id) = self.prior_id(t, &loc.path, &key) {
                 t.priors.insert(key.clone(), id);
+            } else if crate::capture_guard::protected_input(&key) && t.unsound.is_empty() {
+                // The next write might see a file this command already removed.
+                t.unsound
+                    .push("could not observe a protected file before its first write".into());
             }
         }
         t.keys.insert(loc.path, key.clone());

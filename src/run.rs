@@ -4602,6 +4602,9 @@ fn revalidate_after_wait(
     {
         return Err("input changed during pass lookup".into());
     }
+    if !proof.protected_write_parents_match(cx.root) {
+        return Err("protected write parent changed during pass lookup".into());
+    }
     // A shared recording also binds the starting state of written files.
     // Its inputs were just checked, against the same Git view as discovery.
     if shared
@@ -5148,6 +5151,11 @@ fn publish_shared(
     if !shared_key_matches(key, proof, &cx.o.argv) {
         return Err(SharedPublishError::LocalOnly(
             "command does not match its shared key".into(),
+        ));
+    }
+    if !proof.protected_write_parents_match(cx.root) {
+        return Err(SharedPublishError::LocalOnly(
+            "protected write parent unavailable or changed".into(),
         ));
     }
     // A raw observation of a protected name cannot pass the receiver's
@@ -5713,6 +5721,9 @@ fn lookup_worker(
             {
                 candidate_reason = "output";
                 vec![("restore roots".to_string(), "missing or changed")]
+            } else if !p.protected_write_parents_match(root) {
+                candidate_reason = "input";
+                vec![("protected write parent".to_string(), "missing or changed")]
             } else if p
                 .removed
                 .iter()
