@@ -105,7 +105,7 @@ func TestCheckoutCandidatesSealedOnly(t *testing.T) {
 		if path == "/v1/passes:find" {
 			body = `{"key":"` + key + `","probes":[]}`
 		}
-		h := Handler{Enabled: true, Sealed: sealed, Verifier: tenantVerifier{"token": id}, Index: checkoutIndex{page: page}, Blobs: &GCS{Sealed: sealed}, Allowlist: map[string]int64{"42": RepoQuota}, Now: func() time.Time { return now }}
+		h := Handler{Enabled: true, Sealed: sealed, Verifier: tenantVerifier{"token": id}, Index: checkoutIndex{page: page}, Blobs: &GCS{Sealed: sealed}, Allowlist: map[string]*int64{"42": nil}, Now: func() time.Time { return now }}
 		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
 		req.Header.Set("Authorization", "Bearer token")
 		w := httptest.NewRecorder()

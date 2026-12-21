@@ -61,20 +61,86 @@ func loopback(t *testing.T, addr string, isURL bool) {
 	}
 }
 
-func TestFirestoreManagedRefill(t *testing.T) {
+func quotaTestDB(t *testing.T) *firestore.Client {
+	t.Helper()
 	fire := os.Getenv("FIRESTORE_EMULATOR_HOST")
 	if fire == "" {
 		t.Skip("Firestore emulator is required")
 	}
 	loopback(t, fire, false)
-	ctx := context.Background()
-	db, err := firestore.NewClient(ctx, fmt.Sprintf("stoop-rate-%d", time.Now().UnixNano()))
+	db, err := firestore.NewClient(t.Context(), fmt.Sprintf("stoop-rate-%d", time.Now().UnixNano()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	managed := &Firestore{Client: db, RequestsPerSecond: 30}
-	previous := &Firestore{Client: db}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func TestFirestoreOptionalQuotas(t *testing.T) {
+	ctx := t.Context()
+	store := &Firestore{Client: quotaTestDB(t)}
+	now := time.Now().UTC().Truncate(time.Second)
+	const repo = "42"
+	h := &Handler{
+		Enabled: true, Verifier: testVerifier{&now}, Index: store, Blobs: &sealedBlobs{},
+		Allowlist: map[string]*int64{repo: nil}, Now: func() time.Time { return now },
+		// Saturate the queue so only immediate admissions can run.
+		waiters: ordinarySlots,
+	}
+	find := map[string]string{"key": "test"}
+	for range 61 {
+		idleRequest(t, h, repo, "POST", "/v1/passes:find", find, 200)
+	}
+	idleRequest(t, h, repo, "POST", batchCandidatesPath, map[string]any{"entries": batchEntries(2)}, 200)
+	use := Usage{Key: "test", Signature: "s-" + idleHash(1), ProofHash: idleHash(2)}
+	idleRequest(t, h, repo, "POST", "/v1/passes:use", use, 404)
+	idleRequest(t, h, "43", "POST", "/v1/passes:find", find, 404)
+
+	const missing = "/v1/blobs:missing"
+	for i := range 17 {
+		idleRequest(t, h, repo, "POST", missing, map[string]any{"hash": idleHash(i), "size": MaxBlobSize}, 200)
+	}
+	idleRequest(t, h, repo, "POST", missing, map[string]any{"hash": idleHash(17), "size": MaxBlobSize + 1}, 413)
+	first, err := store.Reservation(ctx, repo, idleHash(0), now)
+	if err != nil || first.UploadID == "" || first.Size != MaxBlobSize || !first.SignedUntil.Equal(now.Add(5*time.Minute)) || !first.ExpireAt.Equal(now.Add(24*time.Hour)) {
+		t.Fatalf("uncapped reservation: %+v, error %v", first, err)
+	}
+	retry, err := store.Reserve(ctx, repo, idleHash(0), MaxBlobSize, nil, now.Add(time.Minute))
+	if err != nil || retry != first {
+		t.Fatalf("reservation changed on retry: %+v, error %v", retry, err)
+	}
+	if _, err := store.Reserve(ctx, repo, idleHash(0), 1, nil, now); err != ErrConflict {
+		t.Fatalf("conflicting size accepted: %v", err)
+	}
+	if _, err := store.Reservation(ctx, repo, idleHash(0), first.ExpireAt); err != ErrNotFound {
+		t.Fatalf("expired reservation accepted: %v", err)
+	}
+	quotas := store.repo(repo).Collection("quota")
+	if docs, err := quotas.Documents(ctx).GetAll(); err != nil || len(docs) != 0 {
+		t.Fatalf("uncapped tenant: %d quota documents, error %v", len(docs), err)
+	}
+	// A stale, unreadable ledger must not prevent a new reservation.
+	if _, err := quotas.Doc("uploads").Set(ctx, map[string]any{"days": "invalid"}); err != nil {
+		t.Fatal(err)
+	}
+	idleRequest(t, h, repo, "POST", missing, map[string]any{"hash": idleHash(17), "size": 1}, 200)
+
+	// The request rate is independent of the repository's byte allowance.
+	h.Index = &Firestore{Client: store.Client, RequestsPerSecond: 1}
+	for range 60 {
+		idleRequest(t, h, repo, "POST", "/v1/passes:find", find, 200)
+	}
+	w := idleRequest(t, h, repo, "POST", "/v1/passes:find", find, 429)
+	if strings.TrimSpace(w.Body.String()) != `{"refusal":"admission"}` {
+		t.Fatalf("unexpected refusal: %s", w.Body)
+	}
+}
+
+func TestFirestoreConfiguredRefill(t *testing.T) {
+	ctx := t.Context()
+	db := quotaTestDB(t)
+	limited := &Firestore{Client: db, RequestsPerSecond: 30}
+	previous := &Firestore{Client: db, RequestsPerSecond: 10}
 	start := time.Now().UTC().Truncate(time.Second)
 	check := func(ok bool, err error, want bool) {
 		t.Helper()
@@ -83,24 +149,24 @@ func TestFirestoreManagedRefill(t *testing.T) {
 		}
 	}
 	for i := range 61 {
-		ok, err := managed.Allow(ctx, "100", start)
+		ok, err := limited.Allow(ctx, "100", start)
 		check(ok, err, i < 60)
 	}
-	ok, err := managed.Allow(ctx, "200", start)
+	ok, err := limited.Allow(ctx, "200", start)
 	check(ok, err, true)
-	ok, err = managed.Allow(ctx, "100", start.Add(33333*time.Microsecond))
+	ok, err = limited.Allow(ctx, "100", start.Add(33333*time.Microsecond))
 	check(ok, err, false)
-	slot, ok, err := managed.reserveRate(ctx, "100", start, 1, ordinaryWait, nil)
+	slot, ok, err := limited.reserveRate(ctx, "100", start, 1, ordinaryWait, nil)
 	check(ok, err, true)
 	if !slot.Equal(start.Add(33334 * time.Microsecond)) {
 		t.Fatalf("unexpected first reservation: %v", slot.Sub(start))
 	}
 	ok, err = previous.Allow(ctx, "100", slot)
 	check(ok, err, false)
-	ok, err = managed.Allow(ctx, "100", slot.Add(time.Second))
+	ok, err = limited.Allow(ctx, "100", slot.Add(time.Second))
 	check(ok, err, true)
 	for i := range 30 {
-		ok, err = managed.Allow(ctx, "100", slot.Add(time.Second))
+		ok, err = limited.Allow(ctx, "100", slot.Add(time.Second))
 		check(ok, err, i < 29)
 	}
 	// Leave one unit in a full bucket. Rejecting a batch must preserve
@@ -108,7 +174,7 @@ func TestFirestoreManagedRefill(t *testing.T) {
 	at := slot.Add(3 * time.Second)
 	reserve := func(units int, limit time.Duration, want bool, delay time.Duration) {
 		t.Helper()
-		when, ok, err := managed.reserveRate(ctx, "100", at, units, limit, nil)
+		when, ok, err := limited.reserveRate(ctx, "100", at, units, limit, nil)
 		check(ok, err, want)
 		if ok && when.Sub(at) != delay {
 			t.Fatalf("%d units delayed %v, want %v", units, when.Sub(at), delay)
@@ -125,12 +191,12 @@ func TestFirestoreManagedRefill(t *testing.T) {
 	check(ok, err, false)
 	// A skip notice still has its independent 10/s bucket.
 	for i := range 61 {
-		ok, err = managed.AllowUse(ctx, "100", start)
+		ok, err = limited.AllowUse(ctx, "100", start)
 		check(ok, err, i < 60)
 	}
-	ok, err = managed.AllowUse(ctx, "100", start.Add(99*time.Millisecond))
+	ok, err = limited.AllowUse(ctx, "100", start.Add(99*time.Millisecond))
 	check(ok, err, false)
-	ok, err = managed.AllowUse(ctx, "100", start.Add(100*time.Millisecond))
+	ok, err = limited.AllowUse(ctx, "100", start.Add(100*time.Millisecond))
 	check(ok, err, true)
 }
 
@@ -339,7 +405,8 @@ func TestSharedPassEmulators(t *testing.T) {
 		_, err := rand.Read(b)
 		return b, err
 	}}
-	h := &Handler{Enabled: true, Verifier: testVerifier{&now}, Index: &Firestore{Client: db}, Blobs: blobs, Allowlist: map[string]int64{"100": RepoQuota, "200": RepoQuota}, Now: func() time.Time { return now }}
+	oneGiB := new(int64(1 << 30))
+	h := &Handler{Enabled: true, Verifier: testVerifier{&now}, Index: &Firestore{Client: db, RequestsPerSecond: 10}, Blobs: blobs, Allowlist: map[string]*int64{"100": oneGiB, "200": nil}, Now: func() time.Time { return now }}
 	call := func(repo, run, method, path string, body any) *httptest.ResponseRecorder {
 		t.Helper()
 		b, marshalErr := json.Marshal(body)
@@ -436,7 +503,7 @@ func TestSharedPassEmulators(t *testing.T) {
 			t.Fatalf("publish: %d proof=%s read=%v store=%v", w.Code, proof, readErr, storeErr)
 		}
 	}
-	h.Allowlist["110"] = RepoQuota
+	h.Allowlist["110"] = nil
 	checkIdleObjects(t, db, blobs, now, makeEnv("idle-objects", "idle", "110", "11"))
 	// Exercise identical keys, pathsets and signatures through both real
 	// emulator stores. A provider mix-up would return another job's proof.
@@ -455,7 +522,7 @@ func TestSharedPassEmulators(t *testing.T) {
 	for _, id := range providers {
 		id.RunAttempt, id.ExpiresAt = 1, now.Add(time.Hour).Unix()
 		identities[id.Tenant+":"+id.RunID] = id
-		h.Allowlist[id.Tenant] = RepoQuota
+		h.Allowlist[id.Tenant] = nil
 		env := makeEnv("shared-key", string(id.Provider), id.Tenant, id.RunID)
 		put(id.Tenant, id.RunID, env)
 		proofs[id.Tenant] = env
@@ -485,7 +552,7 @@ func TestSharedPassEmulators(t *testing.T) {
 	// Each case has its own rate budget, since the fixture clock is fixed.
 	for _, repo := range []string{"501", "502"} {
 		contested := repo == "502"
-		h.Allowlist[repo] = RepoQuota
+		h.Allowlist[repo] = nil
 		key := "legacy-repair"
 		legacy := makeEnv(key, "legacy", repo, "11")
 		put(repo, "11", legacy)
@@ -751,19 +818,20 @@ func TestSharedPassEmulators(t *testing.T) {
 	}
 	for i := range 16 {
 		hash := fmt.Sprintf("%064x", i)
-		if _, err := h.Index.Reserve(ctx, "999", hash, MaxBlobSize, RepoQuota, now); err != nil {
+		if _, err := h.Index.Reserve(ctx, "999", hash, MaxBlobSize, oneGiB, now); err != nil {
 			t.Fatalf("reservation %d: %v", i, err)
 		}
 	}
-	if _, err := h.Index.Reserve(ctx, "999", fmt.Sprintf("%064x", 16), 1, RepoQuota, now); err != ErrQuota {
-		t.Fatalf("quota did not refuse excess bytes: %v", err)
+	h.Allowlist["999"] = oneGiB
+	if w := call("999", "11", "POST", "/v1/blobs:missing", map[string]any{"hash": idleHash(16), "size": 1}); w.Code != 429 || w.Body.Len() != 0 {
+		t.Fatalf("quota did not refuse excess bytes: %d %s", w.Code, w.Body)
 	}
 	later := now.Add(10 * 24 * time.Hour)
-	if _, err := h.Index.Reserve(ctx, "999", fmt.Sprintf("%064x", 16), 1, RepoQuota, later); err != nil {
+	if _, err := h.Index.Reserve(ctx, "999", fmt.Sprintf("%064x", 16), 1, oneGiB, later); err != nil {
 		t.Fatalf("quota window did not advance: %v", err)
 	}
-	h.Allowlist["333"] = 64 << 10
-	h.Allowlist["444"] = 128 << 10
+	h.Allowlist["333"] = new(int64(64 << 10))
+	h.Allowlist["444"] = new(int64(128 << 10))
 	quotaBody := map[string]any{"hash": strings.Repeat("d", 64), "size": 65537}
 	if w := call("333", "11", "POST", "/v1/blobs:missing", quotaBody); w.Code != 429 || w.Body.Len() != 0 {
 		t.Fatalf("low quota response: %d %s", w.Code, w.Body.String())
@@ -771,12 +839,12 @@ func TestSharedPassEmulators(t *testing.T) {
 	if w := call("444", "11", "POST", "/v1/blobs:missing", quotaBody); w.Code != 200 {
 		t.Fatalf("higher repository quota: %d %s", w.Code, w.Body.String())
 	}
-	h.Allowlist["444"] = 64 << 10
+	h.Allowlist["444"] = new(int64(64 << 10))
 	another := map[string]any{"hash": strings.Repeat("e", 64), "size": 1}
 	if w := call("444", "11", "POST", "/v1/blobs:missing", another); w.Code != 429 {
 		t.Fatalf("lowered quota must refuse instead of treating history as corrupt: %d", w.Code)
 	}
-	otherProcess := &Firestore{Client: db}
+	otherProcess := &Firestore{Client: db, RequestsPerSecond: 10}
 	for i := range 60 {
 		index := h.Index
 		if i%2 == 1 {
@@ -807,7 +875,7 @@ func TestSharedPassEmulators(t *testing.T) {
 	}
 	// A full ordinary queue still admits a notice. Bad requests and
 	// missing proofs consume only the tenant's separate, shared use budget.
-	h.Allowlist["777"], h.Allowlist["778"] = RepoQuota, RepoQuota
+	h.Allowlist["777"], h.Allowlist["778"] = nil, nil
 	use := Usage{Key: "rate", Signature: "s-" + idleHash(1), ProofHash: idleHash(2)}
 	findRate := map[string]string{"key": use.Key}
 	idleRequest(t, h, "777", "POST", "/v1/passes:find", findRate, 429)

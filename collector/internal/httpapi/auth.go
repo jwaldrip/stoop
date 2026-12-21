@@ -71,14 +71,25 @@ func (h *Handler) authenticated(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	if !h.Limits.Auth() {
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if !h.Limits.Auth(ctx) {
+		if ctx.Err() != nil {
+			h.Logs.Inc(logx.Unavailable)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		h.Logs.Inc(logx.Limited)
 		w.WriteHeader(http.StatusTooManyRequests)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-	subject, err := verifier.Verify(ctx, token)
+	subject, err := func() (oidc.Identity, error) {
+		verified := false
+		defer func() { h.Limits.FinishAuth(verified) }()
+		id, err := verifier.Verify(ctx, token)
+		verified = err == nil
+		return id, err
+	}()
 	if errors.Is(err, oidc.ErrInvalid) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
@@ -106,13 +117,7 @@ func (h *Handler) authenticated(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	var allowed bool
-	if isDelete {
-		allowed = h.Limits.Delete()
-	} else {
-		allowed = h.Limits.Claim()
-	}
-	if !allowed {
+	if isDelete && !h.Limits.Delete() {
 		h.Logs.Inc(logx.Limited)
 		w.WriteHeader(http.StatusTooManyRequests)
 		return
@@ -167,18 +172,18 @@ func (h *Handler) claimSnapshot(ctx context.Context, w http.ResponseWriter, id s
 	}
 	ctx, cancel := context.WithTimeout(ctx, totals.MaxWait)
 	defer cancel()
-	result, err := h.Reads.Badge(ctx, id, h.BadgeReadsAccepted, h.Limits.Badge)
+	snapshot, err := h.Reads.ClaimSnapshot(ctx, id, h.BadgeReadsAccepted)
 	if err != nil {
 		h.readError(w, err)
 		return
 	}
-	if result.Snapshot.Jobs == 0 {
+	if snapshot.Jobs == 0 {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	body, _ := json.Marshal(struct {
 		Snapshot totals.BadgeSnapshot `json:"badge_snapshot"`
-	}{result.Snapshot})
+	}{snapshot})
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
 }

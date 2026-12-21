@@ -331,8 +331,11 @@ func TestMalformedAuthorizationDoesNotSpendAuthCapacity(t *testing.T) {
 			}
 		}
 	}
-	if w := authRequest(h, "/v1/delete", "e30.e30.AA"); w.Code != http.StatusTooManyRequests || verifier.calls != 30 {
-		t.Fatalf("pre-auth quota: status=%d verifier calls=%d", w.Code, verifier.calls)
+	verifier.err = oidc.ErrInvalid
+	for i := range 30 {
+		if w := authRequest(h, "/v1/claim", "e30.e30.AA"); w.Code != http.StatusUnauthorized {
+			t.Fatalf("malformed headers or verified tokens spent pre-auth capacity: request=%d status=%d", i, w.Code)
+		}
 	}
 }
 
@@ -349,6 +352,10 @@ func TestForgedTokensHaveBoundedPreAuthCapacity(t *testing.T) {
 	if w := authRequest(h, "/v1/claim", "e30.e30.AA"); w.Code != http.StatusTooManyRequests || forged.calls != 30 {
 		t.Fatalf("pre-auth limit: status=%d verifier calls=%d", w.Code, forged.calls)
 	}
+	h.ClaimVerifier = valid
+	if w := authRequest(h, "/v1/claim", "e30.e30.AA"); w.Code != http.StatusTooManyRequests || valid.calls != 0 {
+		t.Fatalf("claim after pre-auth exhaustion: status=%d verifier calls=%d", w.Code, valid.calls)
+	}
 	if w := authRequest(h, "/v1/delete", "e30.e30.AA"); w.Code != http.StatusTooManyRequests || valid.calls != 0 {
 		t.Fatalf("shared pre-auth exhaustion: status=%d verifier calls=%d", w.Code, valid.calls)
 	}
@@ -358,31 +365,26 @@ func TestForgedTokensHaveBoundedPreAuthCapacity(t *testing.T) {
 	}
 }
 
-func TestPostVerificationQuotasAreIndependent(t *testing.T) {
+func TestVerifiedClaimsAndDeleteQuota(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	for _, tc := range []struct {
-		name, exhausted, other string
-		take                   func(*limits.Limiter) bool
-	}{
-		{"claim", "/v1/claim", "/v1/delete", (*limits.Limiter).Claim},
-		{"delete", "/v1/delete", "/v1/claim", (*limits.Limiter).Delete},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			verifier := &countingVerifier{}
-			limiter := limits.New(func() time.Time { return now })
-			h := &Handler{ClaimVerifier: verifier, DeleteVerifier: verifier, Store: memory.New(), Key: make([]byte, 32), Limits: limiter, Logs: &logx.Counters{}, AuthRoutesAccepted: true, ClaimRouteAccepted: true, ReportPolicy: testPolicy()}
-			for range 30 {
-				if !tc.take(limiter) {
-					t.Fatal("could not exhaust post-verification quota")
-				}
-			}
-			if w := authRequest(h, tc.exhausted, "e30.e30.AA"); w.Code != http.StatusTooManyRequests || verifier.calls != 1 {
-				t.Fatalf("exhausted quota: status=%d verifier calls=%d", w.Code, verifier.calls)
-			}
-			if w := authRequest(h, tc.other, "e30.e30.AA"); w.Code != http.StatusOK {
-				t.Fatalf("independent quota: status=%d", w.Code)
-			}
-		})
+	verifier := &countingVerifier{}
+	db := &countingAuthStore{Store: memory.New()}
+	h := &Handler{ClaimVerifier: verifier, DeleteVerifier: verifier, Store: db, Key: make([]byte, 32), Limits: limits.New(func() time.Time { return now }), Logs: &logx.Counters{}, AuthRoutesAccepted: true, ClaimRouteAccepted: true, ReportPolicy: testPolicy()}
+	for i := range 100 {
+		if w := authRequest(h, "/v1/claim", "e30.e30.AA"); w.Code != http.StatusOK {
+			t.Fatalf("claim %d: status=%d", i+1, w.Code)
+		}
+	}
+	for i := range 30 {
+		if w := authRequest(h, "/v1/delete", "e30.e30.AA"); w.Code != http.StatusOK {
+			t.Fatalf("delete %d: status=%d", i+1, w.Code)
+		}
+	}
+	if w := authRequest(h, "/v1/delete", "e30.e30.AA"); w.Code != http.StatusTooManyRequests || db.deletes != 30 {
+		t.Fatalf("delete limit: status=%d deletes=%d", w.Code, db.deletes)
+	}
+	if w := authRequest(h, "/v1/claim", "e30.e30.AA"); w.Code != http.StatusOK || verifier.calls != 132 {
+		t.Fatalf("claim after delete limit: status=%d verifier calls=%d", w.Code, verifier.calls)
 	}
 }
 
@@ -395,11 +397,6 @@ type countingAuthStore struct {
 func (s *countingAuthStore) Update(ctx context.Context, fn func(store.Tx) error) error {
 	s.calls++
 	return s.Store.Update(ctx, fn)
-}
-
-func (s *countingAuthStore) Count(ctx context.Context, f store.Filter) (int64, error) {
-	s.calls++
-	return s.Store.Count(ctx, f)
 }
 
 func (s *countingAuthStore) Aggregate(ctx context.Context, f store.Filter) (store.Agg, error) {
@@ -540,16 +537,16 @@ func TestDisabledAuthRoutesAreInert(t *testing.T) {
 					t.Fatalf("%s enabled request %d: status=%d body=%q", enabledPath, i, w.Code, w.Body.String())
 				}
 			}
-			w := authRequest(h, enabledPath, "e30.e30.AA")
-			if w.Code != http.StatusTooManyRequests {
-				t.Fatalf("%s enabled quota: status=%d, want 429", enabledPath, w.Code)
-			}
-			if claimVerifier.calls+deleteVerifier.calls != 30 {
-				t.Fatalf("%s verifier calls: claim=%d delete=%d", enabledPath, claimVerifier.calls, deleteVerifier.calls)
-			}
-			wantDeletes := 0
+			wantStatus, wantDeletes := http.StatusOK, 0
 			if enabledPath == "/v1/delete" {
-				wantDeletes = 30
+				wantStatus, wantDeletes = http.StatusTooManyRequests, 30
+			}
+			w := authRequest(h, enabledPath, "e30.e30.AA")
+			if w.Code != wantStatus {
+				t.Fatalf("%s enabled request 31: status=%d, want %d", enabledPath, w.Code, wantStatus)
+			}
+			if claimVerifier.calls+deleteVerifier.calls != 31 {
+				t.Fatalf("%s verifier calls: claim=%d delete=%d", enabledPath, claimVerifier.calls, deleteVerifier.calls)
 			}
 			if db.calls != wantDeletes || db.deletes != wantDeletes {
 				t.Fatalf("%s store calls=%d deletes=%d, want %d", enabledPath, db.calls, db.deletes, wantDeletes)

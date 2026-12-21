@@ -12,6 +12,25 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/ciauth"
 )
 
+func TestUncappedAdmissionNeedsNoDatastoreOrWaitSlot(t *testing.T) {
+	// No client: even a read of a legacy rate bucket would fail.
+	store := &Firestore{}
+	ctx, now := t.Context(), time.Now().UTC()
+	if ok, err := store.Allow(ctx, "42", now); err != nil || !ok {
+		t.Fatalf("request refused: %v", err)
+	}
+	if ok, err := store.AllowUse(ctx, "42", now); err != nil || !ok {
+		t.Fatalf("use refused: %v", err)
+	}
+	at, ok, err := store.reserveRate(ctx, "42", now, maxBatchKeys, ordinaryWait, func() bool {
+		t.Fatal("uncapped batch requested a wait slot")
+		return false
+	})
+	if err != nil || !ok || !at.Equal(now) {
+		t.Fatalf("batch admission: %v at %v, error %v", ok, at, err)
+	}
+}
+
 // Keep immediate admissions in flight while another tenant needs a refill.
 type overlappingIndex struct {
 	Index
@@ -71,7 +90,7 @@ func TestImmediateAdmissionsDoNotUseWaitSlots(t *testing.T) {
 // Called with the loopback database from TestSharedPassEmulators.
 func checkQueuedRequests(t *testing.T, db *firestore.Client, clock time.Time) {
 	ctx := t.Context()
-	store := &Firestore{Client: db}
+	store := &Firestore{Client: db, RequestsPerSecond: 10}
 	const repo = "910"
 	const lookup = "/v1/passes:candidates"
 	key := map[string]string{"key": "queued"}
@@ -80,7 +99,7 @@ func checkQueuedRequests(t *testing.T, db *firestore.Client, clock time.Time) {
 	id := ciauth.Identity{Tenant: repo, RunID: "11", RunAttempt: 1, ExpiresAt: clock.Add(time.Hour).Unix()}
 	h := &Handler{Enabled: true, Verifier: verifierFunc(func(context.Context, string) (ciauth.Identity, error) {
 		return id, nil
-	}), Index: store, Blobs: &GCS{}, Allowlist: map[string]int64{repo: RepoQuota}, Now: func() time.Time { return clock }}
+	}), Index: store, Blobs: &GCS{}, Allowlist: map[string]*int64{repo: nil}, Now: func() time.Time { return clock }}
 	rate := store.repo(repo).Collection("quota").Doc("rate")
 	prime := func(tokens float64, last time.Time) {
 		t.Helper()
@@ -116,7 +135,7 @@ func checkQueuedRequests(t *testing.T, db *firestore.Client, clock time.Time) {
 			t.Fatalf("fractional refill: %v", delay)
 		}
 		// Another process can reserve the next slot during this wait.
-		when, ok, err := (&Firestore{Client: db}).reserveRate(ctx, repo, clock, 1, ordinaryWait, nil)
+		when, ok, err := (&Firestore{Client: db, RequestsPerSecond: 10}).reserveRate(ctx, repo, clock, 1, ordinaryWait, nil)
 		if err != nil || !ok || when.Sub(start) != 175*time.Millisecond {
 			t.Fatalf("second reservation: %v %v %v", when, ok, err)
 		}

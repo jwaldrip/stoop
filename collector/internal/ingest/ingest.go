@@ -2,16 +2,12 @@ package ingest
 
 import (
 	"context"
-	"errors"
-	"sync"
 	"time"
 
 	"github.com/jwaldrip/stoop/collector/internal/identity"
 	"github.com/jwaldrip/stoop/collector/internal/schema"
 	"github.com/jwaldrip/stoop/collector/internal/store"
 )
-
-var ErrCap = errors.New("project daily cap reached")
 
 type (
 	Clock     interface{ Now() time.Time }
@@ -21,25 +17,19 @@ type (
 func (realClock) Now() time.Time { return time.Now() }
 
 type Service struct {
-	Store         store.Store
-	Key           []byte
-	Clock         Clock
-	mu            sync.Mutex
-	capped        map[string]struct{}
-	admissionMu   sync.Mutex
-	admissionDay  string
-	newProjects   int
-	ownerProjects map[string]int
+	Store store.Store
+	Key   []byte
+	Clock Clock
 }
 
 func New(s store.Store, key []byte, clock Clock) *Service {
 	if clock == nil {
 		clock = realClock{}
 	}
-	return &Service{Store: s, Key: append([]byte(nil), key...), Clock: clock, capped: map[string]struct{}{}}
+	return &Service{Store: s, Key: append([]byte(nil), key...), Clock: clock}
 }
 
-func (s *Service) Accept(ctx context.Context, r schema.Report, project, owner string) (bool, error) {
+func (s *Service) Accept(ctx context.Context, r schema.Report, project string) (bool, error) {
 	if !r.Valid() {
 		return false, schema.ErrInvalid
 	}
@@ -57,146 +47,96 @@ func (s *Service) Accept(ctx context.Context, r schema.Report, project, owner st
 			timed.Work = store.Work{Jobs: 1, BaselineMS: *r.BaselineMS, WorkMS: *r.WorkMS}
 		}
 	}
-	var absent, changed, createdProject bool
-	update := func(admitted bool) error {
-		return s.Store.Update(ctx, func(tx store.Tx) error {
-			absent, changed, createdProject = false, false, false
-			job, exists, err := tx.Job(r.Report)
-			if err != nil {
-				return err
-			}
-			if exists {
-				if job.Source != source || job.PKey != pkey {
-					return nil
-				}
-				if source != store.CI || !now.Before(job.AcceptedAt.Add(48*time.Hour)) || r.Seq <= job.Seq || !r.Counters.Monotone(job.Counters) {
-					return nil
-				}
-				changed = true
-				job.Seq = r.Seq
-				job.Counters = r.Counters
-				job.Timed = timed
-				return tx.PutJob(job)
-			}
-			if !admitted {
-				absent = true
+	var changed bool
+	err = s.Store.Update(ctx, func(tx store.Tx) error {
+		// A transaction retry can find a job committed by another request.
+		changed = false
+		job, exists, err := tx.Job(r.Report)
+		if err != nil {
+			return err
+		}
+		if exists {
+			if job.Source != source || job.PKey != pkey {
 				return nil
 			}
-			project, found, err := tx.Project(pkey)
-			if err != nil {
-				return err
+			if source != store.CI || !now.Before(job.AcceptedAt.Add(48*time.Hour)) || r.Seq <= job.Seq || !r.Counters.Monotone(job.Counters) {
+				return nil
 			}
-			if !found {
-				if s.newProjects >= 1000 || s.ownerProjects[owner] >= 50 {
-					return ErrCap
-				}
-				createdProject = true
-				project = store.Project{ID: pkey}
-			}
-			ciLaunch, devLaunch, err := tx.Launch()
-			if err != nil {
-				return err
-			}
-			launchChanged := false
-			if source == store.CI && (ciLaunch == "" || day < ciLaunch) {
-				ciLaunch, launchChanged = day, true
-			}
-			if source == store.Developer && (devLaunch == "" || day < devLaunch) {
-				devLaunch, launchChanged = day, true
-			}
-			var last, prev *string
-			if source == store.CI {
-				last, prev = &project.LastDay, &project.PrevDay
-			} else {
-				last, prev = &project.DevLastDay, &project.DevPrevDay
-			}
-			oldLast, oldPrev := *last, *prev
-			prior := ""
-			switch {
-			case oldLast == "":
-				*last = day
-			case day > oldLast:
-				prior, *prev, *last = oldLast, oldLast, day
-			case day == oldLast:
-				prior = oldPrev
-			default:
-				if oldPrev != "" && oldPrev < day {
-					prior = oldPrev
-				}
-				if day > oldPrev {
-					*prev = day
-				}
-			}
-			cutoff := now.AddDate(0, 0, -29).Format("2006-01-02")
-			established := prior != "" && prior >= cutoff && prior < day
-			midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-			latest := project.LastDay
-			if project.DevLastDay > latest {
-				latest = project.DevLastDay
-			}
-			expiry, err := time.Parse("2006-01-02", latest)
-			if err != nil {
-				return store.ErrBadDoc
-			}
-			project.ExpireAt = expiry.AddDate(0, 0, 35)
-			job = store.Job{ID: r.Report, PKey: pkey, Source: source, Day: day, Established: established, Seq: r.Seq, AcceptedAt: now, Counters: r.Counters, Timed: timed, ExpireAt: midnight.AddDate(0, 0, store.JobTTLDays)}
 			changed = true
-			if err := tx.PutJob(job); err != nil {
-				return err
-			}
-			// The marker serializes new jobs against the final deletion check.
-			if err := tx.PutProject(project); err != nil {
-				return err
-			}
-			if launchChanged {
-				return tx.PutLaunch(ciLaunch, devLaunch)
-			}
-			return nil
-		})
-	}
-	if err := update(false); err != nil {
-		return false, err
-	}
-	if absent {
-		capKey := pkey + "/" + string(source) + "/" + day
-		s.mu.Lock()
-		_, capped := s.capped[capKey]
-		s.mu.Unlock()
-		if capped {
-			return false, ErrCap
+			job.Seq = r.Seq
+			job.Counters = r.Counters
+			job.Timed = timed
+			return tx.PutJob(job)
 		}
-		count, err := s.Store.Count(ctx, store.Filter{PKey: pkey, Source: source, Days: []string{day}})
+		project, found, err := tx.Project(pkey)
 		if err != nil {
-			return false, err
+			return err
 		}
-		max := int64(20_000)
-		if source == store.Developer {
-			max = 10_000
+		if !found {
+			project = store.Project{ID: pkey}
 		}
-		// Count precedes the transaction. Concurrent admissions can overshoot by at most the in-flight requests across instances.
-		if count >= max {
-			s.mu.Lock()
-			if len(s.capped) >= 10_000 {
-				s.capped = map[string]struct{}{}
+		ciLaunch, devLaunch, err := tx.Launch()
+		if err != nil {
+			return err
+		}
+		launchChanged := false
+		if source == store.CI && (ciLaunch == "" || day < ciLaunch) {
+			ciLaunch, launchChanged = day, true
+		}
+		if source == store.Developer && (devLaunch == "" || day < devLaunch) {
+			devLaunch, launchChanged = day, true
+		}
+		var last, prev *string
+		if source == store.CI {
+			last, prev = &project.LastDay, &project.PrevDay
+		} else {
+			last, prev = &project.DevLastDay, &project.DevPrevDay
+		}
+		oldLast, oldPrev := *last, *prev
+		prior := ""
+		switch {
+		case oldLast == "":
+			*last = day
+		case day > oldLast:
+			prior, *prev, *last = oldLast, oldLast, day
+		case day == oldLast:
+			prior = oldPrev
+		default:
+			if oldPrev != "" && oldPrev < day {
+				prior = oldPrev
 			}
-			s.capped[capKey] = struct{}{}
-			s.mu.Unlock()
-			return false, ErrCap
+			if day > oldPrev {
+				*prev = day
+			}
 		}
-		s.admissionMu.Lock()
-		defer s.admissionMu.Unlock()
-		if s.admissionDay != day {
-			s.admissionDay = day
-			s.newProjects = 0
-			s.ownerProjects = make(map[string]int)
+		cutoff := now.AddDate(0, 0, -29).Format("2006-01-02")
+		established := prior != "" && prior >= cutoff && prior < day
+		midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+		latest := project.LastDay
+		if project.DevLastDay > latest {
+			latest = project.DevLastDay
 		}
-		if err := update(true); err != nil {
-			return false, err
+		expiry, err := time.Parse("2006-01-02", latest)
+		if err != nil {
+			return store.ErrBadDoc
 		}
-		if createdProject {
-			s.newProjects++
-			s.ownerProjects[owner]++
+		project.ExpireAt = expiry.AddDate(0, 0, 35)
+		job = store.Job{ID: r.Report, PKey: pkey, Source: source, Day: day, Established: established, Seq: r.Seq, AcceptedAt: now, Counters: r.Counters, Timed: timed, ExpireAt: midnight.AddDate(0, 0, store.JobTTLDays)}
+		changed = true
+		if err := tx.PutJob(job); err != nil {
+			return err
 		}
+		// The marker serializes new jobs against the final deletion check.
+		if err := tx.PutProject(project); err != nil {
+			return err
+		}
+		if launchChanged {
+			return tx.PutLaunch(ciLaunch, devLaunch)
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
 	}
 	return changed, nil
 }

@@ -47,7 +47,7 @@ func TestPublishManifestThroughHandler(t *testing.T) {
 	index := &sealedIndex{}
 	objects := map[string][]byte{idleHash(6): {}, idleHash(7): {}}
 	blobs := &recordingBlobs{Blobs: &sealedBlobs{objects: map[string]map[string][]byte{"100": objects}}, retained: map[string]time.Time{}}
-	h := &Handler{Enabled: true, Sealed: true, Idle: 5 * day, Verifier: testVerifier{&now}, Index: index, Blobs: blobs, Allowlist: map[string]int64{"100": RepoQuota}, Now: func() time.Time { return now }}
+	h := &Handler{Enabled: true, Sealed: true, Idle: 5 * day, Verifier: testVerifier{&now}, Index: index, Blobs: blobs, Allowlist: map[string]*int64{"100": nil}, Now: func() time.Time { return now }}
 	probe := map[string]any{"hash": idleHash(6), "sealed": true, "size": 40}
 	idleRequest(t, h, "100", "POST", "/v1/blobs:missing", probe, 200)
 	if !blobs.retained["100/"+idleHash(6)].Equal(now.Add(day)) {
@@ -166,7 +166,7 @@ func TestUseThroughHandler(t *testing.T) {
 	}}
 	objects := map[string][]byte{idleHash(6): {}}
 	blobs := &recordingBlobs{Blobs: &sealedBlobs{objects: map[string]map[string][]byte{"100": objects}}, retained: map[string]time.Time{}}
-	h := &Handler{Enabled: true, Sealed: true, Idle: 5 * day, Verifier: testVerifier{&now}, Index: index, Blobs: blobs, Allowlist: map[string]int64{"100": RepoQuota, "200": RepoQuota}, Now: func() time.Time { return now }}
+	h := &Handler{Enabled: true, Sealed: true, Idle: 5 * day, Verifier: testVerifier{&now}, Index: index, Blobs: blobs, Allowlist: map[string]*int64{"100": nil, "200": nil}, Now: func() time.Time { return now }}
 	post := func(repo string, request any, code int) {
 		idleRequest(t, h, repo, "POST", "/v1/passes:use", request, code)
 	}

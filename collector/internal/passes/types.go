@@ -11,7 +11,6 @@ import (
 
 const (
 	MaxBlobSize = int64(64 << 20)
-	RepoQuota   = int64(1 << 30)
 	MaxBodySize = int64(1 << 20)
 	Retention   = 7 * 24 * time.Hour
 )
@@ -117,7 +116,7 @@ type Index interface {
 	Publish(context.Context, string, Envelope, Origin, time.Time) error
 	Use(context.Context, string, Usage, func(map[string]struct{}, time.Time) error) error
 	Contradict(context.Context, string, string, string, Origin, time.Time) error
-	Reserve(context.Context, string, string, int64, int64, time.Time) (UploadReservation, error)
+	Reserve(context.Context, string, string, int64, *int64, time.Time) (UploadReservation, error)
 	Reservation(context.Context, string, string, time.Time) (UploadReservation, error)
 }
 type SignedURL struct {

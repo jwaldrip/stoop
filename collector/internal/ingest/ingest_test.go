@@ -44,7 +44,7 @@ func get(t *testing.T, s store.Store, id string) store.Job {
 
 func accept(t *testing.T, s *Service, r schema.Report, want bool) {
 	t.Helper()
-	got, err := s.Accept(context.Background(), r, r.Project, "1")
+	got, err := s.Accept(context.Background(), r, r.Project)
 	if err != nil || got != want {
 		t.Fatalf("changed=%v err=%v", got, err)
 	}
@@ -68,7 +68,7 @@ func TestMonotoneAndAgeBoundaries(t *testing.T) {
 	after.Checks = 3
 	clock.now = start.Add(48 * time.Hour)
 	accept(t, s, after, false)
-	if got := get(t, db, first.Report); got.Seq != 2 || got.Counters.Checks != 2 {
+	if got := get(t, db, first.Report); got.Seq != 2 || got.Counters.Checks != 2 || !got.AcceptedAt.Equal(start) || !got.ExpireAt.Equal(start.AddDate(0, 0, store.JobTTLDays)) {
 		t.Fatalf("stored job %+v", got)
 	}
 	lower := newer
@@ -160,95 +160,50 @@ func TestLatestAcceptedReportDeterminesTiming(t *testing.T) {
 	}
 }
 
-func TestDeveloperSequentialCapIsExact(t *testing.T) {
-	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	clock := &fakeClock{now}
-	db := memory.New()
-	key := make([]byte, 32)
-	s := New(db, key, clock)
-	base := report(20_001, schema.Developer)
-	pkey, err := identity.PKey(key, base.Project)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = db.Update(context.Background(), func(tx store.Tx) error {
-		for i := range 9_999 {
-			j := store.Job{ID: fmt.Sprintf("%032x", i), PKey: pkey, Source: store.Developer, Day: "2026-01-01", Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: schema.Counters{Checks: 1}}
-			if err := tx.PutJob(j); err != nil {
-				return err
+func TestJobsBeyondFormerDailyLimits(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	expiry := time.Date(2026, 2, 5, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		source string
+		jobs   int
+	}{{schema.GitHubActions, 20_000}, {schema.Developer, 10_000}} {
+		t.Run(tc.source, func(t *testing.T) {
+			db := memory.New()
+			key := make([]byte, 32)
+			s := New(db, key, &fakeClock{now})
+			first := report(tc.jobs+1, tc.source)
+			pkey, err := identity.PKey(key, first.Project)
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	accept(t, s, base, true)
-	next := report(20_002, schema.Developer)
-	if _, err := s.Accept(context.Background(), next, next.Project, "1"); !errors.Is(err, ErrCap) {
-		t.Fatalf("cap error=%v", err)
-	}
-	accept(t, s, base, false)
-}
-
-func TestNewProjectCapsResetAndOwnersAreIndependent(t *testing.T) {
-	clock := &fakeClock{time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
-	s := New(memory.New(), make([]byte, 32), clock)
-	ctx := context.Background()
-	for i := range 50 {
-		r := report(i+1, schema.GitHubActions)
-		r.Project = fmt.Sprintf("%064x", i+1)
-		if changed, err := s.Accept(ctx, r, r.Project, "1"); err != nil || !changed {
-			t.Fatalf("project %d: changed=%v err=%v", i, changed, err)
-		}
-	}
-	r := report(51, schema.GitHubActions)
-	r.Project = fmt.Sprintf("%064x", 51)
-	if _, err := s.Accept(ctx, r, r.Project, "1"); !errors.Is(err, ErrCap) {
-		t.Fatalf("owner cap: %v", err)
-	}
-	if changed, err := s.Accept(ctx, r, r.Project, "2"); err != nil || !changed {
-		t.Fatalf("other owner: changed=%v err=%v", changed, err)
-	}
-	s.newProjects = 1000
-	r = report(52, schema.GitHubActions)
-	r.Project = fmt.Sprintf("%064x", 52)
-	if _, err := s.Accept(ctx, r, r.Project, "2"); !errors.Is(err, ErrCap) {
-		t.Fatalf("global cap: %v", err)
-	}
-	clock.now = clock.now.AddDate(0, 0, 1)
-	if changed, err := s.Accept(ctx, r, r.Project, "1"); err != nil || !changed {
-		t.Fatalf("next day: changed=%v err=%v", changed, err)
-	}
-}
-
-func TestCISequentialCapIsExact(t *testing.T) {
-	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	clock := &fakeClock{now}
-	db := memory.New()
-	key := make([]byte, 32)
-	s := New(db, key, clock)
-	base := report(30_001, schema.GitHubActions)
-	pkey, err := identity.PKey(key, base.Project)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = db.Update(context.Background(), func(tx store.Tx) error {
-		for i := range 19_999 {
-			j := store.Job{ID: fmt.Sprintf("%032x", i), PKey: pkey, Source: store.CI, Day: "2026-01-01", Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: schema.Counters{Checks: 1}}
-			if err := tx.PutJob(j); err != nil {
-				return err
+			if err := db.Update(t.Context(), func(tx store.Tx) error {
+				j := store.Job{PKey: pkey, Source: store.Source(tc.source), Day: "2026-01-01", Seq: 1, AcceptedAt: now, ExpireAt: expiry, Counters: schema.Counters{Checks: 1}}
+				for i := range tc.jobs {
+					j.ID = fmt.Sprintf("%032x", i+1)
+					if err := tx.PutJob(j); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
 			}
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
+			accept(t, s, first, true)
+			next := report(tc.jobs+2, tc.source)
+			accept(t, s, next, true)
+			accept(t, s, next, false)
+			if job := get(t, db, next.Report); !job.AcceptedAt.Equal(now) || !job.ExpireAt.Equal(expiry) {
+				t.Fatalf("job dates: accepted=%s expires=%s", job.AcceptedAt, job.ExpireAt)
+			}
+			invalid := report(tc.jobs+3, tc.source)
+			invalid.SavedMS = -1
+			if changed, err := s.Accept(t.Context(), invalid, invalid.Project); changed || !errors.Is(err, schema.ErrInvalid) {
+				t.Fatalf("negative savings: changed=%v err=%v", changed, err)
+			}
+			agg, err := db.Aggregate(t.Context(), store.Filter{PKey: pkey, Source: store.Source(tc.source), Days: []string{"2026-01-01"}})
+			if want := int64(tc.jobs + 2); err != nil || agg.Jobs != want || agg.Counters.Checks != want {
+				t.Fatalf("jobs=%d checks=%d err=%v, want %d distinct jobs", agg.Jobs, agg.Counters.Checks, err, want)
+			}
+		})
 	}
-	accept(t, s, base, true)
-	next := report(30_002, schema.GitHubActions)
-	if _, err := s.Accept(context.Background(), next, next.Project, "1"); !errors.Is(err, ErrCap) {
-		t.Fatalf("cap error=%v", err)
-	}
-	accept(t, s, base, false)
 }

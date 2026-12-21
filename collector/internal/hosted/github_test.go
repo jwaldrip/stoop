@@ -76,7 +76,7 @@ func TestGitHubInstallationAndNoRedirect(t *testing.T) {
 			w.WriteHeader(http.StatusForbidden)
 		case "/reserve":
 			w.Header().Set("X-RateLimit-Remaining", "10")
-			w.WriteHeader(http.StatusOK)
+			fmt.Fprint(w, `{"id":123}`)
 		default:
 			http.Redirect(w, r, "/redirected", http.StatusFound)
 		}
@@ -99,9 +99,11 @@ func TestGitHubInstallationAndNoRedirect(t *testing.T) {
 	if err = g.call(t.Context(), "GET", server.URL+"/denied", "token", nil, nil); !errors.Is(err, errDenied) {
 		t.Fatalf("permission failure classification: %v", err)
 	}
-	for _, path := range []string{"/limited", "/reserve"} {
-		if err = g.call(t.Context(), "GET", server.URL+path, "token", nil, nil); !errors.Is(err, errGitHubQuota) {
-			t.Fatalf("%s classification: %v", path, err)
-		}
+	if err = g.call(t.Context(), "GET", server.URL+"/limited", "token", nil, nil); !errors.Is(err, errGitHubQuota) {
+		t.Fatalf("quota refusal: %v", err)
+	}
+	var run githubRun
+	if err = g.call(t.Context(), "GET", server.URL+"/reserve", "token", nil, &run); err != nil || run.ID != 123 {
+		t.Fatalf("successful low-quota read: %d, %v", run.ID, err)
 	}
 }

@@ -106,7 +106,6 @@ type Tx interface {
 
 type Store interface {
 	Update(context.Context, func(Tx) error) error
-	Count(context.Context, Filter) (int64, error)
 	Aggregate(context.Context, Filter) (Agg, error)
 	// Sums reads only what a badge shows. It refuses a Filter with an empty
 	// PKey with ErrBadDoc: an empty PKey selects every project's jobs.

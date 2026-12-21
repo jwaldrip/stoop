@@ -30,20 +30,20 @@ type config struct {
 	enabled, sealed                                  bool
 	idle                                             time.Duration
 	requestsPerSecond                                int
-	repositories                                     map[string]int64
+	repositories                                     map[string]*int64
 	providers                                        ciauth.Config
 }
 
-// A null quota selects the documented default. IDs and explicit limits are
-// configured together, and duplicate keys fail closed.
-func parseRepositories(raw string, verifier *ciauth.Verifier) (map[string]int64, error) {
+// A null quota admits the tenant without an upload limit. A missing tenant
+// is denied, and duplicate keys fail closed.
+func parseRepositories(raw string, verifier *ciauth.Verifier) (map[string]*int64, error) {
 	invalid := errors.New("invalid repository allowlist or quota")
 	d := json.NewDecoder(strings.NewReader(raw))
 	start, err := d.Token()
 	if err != nil || start != json.Delim('{') {
 		return nil, invalid
 	}
-	repos := make(map[string]int64)
+	repos := make(map[string]*int64)
 	for d.More() {
 		token, err := d.Token()
 		if err != nil {
@@ -60,17 +60,10 @@ func parseRepositories(raw string, verifier *ciauth.Verifier) (map[string]int64,
 			return nil, invalid
 		}
 		var quota *int64
-		if err := d.Decode(&quota); err != nil {
+		if err := d.Decode(&quota); err != nil || (quota != nil && *quota <= 0) {
 			return nil, invalid
 		}
-		value := passes.RepoQuota
-		if quota != nil {
-			value = *quota
-		}
-		if value <= 0 {
-			return nil, invalid
-		}
-		repos[id] = value
+		repos[id] = quota
 	}
 	end, err := d.Token()
 	if err != nil || end != json.Delim('}') || len(repos) == 0 {
@@ -112,7 +105,6 @@ func readConfig() (config, error) {
 			return config{}, errors.New("invalid sealed switch")
 		}
 	}
-	c.requestsPerSecond = 10
 	if raw, ok := os.LookupEnv("PASSES_REQUESTS_PER_SECOND"); ok {
 		c.requestsPerSecond, err = strconv.Atoi(raw)
 		if err != nil || c.requestsPerSecond < 1 || c.requestsPerSecond > 30 {

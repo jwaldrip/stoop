@@ -369,6 +369,44 @@ func TestPairedReportLiveChecks(t *testing.T) {
 	}
 }
 
+func TestLargeReportBatchKeepsPublishingAndPrivateReadsAvailable(t *testing.T) {
+	h, s, g, _ := pairedFixture(t)
+	cookie := userCookie(t, h)
+	rec := s.rec
+	for i := range 201 {
+		rec.Run.ID = int64(1000 + i)
+		g.source.ID = rec.Run.ID
+		raw, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil); w.Code != 204 || s.rec.Run.ID != rec.Run.ID {
+			t.Fatalf("publish %d: status %d, stored run %d", i, w.Code, s.rec.Run.ID)
+		}
+		if w := request(h, "GET", "/example/project/data.json", nil, cookie); w.Code != 200 {
+			t.Fatalf("signed view %d: %d", i, w.Code)
+		}
+	}
+	if w := request(h, "GET", "/example/project/data.json", nil, nil); w.Code != 401 {
+		t.Fatalf("private history without a session: %d", w.Code)
+	}
+}
+
+func TestAnonymousViewBudgetDoesNotBlockPublisher(t *testing.T) {
+	h, s, _, _ := fixture(t)
+	h.limits = map[string]window{"1": {start: time.Now(), count: 200}}
+	if w := request(h, "GET", "/example/project/data.json", nil, nil); w.Code != 429 {
+		t.Fatalf("anonymous view: %d", w.Code)
+	}
+	raw, err := json.Marshal(s.rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil); w.Code != 204 || !s.published {
+		t.Fatalf("publish with public reads throttled: %d", w.Code)
+	}
+}
+
 func TestPublishChecks(t *testing.T) {
 	h, s, g, id := fixture(t)
 	raw, _ := json.Marshal(s.rec)

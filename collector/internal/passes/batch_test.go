@@ -42,7 +42,7 @@ func (i *batchIndex) Candidates(ctx context.Context, repo, key, cursor string, n
 	return i.read(ctx, repo, key, cursor, now)
 }
 
-func (i *batchIndex) Reserve(context.Context, string, string, int64, int64, time.Time) (UploadReservation, error) {
+func (i *batchIndex) Reserve(context.Context, string, string, int64, *int64, time.Time) (UploadReservation, error) {
 	return UploadReservation{}, ErrQuota
 }
 
@@ -50,7 +50,7 @@ func batchHandler(index Index) *Handler {
 	now := time.Now().UTC()
 	return &Handler{
 		Enabled: true, Verifier: testVerifier{&now}, Index: index, Blobs: &GCS{},
-		Allowlist: map[string]int64{"42": RepoQuota}, Now: func() time.Time { return now },
+		Allowlist: map[string]*int64{"42": nil}, Now: func() time.Time { return now },
 	}
 }
 
@@ -287,6 +287,7 @@ func TestPreRouteRefusalMarkers(t *testing.T) {
 		t.Fatal("invalid veto marked as retryable")
 	}
 	index.deny = false
+	h.Allowlist["42"] = new(int64(1))
 	h.Blobs = &sealedBlobs{}
 	if w := idleRequest(t, h, "42", "POST", "/v1/blobs:missing", map[string]any{"hash": idleHash(1), "size": 1}, 429); w.Body.Len() != 0 {
 		t.Fatal("upload quota marked as retryable")

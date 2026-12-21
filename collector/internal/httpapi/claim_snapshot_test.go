@@ -123,12 +123,35 @@ func TestClaimSnapshotSharesDatedBadgeAggregate(t *testing.T) {
 	}
 }
 
-func TestClaimSnapshotRefusalsHaveNoBody(t *testing.T) {
-	exhaust := func(take func() bool) {
-		for range 300 {
-			take()
+func TestClaimSnapshotRefreshIndependentOfPublicBadgeQuota(t *testing.T) {
+	clock := &readClock{time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)}
+	h, db, id := snapshotFixture(t, clock)
+	if err := db.Store.Update(t.Context(), func(tx store.Tx) error {
+		if err := tx.PutProject(store.Project{ID: id}); err != nil {
+			return err
+		}
+		return tx.PutJob(store.Job{ID: "job", PKey: id, Source: store.CI, Day: "2026-12-02", Counters: schema.Counters{Checks: 1}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for range 300 {
+		if !h.Limits.Badge() {
+			t.Fatal("public badge quota exhausted early")
 		}
 	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/b/"+id+".svg", nil))
+	if w.Code != http.StatusTooManyRequests || db.calls != 0 {
+		t.Fatalf("public badge: status=%d store calls=%d", w.Code, db.calls)
+	}
+	w = snapshotRequest(h)
+	want := fmt.Sprintf(`{"badge_snapshot":{"as_of":%d,"jobs":1,"net_saved_ms":0}}`, clock.now.Unix())
+	if w.Code != http.StatusOK || w.Body.String() != want || db.calls != 2 {
+		t.Fatalf("verified claim: status=%d body=%q store calls=%d", w.Code, w.Body.String(), db.calls)
+	}
+}
+
+func TestClaimSnapshotRefusalsHaveNoBody(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		code  int
@@ -138,9 +161,14 @@ func TestClaimSnapshotRefusalsHaveNoBody(t *testing.T) {
 		{"denied owner", 410, func(h *Handler) { h.ReportPolicy, _ = ParseDenied("owner:42") }},
 		{"disabled badges", 410, func(h *Handler) { h.BadgeReadsAccepted = false }},
 		{"no reader", 503, func(h *Handler) { h.Reads = nil }},
-		{"auth limit", 429, func(h *Handler) { exhaust(h.Limits.Auth) }},
-		{"claim limit", 429, func(h *Handler) { exhaust(h.Limits.Claim) }},
-		{"badge limit", 429, func(h *Handler) { exhaust(h.Limits.Badge) }},
+		{"auth limit", 429, func(h *Handler) {
+			for range 30 {
+				if !h.Limits.Auth(t.Context()) {
+					t.Fatal("auth capacity exhausted before test")
+				}
+				h.Limits.FinishAuth(false)
+			}
+		}},
 		{"lookup failure", 503, func(h *Handler) { h.Reads = totals.New(failedBadgeLookupStore{h.Store}, nil, nil) }},
 		{"sum failure", 503, func(h *Handler) { h.Reads = totals.New(failedBadgeStore{h.Store}, nil, nil) }},
 		{"unknown project", 204, func(h *Handler) { h.Reads = totals.New(memory.New(), nil, nil) }},

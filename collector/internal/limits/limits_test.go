@@ -1,9 +1,47 @@
 package limits
 
 import (
+	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestAuthWaitsForOutstandingVerification(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := New(nil)
+		for range 30 {
+			if !l.Auth(t.Context()) {
+				t.Fatal("early refusal")
+			}
+		}
+		done := make(chan bool, 1)
+		go func() { done <- l.Auth(t.Context()) }()
+		synctest.Wait()
+		if len(done) != 0 {
+			t.Fatal("pending verifications treated as failures")
+		}
+		l.FinishAuth(true)
+		if !<-done {
+			t.Fatal("verified request did not release capacity")
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		go func() { done <- l.Auth(ctx) }()
+		synctest.Wait()
+		cancel()
+		if <-done {
+			t.Fatal("canceled waiter admitted")
+		}
+		go func() { done <- l.Auth(t.Context()) }()
+		synctest.Wait()
+		for range 30 {
+			l.FinishAuth(false)
+		}
+		if <-done {
+			t.Fatal("failed verifications refunded")
+		}
+	})
+}
 
 func TestIndependentBucketsAndRefill(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -13,9 +51,13 @@ func TestIndependentBucketsAndRefill(t *testing.T) {
 		limit int
 		take  func() bool
 	}{
-		{"report", 300, l.Report},
-		{"auth", 30, l.Auth},
-		{"claim", 30, l.Claim},
+		{"auth", 30, func() bool {
+			if !l.Auth(t.Context()) {
+				return false
+			}
+			l.FinishAuth(false)
+			return true
+		}},
 		{"delete", 30, l.Delete},
 		{"badge", 300, l.Badge},
 		{"totals", 300, l.Totals},

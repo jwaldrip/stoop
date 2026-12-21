@@ -312,10 +312,6 @@ func TestEmulatorContract(t *testing.T) {
 	if err != nil || aggregate.Jobs != 1 || aggregate.Counters.Checks != 1 {
 		t.Fatalf("30-day aggregate=%+v err=%v", aggregate, err)
 	}
-	count, err := db.Count(ctx, filter)
-	if err != nil || count != 1 {
-		t.Fatalf("30-day count=%d err=%v", count, err)
-	}
 	b, err := os.ReadFile("../../../schema/metrics-report-v1.json")
 	if err != nil {
 		t.Fatal(err)

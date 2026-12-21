@@ -262,7 +262,7 @@ func TestProofClaimEnabledDeleteDisabled(t *testing.T) {
 		t.Fatal(err)
 	}
 	report := schema.Report{V: 1, Source: schema.GitHubActions, Report: strings.Repeat("a", 32), Seq: 1, Project: project, Counters: schema.Counters{Checks: 2}}
-	if changed, err := ingest.New(db, key, nil).Accept(context.Background(), report, project, "456"); err != nil || !changed {
+	if changed, err := ingest.New(db, key, nil).Accept(context.Background(), report, project); err != nil || !changed {
 		t.Fatalf("seeding local counters: changed=%t err=%v", changed, err)
 	}
 	h := &httpapi.Handler{Reads: totals.New(db, nil, nil), ClaimVerifier: proofVerifier{}, DeleteVerifier: proofVerifier{}, ReportPolicy: &httpapi.ReportPolicy{}, Store: db, Key: key, Limits: limits.New(nil), Logs: &logx.Counters{}, ClaimRouteAccepted: true, BadgeReadsAccepted: true}

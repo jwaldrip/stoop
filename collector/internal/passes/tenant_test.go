@@ -45,10 +45,11 @@ type tenantBlobs struct{ Blobs }
 
 type sealedIndex struct {
 	Index
-	published           int
-	last                Envelope
-	reservedTenant      string
-	reservedSize, quota int64
+	published      int
+	last           Envelope
+	reservedTenant string
+	reservedSize   int64
+	quota          *int64
 }
 
 func (i *sealedIndex) Allow(context.Context, string, time.Time) (bool, error)    { return true, nil }
@@ -59,7 +60,7 @@ func (i *sealedIndex) Publish(_ context.Context, _ string, env Envelope, _ Origi
 	return nil
 }
 
-func (i *sealedIndex) Reserve(_ context.Context, tenant, _ string, size, quota int64, _ time.Time) (UploadReservation, error) {
+func (i *sealedIndex) Reserve(_ context.Context, tenant, _ string, size int64, quota *int64, _ time.Time) (UploadReservation, error) {
 	i.reservedTenant, i.reservedSize, i.quota = tenant, size, quota
 	return UploadReservation{Size: size}, nil
 }
@@ -107,7 +108,7 @@ func TestSealedWireIsolation(t *testing.T) {
 		"42": {Tenant: "42", RunID: "1", RunAttempt: 1, ExpiresAt: now.Add(time.Hour).Unix()},
 		"43": {Tenant: "43", RunID: "2", RunAttempt: 1, ExpiresAt: now.Add(time.Hour).Unix()},
 	}
-	h := &Handler{Enabled: true, Sealed: true, Verifier: verifier, Index: index, Blobs: blobs, Allowlist: map[string]int64{"42": 500, "43": 500}, Now: func() time.Time { return now }}
+	h := &Handler{Enabled: true, Sealed: true, Verifier: verifier, Index: index, Blobs: blobs, Allowlist: map[string]*int64{"42": new(int64(500)), "43": nil}, Now: func() time.Time { return now }}
 	call := func(tenant, method, path string, body map[string]any) int {
 		data, err := json.Marshal(body)
 		if err != nil {
@@ -159,8 +160,11 @@ func TestSealedWireIsolation(t *testing.T) {
 	if got := call("42", http.MethodPost, "/v1/blobs:missing", map[string]any{"hash": hexA, "size": 39, "sealed": true}); got != 400 {
 		t.Fatalf("short ciphertext accepted: %d", got)
 	}
-	if got := call("42", http.MethodPost, "/v1/blobs:missing", map[string]any{"hash": hexA, "size": 40, "sealed": true}); got != 200 || index.reservedTenant != "42" || index.reservedSize != 40 || index.quota != 500 {
-		t.Fatalf("sealed reservation status=%d tenant=%s size=%d quota=%d", got, index.reservedTenant, index.reservedSize, index.quota)
+	if got := call("42", http.MethodPost, "/v1/blobs:missing", map[string]any{"hash": hexA, "size": 40, "sealed": true}); got != 200 || index.reservedTenant != "42" || index.reservedSize != 40 || index.quota == nil || *index.quota != 500 {
+		t.Fatalf("sealed reservation status=%d tenant=%s size=%d quota=%v", got, index.reservedTenant, index.reservedSize, index.quota)
+	}
+	if got := call("43", http.MethodPost, "/v1/blobs:missing", map[string]any{"hash": hexA, "size": 40, "sealed": true}); got != 200 || index.reservedTenant != "43" || index.quota != nil {
+		t.Fatalf("uncapped reservation status=%d tenant=%s quota=%v", got, index.reservedTenant, index.quota)
 	}
 	if got := call("42", http.MethodPost, "/v1/blobs:finalize", map[string]any{"hash": hexA, "sealed": true}); got != 400 {
 		t.Fatalf("missing digest accepted: %d", got)
@@ -175,6 +179,20 @@ func TestSealedWireIsolation(t *testing.T) {
 	env["sealed_proof"] = hexB
 	if got := call("42", http.MethodPut, "/v1/passes", env); got != 400 {
 		t.Fatalf("sealed fields accepted in plain mode: %d", got)
+	}
+}
+
+func TestReservationRejectsInvalidSizeOrExplicitLimit(t *testing.T) {
+	store := &Firestore{}
+	for _, tc := range []struct {
+		size  int64
+		limit *int64
+	}{
+		{-1, nil}, {MaxBlobSize + 1, nil}, {1, new(int64(0))}, {1, new(int64(-1))},
+	} {
+		if _, err := store.Reserve(t.Context(), "42", idleHash(1), tc.size, tc.limit, time.Now()); err != ErrInvalid {
+			t.Fatalf("size=%d limit=%v: %v", tc.size, tc.limit, err)
+		}
 	}
 }
 
@@ -222,10 +240,10 @@ func TestHandlerTenantIsolation(t *testing.T) {
 	now := time.Now()
 	names := []string{"42", "gitlab:gitlab.example:42", "circleci:12345678-1234-1234-1234-123456789abc:abcdef01-1234-1234-1234-123456789abc", "buildkite:12345678-1234-1234-1234-123456789abc:abcdef01-1234-1234-1234-123456789abc"}
 	verifier := tenantVerifier{}
-	allow := map[string]int64{}
+	allow := map[string]*int64{}
 	for _, name := range names {
 		verifier[name] = ciauth.Identity{Tenant: name, RunID: "1", RunAttempt: 1, ExpiresAt: now.Add(time.Hour).Unix()}
-		allow[name] = RepoQuota
+		allow[name] = nil
 	}
 	index := &tenantIndex{}
 	h := &Handler{Enabled: true, Verifier: verifier, Index: index, Blobs: tenantBlobs{}, Allowlist: allow}

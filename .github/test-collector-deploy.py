@@ -1350,11 +1350,10 @@ printf '%s\n' "$MOCK_DOMAIN"
 
     def test_passes_verification_checks_sealed_state_and_route(self):
         name = "Verify passes service and route"
-        spec = importlib.util.spec_from_file_location("pass_fixtures", ROOT / "collector/terraform/check_plan_test.py")
-        fixtures = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(fixtures)
-        allowlist = fixtures.PassesPlanGuardTest().candidate()["variables"]["passes_repositories"]["value"]
-        quotas = json.dumps({k: v["quota_bytes"] for k, v in allowlist.items()})
+        # Independent of the plan fixture, with the keys in reverse order.
+        allowlist = {"1461965814": None, "1278135054": None}
+        quotas = json.dumps(allowlist)
+        old_quotas = json.dumps(dict.fromkeys(allowlist, 50_000_000_000))
         revision = "stoop-passes-00001-abc"
         digest = "sha256:" + "c" * 64
         image = f"us-central1-docker.pkg.dev/stoop-example/collector/stoop-metrics@{digest}"
@@ -1366,7 +1365,6 @@ printf '%s\n' "$MOCK_DOMAIN"
             {"name": "PASSES_ENABLED", "value": "false"},
             {"name": "PASSES_SEALED", "value": "true"},
             {"name": "PASSES_REPOSITORIES", "value": quotas},
-            {"name": "PASSES_REQUESTS_PER_SECOND", "value": "30"},
             {"name": "PASSES_IDLE_DAYS", "value": "5"},
         ]}]}}
         self._fake("terraform", r'''#!/usr/bin/env bash
@@ -1411,22 +1409,40 @@ fi
         requested = urls.read_text().split()
         self.assertEqual(requested, ["https://stoop-passes-123456.us-central1.run.app/v1/pathsets"])
         self.assertIn("enabled=false", summary.read_text())
-        described["spec"]["containers"][0]["env"][0]["value"] = "true"
-        self.assertEqual(run(enabled="true", status="401").returncode, 0)
-        self.assertNotEqual(run(enabled="true", status="410").returncode, 0)
-        described["spec"]["containers"][0]["env"][1]["value"] = "false"
-        self.assertNotEqual(run(enabled="true", status="401").returncode, 0)
-        described["spec"]["containers"][0]["env"][1]["value"] = "true"
-        for wrong in ('{"123":null}', json.dumps(dict.fromkeys(allowlist))):
-            described["spec"]["containers"][0]["env"][2]["value"] = wrong
-            self.assertNotEqual(run(enabled="true", status="401").returncode, 0)
-        described["spec"]["containers"][0]["env"][2]["value"] = quotas
         env = described["spec"]["containers"][0]["env"]
-        rate = env.pop(-2)
+        env[2]["value"] = old_quotas
+        result = run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        env[2]["value"] = quotas
+        env[0]["value"] = "true"
+        result = run(enabled="true", status="401")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("enabled=true", summary.read_text())
+        self.assertNotEqual(run(enabled="true", status="410").returncode, 0)
+        env[1]["value"] = "false"
         self.assertNotEqual(run(enabled="true", status="401").returncode, 0)
-        env.insert(-1, rate | {"value": "10"})
-        self.assertNotEqual(run(enabled="true", status="401").returncode, 0)
-        env[-2] = rate
+        env[1]["value"] = "true"
+        for wrong in (
+            '{"123":null}',
+            '{"1278135054":null,"123":null}',
+            json.dumps({**allowlist, "123": None}),
+            json.dumps({**allowlist, "1461965814": 2147483648}),
+            old_quotas,
+        ):
+            with self.subTest(quotas=wrong):
+                env[2]["value"] = wrong
+                result = run(enabled="true", status="401")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Unexpected passes allowlist or quotas.", result.stderr)
+                self.assertFalse(urls.exists())
+        env[2]["value"] = quotas
+        for rate in ("30", "10", "0", ""):
+            with self.subTest(rate=rate):
+                env.append({"name": "PASSES_REQUESTS_PER_SECOND", "value": rate})
+                result = run(enabled="true", status="401")
+                env.pop()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(urls.exists())
         idle = env.pop()
         self.assertNotEqual(run(enabled="true", status="401").returncode, 0)
         env.append(idle | {"value": "7"})

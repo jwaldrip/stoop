@@ -160,7 +160,7 @@ func (h *Handler) entry(w http.ResponseWriter, r *http.Request) {
 	reportentry.Serve(w, true)
 }
 
-func (h *Handler) permit(id string, max int) bool {
+func (h *Handler) permitPublicView(id string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.limits == nil {
@@ -183,7 +183,7 @@ func (h *Handler) permit(id string, max int) bool {
 	}
 	v.count++
 	h.limits[id] = v
-	return v.count <= max
+	return v.count <= 200
 }
 
 func (h *Handler) publish(w http.ResponseWriter, r *http.Request) {
@@ -253,10 +253,6 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request) {
 	run, err := h.GitHub.Run(r.Context(), id.Repository, token, rec.Run.ID, rec.Run.Attempt)
 	if err != nil || run.ID != rec.Run.ID || run.Attempt != rec.Run.Attempt || run.HeadSHA != rec.Run.HeadSHA {
 		fail(w, 422)
-		return
-	}
-	if !h.permit("r:"+id.RepositoryID, 150) || !h.permit("o:"+id.OwnerID, 200) {
-		fail(w, 429)
 		return
 	}
 	if err = h.Store.Publish(r.Context(), id.Repository, Repository{ID: id.RepositoryID, OwnerID: id.OwnerID, InstallationID: inst, Mode: rec.Mode, Visibility: repo.Visibility}, rec); err != nil {
@@ -385,7 +381,9 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 		fail(w, 404)
 		return
 	}
-	if !h.permit("v:"+repo.ID, 200) {
+	// Anonymous views spend the installation's GitHub API budget. Private
+	// views require a signed session and use the reader's own token.
+	if repo.Mode == "public" && !h.permitPublicView(repo.ID) {
 		fail(w, 429)
 		return
 	}
