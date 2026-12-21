@@ -175,6 +175,7 @@ func TestBadgeIsByteIdenticalToTheTwoReadBadge(t *testing.T) {
 }
 
 func TestBadgeNetIsTakenFromUnclampedSums(t *testing.T) {
+	const asOf = 253_402_300_799
 	for _, tc := range []struct {
 		name string
 		sums store.Sums
@@ -188,11 +189,19 @@ func TestBadgeNetIsTakenFromUnclampedSums(t *testing.T) {
 		{"saved time clamps", store.Sums{Jobs: 1, SavedMS: math.MaxInt64}, new(maxSafe)},
 		{"overhead clamps", store.Sums{Jobs: 1, OverheadMS: math.MaxInt64}, new(-maxSafe)},
 		{"both past the limit", store.Sums{Jobs: 1, SavedMS: maxSafe + 100, OverheadMS: maxSafe + 40}, new(int64(60))},
+		{"largest exact count", store.Sums{Jobs: maxSafe, SavedMS: 100}, new(int64(100))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := renderBadge(tc.sums)
+			got, err := renderBadge(tc.sums, asOf)
 			if err != nil {
 				t.Fatal(err)
+			}
+			var snapshot BadgeSnapshot
+			if tc.net != nil {
+				snapshot = BadgeSnapshot{AsOf: asOf, Jobs: tc.sums.Jobs, NetSavedMS: *tc.net}
+			}
+			if got.Snapshot != snapshot {
+				t.Fatalf("snapshot=%+v, want %+v", got.Snapshot, snapshot)
 			}
 			if want := wantBadge(t, tc.net); !bytes.Equal(got.SVG, want) {
 				t.Fatalf("got:\n%s\nwant:\n%s", got.SVG, want)
@@ -200,8 +209,14 @@ func TestBadgeNetIsTakenFromUnclampedSums(t *testing.T) {
 		})
 	}
 	for _, bad := range []store.Sums{{Jobs: -1}, {Jobs: 1, SavedMS: -1}, {Jobs: 1, OverheadMS: -1}} {
-		if _, err := renderBadge(bad); !errors.Is(err, store.ErrBadDoc) {
+		if _, err := renderBadge(bad, asOf); !errors.Is(err, store.ErrBadDoc) {
 			t.Fatalf("%+v: %v", bad, err)
+		}
+	}
+	for _, tc := range []struct{ jobs, when int64 }{{1, 0}, {1, asOf + 1}, {maxSafe + 1, asOf}} {
+		got, err := renderBadge(store.Sums{Jobs: tc.jobs, SavedMS: 60_000}, tc.when)
+		if err != nil || got.Snapshot != (BadgeSnapshot{}) || !bytes.Equal(got.SVG, wantBadge(t, new(int64(60_000)))) {
+			t.Fatalf("out-of-range snapshot input %+v: snapshot=%+v err=%v", tc, got.Snapshot, err)
 		}
 	}
 }
@@ -229,7 +244,7 @@ func TestFirestoreSumsKeepsErrorClasses(t *testing.T) {
 			}
 			// A failed read is cached for a minute, so each case needs its own service.
 			service := New(db, func() time.Time { return now }, nil)
-			if got, err := service.Badge(ctx, "project", true, func() bool { return true }); !errors.Is(err, tc.want) || len(got.SVG) != 0 {
+			if got, err := service.Badge(ctx, "project", true, func() bool { return true }); !errors.Is(err, tc.want) || len(got.SVG) != 0 || got.Snapshot != (BadgeSnapshot{}) {
 				t.Fatalf("Badge: %v with %d bytes, want %v and no badge", err, len(got.SVG), tc.want)
 			}
 		})
