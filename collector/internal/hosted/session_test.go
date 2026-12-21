@@ -81,7 +81,7 @@ func TestOAuthFlowAndLogout(t *testing.T) {
 	}
 	callback := "/auth/callback?state=" + url.QueryEscape(state) + "&code=test"
 	// A new process has the same key and durable state, but no process memory.
-	restarted := &Handler{PublishAccepted: h.PublishAccepted, ViewsAccepted: h.ViewsAccepted, Store: h.Store, GitHub: h.GitHub, ClientID: h.ClientID, Owners: h.Owners}
+	restarted := &Handler{PublishAccepted: h.PublishAccepted, ViewsAccepted: h.ViewsAccepted, Store: h.Store, GitHub: h.GitHub, ClientID: h.ClientID, Owners: h.Owners, Repositories: h.Repositories}
 	restarted.Sessions, err = newSessions(bytes.Repeat([]byte{1}, 32))
 	if err != nil {
 		t.Fatal(err)

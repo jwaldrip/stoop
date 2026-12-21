@@ -32,6 +32,7 @@ type Handler struct {
 	Sessions                       *sessions
 	ClientID                       string
 	Owners                         map[string]struct{}
+	Repositories                   map[string]string // repository ID to owner ID
 	mu                             sync.Mutex
 	limits                         map[string]window
 }
@@ -40,12 +41,28 @@ type window struct {
 	count int
 }
 
-func NewHandler(store Store, v *oidc.Verifier, github githubAPI, key []byte, clientID string, owners map[string]struct{}, publish, views bool) (*Handler, error) {
+func NewHandler(store Store, v *oidc.Verifier, github githubAPI, key []byte, clientID string, owners map[string]struct{}, repositories map[string]string, publish, views bool) (*Handler, error) {
 	s, err := newSessions(key)
 	if err != nil {
 		return nil, err
 	}
-	return &Handler{Store: store, Verifier: v, GitHub: github, Sessions: s, ClientID: clientID, Owners: owners, PublishAccepted: publish, ViewsAccepted: views}, nil
+	return &Handler{Store: store, Verifier: v, GitHub: github, Sessions: s, ClientID: clientID, Owners: owners, Repositories: repositories, PublishAccepted: publish, ViewsAccepted: views}, nil
+}
+
+// Check the identity before reading a publish body, then check its mode.
+type reportAccess struct{ admitted, allowPublic bool }
+
+func (h *Handler) access(ownerID, repoID, visibility string) reportAccess {
+	// A pinned repository cannot fall back to owner-wide access after a transfer.
+	if owner, pinned := h.Repositories[repoID]; pinned {
+		return reportAccess{admitted: owner == ownerID && visibility == "private"}
+	}
+	_, listed := h.Owners[ownerID]
+	return reportAccess{admitted: listed, allowPublic: listed && visibility == "public"}
+}
+
+func (a reportAccess) allows(mode string) bool {
+	return a.admitted && (mode == "private" || mode == "public" && a.allowPublic)
 }
 
 func headers(w http.ResponseWriter) {
@@ -184,7 +201,8 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request) {
 		fail(w, 403)
 		return
 	}
-	if _, ok := h.Owners[id.OwnerID]; !ok {
+	access := h.access(id.OwnerID, id.RepositoryID, id.Visibility)
+	if !access.admitted {
 		fail(w, 403)
 		return
 	}
@@ -207,7 +225,7 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if rec.Mode == "public" && id.Visibility != "public" {
+	if !access.allows(rec.Mode) {
 		fail(w, 403)
 		return
 	}
@@ -351,7 +369,7 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 		}
 		return
 	}
-	if _, ok := h.Owners[repo.OwnerID]; !ok {
+	if !h.access(repo.OwnerID, repo.ID, repo.Visibility).allows(repo.Mode) {
 		h.missingHistory(w, r, isJSON, base)
 		return
 	}

@@ -19,6 +19,7 @@ func productionEnv(t *testing.T) {
 		}
 	}
 	t.Setenv("REPORTS_OWNERS", "")
+	t.Setenv("REPORTS_REPOSITORIES", "")
 	t.Setenv("PORT", "8080")
 }
 
@@ -42,11 +43,69 @@ func TestDisabledRequiresNoVendorConfiguration(t *testing.T) {
 	}
 }
 
-func TestEnabledConfiguration(t *testing.T) {
+func enabledEnv(t *testing.T) {
+	t.Helper()
 	productionEnv(t)
+	t.Setenv("REPORTS_OWNERS", "11")
 	for key, value := range map[string]string{"PUBLISH_ACCEPTED": "true", "VIEWS_ACCEPTED": "false", "GOOGLE_CLOUD_PROJECT": "test-project", "FIRESTORE_DATABASE": "reports", "PUBLIC_ORIGIN": "https://reports.stoop.build", "PUBLISH_AUDIENCE": "https://reports.stoop.build/v1/runs", "GITHUB_APP_ID": "123", "GITHUB_CLIENT_ID": "test", "APP_KEY": "placeholder", "OAUTH_SECRET": "test", "SESSION_KEY": base64.StdEncoding.EncodeToString([]byte(strings.Repeat("a", 32)))} {
 		t.Setenv(key, value)
 	}
+}
+
+func TestRepositoryConfiguration(t *testing.T) {
+	enabledEnv(t)
+	cfg, err := readConfig()
+	if err != nil || len(cfg.repositories) != 0 {
+		t.Fatal("unexpected repository admission without a list")
+	}
+	t.Setenv("REPORTS_REPOSITORIES", "43/9,9999999999999999/8888888888888888")
+	cfg, err = readConfig()
+	if err != nil || len(cfg.repositories) != 2 || cfg.repositories["9"] != "43" || cfg.repositories["8888888888888888"] != "9999999999999999" {
+		t.Fatal("repository IDs did not map to their owners")
+	}
+	pairs := make([]string, 101)
+	for i := range pairs {
+		pairs[i] = "43/" + strconv.Itoa(i+1)
+	}
+	t.Setenv("REPORTS_REPOSITORIES", strings.Join(pairs[:100], ","))
+	if cfg, err := readConfig(); err != nil || len(cfg.repositories) != 100 {
+		t.Fatal("rejected the maximum repository list")
+	}
+	for name, value := range map[string]string{
+		"missing slash": "43", "missing repository": "43/", "missing owner": "/9",
+		"extra slash": "43/9/1", "empty entry": "43/9,", "space": " 43/9", "newline": "43/9\n",
+		"sign": "+43/9", "name": "org/project", "zero owner": "0/9", "zero repository": "43/0",
+		"leading owner zero": "043/9", "leading repository zero": "43/09",
+		"long owner": "10000000000000000/9", "long repository": "43/10000000000000000",
+		"duplicate pair": "43/9,43/9", "duplicate repository": "43/9,44/9",
+		"owner overlap": "43/9,11/8", "too many": strings.Join(pairs, ","),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("REPORTS_REPOSITORIES", value)
+			if _, err := readConfig(); err == nil || err.Error() != "invalid reports repositories" {
+				t.Fatal("expected a generic invalid repository list error")
+			}
+		})
+	}
+	t.Setenv("PUBLISH_ACCEPTED", "false")
+	t.Setenv("REPORTS_REPOSITORIES", "invalid")
+	if _, err := readConfig(); err == nil || err.Error() != "invalid reports repositories" {
+		t.Fatal("invalid list escaped validation with both switches off")
+	}
+	t.Setenv("REPORTS_OWNERS", "")
+	t.Setenv("REPORTS_REPOSITORIES", "43/9")
+	for _, key := range []string{"PUBLISH_ACCEPTED", "VIEWS_ACCEPTED"} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, "true")
+			if _, err := readConfig(); err == nil || err.Error() != "missing reports owners" {
+				t.Fatal("repository list replaced required owners")
+			}
+		})
+	}
+}
+
+func TestEnabledConfiguration(t *testing.T) {
+	enabledEnv(t)
 	ids := make([]string, 101)
 	for i := range ids {
 		ids[i] = strconv.Itoa(i + 1)
