@@ -198,6 +198,15 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400)
 		return
 	}
+	// Check the observation only at ingestion. A publisher can report an old
+	// attempt, and the stored snapshot remains readable as the report ages.
+	if b := rec.BadgeSnapshot; b != nil {
+		now := time.Now()
+		if b.AsOf < now.Add(-5*time.Minute).Unix() || b.AsOf > now.Add(time.Minute).Unix() {
+			fail(w, 400)
+			return
+		}
+	}
 	if rec.Mode == "public" && id.Visibility != "public" {
 		fail(w, 403)
 		return

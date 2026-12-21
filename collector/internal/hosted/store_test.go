@@ -96,10 +96,17 @@ func TestHostedFirestoreLifecycle(t *testing.T) {
 		}
 	}
 	publish(repo, record)
-	record.Totals.CommandMS = 12000
-	publish(repo, record)
+	republished, err := DecodeRun(sampleV2(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	republished.Run = record.Run
+	republished.Totals.CommandMS = 12000
+	badge := BadgeSnapshot{AsOf: time.Now().Unix(), Jobs: 3, NetSavedMS: -500}
+	republished.BadgeSnapshot = &badge
+	publish(repo, republished)
 	got, err := s.Get(ctx, repo, record.Run.ID, 1)
-	if err != nil || got.Totals.CommandMS != 12000 {
+	if err != nil || got.Totals.CommandMS != 12000 || got.BadgeSnapshot == nil || *got.BadgeSnapshot != badge {
 		t.Fatalf("republish: %+v %v", got, err)
 	}
 	for _, v := range []struct{ id, attempt, started int64 }{{124, 1, 1700000400}, {124, 2, 1700000400}, {125, 1, 1699999000}} {
@@ -118,6 +125,13 @@ func TestHostedFirestoreLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, r := range rows {
+			if r.Run.ID == record.Run.ID {
+				if r.BadgeSnapshot == nil || *r.BadgeSnapshot != badge {
+					t.Fatalf("lost stored badge snapshot: %+v", r.BadgeSnapshot)
+				}
+			} else if r.BadgeSnapshot != nil {
+				t.Fatal("legacy record acquired a badge snapshot")
+			}
 			seen = append(seen, fmt.Sprintf("%d/%d", r.Run.ID, r.Run.Attempt))
 		}
 		if next == "" {

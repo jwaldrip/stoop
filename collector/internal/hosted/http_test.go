@@ -10,10 +10,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
@@ -271,6 +273,63 @@ func TestPublishChecks(t *testing.T) {
 	if w := request(h, "POST", "/v1/runs", nil, nil); w.Code != 410 {
 		t.Fatal("switch ignored")
 	}
+}
+
+func TestPublishBadgeSnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, s, g, id := fixture(t)
+		id.Visibility, g.repo.Visibility = "private", "private"
+		h.Verifier = fakeVerifier{id: id}
+		rec, err := DecodeRun(sampleV2(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec.Run = s.rec.Run
+		now := time.Now().Unix()
+		rec.Run.StartedAt, rec.Run.UpdatedAt = now-86400, now-86300
+		for _, tc := range []struct {
+			offset int64
+			want   int
+		}{{-301, 400}, {61, 400}, {-300, 204}, {60, 204}, {0, 204}} {
+			rec.BadgeSnapshot = &BadgeSnapshot{AsOf: now + tc.offset, Jobs: 20, NetSavedMS: -300}
+			raw, err := json.Marshal(rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.published = false
+			calls := g.calls
+			w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil)
+			if w.Code != tc.want || s.published != (tc.want == 204) || (tc.want == 400 && g.calls != calls) {
+				t.Fatalf("offset %d: status=%d published=%t", tc.offset, w.Code, s.published)
+			}
+		}
+		// The observation has aged past the publish window on both read paths.
+		time.Sleep(24 * time.Hour)
+		g.actionsToken = "user"
+		cookie := userCookie(t, h)
+		detail := fmt.Sprintf("/example/project/runs/%d/attempts/%d/data.json", rec.Run.ID, rec.Run.Attempt)
+		for _, path := range []string{"/example/project/data.json", detail} {
+			if w := request(h, "GET", path, nil, nil); w.Code != 401 || strings.Contains(w.Body.String(), "badge_snapshot") {
+				t.Fatalf("%s: exposed private snapshot without a session", path)
+			}
+			w := request(h, "GET", path, nil, cookie)
+			var data historyData
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &data) != nil || len(data.Rows) != 1 {
+				t.Fatalf("%s: expected one stored attempt, status=%d", path, w.Code)
+			}
+			if !reflect.DeepEqual(data.Rows[0].RunRecord, rec) {
+				t.Fatalf("%s: stored snapshot or original run changed", path)
+			}
+			if _, err := dashboardDecode(data); err != nil {
+				t.Fatalf("%s: presenter rejected stored snapshot: %v", path, err)
+			}
+			g.errorActions = errDenied
+			if w := request(h, "GET", path, nil, cookie); w.Code != 404 {
+				t.Fatalf("%s: revoked Actions access returned %d", path, w.Code)
+			}
+			g.errorActions = nil
+		}
+	})
 }
 
 func TestPublicationModeAndVisibility(t *testing.T) {
