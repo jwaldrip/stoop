@@ -26,7 +26,7 @@
 
 <h2 id="release-0-21-18">Released in 0.21.18</h2>
 <ul>
-  <li>A command that reads a directory whose name matches a protected file rule, such as one named <code>credentials</code> inside a dependency folder, can now publish and reuse a shared pass. Before, the pass was refused with a protected-kind error, so the heaviest Omni test jobs ran in full every time. The runner records only the directory's name and checks on disk that every level of its path is a real directory, never a link and never a listing of what is beneath it.</li>
+  <li>A command that reads a directory whose name matches a protected file rule can now publish and reuse a shared pass. Before, the pass was refused with a protected-kind error. The runner records the directory's name and permission bits and checks on disk that every level of its path is a real directory, never a link and never a listing of what is beneath it. A pass that names anything beneath such a directory stays local.</li>
 </ul>
 
 <h2 id="release-0-21-17">Released in 0.21.17</h2>

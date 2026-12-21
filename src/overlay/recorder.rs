@@ -501,6 +501,7 @@ mod tests {
             ino: 2,
             mtime_ns: 3,
             ctime_ns: 4,
+            mode: 0o755,
         };
         recorder.touch(path, Seen::Dir(stat), false);
         let names = [b"first".as_slice().into(), b"second".as_slice().into()]

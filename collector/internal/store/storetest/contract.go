@@ -38,6 +38,80 @@ func WorkContract(t *testing.T, s store.Store) {
 	}
 }
 
+// SumsContract holds Sums to Aggregate. For each filter a badge can send, the
+// three sums must equal both the value worked out by hand and the matching
+// fields of Aggregate. It seeds its own jobs in a window no other contract
+// uses, including jobs that share a day across the 15-day chunk boundary and
+// jobs a filter must leave out. A filter that names no project, which would
+// select every project's jobs, must be refused.
+func SumsContract(t *testing.T, s store.Store) {
+	t.Helper()
+	ctx := context.Background()
+	at := time.Date(2021, 3, 1, 12, 0, 0, 0, time.UTC)
+	window := make([]string, 30)
+	for i := range window {
+		window[i] = at.AddDate(0, 0, i).Format("2006-01-02")
+	}
+	var jobs []store.Job
+	put := func(pkey string, source store.Source, day string, c schema.Counters) {
+		jobs = append(jobs, store.Job{ID: fmt.Sprintf("sums-%s-%d", pkey, len(jobs)), PKey: pkey, Source: source, Day: day, Established: true, Seq: 1, AcceptedAt: at, ExpireAt: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC), Counters: c})
+	}
+	put("sums-a", store.CI, window[0], schema.Counters{Checks: 2, Skipped: 1, SavedMS: 60_000, OverheadMS: 5_000, LargestSavedMS: 60_000, InputsChecked: 3})
+	put("sums-a", store.CI, window[14], schema.Counters{Checks: 1, Skipped: 1, SavedMS: 120_000, OverheadMS: 20_000, LargestSavedMS: 120_000})
+	put("sums-a", store.CI, window[15], schema.Counters{Checks: 1, Skipped: 1, SavedMS: 180_000, OverheadMS: 1_000, LargestSavedMS: 180_000})
+	put("sums-a", store.CI, window[15], schema.Counters{Checks: 1, OverheadMS: 4_000})
+	put("sums-a", store.CI, window[29], schema.Counters{Checks: 1, OverheadMS: 90_000})
+	put("sums-a", store.Developer, window[3], schema.Counters{Checks: 3, Skipped: 2, SavedMS: 999_999, OverheadMS: 111, LargestSavedMS: 999_999})
+	put("sums-a", store.CI, at.AddDate(0, 0, -1).Format("2006-01-02"), schema.Counters{Checks: 1, Skipped: 1, SavedMS: 5_000_000_000, LargestSavedMS: 5_000_000_000})
+	put("sums-b", store.CI, window[3], schema.Counters{Checks: 1, Skipped: 1, SavedMS: 777_777, OverheadMS: 7, LargestSavedMS: 777_777})
+	if err := s.Update(ctx, func(tx store.Tx) error {
+		for _, j := range jobs {
+			if err := tx.PutJob(j); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		filter store.Filter
+		want   store.Sums
+	}{
+		{"thirty days", store.Filter{PKey: "sums-a", Source: store.CI, Days: window}, store.Sums{Jobs: 5, SavedMS: 360_000, OverheadMS: 120_000}},
+		{"first chunk", store.Filter{PKey: "sums-a", Source: store.CI, Days: window[:15]}, store.Sums{Jobs: 2, SavedMS: 180_000, OverheadMS: 25_000}},
+		{"second chunk", store.Filter{PKey: "sums-a", Source: store.CI, Days: window[15:]}, store.Sums{Jobs: 3, SavedMS: 180_000, OverheadMS: 95_000}},
+		{"across the chunk boundary", store.Filter{PKey: "sums-a", Source: store.CI, Days: window[14:16]}, store.Sums{Jobs: 3, SavedMS: 300_000, OverheadMS: 25_000}},
+		{"one day", store.Filter{PKey: "sums-a", Source: store.CI, Days: window[29:]}, store.Sums{Jobs: 1, OverheadMS: 90_000}},
+		{"developer jobs", store.Filter{PKey: "sums-a", Source: store.Developer, Days: window}, store.Sums{Jobs: 1, SavedMS: 999_999, OverheadMS: 111}},
+		{"another project", store.Filter{PKey: "sums-b", Source: store.CI, Days: window}, store.Sums{Jobs: 1, SavedMS: 777_777, OverheadMS: 7}},
+		{"no jobs", store.Filter{PKey: "sums-none", Source: store.CI, Days: window}, store.Sums{}},
+	} {
+		got, err := s.Sums(ctx, tc.filter)
+		if err != nil || got != tc.want {
+			t.Fatalf("%s: sums=%+v err=%v, want %+v", tc.name, got, err, tc.want)
+		}
+		agg, err := s.Aggregate(ctx, tc.filter)
+		if err != nil || got != (store.Sums{Jobs: agg.Jobs, SavedMS: agg.Counters.SavedMS, OverheadMS: agg.Counters.OverheadMS}) {
+			t.Fatalf("%s: sums=%+v but aggregate has jobs=%d saved=%d overhead=%d err=%v", tc.name, got, agg.Jobs, agg.Counters.SavedMS, agg.Counters.OverheadMS, err)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		filter store.Filter
+	}{
+		{"no project", store.Filter{Source: store.CI, Days: window}},
+		{"no days", store.Filter{PKey: "sums-a", Source: store.CI}},
+		{"thirty-one days", store.Filter{PKey: "sums-a", Source: store.CI, Days: append(append([]string(nil), window...), "2021-03-31")}},
+		{"unknown source", store.Filter{PKey: "sums-a", Source: "other", Days: window}},
+	} {
+		if got, err := s.Sums(ctx, tc.filter); !errors.Is(err, store.ErrBadDoc) || got != (store.Sums{}) {
+			t.Fatalf("%s: sums=%+v err=%v, want %v", tc.name, got, err, store.ErrBadDoc)
+		}
+	}
+}
+
 // Run exercises the same transaction and read contract for each backend.
 func Run(t *testing.T, s store.Store) {
 	t.Helper()

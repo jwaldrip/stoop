@@ -525,6 +525,84 @@ func (s *Store) Aggregate(ctx context.Context, f store.Filter) (store.Agg, error
 	return result, nil
 }
 
+// firstSums and secondSums are the two SUM groups aggregateChunk reads (the job
+// count rides along with each). Firestore needs a covering composite index for
+// each SUM group, and indexes.json declares one for each of these two. Sums
+// reads the groups whole, not just the two fields it needs, so it needs no index
+// of its own. A new combination of summed fields would need a new index: see
+// TestIndexesCoverQueryShapes and TestSumGroupsAreIndexed.
+var (
+	firstSums  = []string{"checks", "skipped", "skipped_unknown", "saved_ms"}
+	secondSums = []string{"overhead_ms", "inputs_checked"}
+)
+
+// Sums runs the query Aggregate runs, in one read-only transaction over the
+// same 15-day chunks, but reads only the three sums a badge shows: the job count
+// and saved_ms come from the first SUM group and overhead_ms from the second. A
+// 30-day read is four aggregation queries, where Aggregate makes ten reads (six
+// aggregation queries and four document queries).
+func (s *Store) Sums(ctx context.Context, f store.Filter) (store.Sums, error) {
+	if f.PKey == "" {
+		return store.Sums{}, store.ErrBadDoc
+	}
+	if _, err := s.query(f); err != nil {
+		return store.Sums{}, err
+	}
+	var result store.Sums
+	err := s.client.RunTransaction(ctx, func(txCtx context.Context, tx *firestore.Transaction) error {
+		result = store.Sums{}
+		for start := 0; start < len(f.Days); start += 15 {
+			end := min(start+15, len(f.Days))
+			part := f
+			part.Days = f.Days[start:end]
+			value, err := s.sumsChunk(txCtx, tx, part)
+			if err != nil {
+				return err
+			}
+			targets := []*int64{&result.Jobs, &result.SavedMS, &result.OverheadMS}
+			values := []int64{value.Jobs, value.SavedMS, value.OverheadMS}
+			for i := range targets {
+				*targets[i], err = addCount(*targets[i], values[i])
+				if err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}, firestore.ReadOnly)
+	if err != nil {
+		return store.Sums{}, class(err)
+	}
+	return result, nil
+}
+
+func (s *Store) sumsChunk(ctx context.Context, tx *firestore.Transaction, f store.Filter) (store.Sums, error) {
+	q, err := s.query(f)
+	if err != nil {
+		return store.Sums{}, err
+	}
+	first, err := aggIn(ctx, q, firstSums, tx)
+	if err != nil {
+		return store.Sums{}, err
+	}
+	second, err := aggIn(ctx, q, secondSums, tx)
+	if err != nil {
+		return store.Sums{}, err
+	}
+	var out store.Sums
+	var ok bool
+	if out.Jobs, ok = intField(first, "jobs"); !ok {
+		return store.Sums{}, store.ErrBadDoc
+	}
+	if out.SavedMS, ok = intField(first, "saved_ms"); !ok {
+		return store.Sums{}, store.ErrBadDoc
+	}
+	if out.OverheadMS, ok = intField(second, "overhead_ms"); !ok {
+		return store.Sums{}, store.ErrBadDoc
+	}
+	return out, nil
+}
+
 func countSkipping(ctx context.Context, tx *firestore.Transaction, q firestore.Query) (int64, error) {
 	m, err := aggIn(ctx, q.Where("skipped", ">", int64(0)), nil, tx)
 	if err != nil {
@@ -542,11 +620,11 @@ func (s *Store) aggregateChunk(ctx context.Context, tx *firestore.Transaction, f
 	if err != nil {
 		return store.Agg{}, err
 	}
-	first, err := aggIn(ctx, q, []string{"checks", "skipped", "skipped_unknown", "saved_ms"}, tx)
+	first, err := aggIn(ctx, q, firstSums, tx)
 	if err != nil {
 		return store.Agg{}, err
 	}
-	second, err := aggIn(ctx, q, []string{"overhead_ms", "inputs_checked"}, tx)
+	second, err := aggIn(ctx, q, secondSums, tx)
 	if err != nil {
 		return store.Agg{}, err
 	}
