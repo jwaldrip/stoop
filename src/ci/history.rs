@@ -2926,7 +2926,7 @@ mod tests {
         let budget = Budget::with_cap(true, 400);
         let rows = run_scoped(&f, 100_000, &budget, Some(&eligible)).unwrap();
         assert_eq!(rows.len(), 17);
-        for pair in rows[..16].chunks_exact(2) {
+        for pair in rows[..16].as_chunks::<2>().0 {
             assert!(pair[0].inert);
             assert_eq!(pair[1].name, "setup");
             assert!(!pair[1].inert && !pair[1].success);
@@ -2967,7 +2967,7 @@ mod tests {
         let rows = run_scoped(&f, 100_000, &budget, Some(&eligible)).unwrap();
         assert_eq!(rows.len(), 24);
         assert!(rows.iter().all(|row| row.run_id != 10));
-        for run in rows.chunks_exact(3) {
+        for run in rows.as_chunks::<3>().0 {
             assert_eq!(run[2].name, "test (mac)");
             assert!(!run[2].inert && !run[2].success);
         }
