@@ -64,6 +64,7 @@ class WorkflowTest(unittest.TestCase):
             TF_VAR_reports_provisioned="false",
             PREVIEW_REPORTS_ACTIVE="false",
             TF_VAR_reports_owners="",
+            TF_VAR_reports_repositories="",
             MOCK_HEAD=NEW,
             MOCK_APIS="run.googleapis.com",
             MOCK_SERVICES="[]",
@@ -407,7 +408,9 @@ args = sys.argv[1:]
 if args[1] == "plan":
     files = {arg.partition("=")[2]: Path(arg.partition("=")[2]).read_text() for arg in args if arg.startswith("-var-file=")}
     with open(os.environ["TF_CALLS"], "a") as calls:
-        calls.write(json.dumps({"args": args, "files": files, "reports_owners": os.environ.get("TF_VAR_reports_owners")}) + "\n")
+        calls.write(json.dumps({"args": args, "files": files,
+                                "reports_owners": os.environ.get("TF_VAR_reports_owners"),
+                                "reports_repositories": os.environ.get("TF_VAR_reports_repositories")}) + "\n")
 elif args[1] == "show":
     sys.stdout.write(Path(os.environ["MOCK_PLAN"]).read_text())
 elif args[1] not in ("init", "apply"):
@@ -431,6 +434,8 @@ elif args[1] not in ("init", "apply"):
             self.assertIs(values["passes_provisioned"], value == "true")
             self.assertIs(values["reports_provisioned"], reports)
             self.assertEqual(call["reports_owners"], "1,2" if reports else "")
+            self.assertEqual(call["reports_repositories"], "43/9" if reports else "")
+            self.assertNotIn("43/9", " ".join(call["args"]))
 
     def test_runtime_apply_plans_take_boolean_provisioning_var_file(self):
         calls = self.directory / "terraform-calls"
@@ -470,11 +475,19 @@ elif args[1] not in ("init", "apply"):
                 self.assertNotIn("1,2", result.stderr)
 
     def test_reports_allowlist_is_masked_and_step_scoped(self):
-        binding = "TF_VAR_reports_owners: ${{ secrets.METRICS_REPORTS_OWNERS }}"
-        self.assertEqual(TEXT.count(binding), 2)
-        self.assertNotIn("vars.STOOP_REPORTS_OWNERS", TEXT)
-        caller = (ROOT / ".github/workflows/collector.yml").read_text()
-        self.assertIn("METRICS_REPORTS_OWNERS: ${{ secrets.METRICS_REPORTS_OWNERS }}", caller)
+        caller = (WORKFLOW.parent / "collector.yml").read_text()
+        workflows = [path.read_text() for path in WORKFLOW.parent.iterdir() if path.suffix in (".yml", ".yaml")]
+        for key in ("owners", "repositories"):
+            secret = f"METRICS_REPORTS_{key.upper()}"
+            value = "${{ secrets." + secret + " }}"
+            self.assertIn(f"      {secret}:\n        required: false", TEXT)
+            self.assertIn(f"      {secret}: {value}", caller)
+            for name in ("Preview runtime plan", "Apply runtime plan"):
+                step = re.search(rf"(?ms)^      - name: {name}\n(.*?)(?=^      - |\Z)", TEXT)
+                self.assertIn(f"          TF_VAR_reports_{key}: {value}", step.group(1))
+            self.assertEqual(sum(secret in line for workflow in workflows for line in workflow.splitlines()), 4)
+            for workflow in workflows:
+                self.assertNotIn(f"vars.STOOP_REPORTS_{key.upper()}", workflow)
 
     def test_staged_reports_secret_is_not_passed_when_unprovisioned(self):
         calls = self.directory / "terraform-calls"
@@ -482,11 +495,13 @@ elif args[1] not in ("init", "apply"):
         variables = {"MOCK_PLAN": str(self.runtime_fixture()), "TF_CALLS": str(calls),
                      "RUNNER_TEMP": str(self.directory), "GITHUB_STEP_SUMMARY": str(self.directory / "step-summary"),
                      "IMAGE": "ignored", "PREVIEW_ACTIONS": "actions: create=5, update=0, replace=0, delete=0, no-op=0",
-                     "TF_VAR_reports_provisioned": "false", "TF_VAR_reports_owners": "1,2"}
+                     "TF_VAR_reports_provisioned": "false", "TF_VAR_reports_owners": "1,2",
+                     "TF_VAR_reports_repositories": "43/9"}
         result = self.run_step("Apply runtime plan", **variables)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("1,2", result.stdout + result.stderr)
-        self.assertEqual([json.loads(line)["reports_owners"] for line in calls.read_text().splitlines()], ["", ""])
+        self.assertNotIn("43/9", result.stdout + result.stderr)
+        self.assert_boolean_var_files(calls, "false", count=2)
 
     def test_provisioned_reports_secret_reaches_the_runtime_plans(self):
         calls = self.directory / "terraform-calls"
@@ -495,14 +510,16 @@ elif args[1] not in ("init", "apply"):
         fixtures = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(fixtures)
         plan = self.directory / "reports-plan.json"
-        plan.write_text(json.dumps(fixtures.HostedReportsPlanGuardTest().candidate()))
+        plan.write_text(json.dumps(fixtures.HostedReportsPlanGuardTest().candidate(repositories="43/9")))
         variables = {"MOCK_PLAN": str(plan), "TF_CALLS": str(calls),
                      "RUNNER_TEMP": str(self.directory), "GITHUB_STEP_SUMMARY": str(self.directory / "step-summary"),
                      "IMAGE": "ignored", "PREVIEW_ACTIONS": "actions: create=3, update=0, replace=0, delete=0, no-op=5",
-                     "TF_VAR_reports_provisioned": "true", "TF_VAR_reports_owners": "1,2"}
+                     "TF_VAR_reports_provisioned": "true", "TF_VAR_reports_owners": "1,2",
+                     "TF_VAR_reports_repositories": "43/9"}
         result = self.run_step("Apply runtime plan", **variables)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("1,2", result.stdout + result.stderr)
+        self.assertNotIn("43/9", result.stdout + result.stderr + Path(variables["GITHUB_STEP_SUMMARY"]).read_text())
         self.assert_boolean_var_files(calls, "false", count=2, reports=True)
 
     def test_readonly_runtime_preview_takes_boolean_provisioning_var_file(self):
@@ -530,7 +547,7 @@ esac
         temp = self.directory / "runner-temp"
         temp.mkdir()
         env = self.env | {"MOCK_PLAN": str(self.runtime_fixture()), "TF_CALLS": str(calls),
-                          "TF_VAR_reports_owners": "1,2",
+                          "TF_VAR_reports_owners": "1,2", "TF_VAR_reports_repositories": "43/9",
                           "RUNNER_TEMP": str(temp), "GITHUB_STEP_SUMMARY": str(self.directory / "step-summary")}
 
         def preview(value, reports="false", root="runtime"):
@@ -547,6 +564,8 @@ esac
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assert_boolean_var_files(calls, value, count=1, reports=reports == "true", enabled=value == "true")
                     self.assertIn("reports_active=false\n", self.output_text())
+                    self.assertNotIn("43/9", result.stdout + result.stderr + self.output_text()
+                                     + Path(env["GITHUB_STEP_SUMMARY"]).read_text())
                     self.assertEqual(list(temp.iterdir()), [])
         invalid = preview("false", "False")
         self.assertNotEqual(invalid.returncode, 0)
@@ -595,7 +614,8 @@ esac
     def test_plan_and_proof_contract(self):
         self.assertEqual(
             set(re.findall(r"\bMETRICS_[A-Z_0-9]+\b", TEXT)),
-            {"METRICS_GCP_PROJECT", "METRICS_GCP_PROJECT_NUMBER", "METRICS_WIF_PROVIDER", "METRICS_TF_STATE_BUCKET", "METRICS_OWNER_PRINCIPAL_SHA256", "METRICS_REPORT_DENIED", "METRICS_REPORTS_OWNERS"},
+            {"METRICS_GCP_PROJECT", "METRICS_GCP_PROJECT_NUMBER", "METRICS_WIF_PROVIDER", "METRICS_TF_STATE_BUCKET",
+             "METRICS_OWNER_PRINCIPAL_SHA256", "METRICS_REPORT_DENIED", "METRICS_REPORTS_OWNERS", "METRICS_REPORTS_REPOSITORIES"},
         )
         for action in re.findall(r"(?m)^      - uses: ([^\s#]+)", TEXT):
             self.assertRegex(action, r"^[^@]+@[0-9a-f]{40}$")

@@ -266,6 +266,85 @@ run "reports_max_owners" {
   }
 }
 
+run "reports_max_repositories" {
+  command = plan
+  variables {
+    reports_provisioned      = true
+    reports_github_app_id    = "123"
+    reports_github_client_id = "Iv1.example"
+    reports_owners           = "1,2"
+    reports_repositories     = join(",", [for id in range(1, 101) : "43/${id}"])
+  }
+}
+
+run "reports_unprovisioned_repositories" {
+  command = plan
+  variables {
+    reports_repositories = "43/9"
+  }
+  expect_failures = [var.reports_repositories]
+}
+
+run "reports_malformed_repository_pair" {
+  command = plan
+  variables {
+    reports_provisioned  = true
+    reports_owners       = "1,2"
+    reports_repositories = "43"
+  }
+  expect_failures = [var.reports_repositories]
+}
+
+run "reports_noncanonical_repository_id" {
+  command = plan
+  variables {
+    reports_provisioned  = true
+    reports_owners       = "1,2"
+    reports_repositories = "43/09"
+  }
+  expect_failures = [var.reports_repositories]
+}
+
+run "reports_invalid_repository_owner_width" {
+  command = plan
+  variables {
+    reports_provisioned  = true
+    reports_owners       = "1,2"
+    reports_repositories = "10000000000000000/9"
+  }
+  expect_failures = [var.reports_repositories]
+}
+
+run "reports_duplicate_repository" {
+  command = plan
+  variables {
+    reports_provisioned  = true
+    reports_owners       = "1,2"
+    reports_repositories = "43/9,44/9"
+  }
+  expect_failures = [var.reports_repositories]
+}
+
+run "reports_overlapping_owner" {
+  command = plan
+  variables {
+    reports_provisioned  = true
+    reports_owners       = "1,2"
+    reports_repositories = "43/9,2/10"
+  }
+  expect_failures = [var.reports_repositories]
+}
+
+run "reports_too_many_repositories" {
+  command = plan
+  variables {
+    reports_provisioned  = true
+    reports_owners       = "1,2"
+    reports_repositories = join(",", [for id in range(1, 102) : "43/${id}"])
+  }
+  expect_failures = [var.reports_repositories]
+}
+
 run "reports_too_many_owners" {
   command = plan
   variables {
@@ -356,6 +435,10 @@ run "hosted_reports_module_contract" {
     error_message = "Reports must receive the configured owner list."
   }
   assert {
+    condition     = !contains([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : e.name], "REPORTS_REPOSITORIES")
+    error_message = "Reports must omit the repository list when empty."
+  }
+  assert {
     condition     = google_cloud_run_v2_service.reports.deletion_protection && google_cloud_run_v2_service.reports.name == "stoop-reports" && one(google_cloud_run_v2_service.reports.template).service_account == "stoop-metrics-reports-run@stoop-ci-test.iam.gserviceaccount.com" && one(one(google_cloud_run_v2_service.reports.template).scaling).max_instance_count == 1
     error_message = "Reports must use its protected, bounded, separate service identity."
   }
@@ -370,6 +453,25 @@ run "hosted_reports_module_contract" {
   assert {
     condition     = alltrue([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : one(one(e.value_source).secret_key_ref).version == "1" if contains(["APP_KEY", "OAUTH_SECRET", "SESSION_KEY"], e.name)])
     error_message = "Every secret must use version 1."
+  }
+}
+
+run "hosted_reports_module_repositories" {
+  command = plan
+  module {
+    source = "../reports"
+  }
+  variables {
+    publish_accepted = true
+    views_accepted   = true
+    github_app_id    = "123"
+    github_client_id = "client123"
+    owners           = "1,2"
+    repositories     = "43/9,43/10"
+  }
+  assert {
+    condition     = one([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : e.value if e.name == "REPORTS_REPOSITORIES"]) == var.repositories
+    error_message = "Reports must receive the configured private repository list."
   }
 }
 
