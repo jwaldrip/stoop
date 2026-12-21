@@ -3,6 +3,7 @@ package firestorestore
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"cloud.google.com/go/firestore"
@@ -583,45 +584,127 @@ func countSkipping(ctx context.Context, tx *firestore.Transaction, q firestore.Q
 	return n, nil
 }
 
+// All readers share a read-only transaction. Join even on failure: returning
+// from the transaction callback while a stream is open can end its snapshot.
+func readTogether(reads ...func() error) error {
+	var wg sync.WaitGroup
+	errs := make([]error, len(reads))
+	for i, read := range reads {
+		wg.Go(func() {
+			// The request's panic boundary runs on the caller, not this goroutine.
+			defer func() {
+				if recover() != nil {
+					errs[i] = store.ErrUnavailable
+				}
+			}()
+			errs[i] = read()
+		})
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) skippingInChunk(ctx context.Context, tx *firestore.Transaction, f store.Filter, q firestore.Query) (int64, error) {
+	// Only the skipping count has a fourth filter. At 15 days, expanding both
+	// booleans would yield 120 filters. Keep the sums and maxima on the full chunk.
+	if f.PKey != "" || len(f.Days) <= 12 {
+		return countSkipping(ctx, tx, q)
+	}
+	var total int64
+	for _, days := range [][]string{f.Days[:12], f.Days[12:]} {
+		part := f
+		part.Days = days
+		subquery, err := s.query(part)
+		if err != nil {
+			return 0, err
+		}
+		n, err := countSkipping(ctx, tx, subquery)
+		if err != nil {
+			return 0, err
+		}
+		total, err = addCount(total, n)
+		if err != nil {
+			return 0, err
+		}
+	}
+	return total, nil
+}
+
+func timingSums(ctx context.Context, tx *firestore.Transaction, q firestore.Query, names []string, targets ...*int64) error {
+	a := q.NewAggregationQuery()
+	for _, name := range names {
+		a = a.WithSum(name, name)
+	}
+	r, err := a.Transaction(tx).Get(ctx)
+	if err != nil {
+		return err
+	}
+	data := r.Data()
+	for i, name := range names {
+		value, ok := intField(data, name)
+		if !ok {
+			return store.ErrBadDoc
+		}
+		*targets[i] = value
+	}
+	return nil
+}
+
 func (s *Store) aggregateChunk(ctx context.Context, tx *firestore.Transaction, f store.Filter) (store.Agg, error) {
 	q, err := s.query(f)
 	if err != nil {
 		return store.Agg{}, err
 	}
-	first, err := aggIn(ctx, q, firstSums, tx)
-	if err != nil {
-		return store.Agg{}, err
-	}
-	second, err := aggIn(ctx, q, secondSums, tx)
-	if err != nil {
-		return store.Agg{}, err
-	}
+	// The live days can contain tens of thousands of jobs. Overlap the
+	// independent index scans, never the chunks or the checkpoint writes.
 	var out store.Agg
+	var first, second map[string]interface{}
+	reads := []func() error{
+		func() error {
+			var err error
+			first, err = aggIn(ctx, q, firstSums, tx)
+			return err
+		},
+		func() error {
+			var err error
+			second, err = aggIn(ctx, q, secondSums, tx)
+			return err
+		},
+		func() error {
+			var err error
+			out.JobsSkipping, err = s.skippingInChunk(ctx, tx, f, q)
+			return err
+		},
+		func() error {
+			var err error
+			out.Counters.LargestSavedMS, err = maximum(ctx, tx, q, "largest_saved_ms")
+			return err
+		},
+		func() error {
+			var err error
+			out.Counters.LongestUnchangedS, err = maximum(ctx, tx, q, "longest_unchanged_s")
+			return err
+		},
+	}
+	if f.Source == store.CI && f.PKey == "" {
+		t := &out.Timed
+		reads = append(reads, func() error {
+			return timingSums(ctx, tx, q, timedNames, &t.Jobs, &t.Checks, &t.SavedMS, &t.OverheadMS, &t.BaselineMS)
+		}, func() error {
+			return timingSums(ctx, tx, q, workNames, &t.Work.Jobs, &t.Work.BaselineMS, &t.Work.WorkMS)
+		})
+	}
+	if err := readTogether(reads...); err != nil {
+		return store.Agg{}, err
+	}
 	var ok bool
 	if out.Jobs, ok = intField(first, "jobs"); !ok {
-		return out, store.ErrBadDoc
-	}
-	// Only the skipping count has a fourth filter. At 15 days, expanding both
-	// booleans would yield 120 filters. Keep the sums and maxima on the full chunk.
-	if f.PKey == "" && len(f.Days) > 12 {
-		for _, days := range [][]string{f.Days[:12], f.Days[12:]} {
-			part := f
-			part.Days = days
-			subquery, err := s.query(part)
-			if err != nil {
-				return store.Agg{}, err
-			}
-			n, err := countSkipping(ctx, tx, subquery)
-			if err != nil {
-				return store.Agg{}, err
-			}
-			out.JobsSkipping, err = addCount(out.JobsSkipping, n)
-			if err != nil {
-				return store.Agg{}, err
-			}
-		}
-	} else if out.JobsSkipping, err = countSkipping(ctx, tx, q); err != nil {
-		return store.Agg{}, err
+		return store.Agg{}, store.ErrBadDoc
 	}
 	values := []struct {
 		target *int64
@@ -633,45 +716,8 @@ func (s *Store) aggregateChunk(ctx context.Context, tx *firestore.Transaction, f
 			return out, store.ErrBadDoc
 		}
 	}
-	if f.Source == store.CI && f.PKey == "" {
-		a := q.NewAggregationQuery()
-		for _, name := range timedNames {
-			a = a.WithSum(name, name)
-		}
-		r, err := a.Transaction(tx).Get(ctx)
-		if err != nil {
-			return out, err
-		}
-		targets := []*int64{&out.Timed.Jobs, &out.Timed.Checks, &out.Timed.SavedMS, &out.Timed.OverheadMS, &out.Timed.BaselineMS}
-		for i, name := range timedNames {
-			var ok bool
-			if *targets[i], ok = intField(r.Data(), name); !ok {
-				return out, store.ErrBadDoc
-			}
-		}
-		workQuery := q.NewAggregationQuery()
-		for _, name := range workNames {
-			workQuery = workQuery.WithSum(name, name)
-		}
-		workResult, err := workQuery.Transaction(tx).Get(ctx)
-		if err != nil {
-			return out, err
-		}
-		workTargets := []*int64{&out.Timed.Work.Jobs, &out.Timed.Work.BaselineMS, &out.Timed.Work.WorkMS}
-		for i, name := range workNames {
-			if *workTargets[i], ok = intField(workResult.Data(), name); !ok {
-				return out, store.ErrBadDoc
-			}
-		}
-		if !store.ValidTimed(out.Timed, out) {
-			return out, store.ErrBadDoc
-		}
-	}
-	if out.Counters.LargestSavedMS, err = maximum(ctx, tx, q, "largest_saved_ms"); err != nil {
-		return out, err
-	}
-	if out.Counters.LongestUnchangedS, err = maximum(ctx, tx, q, "longest_unchanged_s"); err != nil {
-		return out, err
+	if f.Source == store.CI && f.PKey == "" && !store.ValidTimed(out.Timed, out) {
+		return store.Agg{}, store.ErrBadDoc
 	}
 	return out, nil
 }
