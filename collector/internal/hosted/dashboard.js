@@ -1,9 +1,10 @@
 "use strict";
 // stoop reports. The first page of history arrives in the page's own JSON island; older pages come
-// from the same path's data.json. Everything is drawn with DOM and SVG nodes, never markup strings,
-// and every page of data is checked against the closed record shape before it is used. The page's
-// fragment ("#ledger?source=merge_queue") holds the section in view and the filters, so a drilldown is
-// a link the browser's Back button undoes; the fragment never leaves the browser.
+// from the same path's data.json, loaded on their own one request at a time. Everything is drawn with
+// DOM and SVG nodes, never markup strings, and every page of data is checked against the closed record
+// shape before it is used. The page's fragment ("#ledger?source=merge_queue") holds the section in view
+// and the filters, so a drilldown is a link the browser's Back button undoes; the fragment never leaves
+// the browser.
 (() => {
   const SCHEMA = "stoop.hosted.history/1";
   const MAX_ROWS = 100;
@@ -14,6 +15,11 @@
   const TOP = 8;
   const HOUR_MS = 3600000;
   const DAY = 86400;
+  // After the first page, older pages load on their own, one request at a time, up to this many of them.
+  const AUTO_PAGES = 25;
+  // The README badge counts the 30 UTC dates that end today (computeBadge in collector/internal/totals).
+  // The 30-day figure here uses those dates, applied to the day each attempt started.
+  const WINDOW_DAYS = 30;
   const SVGNS = "http://www.w3.org/2000/svg";
   const EVENTS = ["push", "pull_request", "pull_request_target", "merge_group", "schedule", "workflow_dispatch", "other"];
   const REFS = ["pull_request", "merge_queue", "branch", "tag", "other"];
@@ -260,6 +266,8 @@
   let stale = false;
   let loading = false;
   let loadError = null;
+  // capped: loading on its own stopped at AUTO_PAGES pages with older ones left, and the page says so.
+  let capped = false;
   let open = null;
   let order = { key: "started", dir: -1 };
   const blank = () => ({ source: "all", workflow: "all", query: "", gaps: false, unpriced: false });
@@ -281,10 +289,17 @@
   const chrono = (a, b) => a.run.started_at - b.run.started_at || a.run.attempt - b.run.attempt || a.run.id - b.run.id;
   const unread = (t) => t.partial + t.unavailable + t.pending;
   const hasGap = (r) => r.savings.unknown + r.savings.unverified + r.savings.conflicts + unread(r.totals) > 0;
-  // Measured: a version 2 record with its Full and Stooped comparison. Only measured records add to the
-  // totals; a version 1 record's older saved figure, or a record with no comparison, is left out of
-  // them and counted as left out, never as zero.
+  // Compared: a version 2 record with its Full and Stooped comparison. Measured: a compared record whose
+  // comparison holds at least one command with both timings. Only measured records add to the totals. A
+  // version 1 record's older saved figure, or a record with no comparison, is left out of them and counted
+  // as left out. A comparison that holds only commands without both timings measures nothing either, so
+  // its run is counted as unpaired and its commands stay counted as not paired. None of them is zero: a
+  // measured zero is a run whose paired commands all ran.
   const cmpOf = (r) => (r.v === 2 && r.comparison ? r.comparison : null);
+  const measuredOf = (r) => {
+    const c = cmpOf(r);
+    return c !== null && c.matched > 0 ? c : null;
+  };
   const savedOf = (r) => (cmpOf(r) ? r.savings.realized_ms : 0);
   const costOf = (r) => (cmpOf(r) ? r.cost : null);
   const pricedOf = (r) => costOf(r)?.priced_ms ?? 0;
@@ -313,29 +328,50 @@
     return r.branch !== null && r.branch.toLowerCase().includes(q);
   }
   const filtering = () => filter.source !== "all" || filter.workflow !== "all" || filter.query.trim() !== "" || filter.gaps || filter.unpriced;
+  // The filters held now, in words. The strip names them, and so does every statement of what a total covers.
+  function filterWords() {
+    const what = [];
+    if (filter.source !== "all") what.push(SOURCES.find(([v]) => v === filter.source)[1]);
+    if (filter.workflow !== "all") {
+      const name = workflowNames().get(Number(filter.workflow));
+      what.push(name === undefined ? `workflow ${filter.workflow}` : `workflow ${clip(name)}`);
+    }
+    if (filter.query.trim() !== "") what.push(`“${clip(filter.query.trim())}”`);
+    if (filter.gaps) what.push("with evidence gaps");
+    if (filter.unpriced) what.push("with time not priced");
+    return what;
+  }
+  // "Filters: Pull requests, workflow CI." or "No filters: all branches and workflows."
+  function filterStatement() {
+    const words = filterWords();
+    return [el("b", { text: words.length ? "Filters:" : "No filters:" }), ` ${words.length ? `${words.join(", ")}.` : "all branches and workflows."}`];
+  }
 
   function sum(rows) {
     const t = {
       runs: rows.length, realized: 0, planner: 0, post: 0, projected: 0, overlap: 0, unknown: 0, unverified: 0, conflicts: 0, jobs: 0, first: null, last: null,
       usd: 0, priced: 0, unpriced: 0, pusd: 0, ppriced: 0, punpriced: 0, gappy: 0, unpricedRuns: 0, dark: 0, attention: 0,
-      without: 0, with: 0, matched: 0, unmatched: 0, measured: 0, left: 0,
+      without: 0, with: 0, matched: 0, unmatched: 0, measured: 0, unpairedRuns: 0, left: 0,
     };
     for (const k of [...COUNTS, ...TIMES]) t[k] = 0;
     for (const r of rows) {
       const s = r.savings;
       const c = cmpOf(r);
       if (c) {
-        t.measured += 1;
-        t.realized += s.realized_ms;
-        t.planner += s.planner_ms;
-        t.post += s.post_launch_ms;
-        t.without += c.without_ms;
-        t.with += c.with_ms;
-        t.matched += c.matched;
+        // The commands without both timings are counted in every compared run, so none hides them.
         t.unmatched += c.unmatched;
-        t.usd += r.cost.usd_micros;
-        t.priced += r.cost.priced_ms;
-        t.unpriced += r.cost.unpriced_ms;
+        if (c.matched > 0) {
+          t.measured += 1;
+          t.realized += s.realized_ms;
+          t.planner += s.planner_ms;
+          t.post += s.post_launch_ms;
+          t.without += c.without_ms;
+          t.with += c.with_ms;
+          t.matched += c.matched;
+          t.usd += r.cost.usd_micros;
+          t.priced += r.cost.priced_ms;
+          t.unpriced += r.cost.unpriced_ms;
+        } else t.unpairedRuns += 1;
       } else t.left += 1;
       // Historical shadow estimates stay apart: priced only where a version 2 record priced them.
       t.projected += s.projected_ms;
@@ -556,11 +592,74 @@
   }
   const ofFull = (saved, full) => (full > 0 ? `${pct(saved, full)} of Full` : "");
   const pairedText = (matched, unmatched) => `${count(matched)} of ${plural(matched + unmatched, "command")} paired`;
+  // Why there is no Saved beside "Not measured": no command has both timings, or the records carry none.
+  function notMeasuredNote(t) {
+    if (t.unpairedRuns) return single ? "no command in this attempt has both timings" : "no command in view has both timings";
+    return t.left ? "these records carry no Full and Stooped timings" : "";
+  }
+  // The pairing line. It stays when nothing is measured, so the commands without both timings are counted
+  // and "0 of 6 commands paired" is never hidden behind "Not measured".
   function coverText(t) {
     const parts = [];
-    if (t.measured) parts.push(pairedText(t.matched, t.unmatched));
+    if (t.matched + t.unmatched > 0) parts.push(pairedText(t.matched, t.unmatched));
     if (t.left) parts.push(`${plural(t.left, single ? "older record" : "older run")} left out`);
     return parts.join("; ");
+  }
+  // The rows the totals cover: how many attempts, when they started, the filters held, and how far back the
+  // pages were loaded. Reaching the oldest page is not a promise of every attempt: each page is read on its
+  // own, after the last sort key of the one before, so an attempt published while the pages load, or after
+  // this page opened, may be in none of them. The totals add up the attempts loaded and say no more.
+  function rowsCovered(rows, t) {
+    const all = store.size;
+    let lead;
+    if (!rows.length) lead = `No loaded run attempt matches the filters. ${plural(all, "run attempt")} ${all === 1 ? "is" : "are"} loaded.`;
+    else if (filtering()) lead = `${count(rows.length)} of ${plural(all, "loaded run attempt")} match the filters, started ${span(t.first, t.last)} (UTC).`;
+    else lead = `${plural(rows.length, "run attempt")} started ${span(t.first, t.last)} (UTC).`;
+    return [
+      lead,
+      filterStatement(),
+      [el("b", { text: "Coverage:" }), ` ${next === null ? "loaded to the oldest page; attempts published since this page opened may not be included." : "partial: older attempts not loaded."}`],
+    ];
+  }
+  // The same statement above every block of totals, so none is read without it.
+  function renderCovers(rows, t) {
+    for (const host of document.querySelectorAll(".covers")) {
+      host.replaceChildren();
+      if (!single && store.size > 0) kids(host, spaced(rowsCovered(rows, t)));
+    }
+  }
+  // The last 30 UTC dates, the dates the README badge counts, applied to the day each attempt started. It is
+  // drawn only once the oldest page was reached: before that the page holds some of those dates and cannot
+  // say which. Even then it adds up only the attempts loaded. Only an attempt with a command that has both
+  // timings adds to the figure, and the line says how many did and how many were left out, under which filters.
+  // A window where none did is not measured: it never reads 0. A measured zero (every paired command ran) does.
+  function renderWindow(rows) {
+    const box = byId("window");
+    box.hidden = Boolean(single) || store.size === 0 || next !== null;
+    if (box.hidden) {
+      box.replaceChildren();
+      return;
+    }
+    const today = dayOf(Math.floor(Date.now() / 1000));
+    const startDay = today - (WINDOW_DAYS - 1);
+    const inside = rows.filter((r) => {
+      const d = dayOf(r.run.started_at);
+      return d >= startDay && d <= today;
+    });
+    const paired = inside.filter((r) => measuredOf(r) !== null);
+    const left = inside.length - paired.length;
+    let what;
+    if (!inside.length) what = filtering() ? "no run attempt matches the filters." : "no run attempts started.";
+    else if (!paired.length) what = `not measured, as no command in the ${plural(inside.length, "run attempt")} has both timings.`;
+    else {
+      const saved = sum(paired).realized;
+      const basis = left ? `${count(paired.length)} of ${plural(inside.length, "run attempt")}` : plural(paired.length, "run attempt");
+      const out = left ? `; ${left === 1 ? "1 has" : `${count(left)} have`} no command with both timings and ${left === 1 ? "is" : "are"} left out` : "";
+      what = [el("span", { id: "window-saved", class: "num", title: exact(saved), data: { ms: saved }, text: dur(saved) }), ` saved, gross, from ${basis}${out}.`];
+    }
+    box.replaceChildren(
+      el("p", null, el("b", { text: `Last ${WINDOW_DAYS} UTC days` }), `, ${span(startDay * DAY, today * DAY)}: `, what, " ", filterStatement()),
+      el("p", { id: "badge-note", text: "The README badge is a different measurement: saved time after Stoop's own overhead is taken off, from Stoop Metrics, over CI jobs only." }));
   }
   function renderBand(t, rows) {
     const all = store.size;
@@ -576,7 +675,7 @@
     saved.classList.toggle("word", !t.measured);
     saved.title = t.measured ? `${exact(t.realized)}: Full minus Stooped` : "";
     saved.dataset.ms = t.measured ? String(t.realized) : "";
-    byId("saved-note").textContent = t.measured ? "Saved" : t.left ? "these records carry no Full and Stooped timings" : "";
+    byId("saved-note").textContent = t.measured ? (single ? "Saved" : "Saved, gross") : notMeasuredNote(t);
     byId("cmp-pct").textContent = t.measured ? ofFull(t.realized, t.without) : "";
     byId("cmp-cover").textContent = coverText(t);
     byId("cmp-meter").hidden = !t.measured;
@@ -602,20 +701,26 @@
       : flagged ? `of ${plural(t.runs, "run")}: ${causes}` : t.unpricedRuns ? "no gaps; some of Saved not priced" : "every run in view timed, matched and priced";
     byId("attention-list").replaceChildren(...items.map((item) => el("li", null, item)));
     renderSpark(rows, t);
-    let text;
-    if (single) text = rows.length ? `Started ${stamp(rows[0].run.started_at, true)} UTC, last updated ${stamp(rows[0].run.updated_at, true)} UTC.` : "This run attempt is not in the data.";
-    else if (all === 0) text = "No run attempts have been published for this repository in the last 90 days.";
-    else if (!rows.length) text = `No loaded run attempt matches the filters. ${plural(all, "run attempt")} ${all === 1 ? "is" : "are"} loaded.`;
-    else if (filtering()) text = `${count(rows.length)} of ${plural(all, "loaded run attempt")} match the filters, started ${span(t.first, t.last)} (UTC).`;
-    else text = `${plural(rows.length, "run attempt")} started ${span(t.first, t.last)} (UTC).`;
+    let parts;
+    if (single) parts = [rows.length ? `Started ${stamp(rows[0].run.started_at, true)} UTC, last updated ${stamp(rows[0].run.updated_at, true)} UTC.` : "This run attempt is not in the data."];
+    else if (all === 0) parts = ["No run attempts have been published for this repository in the last 90 days."];
+    else {
+      // Saved is gross: Stoop's own time is left on, not taken off.
+      parts = rowsCovered(rows, t);
+      if (t.measured) parts.push([el("b", { text: "Gross:" }), " Stoop's own checking, restoring and replay time is not taken off."]);
+    }
     // A command without both timings may have run, been skipped, or sat in a job the planner left out.
     // Only its own time is unknown, so only it is left out.
     if (rows.length && t.unknown) {
-      text += t.unknown === 1
-        ? " 1 command without both timings is left out of the totals; the rest of its run still counts."
-        : ` ${count(t.unknown)} commands without both timings are left out of the totals; the rest of each run still counts.`;
+      // With nothing measured there is no rest of a run to count.
+      const rest = t.measured ? `; the rest of ${t.unknown === 1 ? "its run" : "each run"} still counts` : "";
+      parts.push(t.unknown === 1
+        ? `1 command without both timings is left out of the totals${rest}.`
+        : `${count(t.unknown)} commands without both timings are left out of the totals${rest}.`);
     }
-    byId("scope").textContent = text;
+    const scope = byId("scope");
+    scope.replaceChildren();
+    kids(scope, spaced(parts));
   }
 
   // ---------- the strip: the sections, and the filters when there are any ----------
@@ -657,13 +762,7 @@
       box.replaceChildren();
       return;
     }
-    const names = workflowNames();
-    const what = [];
-    if (filter.source !== "all") what.push(SOURCES.find(([v]) => v === filter.source)[1]);
-    if (filter.workflow !== "all") what.push(clip(names.get(Number(filter.workflow)) ?? `workflow ${filter.workflow}`));
-    if (filter.query.trim() !== "") what.push(`“${clip(filter.query.trim())}”`);
-    if (filter.gaps) what.push("with evidence gaps");
-    if (filter.unpriced) what.push("with time not priced");
+    const what = filterWords();
     box.replaceChildren(
       el("p", null, el("b", { text: "Filtered" }), `: ${what.join(", ")}. ${count(rows.length)} of ${plural(store.size, "loaded run attempt")}.`),
       el("button", { type: "button", class: "quiet", on: { click: clearFilters } }, "Clear filters"));
@@ -741,16 +840,17 @@
     const problem = loadError && loadError !== "signin" ? el("span", { role: "status", text: loadError }) : null;
     parts.push(`${plural(store.size, "run attempt")} loaded, newest first.`);
     if (stale) {
-      parts.push("The report can no longer continue from where this page left off, so no older runs were added and the totals above are unchanged. Reloading replaces them with the newest runs, from which older pages load again.");
+      parts.push("The report can no longer continue from where this page left off, so that page of older runs was not added and the totals above are as they were. Reloading replaces what is held with the newest runs, from which older pages load again.");
       parts.push(problem);
-      if (base) parts.push(button(loading ? "Loading the newest runs…" : "Reload from the newest runs", reloadNewest));
+      if (base) parts.push(button(loading ? "Loading the newest runs…" : "Reload from the newest runs", reloadAndLoad));
     } else if (next === null) {
-      parts.push("That is every attempt the report keeps (90 days).");
+      parts.push("All pages are loaded, back to the oldest (reports keep 90 days). Attempts published since this page opened may not be included.");
       parts.push(problem);
     } else {
       parts.push("Older attempts are not loaded yet, and no total includes them.");
+      if (capped) parts.push(`Loading on its own stopped after ${AUTO_PAGES} older pages.`);
       parts.push(problem);
-      if (base) parts.push(button(loading ? "Loading older runs…" : problem ? "Try again" : "Load older runs", loadOlder));
+      if (base) parts.push(button(loading ? "Loading older runs…" : problem ? "Try again" : "Load older runs", autoLoad));
     }
     if (loadError === "signin") {
       parts.push(el("span", { role: "status" }, "Your session ended. ", el("a", { href: `/auth/login?return=${encodeURIComponent(location.pathname)}`, text: "Sign in again" })));
@@ -759,8 +859,10 @@
     return parts.filter(Boolean);
   }
   function renderCoverage() {
-    byId("coverage").replaceChildren(...spaced(loadControls()));
-    byId("more").replaceChildren(...spaced(loadControls()));
+    keepFocus(() => {
+      byId("coverage").replaceChildren(...spaced(loadControls()));
+      byId("more").replaceChildren(...spaced(loadControls()));
+    });
   }
 
   // One page of history from the service. Returns the page, or "refused" for a 400, or null with
@@ -795,6 +897,8 @@
     renderCoverage();
     const page = await fetchPage(`${base}/data.json?before=${encodeURIComponent(next)}`, "older runs");
     loading = false;
+    // Signing out emptied the page while this was in flight, so there is nothing left to draw on.
+    if (gone) return;
     if (page === "refused") stale = true;
     else if (page) {
       add(page.rows);
@@ -802,6 +906,28 @@
       renderFilterOptions();
     }
     renderAll();
+  }
+
+  // Older pages load on their own, one request at a time, through loadOlder. The last page, a refused
+  // cursor, a lost sign-in, any failure or AUTO_PAGES pages ends it, and nothing retries by itself: a stop
+  // leaves the button where it was, and the reader asks again with it, which starts this over.
+  async function autoLoad() {
+    capped = false;
+    for (let n = 0; n < AUTO_PAGES; n += 1) {
+      if (gone || next === null || stale || loading) return;
+      await loadOlder();
+      if (loadError !== null) return;
+    }
+    if (!gone && next !== null && !stale) {
+      capped = true;
+      renderCoverage();
+    }
+  }
+
+  // The reader asked for the newest runs again, so older ones follow on their own, as they did the first time.
+  async function reloadAndLoad() {
+    await reloadNewest();
+    await autoLoad();
   }
 
   // Starting again replaces everything held with the newest page, so no total mixes what was read
@@ -813,6 +939,7 @@
     renderCoverage();
     const page = await fetchPage(`${base}/data.json`, "newest runs");
     loading = false;
+    if (gone) return;
     if (page === "refused") loadError = "The newest runs could not be loaded: the server answered 400.";
     else if (page) {
       store.clear();
@@ -833,7 +960,7 @@
       g.realized += savedOf(r);
       g.usd += usdOf(r);
       g.priced += pricedOf(r);
-      if (cmpOf(r)) {
+      if (measuredOf(r)) {
         g.measured += 1;
         g.planner += r.savings.planner_ms;
       }
@@ -1055,6 +1182,7 @@
     const untimed = s.unknown ? `; ${plural(s.unknown, "command")} without both timings, left out` : "";
     const c = cmpOf(r);
     if (!c) return `${stamp(u.started_at, true)} UTC · run ${u.id}, attempt ${u.attempt}${ref}: an older record with no Full and Stooped timings, left out of the totals.`;
+    if (!c.matched) return `${stamp(u.started_at, true)} UTC · run ${u.id}, attempt ${u.attempt}${ref}: not measured, as no command has both timings; left out of the totals.`;
     const priced = pricedOf(r) > 0 ? `, est. ${money(usdOf(r))}` : s.realized_ms ? ", not priced" : "";
     return `${stamp(u.started_at, true)} UTC · run ${u.id}, attempt ${u.attempt}${ref}: Full ${dur(c.without_ms)}, Stooped ${dur(c.with_ms)}, Saved ${dur(s.realized_ms)}${priced} (${dur(s.planner_ms)} not launched, ${dur(s.post_launch_ms)} skipped)${s.projected_ms ? `; historical shadow ${dur(s.projected_ms)}` : ""}${untimed}.`;
   }
@@ -1086,14 +1214,15 @@
       const k = keyOf(r);
       const x0 = f.left + i * slot;
       const bx = x0 + (slot - bar) / 2;
-      const old = !cmpOf(r);
+      const old = !measuredOf(r);
       const hp = old ? 0 : baseY - y(s.planner_ms);
       const hq = old ? 0 : baseY - y(s.post_launch_ms);
       const parts = [sv("rect", { class: "hit", x: x0, y: f.top, width: slot, height: f.height - f.top - f.bottom })];
       if (hp > 0) parts.push(sv("rect", { class: "a-planner", x: bx, y: baseY - hp, width: bar, height: hp }));
       if (hq > 0) parts.push(sv("rect", { class: "a-post", x: bx, y: baseY - hp - hq, width: bar, height: hq }));
       if (s.projected_ms > 0) parts.push(sv("rect", { class: "b-shadow", x: bx, y: y(s.projected_ms), width: bar, height: baseY - y(s.projected_ms) }));
-      // An older record has no Full and Stooped timings, so it draws as a hollow mark at the base.
+      // A run with no Full and Stooped timings, an older record or one with no command that has both
+      // timings, draws as a hollow mark at the base: a measured zero draws nothing.
       if (old) parts.push(sv("rect", { class: "m-old", x: bx, y: baseY - 3, width: bar, height: 3 }));
       if (hasGap(r)) parts.push(sv("circle", { class: "m-gap", cx: x0 + slot / 2, cy: baseY + 6, r: Math.max(1.2, Math.min(3, slot / 3)) }));
       const slotG = sv("g", { class: `slot${k === open ? " sel" : ""}`, data: { key: k } }, parts);
@@ -1142,17 +1271,20 @@
       return;
     }
     const lines = [];
+    const left = [t.left ? plural(t.left, "older run") : null, t.unknown ? plural(t.unknown, "untimed command") : null].filter(Boolean);
+    const leftOut = left.length ? `; left out: ${left.join(", ")}` : "";
     if (t.measured) {
       const hours = hoursOf(t.realized);
       const energy = kwhOf(t.realized);
-      const left = [t.left ? plural(t.left, "older run") : null, t.unknown ? plural(t.unknown, "untimed command") : null].filter(Boolean);
       lines.push(
-        sumLine("Saved", `${hours}\u00a0h`, `${dur(t.realized)} across ${plural(t.measured, "measured run")} in view${left.length ? `; left out: ${left.join(", ")}` : ""}`),
+        sumLine("Saved", `${hours}\u00a0h`, `${dur(t.realized)} across ${plural(t.measured, "measured run")} in view${leftOut}`),
         sumLine("Energy", kwhText(energy), `${hours} h × ${ENERGY_W} W ÷ 1,000`, { formula: true }),
         sumLine("Carbon", co2Text(energy * GRID_G), `${sig(energy, 3)} kWh × ${GRID_G} g CO2e/kWh`, { formula: true }));
     } else {
+      // Runs whose commands could not be paired measured nothing, and the commands left without both timings
+      // are still named beside it, as they are when other runs were measured. Never 0 h, 0 kWh or 0 g.
       lines.push(
-        sumLine("Saved", null, "Not measured: no Full and Stooped timings in view"),
+        sumLine("Saved", null, `Not measured: no Full and Stooped timings in view${t.unpairedRuns ? leftOut : ""}`),
         sumLine("Energy", null, "Not estimated: no measured Saved in view"),
         sumLine("Carbon", null, "Not estimated: no measured Saved in view"));
     }
@@ -1181,9 +1313,9 @@
     return [el("span", { class: "lab" }, main), el("span", { class: "sub lab" }, sub)];
   }
   // A cost figure. Dollars when any of Saved has a rate, with a bar of the share priced; "Not priced"
-  // for runners without a rate; "Not measured" for an older record, or when nothing measured was saved
-  // and some commands lack both timings. A zero estimate is never called free.
-  const costOfRun = (r) => ({ usd: usdOf(r), priced: pricedOf(r), realized: savedOf(r), unknown: r.savings.unknown, measured: cmpOf(r) ? 1 : 0 });
+  // for runners without a rate; "Not measured" for an older record, for a run with no paired command, or
+  // when nothing measured was saved and some commands lack both timings. A zero estimate is never called free.
+  const costOfRun = (r) => ({ usd: usdOf(r), priced: pricedOf(r), realized: savedOf(r), unknown: r.savings.unknown, measured: measuredOf(r) ? 1 : 0 });
   function costFigure({ usd: usdMicros, priced, realized, unknown, measured }) {
     if (!measured) return el("span", { class: "na", title: "No Full and Stooped timings: left out of the totals", text: "Not measured" });
     if (realized === 0) {
@@ -1243,9 +1375,9 @@
       el("td", { class: "c-cost" }, el("span", { class: "m-label", text: "Est. cost " }), costFigure(costOfRun(r))),
       el("td", { class: "c-saved" },
         el("span", { class: "m-label", text: "Saved " }),
-        cmpOf(r)
+        measuredOf(r)
           ? el("span", { class: "num", title: `${exact(s.realized_ms)}: ${dur(s.planner_ms)} in jobs not launched, ${dur(s.post_launch_ms)} in skipped commands`, text: dur(s.realized_ms) })
-          : el("span", { class: "na", title: "An older record: its own figure is shown in its details and left out of the totals", text: "Not measured" }),
+          : el("span", { class: "na", title: cmpOf(r) ? "No command in this attempt has both timings: left out of the totals" : "An older record: its own figure is shown in its details and left out of the totals", text: "Not measured" }),
         s.unknown ? el("span", { class: "gapnote", title: `${plural(s.unknown, "command")} without both timings: ${s.unknown === 1 ? "its" : "their"} time is unknown and left out of Saved, and the rest of this run still counts.`, text: `${count(s.unknown)} untimed, left out` }) : null),
       shadow ? el("td", { class: "c-shadow" }, el("span", { class: "m-label", text: "Historical shadow " }), el("span", { class: s.projected_ms ? "num" : "num soft", title: exact(s.projected_ms), text: dur(s.projected_ms) })) : null,
       el("td", { class: "c-gaps" }, gapsCell(r)));
@@ -1258,12 +1390,17 @@
   function avoidedFacts(r) {
     const s = r.savings;
     const old = !cmpOf(r);
+    const aside = [
+      s.projected_ms ? ["Historical shadow estimate, not added", dur(s.projected_ms), "aside"] : null,
+      s.projected_ms || s.overlap_commands ? ["Counted once, as skips", count(s.overlap_commands)] : null,
+    ];
+    // Nothing paired: Saved is not measured, so no zero stands in for it. A measured zero shows 0 s.
+    if (!old && !measuredOf(r)) return facts("Saved", [["Total saved", el("span", { class: "na", text: "Not measured" }), "sum"], ...aside].filter(Boolean));
     return facts(old ? "Older measure, not counted" : "Saved", [
       ["Jobs not launched", dur(s.planner_ms)],
       ["Commands skipped", dur(s.post_launch_ms)],
       [old ? "Older figure" : "Total saved", dur(s.realized_ms), old ? "aside" : "sum"],
-      s.projected_ms ? ["Historical shadow estimate, not added", dur(s.projected_ms), "aside"] : null,
-      s.projected_ms || s.overlap_commands ? ["Counted once, as skips", count(s.overlap_commands)] : null,
+      ...aside,
     ].filter(Boolean), old ? "old" : null);
   }
   function costFacts(r) {
@@ -1271,8 +1408,8 @@
     const s = r.savings;
     return facts("Estimated cost saved", [
       ["Total", costFigure(costOfRun(r)), "sum"],
-      cmpOf(r) ? ["Priced time", dur(pricedOf(r))] : null,
-      cmpOf(r) ? ["Saved, not priced", dur(unpricedOf(r))] : null,
+      measuredOf(r) ? ["Priced time", dur(pricedOf(r))] : null,
+      measuredOf(r) ? ["Saved, not priced", dur(unpricedOf(r))] : null,
       s.projected_ms ? ["Historical shadow, priced", c && c.projected_priced_ms ? `${money(c.projected_usd_micros)} for ${dur(c.projected_priced_ms)}` : "not priced", "aside"] : null,
       s.projected_ms ? ["Historical shadow, not priced", dur(c ? c.projected_unpriced_ms : s.projected_ms), "aside"] : null,
     ].filter(Boolean));
@@ -1434,11 +1571,12 @@
   }
 
   function sorter(a, b) {
-    // Older records, with no Saved of their own in the totals, sort below every measured one.
-    const saved = (r) => (cmpOf(r) ? r.savings.realized_ms : -1);
+    // Older records and runs with no paired command, with no Saved of their own in the totals, sort below every
+    // measured one, a measured zero included.
+    const saved = (r) => (measuredOf(r) ? r.savings.realized_ms : -1);
     if (order.key === "saved") return order.dir * (saved(a) - saved(b)) || -chrono(a, b);
     // Not priced sorts below a priced zero, so "most first" never leads with an unknown.
-    const worth = (r) => (pricedOf(r) > 0 || (cmpOf(r) && r.savings.realized_ms === 0 && !r.savings.unknown) ? usdOf(r) : -1);
+    const worth = (r) => (pricedOf(r) > 0 || (measuredOf(r) && r.savings.realized_ms === 0 && !r.savings.unknown) ? usdOf(r) : -1);
     if (order.key === "cost") return order.dir * (worth(a) - worth(b)) || -chrono(a, b);
     return order.dir * chrono(a, b);
   }
@@ -1481,8 +1619,36 @@
     row.querySelector(".toggle")?.focus({ preventScroll: true });
   }
 
+  // ---------- keyboard focus across a redraw ----------
+  // A page of older runs redraws the report behind a reader who may be on one of its links or buttons, and the
+  // nodes drawn again are new ones. The control that had focus is found again inside the nearest block that
+  // keeps its id (a row, a run's details, a breakdown, the strip): by its kind, its address and its class, and
+  // its place among the controls that look the same. A control that is no longer drawn leaves focus where the
+  // browser puts it, and one that is not redrawn is never touched.
+  const lookOf = (node) => `${node.localName}|${node.getAttribute("href") ?? ""}|${node.getAttribute("class") ?? ""}`;
+  const alike = (home, node) => [...home.querySelectorAll(node.localName)].filter((x) => lookOf(x) === lookOf(node));
+  let redrawing = false;
+  function keepFocus(draw) {
+    if (redrawing) return draw();
+    const at = document.activeElement;
+    const home = at && !at.id && byId("main")?.contains(at) ? at.parentElement.closest("[id]") : null;
+    const held = home ? { at, home: home.id, nth: alike(home, at).indexOf(at) } : null;
+    redrawing = true;
+    try {
+      draw();
+    } finally {
+      redrawing = false;
+    }
+    if (!held || held.at.isConnected) return;
+    const now = byId(held.home);
+    if (now) alike(now, held.at)[held.nth]?.focus({ preventScroll: true });
+  }
+
   // ---------- everything ----------
   function renderAll() {
+    keepFocus(drawAll);
+  }
+  function drawAll() {
     const rows = [...store.values()].filter(matches);
     const t = sum(rows);
     current = { rows, t };
@@ -1496,6 +1662,8 @@
     byId("f-clear").disabled = !filtering();
     byId("statement").hidden = !has;
     renderBand(t, rows);
+    renderWindow(rows);
+    renderCovers(rows, t);
     renderTally(t);
     renderCoverage();
     renderFiltered(rows);
@@ -1582,4 +1750,6 @@
   window.addEventListener("popstate", arrive);
   window.addEventListener("hashchange", arrive);
   if (start.section) requestAnimationFrame(() => show(start.section));
+  // The first page is drawn. Older ones follow on their own.
+  if (!single && base) autoLoad();
 })();

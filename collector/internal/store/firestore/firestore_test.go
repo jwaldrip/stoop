@@ -3,11 +3,13 @@ package firestorestore
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -172,6 +174,68 @@ func TestIndexesCoverQueryShapes(t *testing.T) {
 	requireIndex(asc("day"), asc("established"), asc("source"), asc("work_baseline_ms"), asc("work_jobs"), asc("work_ms"))
 }
 
+// Firestore answers a SUM only from a composite index on the filter fields and
+// exactly the summed fields. Sums and aggregateChunk read firstSums and
+// secondSums, so those lists must stay equal to what indexes.json declares for
+// a project: a changed group needs a new index, and a deploy without it would
+// fail every badge read. TestIndexesCoverQueryShapes pins the declared indexes;
+// this pins the fields the queries use to them.
+func TestSumGroupsAreIndexed(t *testing.T) {
+	b, err := os.ReadFile("indexes.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var index struct {
+		Indexes []struct {
+			Collection string `json:"collectionGroup"`
+			Scope      string `json:"queryScope"`
+			Fields     []struct {
+				Path  string `json:"fieldPath"`
+				Order string `json:"order"`
+			} `json:"fields"`
+		} `json:"indexes"`
+	}
+	if err := json.Unmarshal(b, &index); err != nil {
+		t.Fatal(err)
+	}
+	declared := map[string]bool{}
+	for _, entry := range index.Indexes {
+		if entry.Collection != "jobs" || entry.Scope != "COLLECTION" {
+			continue
+		}
+		fields := make([]string, len(entry.Fields))
+		for i, f := range entry.Fields {
+			fields[i] = f.Path + ":" + f.Order
+		}
+		declared[strings.Join(fields, ",")] = true
+	}
+	for _, group := range [][]string{firstSums, secondSums} {
+		sums := append([]string(nil), group...)
+		sort.Strings(sums)
+		want := "day:ASCENDING,pkey:ASCENDING,source:ASCENDING"
+		for _, name := range sums {
+			want += "," + name + ":ASCENDING"
+		}
+		if !declared[want] {
+			t.Errorf("no jobs index for the SUM group %v: want %s", group, want)
+		}
+	}
+}
+
+// A filter that names no project selects every project's jobs. Sums refuses it
+// before it uses the client, which this store does not have.
+func TestSumsRefusesAFilterWithNoProject(t *testing.T) {
+	defer func() {
+		if recover() != nil {
+			t.Fatal("Sums used the client before it refused the filter")
+		}
+	}()
+	_, err := New(nil).Sums(context.Background(), store.Filter{Source: store.CI, Days: []string{"2026-12-02"}})
+	if !errors.Is(err, store.ErrBadDoc) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
 func TestEmulatorContract(t *testing.T) {
 	host := os.Getenv("FIRESTORE_EMULATOR_HOST")
 	if host == "" {
@@ -242,6 +306,7 @@ func TestEmulatorContract(t *testing.T) {
 	}
 	// The mixed reports fall inside the same window as the legacy-only read.
 	storetest.WorkContract(t, db)
+	storetest.SumsContract(t, db)
 	filter := store.Filter{PKey: "proof", Source: store.CI, Days: days}
 	aggregate, err := db.Aggregate(ctx, filter)
 	if err != nil || aggregate.Jobs != 1 || aggregate.Counters.Checks != 1 {

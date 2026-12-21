@@ -305,6 +305,121 @@ func TestDashboardSourcesStayInsideTheirPolicy(t *testing.T) {
 	}
 }
 
+// The page loads older pages on its own, which is bounded by what its script can do at all: history
+// comes only through the one request helper, nothing waits and tries again, and nothing navigates, so a
+// refused or limited request stops the loading and only the reader's own button asks again. Go cannot run
+// the script, so these pin its source; site/test/hosted-dashboard.browser.test.mjs drives the same rules
+// in a browser, with a refused cursor, a 429, a lost sign-in and the page cap.
+func TestDashboardLoadsOlderPagesOnlyWithinItsBounds(t *testing.T) {
+	js, _ := dashboardFiles.ReadFile("dashboard.js")
+	src := string(js)
+	if !strings.Contains(src, "const AUTO_PAGES = 25;") {
+		t.Error("loading older pages on its own is not capped at 25 pages")
+	}
+	for _, banned := range []string{"setTimeout(", "setInterval(", "location.assign", "location.replace", "location.href", "window.location", "document.location", "window.open("} {
+		if strings.Contains(src, banned) {
+			t.Errorf("script uses %s: loading must not retry by itself or send the reader anywhere", banned)
+		}
+	}
+	// One request for history pages (fetchPage, behind loadOlder and reloadNewest) and one for signing out.
+	if n := strings.Count(src, "await fetch("); n != 2 {
+		t.Errorf("script has %d fetch calls, want 2: another would be a request path that skips the loading rules", n)
+	}
+}
+
+// Every total says which rows it covers, and the facts it states live in more than one place: the page's
+// own words must name the same numbers as the constants that make them true.
+func TestDashboardStatesWhatItsTotalsCover(t *testing.T) {
+	js, _ := dashboardFiles.ReadFile("dashboard.js")
+	page, _ := dashboardFiles.ReadFile("dashboard.html")
+	src, doc := string(js), string(page)
+	for _, want := range []string{
+		"all branches and workflows.", "loaded to the oldest page; attempts published since this page opened may not be included.",
+		"partial: older attempts not loaded.", "Saved, gross", "Last ${WINDOW_DAYS} UTC days", "is a different measurement",
+		"not measured, as no command in the", "no command with both timings and ",
+		"no command in view has both timings", "no command in this attempt has both timings",
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("script no longer says %q", want)
+		}
+	}
+	// A run with no paired command is not measured, and the notes say it shows that instead of 0 s.
+	if !strings.Contains(doc, "is not measured, and shows Not measured instead of 0 s") {
+		t.Error("the page's notes do not say a run with no paired command is not measured")
+	}
+	pages := regexp.MustCompile(`const AUTO_PAGES = ([0-9]+);`).FindStringSubmatch(src)
+	days := regexp.MustCompile(`const WINDOW_DAYS = ([0-9]+);`).FindStringSubmatch(src)
+	if pages == nil || days == nil {
+		t.Fatal("script does not name AUTO_PAGES and WINDOW_DAYS")
+	}
+	if !strings.Contains(doc, "after "+pages[1]+" older pages") {
+		t.Errorf("the page's notes do not say it stops after %s older pages", pages[1])
+	}
+	if !strings.Contains(doc, "<dt>Last "+days[1]+" UTC days</dt>") {
+		t.Errorf("the page's notes do not describe the last %s UTC days", days[1])
+	}
+}
+
+// Reaching the oldest page is not a promise that every attempt is loaded. Each history page is read on its
+// own, after the last sort key of the one before it, and an attempt published while the pages load (or after
+// the first page was drawn) can be in none of them, so a null cursor ends the list without ending the doubt.
+// Nothing the page says may call the totals complete or claim every attempt, and the caveat stays beside the
+// claim it limits, in the script's statements and in the notes.
+func TestDashboardNeverClaimsEveryAttemptIsLoaded(t *testing.T) {
+	js, _ := dashboardFiles.ReadFile("dashboard.js")
+	page, _ := dashboardFiles.ReadFile("dashboard.html")
+	claim := regexp.MustCompile(`(?i)every attempt the report keeps|Coverage: complete|complete, every|holds every attempt|until it holds every|is every attempt|says whether that is every`)
+	for name, b := range map[string][]byte{"dashboard.js": js, "dashboard.html": page} {
+		if m := claim.Find(b); m != nil {
+			t.Errorf("%s still claims completeness: %q", name, m)
+		}
+	}
+	if n := strings.Count(strings.ToLower(string(js)), "attempts published since this page opened may not be included"); n != 2 {
+		t.Errorf("script states the caveat %d times, want 2 (the coverage statement and the loading note)", n)
+	}
+	if !strings.Contains(string(page), "may be missing even when the oldest page was reached") {
+		t.Error("the page's notes do not say an attempt can be missing after the oldest page was reached")
+	}
+}
+
+// A long workflow name or branch search is named in the headline, in the statement above every block of
+// totals and in the last 30 days line, and the band that holds the headline clips what overflows it. Each of
+// them wraps anywhere, as the filter strip does, so no value can force a sideways scroll or be cut off.
+func TestDashboardWrapsWhatTheFiltersName(t *testing.T) {
+	css, _ := dashboardFiles.ReadFile("dashboard.css")
+	bare := regexp.MustCompile(`(?s)/\*.*?\*/`).ReplaceAllString(string(css), "")
+	rule := regexp.MustCompile(`([^{}]+)\{([^{}]*)\}`)
+	wraps := regexp.MustCompile(`overflow-wrap:\s*anywhere`)
+	for _, class := range []string{".scope", ".covers", ".window", ".filtered p"} {
+		found := false
+		for _, r := range rule.FindAllStringSubmatch(bare, -1) {
+			for _, selector := range strings.Split(r[1], ",") {
+				if strings.TrimSpace(selector) == class && wraps.MatchString(r[2]) {
+					found = true
+				}
+			}
+		}
+		if !found {
+			t.Errorf("no rule gives %s overflow-wrap: anywhere", class)
+		}
+	}
+}
+
+// Saved is gross, with Stoop's own time left on, and the README badge's figure is a different measurement.
+// No word on the page, in its script, its notes or its labels, calls any figure here net.
+func TestDashboardNeverCallsAFigureNet(t *testing.T) {
+	net := regexp.MustCompile(`(?i)\bnet\b`)
+	for _, name := range []string{"dashboard.html", "dashboard.js", "dashboard.css"} {
+		b, err := dashboardFiles.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m := net.Find(b); m != nil {
+			t.Errorf("%s says %q", name, m)
+		}
+	}
+}
+
 func TestDashboardBrandCopiesMatchTheirSources(t *testing.T) {
 	for copy, source := range map[string]string{
 		"dashboard-logo.svg": "../../../assets/stoop-logo-on-light.svg",

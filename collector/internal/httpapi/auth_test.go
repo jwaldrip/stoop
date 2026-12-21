@@ -385,6 +385,11 @@ func (s *countingAuthStore) Aggregate(ctx context.Context, f store.Filter) (stor
 	return s.Store.Aggregate(ctx, f)
 }
 
+func (s *countingAuthStore) Sums(ctx context.Context, f store.Filter) (store.Sums, error) {
+	s.calls++
+	return s.Store.Sums(ctx, f)
+}
+
 func (s *countingAuthStore) HasProject(ctx context.Context, key string) (bool, error) {
 	s.calls++
 	return s.Store.HasProject(ctx, key)
