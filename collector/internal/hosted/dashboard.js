@@ -289,10 +289,17 @@
   const chrono = (a, b) => a.run.started_at - b.run.started_at || a.run.attempt - b.run.attempt || a.run.id - b.run.id;
   const unread = (t) => t.partial + t.unavailable + t.pending;
   const hasGap = (r) => r.savings.unknown + r.savings.unverified + r.savings.conflicts + unread(r.totals) > 0;
-  // Measured: a version 2 record with its Full and Stooped comparison. Only measured records add to the
-  // totals; a version 1 record's older saved figure, or a record with no comparison, is left out of
-  // them and counted as left out, never as zero.
+  // Compared: a version 2 record with its Full and Stooped comparison. Measured: a compared record whose
+  // comparison holds at least one command with both timings. Only measured records add to the totals. A
+  // version 1 record's older saved figure, or a record with no comparison, is left out of them and counted
+  // as left out. A comparison that holds only commands without both timings measures nothing either, so
+  // its run is counted as unpaired and its commands stay counted as not paired. None of them is zero: a
+  // measured zero is a run whose paired commands all ran.
   const cmpOf = (r) => (r.v === 2 && r.comparison ? r.comparison : null);
+  const measuredOf = (r) => {
+    const c = cmpOf(r);
+    return c !== null && c.matched > 0 ? c : null;
+  };
   const savedOf = (r) => (cmpOf(r) ? r.savings.realized_ms : 0);
   const costOf = (r) => (cmpOf(r) ? r.cost : null);
   const pricedOf = (r) => costOf(r)?.priced_ms ?? 0;
@@ -344,24 +351,27 @@
     const t = {
       runs: rows.length, realized: 0, planner: 0, post: 0, projected: 0, overlap: 0, unknown: 0, unverified: 0, conflicts: 0, jobs: 0, first: null, last: null,
       usd: 0, priced: 0, unpriced: 0, pusd: 0, ppriced: 0, punpriced: 0, gappy: 0, unpricedRuns: 0, dark: 0, attention: 0,
-      without: 0, with: 0, matched: 0, unmatched: 0, measured: 0, left: 0,
+      without: 0, with: 0, matched: 0, unmatched: 0, measured: 0, unpairedRuns: 0, left: 0,
     };
     for (const k of [...COUNTS, ...TIMES]) t[k] = 0;
     for (const r of rows) {
       const s = r.savings;
       const c = cmpOf(r);
       if (c) {
-        t.measured += 1;
-        t.realized += s.realized_ms;
-        t.planner += s.planner_ms;
-        t.post += s.post_launch_ms;
-        t.without += c.without_ms;
-        t.with += c.with_ms;
-        t.matched += c.matched;
+        // The commands without both timings are counted in every compared run, so none hides them.
         t.unmatched += c.unmatched;
-        t.usd += r.cost.usd_micros;
-        t.priced += r.cost.priced_ms;
-        t.unpriced += r.cost.unpriced_ms;
+        if (c.matched > 0) {
+          t.measured += 1;
+          t.realized += s.realized_ms;
+          t.planner += s.planner_ms;
+          t.post += s.post_launch_ms;
+          t.without += c.without_ms;
+          t.with += c.with_ms;
+          t.matched += c.matched;
+          t.usd += r.cost.usd_micros;
+          t.priced += r.cost.priced_ms;
+          t.unpriced += r.cost.unpriced_ms;
+        } else t.unpairedRuns += 1;
       } else t.left += 1;
       // Historical shadow estimates stay apart: priced only where a version 2 record priced them.
       t.projected += s.projected_ms;
@@ -582,9 +592,16 @@
   }
   const ofFull = (saved, full) => (full > 0 ? `${pct(saved, full)} of Full` : "");
   const pairedText = (matched, unmatched) => `${count(matched)} of ${plural(matched + unmatched, "command")} paired`;
+  // Why there is no Saved beside "Not measured": no command has both timings, or the records carry none.
+  function notMeasuredNote(t) {
+    if (t.unpairedRuns) return single ? "no command in this attempt has both timings" : "no command in view has both timings";
+    return t.left ? "these records carry no Full and Stooped timings" : "";
+  }
+  // The pairing line. It stays when nothing is measured, so the commands without both timings are counted
+  // and "0 of 6 commands paired" is never hidden behind "Not measured".
   function coverText(t) {
     const parts = [];
-    if (t.measured) parts.push(pairedText(t.matched, t.unmatched));
+    if (t.matched + t.unmatched > 0) parts.push(pairedText(t.matched, t.unmatched));
     if (t.left) parts.push(`${plural(t.left, single ? "older record" : "older run")} left out`);
     return parts.join("; ");
   }
@@ -629,7 +646,7 @@
       const d = dayOf(r.run.started_at);
       return d >= startDay && d <= today;
     });
-    const paired = inside.filter((r) => (cmpOf(r)?.matched ?? 0) > 0);
+    const paired = inside.filter((r) => measuredOf(r) !== null);
     const left = inside.length - paired.length;
     let what;
     if (!inside.length) what = filtering() ? "no run attempt matches the filters." : "no run attempts started.";
@@ -658,7 +675,7 @@
     saved.classList.toggle("word", !t.measured);
     saved.title = t.measured ? `${exact(t.realized)}: Full minus Stooped` : "";
     saved.dataset.ms = t.measured ? String(t.realized) : "";
-    byId("saved-note").textContent = t.measured ? (single ? "Saved" : "Saved, gross") : t.left ? "these records carry no Full and Stooped timings" : "";
+    byId("saved-note").textContent = t.measured ? (single ? "Saved" : "Saved, gross") : notMeasuredNote(t);
     byId("cmp-pct").textContent = t.measured ? ofFull(t.realized, t.without) : "";
     byId("cmp-cover").textContent = coverText(t);
     byId("cmp-meter").hidden = !t.measured;
@@ -695,9 +712,11 @@
     // A command without both timings may have run, been skipped, or sat in a job the planner left out.
     // Only its own time is unknown, so only it is left out.
     if (rows.length && t.unknown) {
+      // With nothing measured there is no rest of a run to count.
+      const rest = t.measured ? `; the rest of ${t.unknown === 1 ? "its run" : "each run"} still counts` : "";
       parts.push(t.unknown === 1
-        ? "1 command without both timings is left out of the totals; the rest of its run still counts."
-        : `${count(t.unknown)} commands without both timings are left out of the totals; the rest of each run still counts.`);
+        ? `1 command without both timings is left out of the totals${rest}.`
+        : `${count(t.unknown)} commands without both timings are left out of the totals${rest}.`);
     }
     const scope = byId("scope");
     scope.replaceChildren();
@@ -941,7 +960,7 @@
       g.realized += savedOf(r);
       g.usd += usdOf(r);
       g.priced += pricedOf(r);
-      if (cmpOf(r)) {
+      if (measuredOf(r)) {
         g.measured += 1;
         g.planner += r.savings.planner_ms;
       }
@@ -1163,6 +1182,7 @@
     const untimed = s.unknown ? `; ${plural(s.unknown, "command")} without both timings, left out` : "";
     const c = cmpOf(r);
     if (!c) return `${stamp(u.started_at, true)} UTC · run ${u.id}, attempt ${u.attempt}${ref}: an older record with no Full and Stooped timings, left out of the totals.`;
+    if (!c.matched) return `${stamp(u.started_at, true)} UTC · run ${u.id}, attempt ${u.attempt}${ref}: not measured, as no command has both timings; left out of the totals.`;
     const priced = pricedOf(r) > 0 ? `, est. ${money(usdOf(r))}` : s.realized_ms ? ", not priced" : "";
     return `${stamp(u.started_at, true)} UTC · run ${u.id}, attempt ${u.attempt}${ref}: Full ${dur(c.without_ms)}, Stooped ${dur(c.with_ms)}, Saved ${dur(s.realized_ms)}${priced} (${dur(s.planner_ms)} not launched, ${dur(s.post_launch_ms)} skipped)${s.projected_ms ? `; historical shadow ${dur(s.projected_ms)}` : ""}${untimed}.`;
   }
@@ -1194,14 +1214,15 @@
       const k = keyOf(r);
       const x0 = f.left + i * slot;
       const bx = x0 + (slot - bar) / 2;
-      const old = !cmpOf(r);
+      const old = !measuredOf(r);
       const hp = old ? 0 : baseY - y(s.planner_ms);
       const hq = old ? 0 : baseY - y(s.post_launch_ms);
       const parts = [sv("rect", { class: "hit", x: x0, y: f.top, width: slot, height: f.height - f.top - f.bottom })];
       if (hp > 0) parts.push(sv("rect", { class: "a-planner", x: bx, y: baseY - hp, width: bar, height: hp }));
       if (hq > 0) parts.push(sv("rect", { class: "a-post", x: bx, y: baseY - hp - hq, width: bar, height: hq }));
       if (s.projected_ms > 0) parts.push(sv("rect", { class: "b-shadow", x: bx, y: y(s.projected_ms), width: bar, height: baseY - y(s.projected_ms) }));
-      // An older record has no Full and Stooped timings, so it draws as a hollow mark at the base.
+      // A run with no Full and Stooped timings, an older record or one with no command that has both
+      // timings, draws as a hollow mark at the base: a measured zero draws nothing.
       if (old) parts.push(sv("rect", { class: "m-old", x: bx, y: baseY - 3, width: bar, height: 3 }));
       if (hasGap(r)) parts.push(sv("circle", { class: "m-gap", cx: x0 + slot / 2, cy: baseY + 6, r: Math.max(1.2, Math.min(3, slot / 3)) }));
       const slotG = sv("g", { class: `slot${k === open ? " sel" : ""}`, data: { key: k } }, parts);
@@ -1250,17 +1271,20 @@
       return;
     }
     const lines = [];
+    const left = [t.left ? plural(t.left, "older run") : null, t.unknown ? plural(t.unknown, "untimed command") : null].filter(Boolean);
+    const leftOut = left.length ? `; left out: ${left.join(", ")}` : "";
     if (t.measured) {
       const hours = hoursOf(t.realized);
       const energy = kwhOf(t.realized);
-      const left = [t.left ? plural(t.left, "older run") : null, t.unknown ? plural(t.unknown, "untimed command") : null].filter(Boolean);
       lines.push(
-        sumLine("Saved", `${hours}\u00a0h`, `${dur(t.realized)} across ${plural(t.measured, "measured run")} in view${left.length ? `; left out: ${left.join(", ")}` : ""}`),
+        sumLine("Saved", `${hours}\u00a0h`, `${dur(t.realized)} across ${plural(t.measured, "measured run")} in view${leftOut}`),
         sumLine("Energy", kwhText(energy), `${hours} h × ${ENERGY_W} W ÷ 1,000`, { formula: true }),
         sumLine("Carbon", co2Text(energy * GRID_G), `${sig(energy, 3)} kWh × ${GRID_G} g CO2e/kWh`, { formula: true }));
     } else {
+      // Runs whose commands could not be paired measured nothing, and the commands left without both timings
+      // are still named beside it, as they are when other runs were measured. Never 0 h, 0 kWh or 0 g.
       lines.push(
-        sumLine("Saved", null, "Not measured: no Full and Stooped timings in view"),
+        sumLine("Saved", null, `Not measured: no Full and Stooped timings in view${t.unpairedRuns ? leftOut : ""}`),
         sumLine("Energy", null, "Not estimated: no measured Saved in view"),
         sumLine("Carbon", null, "Not estimated: no measured Saved in view"));
     }
@@ -1289,9 +1313,9 @@
     return [el("span", { class: "lab" }, main), el("span", { class: "sub lab" }, sub)];
   }
   // A cost figure. Dollars when any of Saved has a rate, with a bar of the share priced; "Not priced"
-  // for runners without a rate; "Not measured" for an older record, or when nothing measured was saved
-  // and some commands lack both timings. A zero estimate is never called free.
-  const costOfRun = (r) => ({ usd: usdOf(r), priced: pricedOf(r), realized: savedOf(r), unknown: r.savings.unknown, measured: cmpOf(r) ? 1 : 0 });
+  // for runners without a rate; "Not measured" for an older record, for a run with no paired command, or
+  // when nothing measured was saved and some commands lack both timings. A zero estimate is never called free.
+  const costOfRun = (r) => ({ usd: usdOf(r), priced: pricedOf(r), realized: savedOf(r), unknown: r.savings.unknown, measured: measuredOf(r) ? 1 : 0 });
   function costFigure({ usd: usdMicros, priced, realized, unknown, measured }) {
     if (!measured) return el("span", { class: "na", title: "No Full and Stooped timings: left out of the totals", text: "Not measured" });
     if (realized === 0) {
@@ -1351,9 +1375,9 @@
       el("td", { class: "c-cost" }, el("span", { class: "m-label", text: "Est. cost " }), costFigure(costOfRun(r))),
       el("td", { class: "c-saved" },
         el("span", { class: "m-label", text: "Saved " }),
-        cmpOf(r)
+        measuredOf(r)
           ? el("span", { class: "num", title: `${exact(s.realized_ms)}: ${dur(s.planner_ms)} in jobs not launched, ${dur(s.post_launch_ms)} in skipped commands`, text: dur(s.realized_ms) })
-          : el("span", { class: "na", title: "An older record: its own figure is shown in its details and left out of the totals", text: "Not measured" }),
+          : el("span", { class: "na", title: cmpOf(r) ? "No command in this attempt has both timings: left out of the totals" : "An older record: its own figure is shown in its details and left out of the totals", text: "Not measured" }),
         s.unknown ? el("span", { class: "gapnote", title: `${plural(s.unknown, "command")} without both timings: ${s.unknown === 1 ? "its" : "their"} time is unknown and left out of Saved, and the rest of this run still counts.`, text: `${count(s.unknown)} untimed, left out` }) : null),
       shadow ? el("td", { class: "c-shadow" }, el("span", { class: "m-label", text: "Historical shadow " }), el("span", { class: s.projected_ms ? "num" : "num soft", title: exact(s.projected_ms), text: dur(s.projected_ms) })) : null,
       el("td", { class: "c-gaps" }, gapsCell(r)));
@@ -1366,12 +1390,17 @@
   function avoidedFacts(r) {
     const s = r.savings;
     const old = !cmpOf(r);
+    const aside = [
+      s.projected_ms ? ["Historical shadow estimate, not added", dur(s.projected_ms), "aside"] : null,
+      s.projected_ms || s.overlap_commands ? ["Counted once, as skips", count(s.overlap_commands)] : null,
+    ];
+    // Nothing paired: Saved is not measured, so no zero stands in for it. A measured zero shows 0 s.
+    if (!old && !measuredOf(r)) return facts("Saved", [["Total saved", el("span", { class: "na", text: "Not measured" }), "sum"], ...aside].filter(Boolean));
     return facts(old ? "Older measure, not counted" : "Saved", [
       ["Jobs not launched", dur(s.planner_ms)],
       ["Commands skipped", dur(s.post_launch_ms)],
       [old ? "Older figure" : "Total saved", dur(s.realized_ms), old ? "aside" : "sum"],
-      s.projected_ms ? ["Historical shadow estimate, not added", dur(s.projected_ms), "aside"] : null,
-      s.projected_ms || s.overlap_commands ? ["Counted once, as skips", count(s.overlap_commands)] : null,
+      ...aside,
     ].filter(Boolean), old ? "old" : null);
   }
   function costFacts(r) {
@@ -1379,8 +1408,8 @@
     const s = r.savings;
     return facts("Estimated cost saved", [
       ["Total", costFigure(costOfRun(r)), "sum"],
-      cmpOf(r) ? ["Priced time", dur(pricedOf(r))] : null,
-      cmpOf(r) ? ["Saved, not priced", dur(unpricedOf(r))] : null,
+      measuredOf(r) ? ["Priced time", dur(pricedOf(r))] : null,
+      measuredOf(r) ? ["Saved, not priced", dur(unpricedOf(r))] : null,
       s.projected_ms ? ["Historical shadow, priced", c && c.projected_priced_ms ? `${money(c.projected_usd_micros)} for ${dur(c.projected_priced_ms)}` : "not priced", "aside"] : null,
       s.projected_ms ? ["Historical shadow, not priced", dur(c ? c.projected_unpriced_ms : s.projected_ms), "aside"] : null,
     ].filter(Boolean));
@@ -1542,11 +1571,12 @@
   }
 
   function sorter(a, b) {
-    // Older records, with no Saved of their own in the totals, sort below every measured one.
-    const saved = (r) => (cmpOf(r) ? r.savings.realized_ms : -1);
+    // Older records and runs with no paired command, with no Saved of their own in the totals, sort below every
+    // measured one, a measured zero included.
+    const saved = (r) => (measuredOf(r) ? r.savings.realized_ms : -1);
     if (order.key === "saved") return order.dir * (saved(a) - saved(b)) || -chrono(a, b);
     // Not priced sorts below a priced zero, so "most first" never leads with an unknown.
-    const worth = (r) => (pricedOf(r) > 0 || (cmpOf(r) && r.savings.realized_ms === 0 && !r.savings.unknown) ? usdOf(r) : -1);
+    const worth = (r) => (pricedOf(r) > 0 || (measuredOf(r) && r.savings.realized_ms === 0 && !r.savings.unknown) ? usdOf(r) : -1);
     if (order.key === "cost") return order.dir * (worth(a) - worth(b)) || -chrono(a, b);
     return order.dir * chrono(a, b);
   }

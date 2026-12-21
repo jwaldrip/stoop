@@ -337,10 +337,15 @@ func TestDashboardStatesWhatItsTotalsCover(t *testing.T) {
 		"all branches and workflows.", "loaded to the oldest page; attempts published since this page opened may not be included.",
 		"partial: older attempts not loaded.", "Saved, gross", "Last ${WINDOW_DAYS} UTC days", "is a different measurement",
 		"not measured, as no command in the", "no command with both timings and ",
+		"no command in view has both timings", "no command in this attempt has both timings",
 	} {
 		if !strings.Contains(src, want) {
 			t.Errorf("script no longer says %q", want)
 		}
+	}
+	// A run with no paired command is not measured, and the notes say it shows that instead of 0 s.
+	if !strings.Contains(doc, "is not measured, and shows Not measured instead of 0 s") {
+		t.Error("the page's notes do not say a run with no paired command is not measured")
 	}
 	pages := regexp.MustCompile(`const AUTO_PAGES = ([0-9]+);`).FindStringSubmatch(src)
 	days := regexp.MustCompile(`const WINDOW_DAYS = ([0-9]+);`).FindStringSubmatch(src)

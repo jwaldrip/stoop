@@ -357,6 +357,12 @@ const bareRun = (id, start) => record({
   id, start, ref: "branch", event: "push", workflowId: 101, branch: "main", workflow: "CI",
   totals: { tracked: 1, commands: 2, ran: 2, command_ms: 4000, lookup_ms: 50, runner_ms: 300000 }, price: { share: 1, rate: 2000 }, compare: false,
 });
+// A comparison with nothing counted in it: no command was listed, so none has both timings and none is unpaired
+// either. A reporter that counts commands never emits one, and the page reads it as measuring nothing.
+const emptyRun = (id, start) => record({
+  id, start, ref: "branch", event: "push", workflowId: 101, branch: "main", workflow: "CI",
+  totals: { tracked: 1, commands: 0, lookup_ms: 0, runner_ms: 600000 }, price: { share: 1, rate: 2000 }, commands: [],
+});
 const MIX = {
   paired: [edge(7400000001, inWindow(5), 22000), edge(7400000002, inWindow(20), 33000)],
   unpaired: [unpairedRun(7400000003, inWindow(10)), unpairedRun(7400000004, inWindow(11, 7200))],
@@ -420,6 +426,15 @@ const FIXTURES = {
   windowOneUnmeasured: windowPage(MIX.unpaired[0]),
   // Attempts only before the window.
   windowOnlyBefore: windowPage(MIX.before),
+  // Nothing measured: two attempts whose comparison holds only commands without both timings, three each.
+  noneMeasured: windowPage(MIX.unpaired),
+  // The same, beside an older record and a version 2 record that carries no comparison.
+  noneMeasuredOlder: windowPage(MIX.unpaired, MIX.older, MIX.bare),
+  // A measured zero alone, and beside an attempt with no paired command.
+  zeroAlone: windowPage(MIX.zero),
+  zeroBeside: windowPage(MIX.zero, MIX.unpaired[0]),
+  // Nothing counted in the one comparison there is.
+  emptyComparison: windowPage(emptyRun(7700000001, inWindow(3))),
   // The breakdown changes order as the second page arrives.
   flip: flipPage(0),
   // Long names in the filters.
@@ -432,6 +447,10 @@ const costMicros = (rows) => rows.reduce((a, r) => a + (r.comparison ? r.cost.us
 const unpricedMs = (rows) => rows.reduce((a, r) => a + (r.comparison ? r.cost.unpriced_ms : 0), 0);
 const fmtN = (n) => new Intl.NumberFormat("en-US").format(n);
 const compared = (rows) => rows.filter((r) => r.comparison);
+// Measured: a comparison with at least one command that has both timings. A comparison that holds none, as the
+// reporter emits when only commands without both timings were counted, measures nothing, and nothing is not zero.
+const isMeasured = (r) => Boolean(r.comparison) && r.comparison.matched > 0;
+const measured = (rows) => rows.filter(isMeasured);
 const sumOf = (rows, key) => compared(rows).reduce((a, r) => a + r.comparison[key], 0);
 const msOf = (cdp, selector) => run(cdp, (s) => Number(document.querySelector(s)?.dataset.ms ?? NaN), selector);
 const microsOf = (cdp, selector) => run(cdp, (s) => Number(document.querySelector(s)?.dataset.micros ?? NaN), selector);
@@ -645,6 +664,33 @@ const spill = (cdp, selector) => run(cdp, (s) => [...document.querySelectorAll(s
   return { what: el.id || `${el.tagName.toLowerCase()}.${el.className}`, textRight: Math.round(text.right), boxRight: Math.round(box.right), screen: document.documentElement.clientWidth, over: el.scrollWidth - el.clientWidth };
 }).filter((m) => m.textRight > m.boxRight + 0.5 || m.textRight > m.screen + 0.5 || m.over > 1), selector);
 const windowLines = (cdp) => run(cdp, () => [...document.querySelectorAll("#window p")].map((p) => p.textContent));
+// The headline as a reader reads it: its state, the figure and what stands beside it, the pairing line, the
+// meter and bars, and the cost with its qualifier.
+const headlineOf = (cdp) => run(cdp, () => {
+  const saved = document.getElementById("saved");
+  return {
+    state: document.getElementById("compare").dataset.state, saved: saved.textContent, word: saved.classList.contains("word"), ms: saved.dataset.ms,
+    note: document.getElementById("saved-note").textContent, cover: document.getElementById("cmp-cover").textContent,
+    meter: !document.getElementById("cmp-meter").hidden, bars: document.querySelectorAll("#compare .pair").length,
+    cost: document.getElementById("cost").textContent, costNote: document.getElementById("cost-note").textContent,
+  };
+});
+// The breakdown's lines as drawn: each label with its figure and its reason.
+const tallyLines = (cdp) => run(cdp, () => Object.fromEntries([...document.querySelectorAll("#tally > div")].map((d) => [
+  d.querySelector("dt").textContent, [d.querySelector(".amt").textContent, d.querySelector(".why").textContent],
+])));
+// An opened run's blocks as drawn (in the list, or on the run's own page): each title with its lines.
+const factsOf = (cdp) => run(cdp, () => Object.fromEntries([...document.querySelectorAll("tr.detail .facts section, #attempt-summary .facts section")].map((s) => [
+  s.querySelector("h4").textContent, [...s.querySelectorAll("dl > div")].map((d) => [d.querySelector("dt").textContent, d.querySelector("dd").textContent]),
+])));
+// One run's row as drawn: its pair, its price, its Saved (and whether that is a figure), and its untimed note.
+const rowOf = (cdp, key) => run(cdp, (k) => {
+  const tr = document.querySelector(`#rows tr.run[data-key="${k}"]`);
+  return {
+    pair: tr.querySelector(".c-cmp").textContent, cost: tr.querySelector(".c-cost").textContent, saved: tr.querySelector(".c-saved .num, .c-saved .na").textContent,
+    figure: Boolean(tr.querySelector(".c-saved .num")), note: tr.querySelector(".gapnote")?.textContent ?? null,
+  };
+}, key);
 // Everything a reader can read: the page's text, and its titles, labels and alternative text.
 const wordsOf = (cdp) => run(cdp, () => {
   const out = [document.title];
@@ -1547,7 +1593,7 @@ test("the cost needs no input: there is no price field, and runs sort by their e
   assert.doesNotMatch(await run(cdp, () => document.getElementById("worth").textContent), /price per runner-minute/i);
   // Most first: priced runs by dollars, then priced zeros, then runs with nothing priced.
   await press(cdp, "#runs .sort[data-sort='cost']");
-  const worth = (r) => (r.comparison && (r.cost.priced_ms > 0 || (r.savings.realized_ms === 0 && !r.savings.unknown)) ? r.cost.usd_micros : -1);
+  const worth = (r) => (isMeasured(r) && (r.cost.priced_ms > 0 || (r.savings.realized_ms === 0 && !r.savings.unknown)) ? r.cost.usd_micros : -1);
   const shown = await keysShown(cdp);
   const values = shown.map((k) => worth(PAGE1.find((r) => keyOf(r) === k)));
   assert.deepEqual(values, values.slice().sort((a, b) => b - a));
@@ -1556,9 +1602,9 @@ test("the cost needs no input: there is no price field, and runs sort by their e
   assert.equal(await microsOf(cdp, "#cost"), costMicros(PAGE1), "sorting changes no total");
   assert.equal(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .c-cost .num`).textContent, shown[0]),
     new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: top.cost.usd_micros < 1e6 ? 4 : 2 }).format(top.cost.usd_micros / 1e6));
-  // By Saved: most first, older records with no Full and Stooped last.
+  // By Saved: most first, then older records with no Full and Stooped and runs with no paired command, last.
   await press(cdp, "#runs .sort[data-sort='saved']");
-  const saves = (await keysShown(cdp)).map((k) => PAGE1.find((r) => keyOf(r) === k)).map((r) => (r.comparison ? r.savings.realized_ms : -1));
+  const saves = (await keysShown(cdp)).map((k) => PAGE1.find((r) => keyOf(r) === k)).map((r) => (isMeasured(r) ? r.savings.realized_ms : -1));
   assert.deepEqual(saves, saves.slice().sort((a, b) => b - a));
   const unpricedRow = PAGE1.find((r) => r.v === 1 && r.savings.realized_ms > 0);
   assert.equal(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .c-cost`).textContent, keyOf(unpricedRow)), "Est. cost Not measured");
@@ -1590,7 +1636,7 @@ test("energy and carbon need no input: measured Saved at two averages, apart fro
   let s = await sumsOf(cdp);
   assert.deepEqual(Object.keys(s), ["Saved", "Energy", "Carbon", "Historical shadow estimate"]);
   assert.equal(s.Saved[0], `${hoursText(ms)}${NB}h`);
-  assert.match(s.Saved[1], new RegExp(` across ${compared(PAGE1).length} measured runs in view; left out: ${PAGE1.length - compared(PAGE1).length} older runs, ${untimedOf(PAGE1)} untimed commands$`));
+  assert.match(s.Saved[1], new RegExp(` across ${measured(PAGE1).length} measured runs in view; left out: ${PAGE1.length - compared(PAGE1).length} older runs, ${untimedOf(PAGE1)} untimed commands$`));
   assert.deepEqual(s.Energy, [kwhText(kwh), `${hoursText(ms)} h × 5.4 W ÷ 1,000`]);
   assert.deepEqual(s.Carbon, [co2Text(kwh * GRID_G), `${sig(kwh, 3)} kWh × 460 g CO2e/kWh`]);
   // Rounded, not wrong: the figure drawn is within two significant figures of the arithmetic.
@@ -1743,6 +1789,139 @@ test("older records with no Full and Stooped are left out and say so, never as z
   await press(cdp, "#rows tr.run .toggle");
   assert.match(await run(cdp, () => document.querySelector("tr.detail .old h4").textContent), /^Older measure, not counted$/);
   await shot(cdp, "history-uncompared");
+});
+
+// A run whose comparison holds only commands without both timings (the reporter emits one when none has a pair)
+// has no Full and no Stooped to take a difference of. Its commands are counted, but it measured nothing, and
+// nothing is not zero: that is for a run whose paired commands all ran.
+test("runs with no command that has both timings are not measured: the totals, the cost and the energy say so, never zero, and their commands stay counted", async () => {
+  const rows = FIXTURES.noneMeasured.rows;
+  assert.ok(rows.length === 2 && rows.every((r) => r.comparison.matched === 0 && r.comparison.unmatched === 3 && r.comparison.without_ms === 0 && r.savings.realized_ms === 0 && r.cost.usd_micros === 0));
+  const { cdp, problems, logged, requests } = await open(pages.noneMeasured);
+  await clean(cdp, problems, logged, requests);
+  // The headline has no figure, bars or meter, says why, and still counts every command that could not be paired.
+  assert.deepEqual(await headlineOf(cdp), {
+    state: "none", saved: "Not measured", word: true, ms: "", note: "no command in view has both timings", cover: "0 of 6 commands paired",
+    meter: false, bars: 0, cost: "Not measured", costNote: "no Full and Stooped timings in view",
+  });
+  const scope = await scopeOf(cdp);
+  assert.ok(scope.endsWith(" 6 commands without both timings are left out of the totals."), scope);
+  assert.doesNotMatch(scope, /the rest of each run|Gross:/);
+  // The breakdown and the energy say the same, and the energy still names what was left out beside it.
+  const tally = await tallyLines(cdp);
+  assert.deepEqual([tally.Saved, tally["Estimated cost saved"]], [["Not measured", "no Full and Stooped timings in view"], ["Not measured", "no Full and Stooped timings in view"]]);
+  assert.deepEqual(Object.keys(tally).filter((k) => ["Full", "Stooped", "Older runs", "Saved, not priced", "Jobs not launched", "Commands skipped"].includes(k)), []);
+  assert.equal(tally["Evidence gaps"][1], "6 untimed commands, 0 unverified and 0 conflicting receipts; only that work is left out");
+  assert.deepEqual(await sumsOf(cdp), {
+    Saved: [null, "Not measured: no Full and Stooped timings in view; left out: 6 untimed commands"],
+    Energy: [null, "Not estimated: no measured Saved in view"],
+    Carbon: [null, "Not estimated: no measured Saved in view"],
+  });
+  // Nothing above the runs reads as a measured zero.
+  assert.doesNotMatch(await run(cdp, () => ["top", "worth"].map((id) => document.getElementById(id).textContent).join(" ")), /\b0 s\b|\$0\.00|\b0\s*h\b|\b0\s*kWh\b|\b0\s*g\s*CO2e/);
+  // Each run says the same for itself: no figure, no pair, no price, a hollow mark in the chart.
+  for (const r of rows) {
+    assert.deepEqual(await rowOf(cdp, keyOf(r)), { pair: "Not paired", cost: "Est. cost Not measured", saved: "Not measured", figure: false, note: "3 untimed, left out" }, keyOf(r));
+  }
+  assert.equal(await run(cdp, () => document.querySelectorAll("#plot-runs .m-old").length), rows.length, "a hollow mark for each, where a measured zero draws nothing");
+  // Opened, a run shows no zero of its own either, and its commands stay counted.
+  await press(cdp, `#rows tr.run[data-key="${keyOf(rows[0])}"] .toggle`);
+  const facts = await factsOf(cdp);
+  assert.deepEqual([facts.Saved, facts["Estimated cost saved"]], [[["Total saved", "Not measured"]], [["Total", "Not measured"]]]);
+  assert.equal(facts.Evidence[0][1], "3", "Commands without both timings");
+  assert.match(await run(cdp, () => document.querySelector("tr.detail .cmp-facts").textContent), /Not measured: no command in this attempt has both timings\./);
+  await shot(cdp, "history-none-measured");
+  // The run's own page says it of the attempt.
+  const mine = MIX.unpaired[0];
+  const one = await open(pages.windowOneUnmeasured, `${HISTORY}/runs/${mine.run.id}/attempts/1`);
+  await clean(one.cdp, one.problems, one.logged, one.requests);
+  assert.deepEqual(await headlineOf(one.cdp), {
+    state: "none", saved: "Not measured", word: true, ms: "", note: "no command in this attempt has both timings", cover: "0 of 3 commands paired",
+    meter: false, bars: 0, cost: "Not measured", costNote: "no Full and Stooped timings in view",
+  });
+  const own = await factsOf(one.cdp);
+  assert.deepEqual([own.Saved, own["Estimated cost saved"]], [[["Total saved", "Not measured"]], [["Total", "Not measured"]]]);
+  // Older records beside them are counted as left out, apart from the commands that could not be paired.
+  const older = await open(pages.noneMeasuredOlder);
+  await clean(older.cdp, older.problems, older.logged, older.requests);
+  assert.deepEqual(await run(older.cdp, () => [document.getElementById("saved").textContent, document.getElementById("saved-note").textContent, document.getElementById("cmp-cover").textContent]),
+    ["Not measured", "no command in view has both timings", "0 of 6 commands paired; 2 older runs left out"]);
+  assert.equal((await sumsOf(older.cdp)).Saved[1], "Not measured: no Full and Stooped timings in view; left out: 2 older runs, 6 untimed commands");
+  assert.equal((await tallyLines(older.cdp))["Older runs"][0], "2");
+});
+
+test("a measured zero is still zero, alone and beside a run with no paired command, which is not", async () => {
+  const zero = MIX.zero;
+  assert.deepEqual([zero.comparison.matched, zero.comparison.unmatched, zero.comparison.without_ms === zero.comparison.with_ms, zero.savings.realized_ms], [1, 0, true, 0]);
+  const alone = await open(pages.zeroAlone);
+  await clean(alone.cdp, alone.problems, alone.logged, alone.requests);
+  assert.deepEqual(await headlineOf(alone.cdp), {
+    state: "paired", saved: "0 s", word: false, ms: "0", note: "Saved, gross", cover: "1 of 1 command paired",
+    meter: true, bars: 1, cost: "$0.00", costNote: "nothing saved in view",
+  });
+  assert.deepEqual(await sumsOf(alone.cdp), {
+    Saved: [`0${NB}h`, "0 s across 1 measured run in view"],
+    Energy: [`0${NB}kWh`, "0 h × 5.4 W ÷ 1,000"],
+    Carbon: [`0${NB}g${NB}CO2e`, "0 kWh × 460 g CO2e/kWh"],
+  });
+  assert.equal(await run(alone.cdp, () => document.querySelectorAll("#plot-runs .m-old").length), 0, "a measured zero draws no hollow mark");
+  assert.deepEqual(await rowOf(alone.cdp, keyOf(zero)), { pair: "Full 5.0 s, Stooped 5.0 s", cost: "Est. cost $0.00", saved: "0 s", figure: true, note: null });
+  await press(alone.cdp, `#rows tr.run[data-key="${keyOf(zero)}"] .toggle`);
+  const facts = await factsOf(alone.cdp);
+  assert.deepEqual([facts.Saved.at(-1), facts["Estimated cost saved"][0]], [["Total saved", "0 s"], ["Total", "$0.00"]]);
+  // Beside a run with no paired command the zero is still 0 s, and that run is the one that is not measured.
+  const beside = await open(pages.zeroBeside);
+  await clean(beside.cdp, beside.problems, beside.logged, beside.requests);
+  const head = await headlineOf(beside.cdp);
+  assert.deepEqual([head.state, head.saved, head.word, head.ms, head.note, head.cover, head.meter], ["paired", "0 s", false, "0", "Saved, gross", "1 of 4 commands paired", true]);
+  assert.deepEqual([head.cost, head.costNote], ["Not measured", "no measured saving to price"], "no saving to price, and commands left out, is not a price of $0.00");
+  assert.deepEqual(await sumsOf(beside.cdp), {
+    Saved: [`0${NB}h`, "0 s across 1 measured run in view; left out: 3 untimed commands"],
+    Energy: [`0${NB}kWh`, "0 h × 5.4 W ÷ 1,000"],
+    Carbon: [`0${NB}g${NB}CO2e`, "0 kWh × 460 g CO2e/kWh"],
+  });
+  assert.deepEqual(await rowOf(beside.cdp, keyOf(zero)), { pair: "Full 5.0 s, Stooped 5.0 s", cost: "Est. cost $0.00", saved: "0 s", figure: true, note: null });
+  assert.deepEqual(await rowOf(beside.cdp, keyOf(MIX.unpaired[0])), { pair: "Not paired", cost: "Est. cost Not measured", saved: "Not measured", figure: false, note: "3 untimed, left out" });
+  assert.equal(await run(beside.cdp, () => document.querySelectorAll("#plot-runs .m-old").length), 1, "a hollow mark for the run that is not measured only");
+  // Sorted by Saved, the measured zero stays above the run that is not measured, either way round.
+  await press(beside.cdp, "#runs .sort[data-sort='saved']");
+  assert.deepEqual(await keysShown(beside.cdp), [keyOf(zero), keyOf(MIX.unpaired[0])]);
+  await shot(beside.cdp, "history-zero-beside-unmeasured");
+});
+
+test("a comparison with nothing counted in it measures nothing either, and is never a price of $0.00", async () => {
+  const [r] = FIXTURES.emptyComparison.rows;
+  assert.deepEqual(r.comparison, { without_ms: 0, with_ms: 0, matched: 0, unmatched: 0 });
+  assert.equal(r.savings.unknown, 0, "no untimed command to make it not measured: the comparison alone says so");
+  const { cdp, problems, logged, requests } = await open(pages.emptyComparison);
+  await clean(cdp, problems, logged, requests);
+  assert.deepEqual(await headlineOf(cdp), {
+    state: "none", saved: "Not measured", word: true, ms: "", note: "no command in view has both timings", cover: "",
+    meter: false, bars: 0, cost: "Not measured", costNote: "no Full and Stooped timings in view",
+  });
+  assert.deepEqual(await rowOf(cdp, keyOf(r)), { pair: "Not paired", cost: "Est. cost Not measured", saved: "Not measured", figure: false, note: null });
+  // The line for its workflow in the breakdown says the same, and so does the energy.
+  assert.equal(await run(cdp, () => document.querySelector("#by-workflow .c-cost").textContent), "Not measured");
+  assert.deepEqual(await sumsOf(cdp), {
+    Saved: [null, "Not measured: no Full and Stooped timings in view"],
+    Energy: [null, "Not estimated: no measured Saved in view"],
+    Carbon: [null, "Not estimated: no measured Saved in view"],
+  });
+});
+
+test("runs with no paired command beside measured ones add their commands to the pairing line, and nothing to the figures or the count of measured runs", async () => {
+  const rows = FIXTURES.windowMixed.rows;
+  assert.deepEqual([rows.length, measured(rows).length, compared(rows).length], [7, 4, 6], "two attempts without a pair, one older record");
+  const { cdp, problems, logged, requests } = await open(pages.windowMixed);
+  await clean(cdp, problems, logged, requests);
+  const matched = sumOf(rows, "matched");
+  const unmatched = sumOf(rows, "unmatched");
+  assert.equal(unmatched, 6, "the two attempts' commands, three each");
+  assert.equal((await headlineOf(cdp)).cover, `${fmtN(matched)} of ${fmtN(matched + unmatched)} commands paired; 1 older run left out`);
+  assert.equal(await msOf(cdp, "#saved"), realized(rows));
+  assert.equal(realized(rows), 110000, "22 s, 33 s, 44 s and 11 s: the four measured attempts");
+  assert.equal(await msOf(cdp, "#cmp-full"), sumOf(rows, "without_ms"));
+  assert.equal((await sumsOf(cdp)).Saved[1], "1 m 50 s across 4 measured runs in view; left out: 1 older run, 6 untimed commands");
 });
 
 test("a tiny priced estimate never reads as $0.00, and a zero estimate is never called free", async () => {
