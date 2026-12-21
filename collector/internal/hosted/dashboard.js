@@ -34,6 +34,12 @@
   // commands that have both timings, and each published command may carry its own pair.
   const COMPARE_KEYS = ["without_ms", "with_ms", "matched", "unmatched"];
   const PAIR_KEYS = ["without_ms", "with_ms"];
+  // Version 2 records may also carry the README badge as the CI job that published them read it
+  // (badge_snapshot), in the service's closed shape (collector/internal/hosted/schema.go): when it was read, in
+  // Unix seconds up to the last second of the year 9999; how many CI jobs it counted, at least one; and its
+  // signed figure in milliseconds. Each is a whole number in the safe range. Its own section below shows it.
+  const SNAPSHOT_KEYS = ["as_of", "jobs", "net_saved_ms"];
+  const MAX_AS_OF = 253402300799;
   const RATES = /^stoop-rates\/[1-9][0-9]{0,5}$/;
   const RUN_KEYS = ["id", "attempt", "workflow_id", "head_sha", "event", "ref_kind", "pr_number", "started_at", "updated_at", "conclusion"];
   const COUNTS = ["tracked", "partial", "unavailable", "untracked", "not_run", "pending", "commands", "skipped", "ran", "exited_early", "failed"];
@@ -104,11 +110,15 @@
   // One command's pair: a command that ran did the same work either way, a skip did none of it, and an
   // early exit did part of it.
   const validPair = (c) => (c.decision === "run" ? c.with_ms === c.without_ms : c.decision === "skip" ? c.with_ms === 0 : c.decision === "early" ? c.with_ms <= c.without_ms : false);
+  // A reading is never null, never partial and never more than its three numbers.
+  const validSnapshot = (b) => exactly(b, SNAPSHOT_KEYS) && isInt(b.as_of, 1, MAX_AS_OF) && isInt(b.jobs, 1, MAX_ID) && isInt(b.net_saved_ms, -MAX_ID, MAX_ID);
 
   function validRow(r, mode) {
     const v2 = isObject(r) && r.v === 2;
     const compared = v2 && Object.hasOwn(r, "comparison");
-    if (!exactly(r, v2 ? (compared ? [...ROW_KEYS_V2, "comparison"] : ROW_KEYS_V2) : ROW_KEYS) || (r.v !== 1 && !v2) || r.mode !== mode || typeof r.truncated !== "boolean" || !isLabel(r.branch) || !isLabel(r.workflow)) return false;
+    const read = v2 && Object.hasOwn(r, "badge_snapshot");
+    const keys = v2 ? [...ROW_KEYS_V2, ...(compared ? ["comparison"] : []), ...(read ? ["badge_snapshot"] : [])] : ROW_KEYS;
+    if (!exactly(r, keys) || (r.v !== 1 && !v2) || r.mode !== mode || typeof r.truncated !== "boolean" || !isLabel(r.branch) || !isLabel(r.workflow)) return false;
     const u = r.run;
     const t = r.totals;
     const s = r.savings;
@@ -123,6 +133,7 @@
     if (s.realized_ms !== s.planner_ms + s.post_launch_ms || (s.post_launch_ms > 0 && t.skipped + t.exited_early === 0)) return false;
     if (v2 && !validCost(r.cost, s)) return false;
     if (compared && !validComparison(r.comparison, s)) return false;
+    if (read && !validSnapshot(r.badge_snapshot)) return false;
     if (r.commands === null) return !r.truncated;
     if (!Array.isArray(r.commands) || r.commands.length > 1024 || (r.truncated && r.commands.length !== 1024)) return false;
     // A command carries both timings of its pair or neither, and only in a version 2 record.
@@ -657,9 +668,13 @@
       const out = left ? `; ${left === 1 ? "1 has" : `${count(left)} have`} no command with both timings and ${left === 1 ? "is" : "are"} left out` : "";
       what = [el("span", { id: "window-saved", class: "num", title: exact(saved), data: { ms: saved }, text: dur(saved) }), ` saved, gross, from ${basis}${out}.`];
     }
-    box.replaceChildren(
+    // With a badge reading loaded, the line under this one shows its figure and says how it differs.
+    box.replaceChildren(...[
       el("p", null, el("b", { text: `Last ${WINDOW_DAYS} UTC days` }), `, ${span(startDay * DAY, today * DAY)}: `, what, " ", filterStatement()),
-      el("p", { id: "badge-note", text: "The README badge is a different measurement: saved time after Stoop's own overhead is taken off, from Stoop Metrics, over CI jobs only." }));
+      newestReading() === null
+        ? el("p", { id: "badge-note", text: "The README badge is a different measurement: saved time after Stoop's own overhead is taken off, from Stoop Metrics, over CI jobs only." })
+        : null,
+    ].filter(Boolean));
   }
   function renderBand(t, rows) {
     const all = store.size;
@@ -721,6 +736,65 @@
     const scope = byId("scope");
     scope.replaceChildren();
     kids(scope, spaced(parts));
+  }
+
+  // ---------- the README badge, as a CI report read it ----------
+  // A version 2 record may carry the README badge as the CI job that published it read it from Stoop Metrics: the
+  // whole repository's CI jobs over the 30 UTC days that end on the day it was read, net of Stoop's own overhead.
+  // Readings overlap one another, so they are never added together, and the filters never apply to one: the band
+  // shows the newest reading any loaded attempt carries, in the badge's own steps. With no reading loaded it shows
+  // nothing at all, never a zero, and nothing else on the page calls a figure net.
+  function newestReading() {
+    let best = null;
+    let from = null;
+    for (const r of store.values()) {
+      const b = r.badge_snapshot;
+      if (b === undefined) continue;
+      // Two attempts that carry a reading of the same second: the later attempt's, whatever order the pages came in.
+      if (best === null || b.as_of > best.as_of || (b.as_of === best.as_of && chrono(r, from) > 0)) {
+        best = b;
+        from = r;
+      }
+    }
+    return best;
+  }
+  // The badge's steps (collector/badge/render.go), so the page and the badge say the same: no net saving at or
+  // below zero, under a minute below 60 s, and above that whole minutes, rounded down. Whole-number steps keep the
+  // rounding exact across the safe range.
+  function readingFigure(ms) {
+    if (ms <= 0) return "no net saving";
+    if (ms < 60000) return "under 1 minute saved, net";
+    const minutes = (ms - (ms % 60000)) / 60000;
+    const m = minutes % 60;
+    const h = (minutes - m) / 60;
+    return `${[h ? `${count(h)} h` : null, m ? `${m} m` : null].filter(Boolean).join(" ")} saved, net`;
+  }
+  // An attempt not loaded may carry a newer reading, so until the oldest page is in the line says so, and why.
+  function readingCaveat() {
+    if (next === null && !stale) return null;
+    if (stale) return "The report could not continue to older run attempts, and they may hold a newer one.";
+    if (loadError === "signin") return "Your session ended before older run attempts loaded, and they may hold a newer one.";
+    if (loadError !== null) return "Older run attempts did not load, and they may hold a newer one.";
+    if (capped) return `Loading stopped by itself after ${AUTO_PAGES} older pages, and the attempts not loaded may hold a newer one.`;
+    return "Older run attempts are not loaded yet, and they may hold a newer one.";
+  }
+  function renderReading() {
+    const box = byId("reading");
+    if (!box) return;
+    const b = single ? null : newestReading();
+    box.hidden = b === null;
+    if (b === null) {
+      box.replaceChildren();
+      return;
+    }
+    const ms = b.net_saved_ms;
+    const day = dayOf(b.as_of);
+    const caveat = readingCaveat();
+    box.replaceChildren(
+      el("p", null, el("b", { text: "README badge" }), `, read by a CI report on ${stamp(b.as_of, true)} UTC: `,
+        el("span", { id: "reading-saved", class: "num", title: exact(ms), data: { ms }, text: readingFigure(ms) }),
+        `, across ${plural(b.jobs, "CI job")} ${span((day - (WINDOW_DAYS - 1)) * DAY, day * DAY)}.`),
+      el("p", null, el("b", { text: "Net:" }), ` Stoop's own overhead is taken off, and the badge covers the whole repository, so the filters do not apply. This is the newest reading in the loaded run attempts.${caveat ? ` ${caveat}` : ""}`));
   }
 
   // ---------- the strip: the sections, and the filters when there are any ----------
@@ -863,6 +937,8 @@
       byId("coverage").replaceChildren(...spaced(loadControls()));
       byId("more").replaceChildren(...spaced(loadControls()));
     });
+    // The badge reading says whether older attempts are loaded, so it follows the same loading state.
+    renderReading();
   }
 
   // One page of history from the service. Returns the page, or "refused" for a 400, or null with
@@ -979,11 +1055,13 @@
       if (!groups.has(k)) groups.set(k, []);
       groups.get(k).push(r);
     }
+    // A line with nothing measured sorts below every measured one, a measured zero included.
+    const saved = (g) => (g.measured ? g.realized : -1);
     return [...groups.entries()].map(([key, list]) => ({ key, ...tallyOf(list) }))
-      .sort((a, b) => b.realized - a.realized || b.runs - a.runs || b.last - a.last);
+      .sort((a, b) => saved(b) - saved(a) || b.runs - a.runs || b.last - a.last);
   }
   // One breakdown: each line a way into the runs behind it, its share of Saved in view, and
-  // any shadow estimate beside it, never added.
+  // any shadow estimate beside it, never added. A line whose runs measured nothing says so, never 0 s.
   function splitTable(caption, head, groups, total, label) {
     const shown = groups.slice(0, TOP);
     const max = shown.reduce((m, g) => Math.max(m, g.realized), 0);
@@ -995,17 +1073,21 @@
         el("th", { scope: "col", class: "n", text: "Est. cost" }),
         el("th", { scope: "col", class: "n", text: "Saved" }))),
       el("tbody", null, shown.map((g) => {
-        const part = share(g.realized, total);
+        const part = g.measured ? share(g.realized, total) : null;
         return el("tr", null,
           el("th", { scope: "row" }, label(g)),
           el("td", { class: "n num", text: count(g.runs) }),
           el("td", { class: "n c-cost" }, costFigure({ usd: g.usd, priced: g.priced, realized: g.realized, unknown: g.unknown, measured: g.measured })),
           el("td", { class: "n" },
-            el("span", { class: "num", title: exact(g.realized), text: dur(g.realized) }),
-            part ? el("span", { class: "share", text: ` ${part}` }) : null,
-            el("span", { class: `mini${g.realized ? "" : " zero"}`, "aria-hidden": "true", vars: { "--w": `${max > 0 ? (g.realized / max) * 100 : 0}%`, "--split": `${g.realized > 0 ? (g.planner / g.realized) * 100 : 0}%` } }),
+            g.measured
+              ? [
+                el("span", { class: "num", title: exact(g.realized), text: dur(g.realized) }),
+                part ? el("span", { class: "share", text: ` ${part}` }) : null,
+                el("span", { class: `mini${g.realized ? "" : " zero"}`, "aria-hidden": "true", vars: { "--w": `${max > 0 ? (g.realized / max) * 100 : 0}%`, "--split": `${g.realized > 0 ? (g.planner / g.realized) * 100 : 0}%` } }),
+              ]
+              : el("span", { class: "na", title: "No Full and Stooped timings: left out of the totals", text: "Not measured" }),
             g.projected ? el("span", { class: "sub shadowed", title: `Historical shadow estimate, ${exact(g.projected)}: not added to Saved.` }, "historical shadow ", el("span", { class: "dur", text: dur(g.projected) })) : null,
-            g.unknown ? el("span", { class: "sub", title: `Left out of Saved: ${plural(g.unknown, "command")} without both timings. The rest of these runs still counts.`, text: `${count(g.unknown)} untimed, left out` }) : null));
+            g.unknown ? el("span", { class: "sub", title: `Left out of Saved: ${plural(g.unknown, "command")} without both timings.${g.measured ? " The rest of these runs still counts." : ""}`, text: `${count(g.unknown)} untimed, left out` }) : null));
       })));
     const rest = groups.length - shown.length;
     return [table, rest > 0 ? el("p", { class: "more-note", text: `${count(rest)} more in view, with less saved.` }) : null];
@@ -1016,7 +1098,7 @@
     if (section.hidden) return;
     const names = workflowNames();
     byId("where-note").textContent = rows.length
-      ? `Select a name to show only its runs.${shadow ? " Shadow estimates are never added." : ""}`
+      ? `${t.measured ? "" : `Not measured: ${notMeasuredNote(t)}, so no line has a Saved. `}Select a name to show only its runs.${shadow ? " Shadow estimates are never added." : ""}`
       : "No loaded run attempt matches the filters, so there is nothing to split.";
     const fill = (id, parts) => byId(id).replaceChildren(...[parts].flat().filter(Boolean));
     if (!rows.length) {
@@ -1084,12 +1166,15 @@
       table.replaceChildren();
       return;
     }
+    // Each day counts its measured runs too: a day, or the days to date, with none measured is not measured,
+    // never 0 s.
     const byDay = new Map();
     for (const r of rows) {
       const d = dayOf(r.run.started_at);
-      const e = byDay.get(d) ?? { runs: 0, planner: 0, post: 0, projected: 0 };
+      const e = byDay.get(d) ?? { runs: 0, measured: 0, planner: 0, post: 0, projected: 0 };
       e.runs += 1;
-      if (cmpOf(r)) {
+      if (measuredOf(r)) {
+        e.measured += 1;
         e.planner += r.savings.planner_ms;
         e.post += r.savings.post_launch_ms;
       }
@@ -1098,18 +1183,35 @@
     }
     const lo = dayOf(t.first);
     const hi = dayOf(t.last);
-    const points = [{ d: lo, planner: 0, post: 0, shadow: 0, day: null }];
+    const points = [{ d: lo, planner: 0, post: 0, shadow: 0, measured: 0, day: null }];
     let cp = 0;
     let cq = 0;
     let cs = 0;
+    let cm = 0;
     for (let d = lo; d <= hi; d += 1) {
       const e = byDay.get(d) ?? null;
       if (e) {
         cp += e.planner;
         cq += e.post;
         cs += e.projected;
+        cm += e.measured;
       }
-      points.push({ d: d + 1, planner: cp, post: cq, shadow: cs, day: e, at: d });
+      points.push({ d: d + 1, planner: cp, post: cq, shadow: cs, measured: cm, day: e, at: d });
+    }
+    const unmeasured = () => el("span", { class: "na", text: "Not measured" });
+    table.replaceChildren(
+      el("thead", null, el("tr", null, ["Day (UTC)", "Run attempts", "Saved that day", "Saved to date", shadow ? "Historical shadow that day" : null].filter(Boolean).map((h) => el("th", { scope: "col", text: h })))),
+      el("tbody", null, points.filter((p) => p.day).map((p) => el("tr", null,
+        el("td", { text: dayText(p.at, true) }),
+        el("td", { class: "num", text: count(p.day.runs) }),
+        el("td", { class: "num" }, p.day.measured ? dur(p.day.planner + p.day.post) : unmeasured()),
+        el("td", { class: "num" }, p.measured ? dur(p.planner + p.post) : unmeasured()),
+        shadow ? el("td", { class: "num", text: dur(p.day.projected) }) : null))));
+    // With no run in view measured there is no Saved to draw, so the chart says why instead of drawing zero.
+    if (!t.measured) {
+      host.replaceChildren(el("p", { class: "empty-plot", text: `Not measured: ${notMeasuredNote(t)}.` }));
+      readout.textContent = "";
+      return;
     }
     const top = scale(Math.max(cp + cq, cs, 1)).top;
     const g = sv("g");
@@ -1148,8 +1250,9 @@
       dot.setAttribute("cy", y(p.planner + p.post));
       guide.setAttribute("visibility", "visible");
       dot.setAttribute("visibility", "visible");
-      const that = p.day ? `That day: ${plural(p.day.runs, "run attempt")}, ${dur(p.day.planner + p.day.post)} saved.` : "No run attempts that day.";
-      readout.textContent = `By the end of ${dayText(d, true)}: ${dur(p.planner + p.post)} saved (${dur(p.planner)} not launched, ${dur(p.post)} skipped)${shadow ? `; historical shadow estimate ${dur(p.shadow)}` : ""}. ${that}`;
+      const that = !p.day ? "No run attempts that day." : `That day: ${plural(p.day.runs, "run attempt")}, ${p.day.measured ? `${dur(p.day.planner + p.day.post)} saved` : "none measured"}.`;
+      const toDate = p.measured ? `${dur(p.planner + p.post)} saved (${dur(p.planner)} not launched, ${dur(p.post)} skipped)` : "nothing measured yet";
+      readout.textContent = `By the end of ${dayText(d, true)}: ${toDate}${shadow ? `; historical shadow estimate ${dur(p.shadow)}` : ""}. ${that}`;
     };
     hit.addEventListener("pointermove", show);
     hit.addEventListener("pointerdown", show);
@@ -1164,15 +1267,6 @@
       "aria-label": `Saved to date, by UTC day. ${resting}`,
     }, g);
     host.replaceChildren(svg);
-    const days = points.filter((p) => p.day);
-    table.replaceChildren(
-      el("thead", null, el("tr", null, ["Day (UTC)", "Run attempts", "Saved that day", "Saved to date", shadow ? "Historical shadow that day" : null].filter(Boolean).map((h) => el("th", { scope: "col", text: h })))),
-      el("tbody", null, days.map((p) => el("tr", null,
-        el("td", { text: dayText(p.at, true) }),
-        el("td", { class: "num", text: count(p.day.runs) }),
-        el("td", { class: "num", text: dur(p.day.planner + p.day.post) }),
-        el("td", { class: "num", text: dur(p.planner + p.post) }),
-        shadow ? el("td", { class: "num", text: dur(p.day.projected) }) : null))));
   }
 
   function runSummary(r) {
@@ -1205,9 +1299,12 @@
     const slot = plotW / shown.length;
     const bar = Math.max(1, slot > 8 ? slot * 0.68 : slot > 3 ? slot - 1 : slot);
     const baseY = y(0);
-    const resting = list.length > shown.length
-      ? `The latest ${count(shown.length)} of ${plural(list.length, "run attempt")} in view, oldest on the left. Select a bar to open it in the run list.`
-      : `${plural(list.length, "run attempt")} in view, oldest on the left. Select a bar to open it in the run list.`;
+    // A hollow mark at the base is a run with nothing measured, and the readout says so whenever one is drawn.
+    const hollow = shown.filter((r) => !measuredOf(r)).length;
+    const none = hollow === shown.length;
+    const marks = none ? " None is measured, so each is a hollow mark at the base." : hollow ? " A hollow mark at the base is a run not measured." : "";
+    const lead = list.length > shown.length ? `The latest ${count(shown.length)} of ${plural(list.length, "run attempt")} in view` : `${plural(list.length, "run attempt")} in view`;
+    const resting = `${lead}, oldest on the left.${marks} Select ${none ? "a mark" : "a bar"} to open it in the run list.`;
     readout.textContent = resting;
     shown.forEach((r, i) => {
       const s = r.savings;
@@ -1532,9 +1629,11 @@
     }
     if (u.pr_number !== null) {
       const g = tallyOf(held.filter((x) => x.run.pr_number === u.pr_number));
+      // Saved covers only the measured attempts, and with none measured there is no Saved to state.
+      const saved = !g.measured ? "none of them measured" : g.measured < g.runs ? `${dur(g.realized)} saved between the ${count(g.measured)} measured` : `${dur(g.realized)} saved between them`;
       parts.push(g.runs > 1
         ? el("p", null,
-          `Pull request #${u.pr_number} has ${plural(g.runs, "run attempt")} loaded${g.queue ? `, ${count(g.queue)} of them in the merge queue` : ""}, ${dur(g.realized)} saved between them. `,
+          `Pull request #${u.pr_number} has ${plural(g.runs, "run attempt")} loaded${g.queue ? `, ${count(g.queue)} of them in the merge queue` : ""}, ${saved}. `,
           drill({ query: `#${u.pr_number}` }, `Show only pull request #${u.pr_number}`))
         : el("p", { text: `This is the only run attempt loaded for pull request #${u.pr_number}.` }));
     }

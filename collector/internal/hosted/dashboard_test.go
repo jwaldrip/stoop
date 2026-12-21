@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -405,11 +407,14 @@ func TestDashboardWrapsWhatTheFiltersName(t *testing.T) {
 	}
 }
 
-// Saved is gross, with Stoop's own time left on, and the README badge's figure is a different measurement.
-// No word on the page, in its script, its notes or its labels, calls any figure here net.
-func TestDashboardNeverCallsAFigureNet(t *testing.T) {
+// Saved is gross, with Stoop's own time left on. The one figure the page may call net is the README badge as a CI
+// report read it, which arrives only in a record's badge_snapshot, so only the script's section that draws that
+// reading says the word: the notes, the stylesheet and the rest of the script never do. Go cannot run the script,
+// so site/test/hosted-dashboard.browser.test.mjs checks the drawn page: with no reading loaded nothing says net,
+// and with one only the reading does.
+func TestDashboardSaysNetOnlyOfTheBadgeReading(t *testing.T) {
 	net := regexp.MustCompile(`(?i)\bnet\b`)
-	for _, name := range []string{"dashboard.html", "dashboard.js", "dashboard.css"} {
+	for _, name := range []string{"dashboard.html", "dashboard.css"} {
 		b, err := dashboardFiles.ReadFile(name)
 		if err != nil {
 			t.Fatal(err)
@@ -417,6 +422,120 @@ func TestDashboardNeverCallsAFigureNet(t *testing.T) {
 		if m := net.Find(b); m != nil {
 			t.Errorf("%s says %q", name, m)
 		}
+	}
+	js, _ := dashboardFiles.ReadFile("dashboard.js")
+	src := string(js)
+	start := strings.Index(src, "\n  // ---------- the README badge, as a CI report read it ----------\n")
+	if start < 0 {
+		t.Fatal("script has no section for the README badge reading")
+	}
+	length := strings.Index(src[start+1:], "\n  // ---------- ")
+	if length < 0 {
+		t.Fatal("the README badge section has no end")
+	}
+	end := start + 1 + length
+	inside := 0
+	for _, at := range net.FindAllStringIndex(src, -1) {
+		if at[0] < start || at[1] > end {
+			line := strings.Count(src[:at[0]], "\n") + 1
+			t.Errorf("dashboard.js says %q on line %d, outside the README badge section", src[at[0]:at[1]], line)
+			continue
+		}
+		inside++
+	}
+	if inside == 0 {
+		t.Error("the README badge section never says net, so the reading is not named for what it is")
+	}
+}
+
+// The script checks a badge reading with the service's own rules (collector/internal/hosted/schema.go): the same
+// three keys and no others, the same last moment it may be read at, and whole numbers in the safe range, the
+// figure signed. Go cannot run the script, so this pins the facts it states; the browser test feeds the page every
+// shape the service refuses.
+func TestDashboardChecksABadgeReadingAsTheServiceDoes(t *testing.T) {
+	js, _ := dashboardFiles.ReadFile("dashboard.js")
+	src := string(js)
+	keys := make([]string, 0, 3)
+	typ := reflect.TypeOf(BadgeSnapshot{})
+	for i := range typ.NumField() {
+		keys = append(keys, `"`+strings.Split(typ.Field(i).Tag.Get("json"), ",")[0]+`"`)
+	}
+	for _, want := range []string{
+		"const SNAPSHOT_KEYS = [" + strings.Join(keys, ", ") + "];",
+		fmt.Sprintf("const MAX_AS_OF = %d;", maxBadgeAsOf),
+		"const MAX_ID = Number.MAX_SAFE_INTEGER;",
+		"isInt(b.as_of, 1, MAX_AS_OF) && isInt(b.jobs, 1, MAX_ID) && isInt(b.net_saved_ms, -MAX_ID, MAX_ID)",
+		`const read = v2 && Object.hasOwn(r, "badge_snapshot");`,
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("script no longer says %s", want)
+		}
+	}
+	if maxSafeInteger != 1<<53-1 {
+		t.Errorf("the service's safe range ends at %d, not where the script's Number.MAX_SAFE_INTEGER does", maxSafeInteger)
+	}
+}
+
+// A reading reaches the page as the service stored it, and the presenter refuses one outside the closed shape
+// before a byte goes out, as it does any other part of a record.
+func TestDashboardCarriesABadgeReadingInItsClosedShape(t *testing.T) {
+	rec, err := DecodeRun(sampleV2(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.BadgeSnapshot = &BadgeSnapshot{AsOf: 1797768000, Jobs: 340, NetSavedMS: -300}
+	data := historyData{Schema: "stoop.hosted.history/1", Repo: "example/widgets", Mode: rec.Mode, Rows: []historyRow{{RunRecord: rec}}}
+	_, page := dashboardRender(t, data)
+	if _, _, island := dashboardInline(t, page); !strings.Contains(island, `"badge_snapshot":{"as_of":1797768000,"jobs":340,"net_saved_ms":-300}`) {
+		t.Fatalf("the island lacks the reading as stored: %s", island)
+	}
+	decoded := func(t *testing.T) map[string]any {
+		raw, _ := json.Marshal(data)
+		d := json.NewDecoder(bytes.NewReader(raw))
+		d.UseNumber()
+		var m map[string]any
+		if err := d.Decode(&m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	// The same record as version 1: no cost, no comparison and no per-command pairs.
+	toV1 := func(r map[string]any) {
+		r["v"] = 1
+		for _, k := range []string{"cost", "comparison"} {
+			delete(r, k)
+		}
+		for _, c := range r["commands"].([]any) {
+			delete(c.(map[string]any), "without_ms")
+			delete(c.(map[string]any), "with_ms")
+		}
+	}
+	plain := decoded(t)
+	toV1(plain["rows"].([]any)[0].(map[string]any))
+	delete(plain["rows"].([]any)[0].(map[string]any), "badge_snapshot")
+	if err := Dashboard(&dashboardWatch{}, plain); err != nil {
+		t.Fatalf("the record as version 1, with no reading, was refused: %v", err)
+	}
+	for name, mutate := range map[string]func(map[string]any){
+		"null reading":           func(r map[string]any) { r["badge_snapshot"] = nil },
+		"reading with a handle":  func(r map[string]any) { r["badge_snapshot"].(map[string]any)["handle"] = "private" },
+		"fractional figure":      func(r map[string]any) { r["badge_snapshot"].(map[string]any)["net_saved_ms"] = json.Number("-0.5") },
+		"reading of no jobs":     func(r map[string]any) { r["badge_snapshot"].(map[string]any)["jobs"] = 0 },
+		"reading past year 9999": func(r map[string]any) { r["badge_snapshot"].(map[string]any)["as_of"] = maxBadgeAsOf + 1 },
+		"string figure":          func(r map[string]any) { r["badge_snapshot"].(map[string]any)["net_saved_ms"] = "-300" },
+		"reading on version 1":   toV1,
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := decoded(t)
+			mutate(m["rows"].([]any)[0].(map[string]any))
+			w := &dashboardWatch{}
+			if err := Dashboard(w, m); err == nil {
+				t.Fatal("accepted")
+			}
+			if w.wrote || len(w.header) != 0 {
+				t.Fatalf("wrote before refusing: headers %v", w.header)
+			}
+		})
 	}
 }
 

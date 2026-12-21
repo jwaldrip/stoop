@@ -373,6 +373,48 @@ const MIX = {
   tomorrow: edge(7400000009, (TODAY + 1) * 86400 + 60, 11000),
 };
 const windowPage = (...rows) => page(rows.flat().sort(newest), null);
+// The README badge as a CI report read it (badge_snapshot): when it was read, how many CI jobs it counted, and its
+// signed figure in milliseconds, carried by the attempt whose report read it. Readings overlap, so the page shows
+// the newest one loaded and never adds them up.
+const NOW_S = Date.parse(NOW) / 1000;
+const withReading = (r, asOf, ms, jobs = 340) => ({ ...r, badge_snapshot: { as_of: asOf, jobs, net_saved_ms: ms } });
+// 1 h 12 m and a second, read two minutes before the page's clock, beside attempts that carry none.
+const READ = withReading(MIX.paired[0], NOW_S - 120, 4321000);
+// Three readings on one page. The newest is on an attempt that started earlier than another's, and it is neither
+// the largest figure nor the first row: the page shows it alone.
+const READINGS = [
+  withReading(MIX.paired[1], NOW_S - 3 * 86400, 600000, 290),
+  withReading(MIX.paired[0], NOW_S - 3600, 7559999, 412),
+  withReading(MIX.zero, NOW_S - 12 * 86400, 120000, 77),
+];
+// Pages of history whose newest reading is on the second page: an attempt that started earlier, whose report was
+// read later. The first page holds a reading ten days old, and the last page an older one still.
+const READING_CHAIN = [
+  [withReading(edge(7800000001, inWindow(27), 10000), NOW_S - 10 * 86400, 600000, 120), edge(7800000002, inWindow(26), 12000)],
+  [withReading(edge(7800000003, inWindow(15), 14000), NOW_S - 600, 7559999, 412), edge(7800000004, inWindow(14), 16000)],
+  [withReading(edge(7800000005, inWindow(4), 18000), NOW_S - 20 * 86400, -300, 51)],
+].map((rows) => rows.slice().sort(newest));
+const readingPage = (i) => page(READING_CHAIN[i], i + 1 < READING_CHAIN.length ? `r${i + 1}` : null);
+const readingIndex = (url) => (url.startsWith(`${HISTORY}/data.json?before=r`) ? Number(url.slice(`${HISTORY}/data.json?before=r`.length)) : -1);
+// The README badge's own cases, and the value each one draws (collector/badge/cases.json and golden/*.svg).
+const BADGE_DIR = join(ROOT, "collector", "badge");
+const BADGE_CASES = JSON.parse(readFileSync(join(BADGE_DIR, "cases.json"), "utf8")).filter((c) => c.kind === "ci" && c.net_ms !== null).map((c) => ({
+  name: c.name, ms: c.net_ms,
+  value: [...readFileSync(join(BADGE_DIR, "golden", `${c.name}.svg`), "utf8").matchAll(/lengthAdjust="spacing">([^<]*)<\/text>/g)][1][1],
+}));
+// The badge's steps at their edges and at the ends of the safe range, as the page words them.
+const READING_EDGES = {
+  1: "under 1 minute saved, net", 59999: "under 1 minute saved, net", 60000: "1 m saved, net", 3599999: "59 m saved, net",
+  3600000: "1 h saved, net", 7559999: "2 h 5 m saved, net", 90061000: "25 h 1 m saved, net",
+  [Number.MAX_SAFE_INTEGER]: "2,501,999,792 h 59 m saved, net", [-1]: "no net saving", [-Number.MAX_SAFE_INTEGER]: "no net saving",
+};
+// Breakdown lines and days whose runs measured nothing, beside ones that did: a run of another workflow and two runs
+// of one pull request with no command that has both timings, and a measured zero.
+const retag = (r, run, extra = {}) => ({ ...r, run: { ...r.run, ...run }, ...extra });
+const WHERE = {
+  release: retag(unpairedRun(7400000010, inWindow(2)), { workflow_id: 202 }, { workflow: "Release" }),
+  pr: [inWindow(12), inWindow(12, 7200)].map((start, i) => retag(unpairedRun(7400000011 + i, start), { ref_kind: "pull_request", event: "pull_request", pr_number: 901 }, { branch: "feature/unpaired" })),
+};
 // A workflow name and a branch search of 80 characters with no place to break them.
 const LONG = `LongNameWithoutBreaks${"x".repeat(59)}`;
 const longRun = (id, start, saved, workflowId, workflow, branch) => record({
@@ -439,7 +481,23 @@ const FIXTURES = {
   flip: flipPage(0),
   // Long names in the filters.
   longNames: windowPage(longRun(7500000001, inWindow(4), 12000, 505, LONG, LONG), longRun(7500000002, inWindow(9), 15000, 505, LONG, LONG), longRun(7500000003, inWindow(6), 9000, 101, "CI", "main")),
+  // A badge reading beside attempts that carry none, an older record among them, all loaded.
+  readingSaved: windowPage(READ, MIX.paired[1], MIX.unpaired, MIX.older),
+  // A reading of exactly zero, and one below it.
+  readingZero: windowPage(withReading(MIX.paired[0], NOW_S - 120, 0), MIX.paired[1]),
+  readingNegative: windowPage(withReading(MIX.paired[0], NOW_S - 120, -300), MIX.paired[1]),
+  // Three readings on one page.
+  readingNewest: windowPage(READINGS),
+  // The first of three pages, its reading ten days old.
+  readingPaged: readingPage(0),
+  // One attempt that carries a reading, on its own page and in a history of pages that never end.
+  readingRun: page([READ], null),
+  readingEndless: page([withReading(endlessRow(0), NOW_S - 60, 120000)], "e1"),
+  // A breakdown line and a day whose runs measured nothing, beside lines and days that did, a measured zero among them.
+  whereMixed: windowPage(MIX.paired, MIX.zero, WHERE.release, WHERE.pr),
 };
+for (const c of BADGE_CASES) FIXTURES[`badge-${c.name}`] = windowPage(withReading(MIX.paired[0], NOW_S - 60, c.ms), MIX.paired[1]);
+for (const ms of Object.keys(READING_EDGES)) FIXTURES[`reading${ms}`] = windowPage(withReading(MIX.paired[0], NOW_S - 60, Number(ms)), MIX.paired[1]);
 const keyOf = (r) => `${r.run.id}/${r.run.attempt}`;
 // Saved counts only measured records, version 2 with Full and Stooped; older records are left out.
 const realized = (rows) => rows.reduce((a, r) => a + (r.comparison ? r.savings.realized_ms : 0), 0);
@@ -691,14 +749,24 @@ const rowOf = (cdp, key) => run(cdp, (k) => {
     figure: Boolean(tr.querySelector(".c-saved .num")), note: tr.querySelector(".gapnote")?.textContent ?? null,
   };
 }, key);
-// Everything a reader can read: the page's text, and its titles, labels and alternative text.
-const wordsOf = (cdp) => run(cdp, () => {
+// Everything a reader can read: the page's text, and its titles, labels and alternative text. With a selector,
+// everything outside what it matches.
+const wordsOf = (cdp, outside = null) => run(cdp, (s) => {
+  const keep = (node) => s === null || !node.parentElement?.closest(s) && !node.closest?.(s);
   const out = [document.title];
   const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  for (let n = walk.nextNode(); n; n = walk.nextNode()) if (!n.parentElement.closest("script, style")) out.push(n.nodeValue);
-  for (const el of document.querySelectorAll("[title], [aria-label], [alt]")) out.push(el.getAttribute("title") ?? "", el.getAttribute("aria-label") ?? "", el.getAttribute("alt") ?? "");
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) if (!n.parentElement.closest("script, style") && keep(n)) out.push(n.nodeValue);
+  for (const el of document.querySelectorAll("[title], [aria-label], [alt]")) if (keep(el)) out.push(el.getAttribute("title") ?? "", el.getAttribute("aria-label") ?? "", el.getAttribute("alt") ?? "");
   return out.join(" ");
-});
+}, outside);
+// A breakdown's lines as drawn: the name, then each cell's words.
+const splitOf = (cdp, id) => run(cdp, (i) => [...document.querySelectorAll(`#${i} tbody tr`)].map((tr) => [tr.querySelector("th").textContent, ...[...tr.querySelectorAll("td")].map((td) => td.textContent)]), id);
+// The daily figures as drawn: each day with its attempts, its Saved and its Saved to date.
+const daysOf = (cdp) => run(cdp, () => [...document.querySelectorAll("#table-days tbody tr")].map((tr) => [...tr.children].map((td) => td.textContent)));
+// The README badge reading as drawn, line by line.
+const readingLines = (cdp) => run(cdp, () => [...document.querySelectorAll("#reading p")].map((p) => p.textContent));
+// What the reading says of itself, after its figure: Stoop's overhead, the whole repository, and which reading it is.
+const READING_SCOPE = "Net: Stoop's own overhead is taken off, and the badge covers the whole repository, so the filters do not apply. This is the newest reading in the loaded run attempts.";
 const NET = /\bnet\b/i;
 const json = (body) => ({ status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 const plain = (status, body) => ({ status, headers: { "content-type": "text/plain" }, body });
@@ -924,6 +992,9 @@ test("pull requests carry their merge queue runs into one line", async () => {
   await press(cdp, `#rows tr.run[data-key="${keyOf(pick[0])}"] .toggle`);
   const related = await run(cdp, () => document.querySelector("tr.detail .related").textContent);
   assert.match(related, new RegExp(`Pull request #${pick[0].run.pr_number} has ${pick.length} run attempts loaded, \\d+ of them in the merge queue`));
+  // Its Saved covers only the attempts measured, and says so when that is not all of them.
+  const counted = measured(pick).length;
+  assert.match(related, !counted ? /, none of them measured\. / : counted < pick.length ? new RegExp(` saved between the ${counted} measured\\. `) : / saved between them\. /);
   await press(cdp, "tr.detail .related a.drill");
   await until(cdp, (n) => document.getElementById("f-query").value === `#${n}`, pick[0].run.pr_number);
   assert.deepEqual((await keysShown(cdp)).sort(), pick.map(keyOf).sort());
@@ -1357,13 +1428,28 @@ test("a long workflow name or branch search stays inside the headline, the state
   await clean(cdp, problems, logged, requests);
 });
 
-test("nothing on any page says net", async () => {
-  const where = { single: `${HISTORY}/runs/${SINGLE.run.id}/attempts/1`, reserved: RESERVED, reservedRun: `${RESERVED}/runs/${PAGE1[3].run.id}/attempts/${PAGE1[3].run.attempt}` };
+// Saved and everything figured from it is gross. The README badge reading is the one figure that is net, so a page
+// says the word only inside that reading, and only when an attempt it loaded carries one; a run's own page shows
+// none, whatever its attempt carries.
+test("a page says net only in the README badge reading, and only when a loaded attempt carries one", async () => {
+  const where = {
+    single: `${HISTORY}/runs/${SINGLE.run.id}/attempts/1`, reserved: RESERVED, reservedRun: `${RESERVED}/runs/${PAGE1[3].run.id}/attempts/${PAGE1[3].run.attempt}`,
+    readingRun: `${HISTORY}/runs/${READ.run.id}/attempts/1`,
+  };
+  let shown = 0;
   for (const name of Object.keys(pages)) {
-    const { cdp, problems } = await open(pages[name], where[name] ?? HISTORY);
-    assert.doesNotMatch(await wordsOf(cdp), NET, name);
+    const url = where[name] ?? HISTORY;
+    const { cdp, problems } = await open(pages[name], url);
+    const carried = !url.includes("/runs/") && FIXTURES[name].rows.some((r) => Object.hasOwn(r, "badge_snapshot"));
+    assert.equal(await run(cdp, () => document.getElementById("reading").hidden), !carried, name);
+    if (carried) {
+      shown += 1;
+      assert.match(await run(cdp, () => document.getElementById("reading").textContent), NET, name);
+      assert.doesNotMatch(await wordsOf(cdp, "#reading"), NET, name);
+    } else assert.doesNotMatch(await wordsOf(cdp), NET, name);
     assert.deepEqual(problems, [], name);
   }
+  assert.ok(shown >= BADGE_CASES.length, `${shown} pages showed a reading`);
 });
 
 test("signing out while older pages are loading leaves nothing to draw on, and no error", async () => {
@@ -1819,6 +1905,20 @@ test("runs with no command that has both timings are not measured: the totals, t
   });
   // Nothing above the runs reads as a measured zero.
   assert.doesNotMatch(await run(cdp, () => ["top", "worth"].map((id) => document.getElementById(id).textContent).join(" ")), /\b0 s\b|\$0\.00|\b0\s*h\b|\b0\s*kWh\b|\b0\s*g\s*CO2e/);
+  // Nor do the breakdowns or the daily chart: every line and every day says it is not measured, and the chart says
+  // why it has no Saved to draw, while the attempts behind each line and day stay counted.
+  assert.equal(await run(cdp, () => document.getElementById("where-note").textContent),
+    "Not measured: no command in view has both timings, so no line has a Saved. Select a name to show only its runs.");
+  for (const [id, name] of [["by-source", "Branches"], ["by-workflow", "CI"], ["by-branch", "main"]]) {
+    assert.deepEqual(await splitOf(cdp, id), [[name, "2", "Not measured", "Not measured6 untimed, left out"]], id);
+  }
+  assert.equal(await run(cdp, () => document.querySelector("#plot-days .empty-plot")?.textContent), "Not measured: no command in view has both timings.");
+  assert.equal(await run(cdp, () => document.querySelectorAll("#plot-days svg").length), 0, "no chart of zero");
+  assert.equal(await run(cdp, () => document.getElementById("readout-days").textContent), "");
+  assert.deepEqual(await daysOf(cdp), [["1 Dec 2026", "1", "Not measured", "Not measured"], ["2 Dec 2026", "1", "Not measured", "Not measured"]]);
+  assert.equal(await run(cdp, () => document.getElementById("readout-runs").textContent),
+    "2 run attempts in view, oldest on the left. None is measured, so each is a hollow mark at the base. Select a mark to open it in the run list.");
+  assert.doesNotMatch(await run(cdp, () => ["where", "plot-days", "table-days"].map((id) => document.getElementById(id).textContent).join(" ")), /\b0 s\b|\$0\.00|\b0%/);
   // Each run says the same for itself: no figure, no pair, no price, a hollow mark in the chart.
   for (const r of rows) {
     assert.deepEqual(await rowOf(cdp, keyOf(r)), { pair: "Not paired", cost: "Est. cost Not measured", saved: "Not measured", figure: false, note: "3 untimed, left out" }, keyOf(r));
@@ -2055,3 +2155,270 @@ for (const [name, view, dark, wide] of [
     await shotOf(cdp, `worth-close-${name}`, "#worth");
   });
 }
+
+// ---------- the README badge, as a CI report read it
+// The badge's value in the page's words: the same steps and the same numbers, with the page's spacing and digit
+// grouping, and "net" where the badge names its 30 days.
+function pageWords(value) {
+  const v = value.replace(/, 30d$/, "");
+  if (v === "no net saving") return v;
+  if (v === "under 1m saved") return "under 1 minute saved, net";
+  const m = /^(?:([0-9]+)h)?(?: ?([0-9]+)m)? saved$/.exec(v);
+  assert.ok(m && (m[1] || m[2]), `the badge drew ${value}`);
+  return `${[m[1] ? `${fmtN(Number(m[1]))} h` : null, m[2] ? `${m[2]} m` : null].filter(Boolean).join(" ")} saved, net`;
+}
+const readingOf = (cdp) => run(cdp, () => {
+  const s = document.getElementById("reading-saved");
+  return s ? { text: s.textContent, ms: s.dataset.ms, title: s.title } : null;
+});
+
+test("the README badge reading says what the badge says, in the badge's own steps", async () => {
+  // Every case the badge's own tests draw, read back from the golden SVG: the page says the same figure.
+  assert.ok(BADGE_CASES.length >= 9 && BADGE_CASES.some((c) => c.ms === 0) && BADGE_CASES.some((c) => c.ms < 0), "the badge's cases include zero and below");
+  for (const c of BADGE_CASES) {
+    const { cdp, problems } = await open(pages[`badge-${c.name}`]);
+    assert.deepEqual(await readingOf(cdp), { text: pageWords(c.value), ms: String(c.ms), title: `${fmtN(c.ms)} ms` }, `${c.name}: the badge drew ${c.value}`);
+    assert.deepEqual(problems, [], c.name);
+  }
+  // The steps at their edges and at the ends of the safe range: rounded down to whole minutes, never up.
+  for (const [ms, words] of Object.entries(READING_EDGES)) {
+    const { cdp, problems } = await open(pages[`reading${ms}`]);
+    assert.deepEqual(await readingOf(cdp), { text: words, ms, title: `${fmtN(Number(ms))} ms` }, ms);
+    assert.deepEqual(problems, [], ms);
+  }
+  // A reading of exactly zero and one below it are no saving: a reading, never a figure left blank.
+  const zero = await open(pages.readingZero);
+  await clean(zero.cdp, zero.problems, zero.logged, zero.requests);
+  assert.deepEqual(await readingLines(zero.cdp), [
+    "README badge, read by a CI report on 20 Dec 2026, 11:58 UTC: no net saving, across 340 CI jobs from 21 Nov to 20 Dec 2026.", READING_SCOPE,
+  ]);
+  assert.deepEqual(await readingOf(zero.cdp), { text: "no net saving", ms: "0", title: "0 ms" });
+  const below = await open(pages.readingNegative);
+  assert.deepEqual(await readingOf(below.cdp), { text: "no net saving", ms: "-300", title: "-300 ms" });
+  // The gross figures beside it are the same as with no reading at all.
+  assert.equal(await exactOf(below.cdp, "#saved"), realized(FIXTURES.readingNegative.rows));
+  await shotOf(zero.cdp, "reading-zero", "#top");
+});
+
+test("the reading is the whole repository's newest, apart from the gross figures, whatever the filters", async () => {
+  const rows = FIXTURES.readingSaved.rows;
+  assert.equal(rows.filter((r) => r.badge_snapshot).length, 1);
+  const { cdp, problems, logged, requests } = await open(pages.readingSaved);
+  await clean(cdp, problems, logged, requests);
+  const lines = ["README badge, read by a CI report on 20 Dec 2026, 11:58 UTC: 1 h 12 m saved, net, across 340 CI jobs from 21 Nov to 20 Dec 2026.", READING_SCOPE];
+  assert.deepEqual(await readingLines(cdp), lines);
+  assert.equal(await msOf(cdp, "#reading-saved"), 4321000);
+  assert.equal(await exactOf(cdp, "#reading-saved"), 4321000);
+  // The gross figures are as they were, and the 30 day line stays gross: the reading under it says how it differs,
+  // so the line no longer repeats that the badge is a different measurement.
+  assert.equal(await exactOf(cdp, "#saved"), realized(rows));
+  assert.equal(await run(cdp, () => document.getElementById("saved-note").textContent), "Saved, gross");
+  assert.deepEqual(await windowLines(cdp), [`${WINDOW}55 s saved, gross, from 2 of 5 run attempts; 3 have no command with both timings and are left out. ${NO_FILTERS}`]);
+  // Only the reading says net, and it names no run, link or handle of its own.
+  assert.match(await run(cdp, () => document.getElementById("reading").textContent), NET);
+  assert.doesNotMatch(await wordsOf(cdp, "#reading"), NET);
+  assert.equal(await run(cdp, () => document.querySelectorAll("#reading a, #reading button, #reading [tabindex]").length), 0);
+  assert.doesNotMatch(await run(cdp, () => document.getElementById("reading").textContent), new RegExp(`${READ.run.id}|https?:|/`));
+  // The filters change the gross figures and never the reading, even when nothing matches them.
+  await setField(cdp, "#f-source", "merge_queue");
+  assert.deepEqual(await windowLines(cdp), [`${WINDOW}no run attempt matches the filters. Filters: Merge queue.`]);
+  assert.deepEqual(await readingLines(cdp), lines);
+  await setField(cdp, "#f-source", "all");
+  await setField(cdp, "#f-gaps", true);
+  assert.ok(!(await keysShown(cdp)).includes(keyOf(READ)), "the attempt that carries the reading is filtered out");
+  assert.deepEqual(await readingLines(cdp), lines);
+  assert.equal(await msOf(cdp, "#reading-saved"), 4321000);
+  await shotOf(cdp, "reading-saved", "#top");
+  // Three readings on one page: the newest is shown alone, never added to the others.
+  const three = await open(pages.readingNewest);
+  assert.deepEqual(await readingLines(three.cdp), [
+    "README badge, read by a CI report on 20 Dec 2026, 11:00 UTC: 2 h 5 m saved, net, across 412 CI jobs from 21 Nov to 20 Dec 2026.", READING_SCOPE,
+  ]);
+  assert.equal(await msOf(three.cdp, "#reading-saved"), 7559999);
+  // A run's own page shows none, whatever its attempt carries.
+  const own = await open(pages.readingRun, `${HISTORY}/runs/${READ.run.id}/attempts/1`);
+  assert.equal(await run(own.cdp, () => document.getElementById("reading").hidden), true);
+  assert.deepEqual(await readingLines(own.cdp), []);
+  assert.doesNotMatch(await wordsOf(own.cdp), NET);
+});
+
+test("the newest reading wins across pages, whichever page carries it, and focus stays where it was", async () => {
+  const answer = (request) => (readingIndex(request.url) >= 1 ? json(readingPage(readingIndex(request.url))) : null);
+  const { cdp, problems, logged, requests } = await open(pages.readingPaged, HISTORY, DESKTOP, { answer, hold: true });
+  // The first page's reading is ten days old, so its 30 days end ten days ago, and an older page may hold a newer one.
+  assert.deepEqual(await readingLines(cdp), [
+    "README badge, read by a CI report on 10 Dec 2026, 12:00 UTC: 10 m saved, net, across 120 CI jobs from 11 Nov to 10 Dec 2026.",
+    `${READING_SCOPE} Older run attempts are not loaded yet, and they may hold a newer one.`,
+  ]);
+  await run(cdp, () => {
+    const a = document.querySelector("#by-source a.drill");
+    a.focus();
+    window.__was = a;
+  });
+  await run(cdp, () => window.__release());
+  await oldestReached(cdp);
+  await quiet();
+  // The second page's attempt started earlier and its report was read later: its reading is the newest, and it
+  // stays the newest once the last page brings an older one.
+  assert.deepEqual(await readingLines(cdp), [
+    "README badge, read by a CI report on 20 Dec 2026, 11:50 UTC: 2 h 5 m saved, net, across 412 CI jobs from 21 Nov to 20 Dec 2026.", READING_SCOPE,
+  ]);
+  assert.equal(await msOf(cdp, "#reading-saved"), 7559999, "the newest reading alone, never a sum");
+  assert.deepEqual(await windowLines(cdp), [`${WINDOW}1 m 10 s saved, gross, from 5 run attempts. ${NO_FILTERS}`]);
+  const now = await focusNow(cdp);
+  assert.deepEqual([now.tag, now.href, now.home, now.oldNodeStillDrawn], ["a", "#ledger?source=branch", "by-source", false], "focus stayed on the line it was on");
+  // One request at a time, for the two older pages and nothing else.
+  const flight = await flightOf(cdp);
+  assert.deepEqual([flight.asked, flight.most], [[`${PATH}/data.json?before=r1`, `${PATH}/data.json?before=r2`], 1]);
+  assert.equal(await run(cdp, () => document.querySelectorAll("#rows tr.run").length), 5);
+  await clean(cdp, problems, logged, requests);
+});
+
+test("an interrupted load keeps the reading it has, and says in plain words why a newer one may be missing", async () => {
+  const kept = "README badge, read by a CI report on 10 Dec 2026, 12:00 UTC: 10 m saved, net, across 120 CI jobs from 11 Nov to 10 Dec 2026.";
+  const newer = READING_CHAIN[1].find((r) => r.badge_snapshot);
+  const handled = { ...newer, badge_snapshot: { ...newer.badge_snapshot, handle: "h-private" } };
+  for (const [what, reply, caveat] of [
+    ["a server error", plain(503, "unavailable"), "Older run attempts did not load, and they may hold a newer one."],
+    ["a lost connection", null, "Older run attempts did not load, and they may hold a newer one."],
+    ["a newer reading outside the shape", json(page([handled], "r2")), "Older run attempts did not load, and they may hold a newer one."],
+    ["a lost sign-in", plain(401, "Unauthorized"), "Your session ended before older run attempts loaded, and they may hold a newer one."],
+    ["a refused cursor", plain(400, "Bad Request"), "The report could not continue to older run attempts, and they may hold a newer one."],
+  ]) {
+    const state = { fail: true };
+    const answer = (request) => {
+      const i = readingIndex(request.url);
+      if (i < 1) return null;
+      return i === 1 && state.fail ? reply : json(readingPage(i));
+    };
+    const { cdp, problems } = await open(pages.readingPaged, HISTORY, DESKTOP, { answer });
+    await until(cdp, (c) => document.getElementById("reading").textContent.endsWith(c), caveat);
+    assert.deepEqual(await readingLines(cdp), [kept, `${READING_SCOPE} ${caveat}`], what);
+    assert.equal(await msOf(cdp, "#reading-saved"), 600000, `${what}: the reading held stays`);
+    assert.doesNotMatch(await wordsOf(cdp), /h-private/, `${what}: nothing of the refused page is shown`);
+    assert.deepEqual(problems, [], what);
+    // A failure that may pass keeps the cursor, and the button that tries again brings the newer reading in.
+    if (what === "a server error") {
+      state.fail = false;
+      await press(cdp, "#coverage button");
+      await oldestReached(cdp);
+      await quiet();
+      assert.deepEqual(await readingLines(cdp), [
+        "README badge, read by a CI report on 20 Dec 2026, 11:50 UTC: 2 h 5 m saved, net, across 412 CI jobs from 21 Nov to 20 Dec 2026.", READING_SCOPE,
+      ]);
+    }
+  }
+  // Loading on its own stops after 25 older pages, and the reading says that is why one may be missing.
+  const endless = (request) => {
+    const m = /\/data\.json\?before=e([0-9]+)$/.exec(request.url);
+    return m ? json(endlessPage(Number(m[1]))) : null;
+  };
+  const capped = await open(pages.readingEndless, HISTORY, DESKTOP, { answer: endless });
+  await until(capped.cdp, () => /Loading stopped by itself after 25 older pages/.test(document.getElementById("reading").textContent));
+  assert.deepEqual(await readingLines(capped.cdp), [
+    "README badge, read by a CI report on 20 Dec 2026, 11:59 UTC: 2 m saved, net, across 340 CI jobs from 21 Nov to 20 Dec 2026.",
+    `${READING_SCOPE} Loading stopped by itself after 25 older pages, and the attempts not loaded may hold a newer one.`,
+  ]);
+  assert.deepEqual(capped.problems, []);
+});
+
+test("a badge reading outside the service's closed shape is refused, as the service refuses it", async () => {
+  // Every shape collector/internal/hosted/schema_test.go refuses, on an attempt that is otherwise sound: the page
+  // draws nothing but its refusal. A repeated key is not here: JSON.parse keeps the last one, so the page cannot
+  // see it, and the service refuses such a record before it is stored.
+  const refused = {
+    null: null, array: [], "a number": 7,
+    "missing time": { jobs: 1, net_saved_ms: 0 }, "missing jobs": { as_of: 1, net_saved_ms: 0 }, "missing figure": { as_of: 1, jobs: 1 },
+    "null figure": { as_of: 1, jobs: 1, net_saved_ms: null }, "alternate case": { as_of: 1, Jobs: 1, net_saved_ms: 0 },
+    "unknown field": { as_of: 1, jobs: 1, net_saved_ms: 0, handle: "private" }, "string time": { as_of: "1", jobs: 1, net_saved_ms: 0 },
+    "boolean jobs": { as_of: 1, jobs: true, net_saved_ms: 0 }, "fractional figure": { as_of: 1, jobs: 1, net_saved_ms: -0.5 },
+    "string figure": { as_of: 1, jobs: 1, net_saved_ms: "-300" }, "zero time": { as_of: 0, jobs: 1, net_saved_ms: 0 },
+    "time past the year 9999": { as_of: 253402300800, jobs: 1, net_saved_ms: 0 }, "zero jobs": { as_of: 1, jobs: 0, net_saved_ms: 0 },
+    "unsafe jobs": { as_of: 1, jobs: 9007199254740992, net_saved_ms: 0 }, "unsafe figure": { as_of: 1, jobs: 1, net_saved_ms: 9007199254740992 },
+    "unsafe loss": { as_of: 1, jobs: 1, net_saved_ms: -9007199254740992 }, "least int64": { as_of: 1, jobs: 1, net_saved_ms: -9223372036854775808 },
+  };
+  const REFUSAL = "This report's data did not match the expected format, so nothing is shown.";
+  for (const [name, reading] of Object.entries(refused)) {
+    const { cdp, problems } = await open(mirror(windowPage({ ...MIX.paired[0], badge_snapshot: reading }, MIX.paired[1])));
+    assert.deepEqual(problems, [], name);
+    assert.equal(await run(cdp, () => document.getElementById("main").textContent), REFUSAL, name);
+  }
+  // A version 1 record never carries one.
+  const old = await open(mirror(windowPage({ ...MIX.older, badge_snapshot: { as_of: 1, jobs: 1, net_saved_ms: 0 } })));
+  assert.equal(await run(old.cdp, () => document.getElementById("main").textContent), REFUSAL);
+  // The same attempts with a reading at the service's own bounds are drawn, so each refusal above is the shape's.
+  for (const reading of [{ as_of: 1, jobs: 1, net_saved_ms: 0 }, { as_of: 253402300799, jobs: Number.MAX_SAFE_INTEGER, net_saved_ms: -Number.MAX_SAFE_INTEGER }]) {
+    const { cdp, problems } = await open(mirror(windowPage({ ...MIX.paired[0], badge_snapshot: reading }, MIX.paired[1])));
+    assert.deepEqual(problems, []);
+    assert.deepEqual(await readingOf(cdp), { text: "no net saving", ms: String(reading.net_saved_ms), title: `${fmtN(reading.net_saved_ms)} ms` });
+  }
+});
+
+test("a breakdown line or a day whose runs measured nothing says so, beside lines and days that did", async () => {
+  const { cdp, problems, logged, requests } = await open(pages.whereMixed);
+  await clean(cdp, problems, logged, requests);
+  assert.equal(await run(cdp, () => document.getElementById("where-note").textContent), "Select a name to show only its runs.");
+  // Lines with nothing measured say Not measured, keep their attempts counted, and sort below every measured line.
+  const workflows = await splitOf(cdp, "by-workflow");
+  assert.deepEqual(workflows.map((l) => l[0]), ["CI", "Release"]);
+  assert.match(workflows[0][3], /^55 s 100%/);
+  assert.deepEqual(workflows[1], ["Release", "1", "Not measured", "Not measured3 untimed, left out"]);
+  const sources = await splitOf(cdp, "by-source");
+  assert.deepEqual(sources.map((l) => l[0]), ["Branches", "Pull requests"]);
+  assert.deepEqual(sources[1].slice(1), ["2", "Not measured", "Not measured6 untimed, left out"]);
+  assert.deepEqual((await splitOf(cdp, "by-pr")).map((l) => l.slice(1)), [["2", "Not measured", "Not measured6 untimed, left out"]]);
+  // A day with nothing measured, and the days before anything was, are not measured; a measured zero is 0 s.
+  assert.deepEqual(await daysOf(cdp), [
+    ["23 Nov 2026", "1", "Not measured", "Not measured"], ["26 Nov 2026", "1", "22 s", "22 s"], ["28 Nov 2026", "1", "0 s", "22 s"],
+    ["3 Dec 2026", "2", "Not measured", "22 s"], ["11 Dec 2026", "1", "33 s", "55 s"],
+  ]);
+  assert.equal(await run(cdp, () => document.getElementById("readout-runs").textContent),
+    "6 run attempts in view, oldest on the left. A hollow mark at the base is a run not measured. Select a bar to open it in the run list.");
+  // The chart's readout says the same, at the days a reader points to.
+  const point = async (day) => {
+    const at = await run(cdp, (d) => {
+      const hit = document.querySelector("#plot-days rect.hit");
+      hit.scrollIntoView({ block: "center" });
+      const r = hit.getBoundingClientRect();
+      return { x: r.left + r.width * ((d + 0.5) / 19), y: r.top + r.height / 2 };
+    }, day);
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: at.x, y: at.y });
+    await settle(cdp);
+    return run(cdp, () => document.getElementById("readout-days").textContent);
+  };
+  assert.equal(await point(0), "By the end of 23 Nov 2026: nothing measured yet. That day: 1 run attempt, none measured.");
+  assert.equal(await point(5), "By the end of 28 Nov 2026: 22 s saved (0 s not launched, 22 s skipped). That day: 1 run attempt, 0 s saved.");
+  assert.equal(await point(10), "By the end of 3 Dec 2026: 22 s saved (0 s not launched, 22 s skipped). That day: 2 run attempts, none measured.");
+  // An opened run of the pull request says the same of its pull request.
+  await press(cdp, `#rows tr.run[data-key="${keyOf(WHERE.pr[0])}"] .toggle`);
+  assert.equal(await run(cdp, () => document.querySelector("tr.detail .related p").textContent),
+    "Pull request #901 has 2 run attempts loaded, none of them measured. Show only pull request #901");
+  // A pull request with some attempts measured says its Saved is theirs alone.
+  const prs = Map.groupBy(PAGE1.filter((r) => r.run.pr_number !== null), (r) => r.run.pr_number);
+  const partly = [...prs.values()].find((rows) => rows.length > 1 && measured(rows).length && measured(rows).length < rows.length);
+  assert.ok(partly, "the fixtures hold a pull request with some attempts measured and some not");
+  const history = await open(pages.history);
+  await press(history.cdp, `#rows tr.run[data-key="${keyOf(partly[0])}"] .toggle`);
+  assert.match(await run(history.cdp, () => document.querySelector("tr.detail .related p").textContent),
+    new RegExp(`^Pull request #${partly[0].run.pr_number} has ${partly.length} run attempts loaded, .+ saved between the ${measured(partly).length} measured\\. `));
+  await shotOf(cdp, "where-mixed", "#where");
+  await shotOf(cdp, "trend-mixed", "#trend");
+});
+
+test("the reading and its reasons fit a 320 px screen", async () => {
+  for (const [name, dark] of [["readingPaged", false], ["readingSaved", false], ["readingPaged", true]]) {
+    const { cdp, problems, logged, requests } = await open(pages[name], HISTORY, SMALL, { dark });
+    await wideFaces(cdp);
+    assert.equal((await readingLines(cdp)).length, 2, name);
+    assert.deepEqual(await spill(cdp, "#reading p, #scope, #window p"), [], `${name}: text leaves its box`);
+    const o = await overflow(cdp);
+    assert.ok(o.page <= o.vw, `${name}: the page scrolls sideways: ${o.page} > ${o.vw}; ${o.out.join("; ")}`);
+    assert.deepEqual(o.out, [], `${name}: elements leave the screen`);
+    assert.equal(await run(cdp, () => [...document.querySelectorAll("#reading, #reading *")].filter((el) => parseFloat(getComputedStyle(el).fontSize) < 12).length), 0, `${name}: text below 12px`);
+    assert.equal(await run(cdp, () => document.getElementById("top").scrollWidth <= document.getElementById("top").clientWidth), true, `${name}: the band cuts something off`);
+    await clean(cdp, problems, logged, requests);
+    await shotOf(cdp, `reading-small-${name}${dark ? "-dark" : ""}`, "#top");
+  }
+  const wide = await open(pages.readingPaged, HISTORY, DESKTOP, { dark: true });
+  await shotOf(wide.cdp, "reading-desktop-dark", "#top");
+});
