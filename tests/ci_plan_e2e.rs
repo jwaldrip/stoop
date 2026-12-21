@@ -214,6 +214,45 @@ impl ManagedFixture {
     }
 }
 
+// The timing line has seven whole-number fields and nothing else. The planner
+// makes one remote read at a time, so the four spans it measures can never add
+// up to more than the window they happened in.
+fn plan_timing(stderr: &str, scenario: &str) -> Option<Value> {
+    let mut lines = stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("stoop: ci-plan-timing-v1 "));
+    let line = lines.next()?;
+    assert!(lines.next().is_none(), "{scenario}: two timing lines");
+    let timing: Value = serde_json::from_str(line).unwrap_or_else(|_| panic!("{scenario}: {line}"));
+    let fields = [
+        "window_ms",
+        "discovery_ms",
+        "revalidation_ms",
+        "blob_gets",
+        "blob_ms",
+        "github_calls",
+        "github_ms",
+    ];
+    let object = timing.as_object().unwrap();
+    assert_eq!(object.len(), fields.len(), "{scenario}: {line}");
+    let [window, discovery, revalidation, blob_gets, blob_ms, github_calls, github_ms] = fields
+        .map(|field| {
+            object
+                .get(field)
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| panic!("{scenario}: {field} in {line}"))
+        });
+    assert!(
+        discovery + revalidation + blob_ms + github_ms <= window,
+        "{scenario}: {line}"
+    );
+    // The rate limit and the history listing come before any decision.
+    assert!(github_calls >= 2, "{scenario}: {line}");
+    // Without a download there is no download time.
+    assert!(blob_gets > 0 || blob_ms == 0, "{scenario}: {line}");
+    Some(timing)
+}
+
 fn use_request(envelope: &Value) -> Value {
     json!({
         "op": "use",
@@ -638,6 +677,9 @@ exec cat "$HOME/$name"
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("stoop: ci-plan-v1 "));
         assert!(!stderr.contains("stoop: ci-plan-candidates-v1 "));
+        // A plan on the peer relay never reads candidates or downloads a blob.
+        // A line of zeros would claim those cost nothing.
+        assert!(!stderr.contains("stoop: ci-plan-timing-v1 "));
         serde_json::from_str::<Value>(report).unwrap()
     };
     fs::write(root.join("unrelated"), "unchanged work on another revision").unwrap();
@@ -682,6 +724,7 @@ exec cat "$HOME/$name"
             .args(["plan", "--ci"]);
         cmd
     };
+    let last_timing = std::cell::RefCell::new(None::<Value>);
     let managed_plan = |scenario: &str, sha: &str| {
         let result = managed_command(scenario, sha)
             .args(["--format", "github"])
@@ -710,7 +753,23 @@ exec cat "$HOME/$name"
             "{scenario}"
         );
         assert!(counts.next().is_none(), "{scenario}");
+        // The timing line is printed with the candidate counts or not at all.
+        let timed = plan_timing(&stderr, scenario);
+        assert_eq!(
+            timed.is_some(),
+            report.get("pass_lookup").is_some(),
+            "{scenario}"
+        );
+        *last_timing.borrow_mut() = timed.clone();
         let state = managed_state.lock().unwrap();
+        if let Some(timed) = &timed {
+            // A proof blob is downloaded exactly when the relay served one.
+            assert_eq!(
+                timed["blob_gets"].as_u64().unwrap() > 0,
+                state.proof_read,
+                "{scenario}"
+            );
+        }
         if report["skip"] == ",test," {
             // The log always selects run 10, even when run 11 is the winner
             // or its receipt was also fetched to rule out a later conflict.
@@ -755,6 +814,13 @@ exec cat "$HOME/$name"
             "refused_keys":0, "throttled":false
         })
     );
+    // The hit read the rate limit, listed the history and read the one job log
+    // it needed. It downloaded the single proof it selected.
+    {
+        let timed = last_timing.borrow().clone().unwrap();
+        assert_eq!(timed["github_calls"], 3, "{timed}");
+        assert_eq!(timed["blob_gets"], 1, "{timed}");
+    }
     {
         let state = managed_state.lock().unwrap();
         assert_eq!(state.batches, [vec![key], vec![key]]);
@@ -1855,10 +1921,16 @@ exec cat "$HOME/$name"
         let report: Value =
             serde_json::from_str(out.lines().find_map(|l| l.strip_prefix("report=")).unwrap())
                 .unwrap();
+        let stderr = String::from_utf8(process.stderr).unwrap();
+        // Only a plan that used the hosted service reports its timing, and it
+        // does so exactly when it reports its candidate counts.
+        assert_eq!(
+            plan_timing(&stderr, "dynamic").is_some(),
+            relay.is_some() && report.get("pass_lookup").is_some()
+        );
         // The eligibility receipt, not the scheduler's limited job output,
         // carries the matched command clock for the later run report.
-        let receipts: Vec<Value> = String::from_utf8(process.stderr)
-            .unwrap()
+        let receipts: Vec<Value> = stderr
             .lines()
             .filter_map(|s| s.strip_prefix("stoop: ci-plan-v1 "))
             .map(|s| serde_json::from_str(s).unwrap())

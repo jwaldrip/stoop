@@ -53,6 +53,11 @@ struct LookupStats {
     revalidation_requests: usize,
     revalidation_keys: usize,
     per_key_lookups: usize,
+    // Time spent inside `fetch`, by phase, as the client's clock reads it. It
+    // is not part of `report`, so the plan report and the counter line that
+    // copies it stay exactly as they were.
+    discovery_time: Duration,
+    revalidation_time: Duration,
 }
 
 #[derive(Default)]
@@ -183,10 +188,38 @@ impl<'a> Lookup<'a> {
         Ok(vec![(needed.to_owned(), rows)])
     }
 
+    // The wall time of every read, whatever its outcome: pages, retries and
+    // their pause, and per-key reads after a fallback. Only `begin_revalidation`
+    // changes the phase, and it never runs inside a read.
+    pub fn fetch(
+        &mut self,
+        client: &impl BatchClient,
+        needed: &str,
+        settled: impl Fn(&str) -> bool,
+        deadline: Instant,
+    ) -> Result<Vec<Resolution>, &'static str> {
+        let revalidating = self.revalidating;
+        let start = client.now();
+        let result = self.fetch_untimed(client, needed, settled, deadline);
+        let spent = client.now().saturating_duration_since(start);
+        let total = if revalidating {
+            &mut self.stats.revalidation_time
+        } else {
+            &mut self.stats.discovery_time
+        };
+        *total = total.saturating_add(spent);
+        result
+    }
+
+    // Time spent in reads so far: (discovery, revalidation).
+    pub fn time(&self) -> (Duration, Duration) {
+        (self.stats.discovery_time, self.stats.revalidation_time)
+    }
+
     // One request at a time so completed legs can be decided before another
     // read spends their budget. Only a marked admission refusal permits a
     // narrower retry, with the original cursor and transfer deadline.
-    pub fn fetch(
+    fn fetch_untimed(
         &mut self,
         client: &impl BatchClient,
         needed: &str,
@@ -799,5 +832,167 @@ mod tests {
         let fetched = lookup.fetch(&client, "key", |_| false, client.start);
         assert_eq!(fetched.unwrap_err(), "budget exhausted");
         assert!(client.calls.borrow().is_empty());
+    }
+
+    // A clock that moves only when the fake service spends time, so every
+    // duration below is exact. Batch request n costs `costs[n - 1]`; a per-key
+    // read and the pause before a retry have one price each.
+    struct Clocked<F> {
+        answer: F,
+        start: Instant,
+        clock: Cell<Instant>,
+        costs: Vec<u64>,
+        calls: Cell<usize>,
+        per_key_ms: u64,
+        pause_ms: u64,
+    }
+
+    fn clocked<F>(costs: &[u64], answer: F) -> Clocked<F>
+    where
+        F: Fn(&[CandidateQuery], usize) -> Result<Vec<BatchResult>, BatchError>,
+    {
+        let start = Instant::now();
+        Clocked {
+            answer,
+            start,
+            clock: Cell::new(start),
+            costs: costs.to_vec(),
+            calls: Cell::new(0),
+            per_key_ms: 0,
+            pause_ms: 0,
+        }
+    }
+
+    impl<F> Clocked<F> {
+        fn spend(&self, ms: u64) {
+            self.clock.set(self.clock.get() + Duration::from_millis(ms));
+        }
+
+        fn deadline(&self) -> Instant {
+            self.start + Duration::from_secs(60)
+        }
+    }
+
+    impl<F> BatchClient for Clocked<F>
+    where
+        F: Fn(&[CandidateQuery], usize) -> Result<Vec<BatchResult>, BatchError>,
+    {
+        fn batch_candidates(
+            &self,
+            queries: &[CandidateQuery],
+            _: Option<Instant>,
+        ) -> Result<Vec<BatchResult>, BatchError> {
+            let n = self.calls.get() + 1;
+            self.calls.set(n);
+            self.spend(self.costs[n - 1]);
+            (self.answer)(queries, n)
+        }
+
+        fn candidates(&self, _: &str, _: Instant) -> Result<Vec<Candidate>, CallError> {
+            self.spend(self.per_key_ms);
+            Ok(Vec::new())
+        }
+
+        fn now(&self) -> Instant {
+            self.clock.get()
+        }
+
+        fn pause_for_retry(&self, _: Instant, _: Instant) -> bool {
+            self.spend(self.pause_ms);
+            true
+        }
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn each_phase_keeps_the_wall_time_of_its_own_reads() {
+        // Discovery pages "a" in two reads of 120 and 70 ms. Revalidation
+        // starts over and reads it once, in 30 ms.
+        let client = clocked(&[120, 70, 30], |queries, n| {
+            Ok(queries.iter().map(|q| page(q, n, n == 1)).collect())
+        });
+        let mut lookup = Lookup::new(["a"]);
+        assert_eq!(lookup.time(), (Duration::ZERO, Duration::ZERO));
+        let read = |lookup: &mut Lookup<'_>| {
+            lookup
+                .fetch(&client, "a", |_| false, client.deadline())
+                .unwrap()
+        };
+        assert!(read(&mut lookup).is_empty());
+        assert_eq!(lookup.time(), (ms(120), Duration::ZERO));
+        assert_eq!(read(&mut lookup).len(), 1);
+        assert_eq!(lookup.time(), (ms(190), Duration::ZERO));
+        lookup.begin_revalidation(["a"]);
+        assert_eq!(lookup.time(), (ms(190), Duration::ZERO));
+        assert_eq!(read(&mut lookup).len(), 1);
+        assert_eq!(lookup.time(), (ms(190), ms(30)));
+        // The counters that were already reported are untouched by timing.
+        assert_eq!(
+            lookup.report(0, false).to_string(),
+            concat!(
+                r#"{"discovery_keys":1,"discovery_pages":2,"discovery_requests":2,"#,
+                r#""fallback":null,"mode":"batch","per_key_lookups":0,"refused_keys":0,"#,
+                r#""revalidation_keys":1,"revalidation_requests":1,"throttled":false}"#
+            )
+        );
+    }
+
+    #[test]
+    fn a_retry_and_its_pause_belong_to_the_read_that_needed_them() {
+        // The first request is refused after 50 ms, the pause takes 40 ms and
+        // the narrower retry 60 ms.
+        let mut client = clocked(&[50, 60], |queries, n| match n {
+            1 => Err(BatchError::Call(refusal("admission_limited"))),
+            _ => Ok(vec![page(&queries[0], n, false)]),
+        });
+        client.pause_ms = 40;
+        let mut lookup = Lookup::new(["other", "needed"]);
+        let rows = lookup
+            .fetch(&client, "needed", |_| false, client.deadline())
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(client.calls.get(), 2);
+        assert_eq!(lookup.time(), (ms(150), Duration::ZERO));
+    }
+
+    #[test]
+    fn per_key_reads_after_a_fallback_are_timed_like_pages() {
+        // The refused batch costs 20 ms. Each per-key read costs 80 ms, and
+        // once the relay has refused batches nothing tries one again.
+        let mut client = clocked(&[20], |_, _| {
+            Err(BatchError::Unsupported(Unsupported::Relay))
+        });
+        client.per_key_ms = 80;
+        let mut lookup = Lookup::new(["a", "b"]);
+        lookup
+            .fetch(&client, "a", |_| false, client.deadline())
+            .unwrap();
+        assert_eq!(lookup.time().0, ms(100));
+        lookup
+            .fetch(&client, "b", |_| false, client.deadline())
+            .unwrap();
+        assert_eq!(lookup.time().0, ms(180));
+        assert_eq!(client.calls.get(), 1);
+    }
+
+    #[test]
+    fn a_read_past_the_budget_counts_and_an_expired_budget_adds_nothing() {
+        let client = clocked(&[150], |queries, n| {
+            Ok(queries.iter().map(|q| page(q, n, false)).collect())
+        });
+        let mut lookup = Lookup::new(["a"]);
+        let deadline = client.start + ms(100);
+        // The request ends 50 ms after the deadline and its answer is dropped.
+        let late = lookup.fetch(&client, "a", |_| false, deadline);
+        assert_eq!(late.unwrap_err(), "budget exhausted");
+        assert_eq!(lookup.time().0, ms(150));
+        // No request starts after the deadline, so no time is added.
+        let expired = lookup.fetch(&client, "a", |_| false, deadline);
+        assert_eq!(expired.unwrap_err(), "budget exhausted");
+        assert_eq!(client.calls.get(), 1);
+        assert_eq!(lookup.time().0, ms(150));
     }
 }

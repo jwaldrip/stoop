@@ -391,6 +391,101 @@ fn plan_deadlines(start: Instant, budget: Duration, managed: bool) -> (Instant, 
     (if managed { end - budget / 4 } else { end }, end)
 }
 
+// How often one kind of work ran in a plan, and how long it took in all. A
+// count and a sum cannot name a key, a path, a job or a URL.
+#[derive(Debug, Default)]
+struct Tally {
+    calls: u64,
+    spent: Duration,
+}
+
+impl Tally {
+    // The clock is a parameter so a test can drive it. A call that fails
+    // still took time, so the count and the sum include it.
+    fn measure<T>(&mut self, now: impl Fn() -> Instant, work: impl FnOnce() -> T) -> T {
+        let start = now();
+        let result = work();
+        self.calls += 1;
+        self.spent = self
+            .spent
+            .saturating_add(now().saturating_duration_since(start));
+        result
+    }
+}
+
+// Where one plan's window went, besides the candidate reads that `Lookup`
+// times itself. The planner reads one thing at a time, so these never overlap.
+// Whatever is left of the window is local work: tree comparisons, receipts,
+// proof checks.
+struct Timing {
+    started: Instant,
+    // Proof blobs downloaded from the hosted service. A blob that is already in
+    // memory is not downloaded again and does not count.
+    blob: Tally,
+    // Calls into GitHub history: the rate limit, the run history, each job
+    // log and each remote source comparison. One call can be several requests.
+    github: Tally,
+}
+
+impl Timing {
+    fn new(started: Instant) -> Self {
+        Self {
+            started,
+            blob: Tally::default(),
+            github: Tally::default(),
+        }
+    }
+
+    // `now` is when the last decision was made. The lookup timed its own
+    // candidate reads, in discovery and again in revalidation.
+    fn line(&self, now: Instant, lookup: &Lookup<'_>) -> TimingLine {
+        let (discovery, revalidation) = lookup.time();
+        TimingLine {
+            window_ms: millis(now.saturating_duration_since(self.started)),
+            discovery_ms: millis(discovery),
+            revalidation_ms: millis(revalidation),
+            blob_gets: self.blob.calls,
+            blob_ms: millis(self.blob.spent),
+            github_calls: self.github.calls,
+            github_ms: millis(self.github.spent),
+        }
+    }
+}
+
+fn millis(spent: Duration) -> u64 {
+    u64::try_from(spent.as_millis()).unwrap_or(u64::MAX)
+}
+
+// `stoop: ci-plan-timing-v1 {...}`. Counts and whole milliseconds (rounded
+// down) only. Every value is an integer, so the text needs no escaping, and
+// the order of the fields belongs to the format.
+#[derive(Debug, PartialEq, Eq)]
+struct TimingLine {
+    window_ms: u64,
+    discovery_ms: u64,
+    revalidation_ms: u64,
+    blob_gets: u64,
+    blob_ms: u64,
+    github_calls: u64,
+    github_ms: u64,
+}
+
+impl std::fmt::Display for TimingLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{{\"window_ms\":{},\"discovery_ms\":{},\"revalidation_ms\":{},\"blob_gets\":{},\"blob_ms\":{},\"github_calls\":{},\"github_ms\":{}}}",
+            self.window_ms,
+            self.discovery_ms,
+            self.revalidation_ms,
+            self.blob_gets,
+            self.blob_ms,
+            self.github_calls,
+            self.github_ms
+        )
+    }
+}
+
 struct Visit<'a> {
     index: usize,
     job: &'a str,
@@ -436,6 +531,7 @@ struct Sources<'a> {
     managed_candidates: BTreeMap<String, Vec<crate::pass::Candidate>>,
     candidate_failures: CandidateFailures,
     github: history::Budget,
+    timing: Timing,
     managed_blobs: BTreeMap<String, Option<proof::Proof>>,
     source_matches: BTreeMap<(String, bool), bool>,
     scope: String,
@@ -850,19 +946,21 @@ impl Sources<'_> {
         }
         let matched = self.local_source_matches(id, job).unwrap_or_else(|| {
             let empty = BTreeSet::new();
-            history::source_matches(
-                self.repo,
-                &job.sha,
-                &self.workflow.path,
-                if neutral {
-                    self.setup_tree.paths
-                } else {
-                    &empty
-                },
-                self.ctx.tree.commit(),
-                self.deadline,
-                &self.github,
-            )
+            self.timing.github.measure(Instant::now, || {
+                history::source_matches(
+                    self.repo,
+                    &job.sha,
+                    &self.workflow.path,
+                    if neutral {
+                        self.setup_tree.paths
+                    } else {
+                        &empty
+                    },
+                    self.ctx.tree.commit(),
+                    self.deadline,
+                    &self.github,
+                )
+            })
         });
         self.source_matches.insert(cache_key, matched);
         matched
@@ -895,10 +993,10 @@ impl Sources<'_> {
         {
             if !self.managed_blobs.contains_key(hash) {
                 let mut bytes = Vec::new();
-                let decoded = if client
-                    .get_blob(hash, &mut bytes, Some(self.deadline))
-                    .is_ok()
-                {
+                let fetched = self.timing.blob.measure(Instant::now, || {
+                    client.get_blob(hash, &mut bytes, Some(self.deadline))
+                });
+                let decoded = if fetched.is_ok() {
                     proof::Proof::from_shared(&bytes)
                         .and_then(|shared| shared.encoded_argv.is_none().then_some(shared.proof))
                 } else {
@@ -1070,7 +1168,12 @@ impl Sources<'_> {
                 if Instant::now() >= self.deadline {
                     return Err("budget exhausted".into());
                 }
-                let log = history::job_log(self.repo, current.job_id, self.deadline, &self.github)
+                let log = self
+                    .timing
+                    .github
+                    .measure(Instant::now, || {
+                        history::job_log(self.repo, current.job_id, self.deadline, &self.github)
+                    })
                     .map_err(str::to_owned)?;
                 let current = Self::bound_job(current, &leg.commands, &self.managed_candidates);
                 let outcomes =
@@ -1449,6 +1552,11 @@ struct Plan {
     summary: String,
     log: Vec<Value>,
     used: BTreeSet<(String, String, String)>,
+    // Only a plan that read candidates from the hosted service has one: the
+    // same plans that report `pass_lookup`. A plan on the peer relay has no
+    // candidate pages or blob downloads, and a line of zeros would read as
+    // work that cost nothing instead of work that never happened.
+    timing: Option<TimingLine>,
 }
 
 // Keep the original literal universe unless at least one leg has a positive
@@ -1562,6 +1670,7 @@ fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven,
         summary,
         log: logs,
         used,
+        timing: None,
     }
 }
 
@@ -1659,13 +1768,16 @@ fn execute(o: &Options) -> Result<Plan, String> {
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|attempt| *attempt > 0)
             .ok_or("invalid run attempt")?;
-        let (deadline, final_deadline) = plan_deadlines(
-            Instant::now(),
-            Duration::from_secs(o.budget),
-            managed.is_some(),
-        );
-        let github = history::Budget::new(managed.is_some(), deadline)?;
-        let history = match history::recent(&repo, path, current, o.max_age, deadline, &github) {
+        let started = Instant::now();
+        let (deadline, final_deadline) =
+            plan_deadlines(started, Duration::from_secs(o.budget), managed.is_some());
+        let mut timing = Timing::new(started);
+        let github = timing.github.measure(Instant::now, || {
+            history::Budget::new(managed.is_some(), deadline)
+        })?;
+        let history = match timing.github.measure(Instant::now, || {
+            history::recent(&repo, path, current, o.max_age, deadline, &github)
+        }) {
             Ok(history) => history,
             Err(reason) => return Ok(run_all(&reason)),
         };
@@ -1710,6 +1822,7 @@ fn execute(o: &Options) -> Result<Plan, String> {
             managed_candidates: BTreeMap::new(),
             candidate_failures: CandidateFailures::default(),
             github,
+            timing,
             managed_blobs: BTreeMap::new(),
             source_matches: BTreeMap::new(),
             scope,
@@ -1745,6 +1858,8 @@ fn execute(o: &Options) -> Result<Plan, String> {
             order.iter().map(|v| v.index),
             final_deadline,
         );
+        // The window ends with the last remote read. What follows is CPU only.
+        let line = sources.timing.line(Instant::now(), &sources.lookup);
         let mut decisions = decisions.into_iter();
         let mut plan = select(&entries, |_, _| {
             decisions.next().expect("one decision per eligible leg")
@@ -1753,6 +1868,7 @@ fn execute(o: &Options) -> Result<Plan, String> {
         plan.report["pass_lookup"] = sources
             .lookup
             .report(failures.refused.len(), failures.throttled);
+        plan.timing = Some(line);
         Ok(plan)
     })();
     let mut plan = result.unwrap_or_else(|reason| run_all(&reason));
@@ -1805,6 +1921,9 @@ fn publish(o: &Options, plan: &Plan) -> Result<(), String> {
             append("GITHUB_OUTPUT", &output)?;
             if let Some(counts) = report.get("pass_lookup") {
                 eprintln!("stoop: ci-plan-candidates-v1 {counts}");
+            }
+            if let Some(timing) = &plan.timing {
+                eprintln!("stoop: ci-plan-timing-v1 {timing}");
             }
             for entry in &plan.log {
                 let safe = entry
@@ -1868,6 +1987,7 @@ pub(crate) fn cmd(args: &[OsString]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pass::{BatchError, BatchPage, BatchResult, CallError, Candidate, CandidateQuery};
     use crate::stepkey;
     use std::collections::BTreeSet;
 
@@ -2049,6 +2169,193 @@ jobs:
             assert_eq!(refresh, end);
             assert!(now < discovery && discovery < refresh);
         }
+    }
+
+    // A clock that moves only when the test says so, so every span is exact.
+    struct Stopwatch(std::cell::Cell<Instant>);
+
+    impl Stopwatch {
+        fn new() -> Self {
+            Self(std::cell::Cell::new(Instant::now()))
+        }
+
+        fn now(&self) -> Instant {
+            self.0.get()
+        }
+
+        fn pass(&self, span: Duration) {
+            self.0.set(self.0.get() + span);
+        }
+    }
+
+    // A candidate service whose every answer takes `cost` on the test clock.
+    struct Paged<'a> {
+        clock: &'a Stopwatch,
+        cost: Duration,
+    }
+
+    impl BatchClient for Paged<'_> {
+        fn batch_candidates(
+            &self,
+            queries: &[CandidateQuery],
+            _: Option<Instant>,
+        ) -> Result<Vec<BatchResult>, BatchError> {
+            self.clock.pass(self.cost);
+            Ok(queries
+                .iter()
+                .map(|query| BatchResult {
+                    key: query.key.clone(),
+                    cursor: query.cursor.clone(),
+                    page: Some(BatchPage {
+                        candidates: Vec::new(),
+                        next_cursor: None,
+                    }),
+                    refusal: None,
+                })
+                .collect())
+        }
+
+        fn candidates(&self, _: &str, _: Instant) -> Result<Vec<Candidate>, CallError> {
+            panic!("a batch answer must not switch protocols")
+        }
+
+        fn now(&self) -> Instant {
+            self.clock.now()
+        }
+    }
+
+    // One key read in discovery and again from scratch in revalidation, as a
+    // plan does. Each phase costs what its argument says.
+    fn read_twice(
+        clock: &Stopwatch,
+        discovery: Duration,
+        revalidation: Duration,
+    ) -> Lookup<'static> {
+        let deadline = clock.now() + Duration::from_secs(600);
+        let mut lookup = Lookup::new(["key"]);
+        let service = Paged {
+            clock,
+            cost: discovery,
+        };
+        lookup.fetch(&service, "key", |_| false, deadline).unwrap();
+        lookup.begin_revalidation(["key"]);
+        let service = Paged {
+            clock,
+            cost: revalidation,
+        };
+        lookup.fetch(&service, "key", |_| false, deadline).unwrap();
+        lookup
+    }
+
+    #[test]
+    fn a_tally_counts_each_call_and_sums_its_time_even_when_the_call_fails() {
+        let clock = Stopwatch::new();
+        let mut tally = Tally::default();
+        assert_eq!((tally.calls, tally.spent), (0, Duration::ZERO));
+        let refused = tally.measure(
+            || clock.now(),
+            || {
+                clock.pass(Duration::from_millis(40));
+                Err::<u8, _>("refused")
+            },
+        );
+        assert_eq!(refused, Err("refused"));
+        assert_eq!((tally.calls, tally.spent), (1, Duration::from_millis(40)));
+        let value = tally.measure(
+            || clock.now(),
+            || {
+                clock.pass(Duration::from_micros(25_500));
+                7
+            },
+        );
+        assert_eq!(value, 7);
+        assert_eq!(
+            (tally.calls, tally.spent),
+            (2, Duration::from_micros(65_500))
+        );
+        // A call that costs no time still happened.
+        tally.measure(|| clock.now(), || ());
+        assert_eq!(
+            (tally.calls, tally.spent),
+            (3, Duration::from_micros(65_500))
+        );
+        // Work done outside a measured call is not added to it.
+        clock.pass(Duration::from_secs(9));
+        assert_eq!(tally.spent, Duration::from_micros(65_500));
+    }
+
+    #[test]
+    fn the_timing_line_reports_every_field_exactly_and_rounds_down() {
+        let clock = Stopwatch::new();
+        let mut timing = Timing::new(clock.now());
+        // Three blob downloads take 1.2509 s in all and five GitHub calls 2.5 s.
+        for micros in [400_900, 450_000, 400_000] {
+            timing
+                .blob
+                .measure(|| clock.now(), || clock.pass(Duration::from_micros(micros)));
+        }
+        for _ in 0..5 {
+            timing
+                .github
+                .measure(|| clock.now(), || clock.pass(Duration::from_millis(500)));
+        }
+        // Candidate pages took 1.2 s in discovery and 300.5 ms in revalidation.
+        let lookup = read_twice(
+            &clock,
+            Duration::from_millis(1_200),
+            Duration::from_micros(300_500),
+        );
+        // The rest of the window, 1.098599 s, was local work nobody measured.
+        clock.pass(Duration::from_micros(1_098_599));
+        let line = timing.line(clock.now(), &lookup);
+        assert_eq!(
+            line,
+            TimingLine {
+                window_ms: 6_349,
+                discovery_ms: 1_200,
+                revalidation_ms: 300,
+                blob_gets: 3,
+                blob_ms: 1_250,
+                github_calls: 5,
+                github_ms: 2_500,
+            }
+        );
+        assert_eq!(
+            line.to_string(),
+            concat!(
+                r#"{"window_ms":6349,"discovery_ms":1200,"revalidation_ms":300,"#,
+                r#""blob_gets":3,"blob_ms":1250,"github_calls":5,"github_ms":2500}"#
+            )
+        );
+        // The reads in the line can never add up to more than its window.
+        assert!(
+            line.discovery_ms + line.revalidation_ms + line.blob_ms + line.github_ms
+                <= line.window_ms
+        );
+        let parsed: Value = serde_json::from_str(&line.to_string()).unwrap();
+        let object = parsed.as_object().unwrap();
+        assert_eq!(object.len(), 7);
+        assert!(object.values().all(Value::is_u64));
+    }
+
+    #[test]
+    fn a_plan_that_never_read_anything_reports_zeros_and_a_clock_never_runs_backward() {
+        let clock = Stopwatch::new();
+        let timing = Timing::new(clock.now());
+        let line = timing.line(clock.now(), &Lookup::default());
+        assert_eq!(
+            line.to_string(),
+            concat!(
+                r#"{"window_ms":0,"discovery_ms":0,"revalidation_ms":0,"#,
+                r#""blob_gets":0,"blob_ms":0,"github_calls":0,"github_ms":0}"#
+            )
+        );
+        // An end that precedes the start is a zero window, not an overflow.
+        let later = Timing::new(clock.now() + Duration::from_secs(5));
+        assert_eq!(later.line(clock.now(), &Lookup::default()).window_ms, 0);
+        assert_eq!(millis(Duration::from_micros(999)), 0);
+        assert_eq!(millis(Duration::from_micros(1_999)), 1);
+        assert_eq!(millis(Duration::MAX), u64::MAX);
     }
 
     #[test]
