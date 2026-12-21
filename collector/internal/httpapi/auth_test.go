@@ -26,6 +26,7 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/schema"
 	"github.com/jwaldrip/stoop/collector/internal/store"
 	"github.com/jwaldrip/stoop/collector/internal/store/memory"
+	"github.com/jwaldrip/stoop/collector/internal/totals"
 )
 
 type localTransport struct {
@@ -147,6 +148,9 @@ func TestClaimAndDeleteAreScoped(t *testing.T) {
 	}
 	logs := &logx.Counters{}
 	h := &Handler{ClaimVerifier: oidc.New("https://metrics.stoop.build"), DeleteVerifier: oidc.New("https://metrics.stoop.build/v1/delete"), Store: db, Key: key, Limits: limits.New(nil), Logs: logs, AuthRoutesAccepted: true, ClaimRouteAccepted: true, ReportPolicy: testPolicy()}
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	h.Reads = totals.New(db, func() time.Time { return now }, nil)
+	h.BadgeReadsAccepted = true
 	server := httptest.NewServer(h)
 	defer server.Close()
 	httpClient := &http.Client{Transport: original}
@@ -154,10 +158,14 @@ func TestClaimAndDeleteAreScoped(t *testing.T) {
 		code int
 		body string
 	}
-	call := func(path, token string) response {
+	call := func(path, token string, snapshot ...string) response {
 		req, err := http.NewRequest(http.MethodPost, server.URL+path, nil)
 		if err != nil {
 			t.Fatal(err)
+		}
+		req.Host = "metrics.stoop.build"
+		for _, value := range snapshot {
+			req.Header.Add("X-Stoop-Badge-Snapshot", value)
 		}
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
@@ -198,6 +206,20 @@ func TestClaimAndDeleteAreScoped(t *testing.T) {
 		if w.code != 200 || w.body != `{"badge":"`+pkey+`"}` {
 			t.Fatalf("claim=%d %s", w.code, w.body)
 		}
+	}
+	for _, invalid := range []string{"", deleteToken} {
+		if w := call("/v1/claim", invalid, "1"); w.code != http.StatusUnauthorized || w.body != "" {
+			t.Fatalf("snapshot with missing or wrong audience token: status=%d body bytes=%d", w.code, len(w.body))
+		}
+	}
+	for _, malformed := range [][]string{{""}, {"0"}, {"1, 1"}, {"1", "1"}} {
+		if w := call("/v1/claim", token, malformed...); w.code != http.StatusBadRequest || w.body != "" {
+			t.Fatalf("malformed snapshot header %q: status=%d body bytes=%d", malformed, w.code, len(w.body))
+		}
+	}
+	want := fmt.Sprintf(`{"badge_snapshot":{"as_of":%d,"jobs":2,"net_saved_ms":0}}`, now.Unix())
+	if w := call("/v1/claim", token, "1"); w.code != http.StatusOK || w.body != want {
+		t.Fatalf("zero-net snapshot: status=%d body bytes=%d", w.code, len(w.body))
 	}
 	w := call("/v1/delete", deleteToken)
 	if w.code != 200 || w.body != `{"deleted_jobs":3,"complete":true}` {

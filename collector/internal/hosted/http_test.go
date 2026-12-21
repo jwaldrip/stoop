@@ -10,10 +10,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
@@ -166,6 +168,20 @@ func (f *fakeGitHub) Exchange(context.Context, string, string) (string, time.Tim
 
 func fixture(t *testing.T) (*Handler, *fakeStore, *fakeGitHub, oidc.Identity) {
 	t.Helper()
+	return reportFixture(t, map[string]struct{}{"2": {}, "7": {}}, nil)
+}
+
+func pairedFixture(t *testing.T) (*Handler, *fakeStore, *fakeGitHub, oidc.Identity) {
+	t.Helper()
+	h, s, g, id := reportFixture(t, map[string]struct{}{"7": {}}, map[string]string{"1": "2"})
+	id.Visibility, g.repo.Visibility = "private", "private"
+	s.repo.Mode, s.repo.Visibility, s.rec.Mode = "private", "private", "private"
+	h.Verifier = fakeVerifier{id: id}
+	return h, s, g, id
+}
+
+func reportFixture(t *testing.T, owners map[string]struct{}, repositories map[string]string) (*Handler, *fakeStore, *fakeGitHub, oidc.Identity) {
+	t.Helper()
 	raw, err := os.ReadFile("../../schema/hosted-run-vectors.json")
 	if err != nil {
 		t.Fatal(err)
@@ -179,12 +195,13 @@ func fixture(t *testing.T) (*Handler, *fakeStore, *fakeGitHub, oidc.Identity) {
 	branch := "main"
 	g := &fakeGitHub{repo: githubRepo{ID: 1, Visibility: "public", DefaultBranch: "main"}, wrapper: githubRun{ID: 99, Attempt: 1, HeadSHA: strings.Repeat("a", 40), Event: "workflow_run", Path: ".github/workflows/stoop-report.yml", Branch: &branch}, source: githubRun{ID: rec.Run.ID, Attempt: rec.Run.Attempt, HeadSHA: rec.Run.HeadSHA}}
 	g.repo.Owner.ID = 2
-	session, err := newSessions(bytes.Repeat([]byte{1}, 32))
+	h, err := NewHandler(s, nil, g, bytes.Repeat([]byte{1}, 32), "client", owners, repositories, true, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	id := oidc.Identity{Repository: "example/project", RepositoryID: "1", OwnerID: "2", Visibility: "public", Ref: "refs/heads/main", EventName: "workflow_run", WorkflowRef: "example/project/.github/workflows/stoop-report.yml@refs/heads/main", RunID: "99", RunAttempt: "1", SHA: strings.Repeat("a", 40)}
-	return &Handler{PublishAccepted: true, ViewsAccepted: true, Store: s, Verifier: fakeVerifier{id: id}, GitHub: g, Sessions: session, ClientID: "client", Owners: map[string]struct{}{"2": {}, "7": {}}}, s, g, id
+	h.Verifier = fakeVerifier{id: id}
+	return h, s, g, id
 }
 
 func request(h http.Handler, method, path string, body io.Reader, c *http.Cookie) *httptest.ResponseRecorder {
@@ -198,6 +215,158 @@ func request(h http.Handler, method, path string, body io.Reader, c *http.Cookie
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	return w
+}
+
+func TestPairedReportAccess(t *testing.T) {
+	h, s, g, id := pairedFixture(t)
+	raw, err := json.Marshal(s.rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil); w.Code != 204 || !s.published || s.repo.Mode != "private" || s.repo.Visibility != "private" {
+		t.Fatalf("private publish: %d", w.Code)
+	}
+	g.actionsToken = "user"
+	cookie := userCookie(t, h)
+	detail := fmt.Sprintf("/example/project/runs/%d/attempts/%d", s.rec.Run.ID, s.rec.Run.Attempt)
+	for _, path := range []string{"/example/project", "/example/project/data.json", detail, detail + "/data.json"} {
+		want := http.StatusFound
+		if strings.HasSuffix(path, ".json") {
+			want = http.StatusUnauthorized
+		}
+		if w := request(h, "GET", path, nil, nil); w.Code != want {
+			t.Fatalf("signed out %s: %d", path, w.Code)
+		}
+		w := request(h, "GET", path, nil, cookie)
+		if w.Code != 200 {
+			t.Fatalf("signed in %s: %d", path, w.Code)
+		}
+		if strings.HasSuffix(path, ".json") {
+			var data historyData
+			if json.Unmarshal(w.Body.Bytes(), &data) != nil || data.Mode != "private" || len(data.Rows) != 1 || data.Rows[0].Run.ID != s.rec.Run.ID {
+				t.Fatalf("missing private run on %s", path)
+			}
+		}
+		g.errorActions = errDenied
+		if w := request(h, "GET", path, nil, cookie); w.Code != 404 {
+			t.Fatalf("revoked Actions access %s: %d", path, w.Code)
+		}
+		g.errorActions = nil
+	}
+	g.errorJobs = errDenied
+	if w := request(h, "GET", detail, nil, cookie); w.Code != 404 {
+		t.Fatalf("denied jobs access: %d", w.Code)
+	}
+	g.errorJobs = nil
+	s.rec.Mode = "public"
+	if w := request(h, "GET", detail+"/data.json", nil, cookie); w.Code != 404 {
+		t.Fatalf("replayed public record: %d", w.Code)
+	}
+	s.rec.Mode = "private"
+	g.actionsToken = ""
+	s.published = false
+	h.PublishAccepted, h.ViewsAccepted = false, false
+	calls := g.calls
+	if w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil); w.Code != 410 || s.published {
+		t.Fatal("disabled publication accepted")
+	}
+	if w := request(h, "GET", detail, nil, cookie); w.Code != 410 || g.calls != calls {
+		t.Fatal("disabled routes reached GitHub or served history")
+	}
+	h.PublishAccepted, h.ViewsAccepted = true, true
+	delete(h.Repositories, id.RepositoryID)
+	if w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil); w.Code != 403 || s.published {
+		t.Fatal("removed pair allowed another publication")
+	}
+	if w := request(h, "GET", detail, nil, cookie); w.Code != 404 || g.calls != calls || s.withdrawn {
+		t.Fatal("removed pair served history, reached GitHub or changed the store")
+	}
+}
+
+func TestUnpinnedReportKeepsOwnerAccess(t *testing.T) {
+	h, s, _, _ := reportFixture(t, map[string]struct{}{"2": {}}, map[string]string{"8": "1"})
+	raw, err := json.Marshal(s.rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil); w.Code != 204 || !s.published {
+		t.Fatalf("listed owner could not publish a public report: %d", w.Code)
+	}
+	if w := request(h, "GET", "/example/project/data.json", nil, nil); w.Code != 200 {
+		t.Fatalf("public report required sign-in: %d", w.Code)
+	}
+}
+
+func TestPairedReportScope(t *testing.T) {
+	for _, tc := range []struct {
+		name, owner, repo, visibility, mode string
+	}{
+		{"sibling", "2", "8", "private", "private"},
+		{"different owner", "8", "1", "private", "private"},
+		{"swapped IDs", "1", "2", "private", "private"},
+		{"transferred to listed owner", "7", "1", "private", "private"},
+		{"public under listed owner", "7", "1", "public", "public"},
+		{"public repository", "2", "1", "public", "private"},
+		{"internal repository", "2", "1", "internal", "private"},
+		{"unknown visibility", "2", "1", "unknown", "private"},
+		{"public report", "2", "1", "private", "public"},
+		{"previous public report", "2", "1", "public", "public"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, s, g, id := pairedFixture(t)
+			id.OwnerID, id.RepositoryID, id.Visibility = tc.owner, tc.repo, tc.visibility
+			h.Verifier = fakeVerifier{id: id}
+			s.repo.OwnerID, s.repo.ID, s.repo.Visibility = tc.owner, tc.repo, tc.visibility
+			s.repo.Mode, s.rec.Mode = tc.mode, tc.mode
+			raw, err := json.Marshal(s.rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := bytes.NewReader(raw)
+			if w := request(h, "POST", "/v1/runs", body, nil); w.Code != 403 || w.Body.String() != "Forbidden\n" || s.published {
+				t.Fatalf("out-of-scope publication: %d", w.Code)
+			}
+			if tc.mode == "private" && body.Len() != len(raw) {
+				t.Fatal("read the body before rejecting the identity")
+			}
+			const path = "/example/project/data.json"
+			if w := request(h, "GET", path, nil, nil); w.Code != 401 || w.Body.String() != "Unauthorized\n" {
+				t.Fatalf("signed-out history: %d", w.Code)
+			}
+			if w := request(h, "GET", path, nil, userCookie(t, h)); w.Code != 404 || w.Body.String() != "Not Found\n" || g.calls != 0 || s.withdrawn {
+				t.Fatalf("signed-in history: %d, GitHub calls: %d", w.Code, g.calls)
+			}
+		})
+	}
+}
+
+func TestPairedReportLiveChecks(t *testing.T) {
+	for _, tc := range []struct {
+		name, visibility string
+		owner            int64
+		installationErr  error
+	}{
+		{"became public", "public", 2, nil},
+		{"became internal", "internal", 2, nil},
+		{"transferred", "private", 7, nil},
+		{"uninstalled", "private", 2, errGitHubNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, s, g, _ := pairedFixture(t)
+			g.repo.Visibility, g.repo.Owner.ID, g.err = tc.visibility, tc.owner, tc.installationErr
+			raw, err := json.Marshal(s.rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil); w.Code != 403 || s.published {
+				t.Fatalf("stale identity published: %d", w.Code)
+			}
+			w := request(h, "GET", "/example/project/data.json", nil, userCookie(t, h))
+			if w.Code != 404 || s.withdrawn != (tc.installationErr == errGitHubNotFound) {
+				t.Fatalf("stale history: %d, withdrawn: %t", w.Code, s.withdrawn)
+			}
+		})
+	}
 }
 
 func TestPublishChecks(t *testing.T) {
@@ -271,6 +440,63 @@ func TestPublishChecks(t *testing.T) {
 	if w := request(h, "POST", "/v1/runs", nil, nil); w.Code != 410 {
 		t.Fatal("switch ignored")
 	}
+}
+
+func TestPublishBadgeSnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, s, g, id := fixture(t)
+		id.Visibility, g.repo.Visibility = "private", "private"
+		h.Verifier = fakeVerifier{id: id}
+		rec, err := DecodeRun(sampleV2(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec.Run = s.rec.Run
+		now := time.Now().Unix()
+		rec.Run.StartedAt, rec.Run.UpdatedAt = now-86400, now-86300
+		for _, tc := range []struct {
+			offset int64
+			want   int
+		}{{-301, 400}, {61, 400}, {-300, 204}, {60, 204}, {0, 204}} {
+			rec.BadgeSnapshot = &BadgeSnapshot{AsOf: now + tc.offset, Jobs: 20, NetSavedMS: -300}
+			raw, err := json.Marshal(rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.published = false
+			calls := g.calls
+			w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil)
+			if w.Code != tc.want || s.published != (tc.want == 204) || (tc.want == 400 && g.calls != calls) {
+				t.Fatalf("offset %d: status=%d published=%t", tc.offset, w.Code, s.published)
+			}
+		}
+		// The observation has aged past the publish window on both read paths.
+		time.Sleep(24 * time.Hour)
+		g.actionsToken = "user"
+		cookie := userCookie(t, h)
+		detail := fmt.Sprintf("/example/project/runs/%d/attempts/%d/data.json", rec.Run.ID, rec.Run.Attempt)
+		for _, path := range []string{"/example/project/data.json", detail} {
+			if w := request(h, "GET", path, nil, nil); w.Code != 401 || strings.Contains(w.Body.String(), "badge_snapshot") {
+				t.Fatalf("%s: exposed private snapshot without a session", path)
+			}
+			w := request(h, "GET", path, nil, cookie)
+			var data historyData
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &data) != nil || len(data.Rows) != 1 {
+				t.Fatalf("%s: expected one stored attempt, status=%d", path, w.Code)
+			}
+			if !reflect.DeepEqual(data.Rows[0].RunRecord, rec) {
+				t.Fatalf("%s: stored snapshot or original run changed", path)
+			}
+			if _, err := dashboardDecode(data); err != nil {
+				t.Fatalf("%s: presenter rejected stored snapshot: %v", path, err)
+			}
+			g.errorActions = errDenied
+			if w := request(h, "GET", path, nil, cookie); w.Code != 404 {
+				t.Fatalf("%s: revoked Actions access returned %d", path, w.Code)
+			}
+			g.errorActions = nil
+		}
+	})
 }
 
 func TestPublicationModeAndVisibility(t *testing.T) {

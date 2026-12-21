@@ -25,7 +25,16 @@ type config struct {
 	project, port, app, client, appKey, oauth string
 	key                                       []byte
 	owners                                    map[string]struct{}
+	repositories                              map[string]string
 	publish, views                            bool
+}
+
+func validID(id string) bool {
+	if len(id) == 0 || len(id) > 16 || id[0] == '0' {
+		return false
+	}
+	_, err := strconv.ParseUint(id, 10, 64)
+	return err == nil
 }
 
 func readConfig() (config, error) {
@@ -57,10 +66,22 @@ func readConfig() (config, error) {
 		c.owners = make(map[string]struct{})
 		for id := range strings.SplitSeq(rawOwners, ",") {
 			_, duplicate := c.owners[id]
-			if _, err := strconv.ParseUint(id, 10, 64); err != nil || len(id) > 16 || id[0] == '0' || duplicate || len(c.owners) >= 100 {
+			if !validID(id) || duplicate || len(c.owners) >= 100 {
 				return config{}, errors.New("invalid reports owners")
 			}
 			c.owners[id] = struct{}{}
+		}
+	}
+	if raw := os.Getenv("REPORTS_REPOSITORIES"); raw != "" {
+		c.repositories = make(map[string]string)
+		for pair := range strings.SplitSeq(raw, ",") {
+			owner, repo, ok := strings.Cut(pair, "/")
+			_, duplicate := c.repositories[repo]
+			_, overlap := c.owners[owner]
+			if !ok || !validID(owner) || !validID(repo) || duplicate || overlap || len(c.repositories) >= 100 {
+				return config{}, errors.New("invalid reports repositories")
+			}
+			c.repositories[repo] = owner
 		}
 	}
 	if !c.publish && !c.views {
@@ -109,7 +130,7 @@ func run() error {
 			return errors.New("cannot initialize datastore")
 		}
 		defer db.Close()
-		handler, e = hosted.NewHandler(hosted.NewStore(db), oidc.New("https://reports.stoop.build/v1/runs"), gh, cfg.key, cfg.client, cfg.owners, cfg.publish, cfg.views)
+		handler, e = hosted.NewHandler(hosted.NewStore(db), oidc.New("https://reports.stoop.build/v1/runs"), gh, cfg.key, cfg.client, cfg.owners, cfg.repositories, cfg.publish, cfg.views)
 		if e != nil {
 			return errors.New("invalid session configuration")
 		}

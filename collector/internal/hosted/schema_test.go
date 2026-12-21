@@ -16,6 +16,15 @@ func sample(t *testing.T) []byte {
 	return b
 }
 
+func sampleV2(t *testing.T) []byte {
+	t.Helper()
+	b, err := os.ReadFile("testdata/run-v2.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
 func TestDecodeRunStrict(t *testing.T) {
 	raw := sample(t)
 	if _, err := DecodeRun(raw); err != nil {
@@ -86,10 +95,7 @@ func TestDecodeRunStrict(t *testing.T) {
 }
 
 func TestDecodeRunV2WireAndStoredReadback(t *testing.T) {
-	raw, err := os.ReadFile("testdata/run-v2.json")
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := sampleV2(t)
 	rec, err := DecodeRun(raw)
 	if err != nil || rec.Cost == nil || rec.Cost.USDMicros != 60 || rec.Cost.PricedMS != 20 || rec.Cost.UnpricedMS != 5 ||
 		rec.Comparison == nil || *rec.Comparison != (Comparison{WithoutMS: 75, WithMS: 50, Matched: 3, Unmatched: 0}) ||
@@ -228,11 +234,67 @@ func TestDecodeRunV2WireAndStoredReadback(t *testing.T) {
 	}
 }
 
-func TestDecodeRunComparisonWithoutCommandDetails(t *testing.T) {
-	raw, err := os.ReadFile("testdata/run-v2.json")
-	if err != nil {
-		t.Fatal(err)
+func TestDecodeRunBadgeSnapshot(t *testing.T) {
+	v1, v2 := sample(t), sampleV2(t)
+	for _, raw := range [][]byte{v1, v2} {
+		rec, err := DecodeRun(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored, err := json.Marshal(rec)
+		if err != nil || strings.Contains(string(stored), `"badge_snapshot"`) {
+			t.Fatalf("v%d acquired a snapshot field: %v", rec.V, err)
+		}
 	}
+	withSnapshot := func(raw []byte, snapshot string) []byte {
+		return []byte(strings.Replace(string(raw), "{", `{"badge_snapshot":`+snapshot+`,`, 1))
+	}
+	const zero = `{"as_of":1,"jobs":1,"net_saved_ms":0}`
+	if _, err := DecodeRun(withSnapshot(v1, zero)); err == nil {
+		t.Fatal("v1 accepted a snapshot")
+	}
+	for wire, want := range map[string]BadgeSnapshot{
+		zero: {AsOf: 1, Jobs: 1, NetSavedMS: 0},
+		`{"as_of":253402300799,"jobs":9007199254740991,"net_saved_ms":-9007199254740991}`: {AsOf: 253402300799, Jobs: maxSafeInteger, NetSavedMS: -maxSafeInteger},
+		`{"as_of":2,"jobs":2,"net_saved_ms":9007199254740991}`:                            {AsOf: 2, Jobs: 2, NetSavedMS: maxSafeInteger},
+	} {
+		rec, err := DecodeRun(withSnapshot(v2, wire))
+		if err != nil || rec.BadgeSnapshot == nil || *rec.BadgeSnapshot != want {
+			t.Fatalf("snapshot %s: %+v, %v", wire, rec.BadgeSnapshot, err)
+		}
+	}
+	for name, wire := range map[string]string{
+		"null":           `null`,
+		"array":          `[]`,
+		"missing time":   `{"jobs":1,"net_saved_ms":0}`,
+		"missing jobs":   `{"as_of":1,"net_saved_ms":0}`,
+		"missing net":    `{"as_of":1,"jobs":1}`,
+		"null net":       `{"as_of":1,"jobs":1,"net_saved_ms":null}`,
+		"alternate case": `{"as_of":1,"Jobs":1,"net_saved_ms":0}`,
+		"unknown field":  `{"as_of":1,"jobs":1,"net_saved_ms":0,"handle":"private"}`,
+		"duplicate":      `{"as_of":1,"jobs":1,"jobs":2,"net_saved_ms":0}`,
+		"duplicate root": zero + `,"badge_snapshot":` + zero,
+		"string time":    `{"as_of":"1","jobs":1,"net_saved_ms":0}`,
+		"boolean jobs":   `{"as_of":1,"jobs":true,"net_saved_ms":0}`,
+		"fractional net": `{"as_of":1,"jobs":1,"net_saved_ms":-0.5}`,
+		"zero time":      `{"as_of":0,"jobs":1,"net_saved_ms":0}`,
+		"overflow time":  `{"as_of":253402300800,"jobs":1,"net_saved_ms":0}`,
+		"zero jobs":      `{"as_of":1,"jobs":0,"net_saved_ms":0}`,
+		"unsafe jobs":    `{"as_of":1,"jobs":9007199254740992,"net_saved_ms":0}`,
+		"unsafe net":     `{"as_of":1,"jobs":1,"net_saved_ms":9007199254740992}`,
+		"unsafe loss":    `{"as_of":1,"jobs":1,"net_saved_ms":-9007199254740992}`,
+		"minimum int64":  `{"as_of":1,"jobs":1,"net_saved_ms":-9223372036854775808}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := DecodeRun(withSnapshot(v2, wire)); err == nil {
+				t.Fatal("accepted invalid badge snapshot")
+			}
+		})
+	}
+}
+
+func TestDecodeRunComparisonWithoutCommandDetails(t *testing.T) {
+	raw := sampleV2(t)
 	var m map[string]interface{}
 	if err := json.Unmarshal(raw, &m); err != nil {
 		t.Fatal(err)
@@ -246,10 +308,7 @@ func TestDecodeRunComparisonWithoutCommandDetails(t *testing.T) {
 }
 
 func TestDecodeRunEarlyPartialWork(t *testing.T) {
-	raw, err := os.ReadFile("testdata/run-v2.json")
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := sampleV2(t)
 	var m map[string]interface{}
 	if err := json.Unmarshal(raw, &m); err != nil {
 		t.Fatal(err)
@@ -266,10 +325,7 @@ func TestDecodeRunEarlyPartialWork(t *testing.T) {
 }
 
 func TestDecodeRunV2CostOnlyAndV1RejectsPairs(t *testing.T) {
-	raw, err := os.ReadFile("testdata/run-v2.json")
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := sampleV2(t)
 	var m map[string]interface{}
 	if err := json.Unmarshal(raw, &m); err != nil {
 		t.Fatal(err)
