@@ -984,56 +984,7 @@ pub fn verify_with(
     results.into_iter().flatten().collect()
 }
 
-/// Use the observation the recorder made, including Git-relative absence
-/// and directory listings. A raw stat of the same path can mean something else.
-pub(crate) fn current_id(
-    root: &Path,
-    inp: &Input,
-    ignore: &crate::ignore::Ignore,
-    names: &std::sync::OnceLock<Result<TrackedNames, String>>,
-) -> Option<String> {
-    if inp.id == "pd" {
-        return protected_dir_now(root, &inp.path);
-    }
-    let inside = !inp.path.starts_with('/');
-    let path = from_key(root, &inp.path);
-    if protected_id(&inp.id) {
-        if !crate::capture_guard::protected_input(&inp.path) {
-            return None;
-        }
-        identify(&path, true, false).and_then(|raw| protected_identity(&inp.path, &raw))
-    } else if is_presence(&inp.id) {
-        if inp.oid.is_some() || inp.oid_basis.is_some() {
-            return None;
-        }
-        presence_now(root, &inp.path, &path, names)
-    } else if inp.id.starts_with("dl:") {
-        listed_id_now(root, &path, inside, ignore, names)
-    } else if inp.id == "a" {
-        absent_adjust(root, &inp.path, identify(&path, inside, false), names)
-    } else {
-        identify(&path, inside, false)
-    }
-}
-
-fn mismatch(inp: &Input, now: Option<&str>) -> Option<Mismatch> {
-    if now == Some(inp.id.as_str()) {
-        return None;
-    }
-    let why = match now {
-        None => "unreadable",
-        Some("a" | "n") => "removed",
-        Some(_) if matches!(inp.id.as_str(), "a" | "n") => "appeared",
-        Some(_) => "changed",
-    };
-    Some(Mismatch {
-        path: inp.path.clone(),
-        why,
-    })
-}
-
-/// What one discovery scan has read of this machine, shared by every path list it looks at. The Git
-/// index is read at most once.
+/// The Git index snapshot shared by path lists between downloads.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct Observations {
     names: std::sync::OnceLock<Result<TrackedNames, String>>,
@@ -1108,7 +1059,7 @@ pub(crate) fn entry_ids(
 }
 
 /// The ids a protected name can have: a file or an absent name as `n`, `pf:` and `px:` hold it, and a
-/// directory witnessed by its name as the directory kind holds it. A link or any other kind of file at a
+/// directory witnessed by its name and permission bits. A link or any other kind of file at a
 /// protected name is an observation this reading does not decide.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn protected_entry_ids(root: &Path, path: &str, abs: &Path) -> EntryIds {
@@ -1133,6 +1084,54 @@ fn acceptable(found: impl IntoIterator<Item = Option<String>>) -> Vec<String> {
     ids.sort();
     ids.dedup();
     ids
+}
+
+/// Use the observation the recorder made, including Git-relative absence
+/// and directory listings. A raw stat of the same path can mean something else.
+pub(crate) fn current_id(
+    root: &Path,
+    inp: &Input,
+    ignore: &crate::ignore::Ignore,
+    names: &std::sync::OnceLock<Result<TrackedNames, String>>,
+) -> Option<String> {
+    if inp.id == "pd" {
+        return protected_dir_now(root, &inp.path);
+    }
+    let inside = !inp.path.starts_with('/');
+    let path = from_key(root, &inp.path);
+    if protected_id(&inp.id) {
+        if !crate::capture_guard::protected_input(&inp.path) {
+            return None;
+        }
+        identify(&path, true, false).and_then(|raw| protected_identity(&inp.path, &raw))
+    } else if is_presence(&inp.id) {
+        if inp.oid.is_some() || inp.oid_basis.is_some() {
+            return None;
+        }
+        presence_now(root, &inp.path, &path, names)
+    } else if inp.id.starts_with("dl:") {
+        listed_id_now(root, &path, inside, ignore, names)
+    } else if inp.id == "a" {
+        absent_adjust(root, &inp.path, identify(&path, inside, false), names)
+    } else {
+        identify(&path, inside, false)
+    }
+}
+
+fn mismatch(inp: &Input, now: Option<&str>) -> Option<Mismatch> {
+    if now == Some(inp.id.as_str()) {
+        return None;
+    }
+    let why = match now {
+        None => "unreadable",
+        Some("a" | "n") => "removed",
+        Some(_) if matches!(inp.id.as_str(), "a" | "n") => "appeared",
+        Some(_) => "changed",
+    };
+    Some(Mismatch {
+        path: inp.path.clone(),
+        why,
+    })
 }
 
 #[cfg(test)]
