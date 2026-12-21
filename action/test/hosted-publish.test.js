@@ -5,6 +5,12 @@ import {readFile} from 'node:fs/promises';
 import {hostedRecord, publishHosted, resolvePushRef} from '../src/lib/hosted-publish.js';
 
 const sha = 'a'.repeat(40);
+const claimOrigin = 'https://metrics.stoop.build';
+const claimURL = `${claimOrigin}/v1/claim`;
+const reportsURL = 'https://reports.stoop.build/v1/runs';
+const validCost = {rates: 'stoop-rates/1', usd_micros: 60, priced_ms: 20, unpriced_ms: 5,
+  projected_usd_micros: 20, projected_priced_ms: 10, projected_unpriced_ms: 2};
+const snapshot = {as_of: 1_800_000_000, jobs: 17, net_saved_ms: -250};
 function example() {
   const metadata = {id: 123, run_attempt: 2, workflow_id: 44, head_sha: sha, event: 'pull_request',
     head_branch: 'sensitive/private-branch', pull_requests: [{number: 9}], run_started_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:01:00Z', conclusion: 'success', status: 'completed',
@@ -17,8 +23,9 @@ function example() {
         {key: 'compile/test', decision: 'skip', ms: null, lookup_ms: 3, prior_ms: 15}]}]}]};
   return {metadata, document};
 }
-function context() {
+function context({v2 = false, claim, publish} = {}) {
   const {metadata, document} = example();
+  if (v2) document.runs[0].savings.cost = {...validCost};
   const event = {repository: {id: 77, full_name: 'owner/repo'}, workflow_run: {id: 123, run_attempt: 2, workflow_id: 44, head_sha: sha,
     repository: {id: 77, full_name: 'owner/repo'}, head_repository: {id: 77, full_name: 'owner/repo'}}};
   const env = {GITHUB_EVENT_NAME: 'workflow_run', GITHUB_REPOSITORY_ID: '77', GITHUB_WORKFLOW_REF: 'owner/repo/.github/workflows/stoop-report.yml@refs/heads/main'};
@@ -28,8 +35,15 @@ function context() {
     const response = args[1] === 'repos/owner/repo' ? {id: 77, full_name: 'owner/repo', default_branch: 'main'} : metadata;
     return {stdout: JSON.stringify(response)};
   };
-  const coreApi = {async getIDToken(audience) { seen.audience.push(audience); return 'oidc-token'; }};
-  const fetcher = async (url, options) => { seen.requests.push({url, ...options}); return {status: 204}; };
+  const coreApi = {async getIDToken(audience) {
+    seen.audience.push(audience);
+    return audience === claimOrigin ? 'claim-token' : 'oidc-token';
+  }};
+  const fetcher = async (url, options) => {
+    seen.requests.push({url, ...options});
+    if (url === claimURL) return claim ? claim() : Response.json({badge_snapshot: snapshot});
+    return publish ? publish() : {status: 204};
+  };
   const args = {env, coreApi, execute, fetcher, token: 'github-token', repo: 'owner/repo', source: {id: '123', attempt: '2', event}, document, mode: 'private', includeCommands: false};
   return {args, seen, metadata, document};
 }
@@ -55,8 +69,7 @@ test('v2 publishes only sanitized cost and matches the shared wire vector', asyn
   const run = document.runs[0];
   run.visibility = 'private';
   Object.assign(run.jobs[0], {runner_class: 'github-linux-x64', labels: ['private-label'], runner_group: 'Default'});
-  run.savings.cost = {rates: 'stoop-rates/1', usd_micros: 60, priced_ms: 20, unpriced_ms: 5,
-    projected_usd_micros: 20, projected_priced_ms: 10, projected_unpriced_ms: 2, classes: [{name: 'private-class'}]};
+  run.savings.cost = {...validCost, classes: [{name: 'private-class'}]};
   run.comparison = {without_ms: 75, with_ms: 50, matched: 3, unmatched: 0};
   Object.assign(run.jobs[0].commands[0], {without_ms: 50, with_ms: 50});
   Object.assign(run.jobs[0].commands[1], {without_ms: 15, with_ms: 0});
@@ -95,8 +108,7 @@ test('v2 publishes only sanitized cost and matches the shared wire vector', asyn
 test('v2 accepts older cost-only records and rejects invalid comparison pairs', () => {
   const {metadata, document} = example();
   const run = document.runs[0];
-  run.savings.cost = {rates: 'stoop-rates/1', usd_micros: 60, priced_ms: 20, unpriced_ms: 5,
-    projected_usd_micros: 20, projected_priced_ms: 10, projected_unpriced_ms: 2};
+  run.savings.cost = {...validCost};
   const args = {document, metadata, repoId: 77, mode: 'private', includeCommands: true};
   assert.equal(hostedRecord(args).v, 2);
   assert.equal(Object.hasOwn(hostedRecord(args), 'comparison'), false);
@@ -201,16 +213,142 @@ test('early exits are excluded from executions and support saved time', () => {
   assert.equal(record.totals.exited_early, 1);
 });
 
-test('publication uses only the fixed endpoint and authenticates exact source run', async () => {
+test('v1 publication uses only the fixed reports endpoint and authenticates exact source run', async () => {
   const {args, seen} = context();
   assert.equal(await publishHosted(args), true);
   assert.deepEqual(seen.calls.map((c) => c.args), [['api', 'repos/owner/repo'], ['api', 'repos/owner/repo/actions/runs/123/attempts/2']]);
   assert.ok(seen.calls.every((c) => c.env.GH_TOKEN === 'github-token' && !c.args.join(' ').includes('github-token')));
-  assert.deepEqual(seen.audience, ['https://reports.stoop.build/v1/runs']);
-  assert.equal(seen.requests[0].url, 'https://reports.stoop.build/v1/runs');
+  assert.deepEqual(seen.audience, [reportsURL]);
+  assert.deepEqual(seen.requests.map((r) => r.url), [reportsURL]);
   assert.equal(seen.requests[0].headers.authorization, 'Bearer oidc-token');
   assert.doesNotMatch(seen.requests[0].body, /DO-NOT-UPLOAD|sensitive|PRIVATE-REASON|compile\/build|github-token|oidc-token/);
   assert.equal(JSON.parse(seen.requests[0].body).commands, null);
+});
+
+test('v2 relays fresh signed net savings separately from the original run using distinct audiences', async (t) => {
+  t.mock.method(Date, 'now', () => snapshot.as_of * 1000);
+  for (const [mode, offset, net] of [['private', -300, -250], ['public', 60, 0], ['private', 0, Number.MAX_SAFE_INTEGER]]) {
+    const value = {...snapshot, as_of: snapshot.as_of + offset, net_saved_ms: net, jobs: Number.MAX_SAFE_INTEGER};
+    const {args, seen, document} = context({v2: true, claim: () => Response.json({badge_snapshot: value})});
+    args.mode = mode;
+    args.env.STOOP_REPORT_URL = 'https://untrusted.invalid';
+    document.runs[0].badge_snapshot = {jobs: 0, net_saved_ms: 'untrusted'};
+    assert.equal(await publishHosted(args), true);
+    assert.deepEqual(seen.audience, [reportsURL, claimOrigin]);
+    assert.deepEqual(seen.requests.map((r) => r.url), [claimURL, reportsURL]);
+    const [read, write] = seen.requests;
+    assert.equal(read.method, 'POST');
+    assert.equal(read.redirect, 'error');
+    assert.ok(read.signal instanceof AbortSignal);
+    assert.deepEqual(read.headers, {'X-Stoop-Badge-Snapshot': '1', authorization: 'Bearer claim-token'});
+    assert.equal(read.body, undefined);
+    assert.equal(write.redirect, 'error');
+    assert.equal(write.headers.authorization, 'Bearer oidc-token');
+    assert.doesNotMatch(write.body, /untrusted|github-token|claim-token|oidc-token|owner\/repo/);
+    const record = JSON.parse(write.body);
+    assert.equal(record.v, 2);
+    assert.deepEqual(record.badge_snapshot, value);
+    assert.deepEqual(record.savings, example().document.runs[0].savings);
+  }
+});
+
+test('missing, legacy, malformed and stale claims leave the exact hosted report intact', async (t) => {
+  t.mock.method(Date, 'now', () => snapshot.as_of * 1000);
+  const invalid = [
+    null, {}, {badge: 'private-handle'}, {badge: 'private-handle', badge_snapshot: snapshot},
+    ...[null, [], {}, {...snapshot, badge: 'private-handle'}, {jobs: 1, as_of: snapshot.as_of},
+      ...[0, -1, 0.5, '2', null, Number.MAX_SAFE_INTEGER + 1].map((jobs) => ({...snapshot, jobs})),
+      ...[null, '0', false, -0.25, Number.MIN_SAFE_INTEGER - 1, Number.MAX_SAFE_INTEGER + 1].map((net_saved_ms) => ({...snapshot, net_saved_ms})),
+      ...[snapshot.as_of - 301, snapshot.as_of + 61, snapshot.as_of + 0.5, String(snapshot.as_of), null, 0, 253402300800]
+        .map((as_of) => ({...snapshot, as_of})),
+    ].map((badge_snapshot) => ({badge_snapshot})),
+  ];
+  for (const claim of [
+    ...invalid.map((body) => () => Response.json(body)),
+    () => new Response('private-handle'),
+    ...[204, 302, 400, 401, 403, 404, 429, 503].map((status) => () => new Response(null, {status})),
+    () => { throw new Error('private error'); },
+  ]) {
+    const {args, seen, metadata, document} = context({v2: true, claim});
+    const original = hostedRecord({document, metadata, repoId: 77, mode: args.mode, includeCommands: false});
+    assert.equal(await publishHosted(args), true);
+    assert.deepEqual(seen.requests.map((r) => r.url), [claimURL, reportsURL]);
+    assert.equal(seen.requests[1].body, JSON.stringify(original));
+  }
+});
+
+test('a missing or late claim token cannot block publication or send a late request', async (t) => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  for (const delayed of [false, true]) {
+    const {args, seen} = context({v2: true});
+    const token = Promise.withResolvers();
+    args.coreApi.getIDToken = async (audience) => {
+      if (audience === reportsURL) return 'oidc-token';
+      if (!delayed) throw new Error('private failure');
+      queueMicrotask(() => t.mock.timers.tick(5000));
+      return token.promise;
+    };
+    assert.equal(await publishHosted(args), true);
+    token.resolve('late-token');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(seen.requests.map((r) => r.url), [reportsURL]);
+    assert.equal(Object.hasOwn(JSON.parse(seen.requests[0].body), 'badge_snapshot'), false);
+  }
+});
+
+test('a stalled claim is aborted without delaying the report past the deadline', async (t) => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const {args, seen} = context({v2: true, claim: () => {
+    queueMicrotask(() => t.mock.timers.tick(5000));
+    return new Promise(() => {});
+  }});
+  assert.equal(await publishHosted(args), true);
+  assert.deepEqual(seen.requests.map((r) => r.url), [claimURL, reportsURL]);
+  assert.equal(seen.requests[0].signal.aborted, true);
+  assert.equal(Object.hasOwn(JSON.parse(seen.requests[1].body), 'badge_snapshot'), false);
+});
+
+test('only an explicit 400 on a snapshot retries once with the original v2 body', async (t) => {
+  t.mock.method(Date, 'now', () => snapshot.as_of * 1000);
+  for (const retry of [204, 400]) {
+    let attempts = 0;
+    const {args, seen} = context({v2: true, publish: () => ({status: ++attempts === 1 ? 400 : retry})});
+    args.includeCommands = true;
+    if (retry === 204) assert.equal(await publishHosted(args), true);
+    else await assert.rejects(publishHosted(args), /hosted publication failed/);
+    assert.deepEqual(seen.requests.map((r) => r.url), [claimURL, reportsURL, reportsURL]);
+    assert.deepEqual(seen.audience, [reportsURL, claimOrigin]);
+    const [, first, second] = seen.requests;
+    const {badge_snapshot, ...original} = JSON.parse(first.body);
+    assert.deepEqual(badge_snapshot, snapshot);
+    assert.equal(second.body, JSON.stringify(original));
+    assert.deepEqual(second.headers, first.headers);
+    assert.equal(second.redirect, 'error');
+    assert.notEqual(second.signal, first.signal);
+  }
+  for (const status of [401, 403, 409, 413, 429, 500, 503, null]) {
+    const {args, seen} = context({v2: true, publish: () => {
+      if (status === null) throw new Error('ambiguous result');
+      return {status};
+    }});
+    await assert.rejects(publishHosted(args));
+    assert.deepEqual(seen.requests.map((r) => r.url), [claimURL, reportsURL]);
+    assert.deepEqual(JSON.parse(seen.requests[1].body).badge_snapshot, snapshot);
+  }
+  const {args, seen} = context({v2: true, claim: () => Response.json({}), publish: () => ({status: 400})});
+  await assert.rejects(publishHosted(args), /hosted publication failed/);
+  assert.deepEqual(seen.requests.map((r) => r.url), [claimURL, reportsURL]);
+});
+
+test('job metrics opt-outs skip the claim but preserve opted-in hosted history', async () => {
+  for (const setting of ['off', ' OFF ', 'false', '0', 'no', '', 'invalid']) {
+    const {args, seen} = context({v2: true});
+    args.env.STOOP_REPORT = setting;
+    assert.equal(await publishHosted(args), true);
+    assert.deepEqual(seen.audience, [reportsURL]);
+    assert.deepEqual(seen.requests.map((r) => r.url), [reportsURL]);
+    assert.equal(Object.hasOwn(JSON.parse(seen.requests[0].body), 'badge_snapshot'), false);
+  }
 });
 
 test('accepts a fork head only when the authenticated source run belongs to this repository', async () => {
@@ -292,7 +430,7 @@ test('push branch is projected only after both namespaces are checked', async ()
 
 test('off and DO_NOT_TRACK never call GitHub, OIDC, or the hosted service', async () => {
   for (const changes of [{mode: 'off'}, {env: {...context().args.env, DO_NOT_TRACK: '1'}}]) {
-    const {args, seen} = context();
+    const {args, seen} = context({v2: true});
     assert.equal(await publishHosted({...args, ...changes}), false);
     assert.equal(seen.calls.length, 0);
     assert.equal(seen.audience.length, 0);
@@ -302,6 +440,9 @@ test('off and DO_NOT_TRACK never call GitHub, OIDC, or the hosted service', asyn
 
 test('refuses untrusted events, workflows, repositories, attempts and sha before upload', async () => {
   for (const mutate of [
+    (c) => { c.args.mode = 'invalid'; },
+    (c) => { c.document.repo = 'other/repo'; },
+    (c) => { c.document.runs[0].savings.cost = null; },
     (c) => { c.args.env.GITHUB_EVENT_NAME = 'push'; },
     (c) => { c.args.env.GITHUB_WORKFLOW_REF = 'owner/repo/.github/workflows/stoop-report.yml@refs/heads/feature'; },
     (c) => { c.args.source.event.workflow_run.head_repository.full_name = 'fork/repo'; },
@@ -313,7 +454,7 @@ test('refuses untrusted events, workflows, repositories, attempts and sha before
     (c) => { c.metadata.repository.id = 78; },
     (c) => { c.document.runs[0].sha = 'b'.repeat(40); },
   ]) {
-    const c = context(); mutate(c);
+    const c = context({v2: true}); mutate(c);
     await assert.rejects(publishHosted(c.args));
     assert.equal(c.seen.requests.length, 0);
     assert.equal(c.seen.audience.length, 0);
