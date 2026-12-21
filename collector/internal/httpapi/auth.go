@@ -11,6 +11,7 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/identity"
 	"github.com/jwaldrip/stoop/collector/internal/logx"
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
+	"github.com/jwaldrip/stoop/collector/internal/totals"
 )
 
 type TokenVerifier interface {
@@ -129,6 +130,15 @@ func (h *Handler) authenticated(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if r.URL.Path == "/v1/claim" {
+		if values := r.Header.Values("X-Stoop-Badge-Snapshot"); len(values) != 0 {
+			// Never fall back to disclosing a handle on a malformed opt-in.
+			if len(values) != 1 || values[0] != "1" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			h.claimSnapshot(ctx, w, pkey)
+			return
+		}
 		body, _ := json.Marshal(struct {
 			Badge string `json:"badge"`
 		}{pkey})
@@ -146,6 +156,29 @@ func (h *Handler) authenticated(w http.ResponseWriter, r *http.Request) {
 		Deleted  int64 `json:"deleted_jobs"`
 		Complete bool  `json:"complete"`
 	}{deleted, complete})
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}
+
+func (h *Handler) claimSnapshot(ctx context.Context, w http.ResponseWriter, id string) {
+	if h.Reads == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, totals.MaxWait)
+	defer cancel()
+	result, err := h.Reads.Badge(ctx, id, h.BadgeReadsAccepted, h.Limits.Badge)
+	if err != nil {
+		h.readError(w, err)
+		return
+	}
+	if result.Snapshot.Jobs == 0 {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	body, _ := json.Marshal(struct {
+		Snapshot totals.BadgeSnapshot `json:"badge_snapshot"`
+	}{result.Snapshot})
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
 }
