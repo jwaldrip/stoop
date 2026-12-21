@@ -15,7 +15,8 @@ import (
 	"cloud.google.com/go/firestore"
 )
 
-func TestHostedFirestoreLifecycle(t *testing.T) {
+func hostedDatabase(t *testing.T) *firestore.Client {
+	t.Helper()
 	addr := os.Getenv("FIRESTORE_EMULATOR_HOST")
 	if addr == "" {
 		if os.Getenv("STORE_REQUIRE_EMULATOR") == "1" {
@@ -32,7 +33,13 @@ func TestHostedFirestoreLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+func TestHostedFirestoreLifecycle(t *testing.T) {
+	ctx := context.Background()
+	db := hostedDatabase(t)
 	s := NewStore(db)
 	nonce := strings.Repeat("a", 43)
 	expiry := time.Now().Add(5 * time.Minute)

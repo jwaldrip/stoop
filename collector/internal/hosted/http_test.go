@@ -31,8 +31,10 @@ func (f fakeVerifier) Verify(context.Context, string) (oidc.Identity, error) { r
 type fakeStore struct {
 	mu                   sync.Mutex
 	nonces               map[string]time.Time
-	records              []RunRecord
-	listErr              error
+	records, afterCursor []RunRecord
+	listErr, recordsErr  error
+	lists, attemptReads  int
+	hydrated             []int64
 	next                 string
 	repo                 Repository
 	rec                  RunRecord
@@ -57,21 +59,67 @@ func (f *fakeStore) Publish(_ context.Context, _ string, r Repository, v RunReco
 	return f.err
 }
 
-func (f *fakeStore) List(_ context.Context, _ Repository, _ string, limit int) ([]RunRecord, string, error) {
+func (f *fakeStore) List(_ context.Context, _ Repository, before string, limit int) ([]RunRecord, string, error) {
+	f.lists++
 	if f.listErr != nil {
 		return nil, "", f.listErr
 	}
 	if f.err != nil {
 		return nil, "", f.err
 	}
-	if f.records != nil {
-		rows := f.records
-		if len(rows) > limit {
-			rows = rows[:limit]
-		}
-		return rows, f.next, nil
+	rows := f.records
+	if before != "" && f.afterCursor != nil {
+		rows = f.afterCursor
 	}
-	return []RunRecord{f.rec}, "", nil
+	if rows == nil {
+		return []RunRecord{f.rec}, "", nil
+	}
+	return rows[:min(len(rows), limit)], f.next, nil
+}
+
+func (f *fakeStore) history() []RunRecord {
+	if f.records != nil {
+		return f.records
+	}
+	return []RunRecord{f.rec}
+}
+
+func (f *fakeStore) Attempts(_ context.Context, repo Repository) (string, []RunRecord, error) {
+	f.attemptReads++
+	if repo != f.repo {
+		return "", nil, ErrNotFound
+	}
+	records := f.history()
+	index := make([]RunRecord, len(records))
+	copy(index, records)
+	for i := range index {
+		index[i].Commands = nil
+	}
+	return "generation", index, f.err
+}
+
+func (f *fakeStore) Records(_ context.Context, repo Repository, generation string, selected []RunRecord) ([]RunRecord, error) {
+	if repo != f.repo || generation != "generation" {
+		return nil, ErrNotFound
+	}
+	if f.recordsErr != nil {
+		return nil, f.recordsErr
+	}
+	records := f.history()
+	rows := make([]RunRecord, len(selected))
+	for i, want := range selected {
+		f.hydrated = append(f.hydrated, want.Run.ID)
+		for j := range records {
+			if records[j].Run.ID == want.Run.ID && records[j].Run.Attempt == want.Run.Attempt {
+				rows[i] = records[j]
+				break
+			}
+		}
+		if rows[i].Run.ID == 0 {
+			return nil, ErrHistoryChanged
+		}
+	}
+	return rows, nil
 }
 
 func (f *fakeStore) Get(context.Context, Repository, int64, int64) (RunRecord, error) {
@@ -108,7 +156,10 @@ func (f *fakeStore) ConsumeLogin(_ context.Context, nonce string) (bool, error) 
 
 type fakeGitHub struct {
 	mu                           sync.Mutex
-	recent                       map[string]githubRun
+	recent                       githubHistory
+	historyPages                 map[string]githubHistory
+	historyErrors                map[string]error
+	historyCalls                 []string
 	runs                         map[string]githubRun
 	runErrors                    map[string]error
 	runCalls                     []string
@@ -148,11 +199,24 @@ func (f *fakeGitHub) Run(_ context.Context, _ string, token string, id, attempt 
 	return f.source, nil
 }
 
-func (f *fakeGitHub) History(_ context.Context, _ string, token string) (map[string]githubRun, error) {
+func (f *fakeGitHub) History(_ context.Context, _, _, token, cursor string) (githubHistory, error) {
+	f.historyCalls = append(f.historyCalls, cursor)
 	if f.actionsToken != "" && token != f.actionsToken {
-		return nil, errDenied
+		return githubHistory{}, errDenied
 	}
-	return f.recent, f.errorActions
+	if f.errorActions != nil {
+		return githubHistory{}, f.errorActions
+	}
+	if cursor == "" {
+		return f.recent, nil
+	}
+	if err := f.historyErrors[cursor]; err != nil {
+		return githubHistory{}, err
+	}
+	if page, ok := f.historyPages[cursor]; ok {
+		return page, nil
+	}
+	return githubHistory{}, errDenied
 }
 
 func (f *fakeGitHub) Jobs(_ context.Context, _ string, token string, _, _ int64) error {
@@ -480,6 +544,42 @@ func TestPublishChecks(t *testing.T) {
 	}
 }
 
+func TestPublishRunnerRateUsesRepositoryVisibility(t *testing.T) {
+	for _, tc := range []struct {
+		visibility string
+		rate       int64
+		status     int
+	}{
+		{"public", 0, 204},
+		{"public", 6000, 400},
+		{"private", 6000, 204},
+		{"private", 0, 400},
+		{"internal", 6000, 204},
+		{"internal", 0, 400},
+	} {
+		h, s, g, id := fixture(t)
+		id.Visibility, g.repo.Visibility = tc.visibility, tc.visibility
+		h.Verifier = fakeVerifier{id: id}
+		rec := s.rec
+		// A private report can describe either a public or a private repository.
+		rec.V, rec.Mode = 2, "private"
+		rec.Comparison = &Comparison{WithoutMS: 9000, WithMS: 2000, Matched: 1}
+		rec.Cost = &Cost{Rates: "stoop-rates/2", PricedMS: 7000, USDMicros: tc.rate * 7000 / 60000, ProjectedUnpricedMS: 9000}
+		rec.Breakdown = &Breakdown{
+			Jobs:    JobOutcomes{Mixed: 1, NotLaunched: 1, Other: 1},
+			Classes: []RateClass{{Class: "github-linux-x64", USDMicrosPerMinute: tc.rate, RealizedMS: 7000, USDMicros: rec.Cost.USDMicros}},
+		}
+		raw, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil)
+		if w.Code != tc.status || s.published != (tc.status == 204) {
+			t.Fatalf("%s at %d: status %d, published %t", tc.visibility, tc.rate, w.Code, s.published)
+		}
+	}
+}
+
 func TestPublishBadgeSnapshot(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, s, g, id := fixture(t)
@@ -780,7 +880,7 @@ func TestHistoryLabelsMatchAttemptsAndBoundPage(t *testing.T) {
 	// A matching run with the wrong SHA must never supply its name.
 	bad := g.runs["1000/1"]
 	bad.HeadSHA = strings.Repeat("f", 40)
-	g.recent = map[string]githubRun{"1000/1": bad, "1001/1": g.runs["1001/1"]}
+	g.recent.Runs = []githubRun{bad, g.runs["1001/1"]}
 	w := request(h, "GET", "/example/project/data.json?before=valid", nil, nil)
 	if w.Code != 200 {
 		t.Fatalf("history: %d %s", w.Code, w.Body.String())
@@ -812,6 +912,451 @@ func TestHistoryLabelsMatchAttemptsAndBoundPage(t *testing.T) {
 	}
 	if data.Rows[0].Branch != nil || data.Rows[0].Workflow != nil {
 		t.Fatal("labels attached to wrong SHA")
+	}
+}
+
+func populateReport(s *fakeStore, g *fakeGitHub, count int) {
+	g.runs = make(map[string]githubRun)
+	s.records = make([]RunRecord, count)
+	for i := range s.records {
+		rec := s.rec
+		rec.V = 2
+		rec.Run.ID = 1001 + int64(i)
+		rec.Run.StartedAt += int64(i)
+		rec.Run.UpdatedAt += int64(i)
+		rec.Comparison = &Comparison{WithoutMS: 9000, WithMS: 2000, Matched: 1}
+		rec.Cost = &Cost{Rates: "stoop-rates/1", PricedMS: 7000, USDMicros: 10 * int64(count-i), ProjectedUnpricedMS: 9000}
+		rec.Commands = []Command{{Cmd: fmt.Sprintf("%032x", rec.Run.ID), Decision: "skip"}}
+		s.records[i] = rec
+		branch, workflow := fmt.Sprintf("topic/%d", rec.Run.ID), fmt.Sprintf("Build %d", rec.Run.ID)
+		g.runs[reportLabelKey(&rec.Run)] = githubRun{
+			ID: rec.Run.ID, Attempt: rec.Run.Attempt, HeadSHA: rec.Run.HeadSHA,
+			Branch: &branch, Name: &workflow,
+		}
+	}
+}
+
+func readReportResponse(t *testing.T, w *httptest.ResponseRecorder) reportView {
+	t.Helper()
+	if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("report status %d, headers %v", w.Code, w.Header())
+	}
+	body := w.Body.String()
+	if strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") {
+		_, _, body = dashboardInline(t, body)
+	}
+	var view reportView
+	if err := json.Unmarshal([]byte(body), &view); err != nil {
+		t.Fatal(err)
+	}
+	if view.Schema != "stoop.hosted.history/2" || view.Repo != "example/project" || view.Rows == nil {
+		t.Fatalf("unexpected report: %s for %q, rows missing: %t", view.Schema, view.Repo, view.Rows == nil)
+	}
+	return view
+}
+
+func TestReportLoadsOnlySelectedAttempts(t *testing.T) {
+	for _, mode := range []string{"public", "private"} {
+		t.Run(mode, func(t *testing.T) {
+			h, s, g, _ := fixture(t)
+			var cookie *http.Cookie
+			g.actionsToken = "token"
+			if mode == "private" {
+				s.repo.Mode, s.repo.Visibility, s.rec.Mode, g.repo.Visibility = mode, mode, mode, mode
+				cookie = userCookie(t, h)
+				g.actionsToken = "user"
+			}
+			populateReport(s, g, 41)
+			g.recent = githubHistory{Runs: []githubRun{g.runs["1041/1"], g.runs["1001/1"]}, Next: "not-needed"}
+			const root = "/example/project"
+			var first reportSummary
+			for i, tc := range []struct {
+				path               string
+				page, count, calls int
+				start, step        int64
+			}{
+				{root, 1, 20, 19, 1041, -1},
+				{root + "/data.json?view=report&page=2", 2, 20, 20, 1021, -1},
+				{root + "/data.json?view=report&page=999", 3, 1, 0, 1001, -1},
+				{root + "/data.json?view=report&page=2&sort=cost&dir=desc", 2, 20, 20, 1021, 1},
+			} {
+				s.hydrated, g.historyCalls, g.runCalls = nil, nil, nil
+				w := request(h, "GET", tc.path, nil, cookie)
+				if i == 0 && !strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") {
+					t.Fatalf("expected HTML: %d", w.Code)
+				}
+				view := readReportResponse(t, w)
+				if view.Mode != mode || view.Page != tc.page || view.Pages != 3 || len(view.Rows) != tc.count || view.Unlabeled != 0 {
+					t.Fatalf("page %d/%d, rows %d, mode %q, unlabeled %d", view.Page, view.Pages, len(view.Rows), view.Mode, view.Unlabeled)
+				}
+				if s.lists != 0 || s.attemptReads != i+1 || len(s.hydrated) != tc.count || len(g.runCalls) != tc.calls || !reflect.DeepEqual(g.historyCalls, []string{""}) {
+					t.Fatalf("lists %d, index reads %d, hydrated %v, run lookups %v, history %v", s.lists, s.attemptReads, s.hydrated, g.runCalls, g.historyCalls)
+				}
+				if i == 0 {
+					first = view.Summary
+					if first.Kept != 41 || first.Labeled != 2 || first.All.Runs != 41 || first.All.Jobs != 82 || first.All.USD != 8610 || first.All.Realized != 287000 {
+						t.Fatalf("wrong first-render totals: %+v", first)
+					}
+				} else if !reflect.DeepEqual(first, view.Summary) {
+					t.Fatal("changing page or sort changed the report totals")
+				}
+				for j, row := range view.Rows {
+					want := tc.start + int64(j)*tc.step
+					if row.Run.ID != want || s.hydrated[j] != want || row.Cost == nil || row.Cost.USDMicros != 10*(1042-want) ||
+						len(row.Commands) != 1 || row.Commands[0].Cmd != fmt.Sprintf("%032x", want) ||
+						row.Branch == nil || *row.Branch != fmt.Sprintf("topic/%d", want) || row.Workflow == nil || *row.Workflow != fmt.Sprintf("Build %d", want) {
+						t.Fatalf("page %d row %d: wanted run %d with its cost, commands and labels, got %+v", view.Page, j, want, row)
+					}
+				}
+			}
+		})
+	}
+}
+
+func searchReport(h http.Handler, path, encoded string, cookie *http.Cookie) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("GET", path, nil)
+	r.Header.Set("X-Stoop-Search", encoded)
+	if cookie != nil {
+		r.AddCookie(cookie)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+func TestReportSearchJoinsGitHubPagesByRunAndCommit(t *testing.T) {
+	h, s, g, _ := pairedFixture(t)
+	cookie := userCookie(t, h)
+	g.actionsToken = "user"
+	populateReport(s, g, 6)
+	s.records[1].Run.ID, s.records[1].Run.Attempt = 1001, 2
+	s.records[5].Run.WorkflowID = 789
+	branch, earlierName, newerName := "feature/bug+7-cleanup", "Earlier build", "Newer build"
+	older := g.runs["1001/1"]
+	older.Branch, older.Name = &branch, &earlierName
+	g.runs["1001/1"] = older
+	latest := older
+	latest.Attempt, latest.Name = 2, &newerName
+	mismatch := g.runs["1003/1"]
+	mismatch.Branch, mismatch.HeadSHA = older.Branch, strings.Repeat("f", 40)
+	unknown := g.runs["1005/1"]
+	unknown.Branch = nil
+	g.recent = githubHistory{Runs: []githubRun{g.runs["1004/1"], unknown}, Next: "older"}
+	g.historyPages = map[string]githubHistory{
+		"older":  {Runs: []githubRun{mismatch}, Next: "oldest"},
+		"oldest": {Runs: []githubRun{latest}},
+	}
+	const path = "/example/project/data.json?view=report&source=pull_request&workflow=456&gaps=1&sort=cost&dir=asc"
+	view := readReportResponse(t, searchReport(h, path, "FEATURE%2Fbug%2B7", cookie))
+	if view.Query.Q != "FEATURE/bug+7" || view.Summary.Kept != 6 || view.Summary.All.Runs != 2 || view.Summary.All.USD != 110 ||
+		view.Summary.Labeled != 2 || view.Unlabeled != 2 || len(view.Rows) != 2 {
+		t.Fatalf("unexpected search: %+v", view)
+	}
+	for i, row := range view.Rows {
+		if row.Run.ID != 1001 || row.Run.Attempt != int64(2-i) || row.Branch == nil || *row.Branch != *older.Branch ||
+			row.Workflow == nil || *row.Workflow != []string{"Newer build", "Earlier build"}[i] {
+			t.Fatalf("wrong run or attempt label: %+v", row)
+		}
+	}
+	if !reflect.DeepEqual(g.historyCalls, []string{"", "older", "oldest"}) || !reflect.DeepEqual(g.runCalls, []string{"1001/1"}) || len(s.hydrated) != 2 {
+		t.Fatalf("history %v, run lookups %v, hydrated %v", g.historyCalls, g.runCalls, s.hydrated)
+	}
+
+	// A direct PR match needs no older branch search, even for missing labels.
+	g.historyCalls = nil
+	g.runs["1001/2"] = latest
+	view = readReportResponse(t, searchReport(h, path, "%237", cookie))
+	if view.Summary.All.Runs != 5 || view.Unlabeled != 0 || !reflect.DeepEqual(g.historyCalls, []string{""}) {
+		t.Fatalf("PR search returned %d runs, %d unresolved, history %v", view.Summary.All.Runs, view.Unlabeled, g.historyCalls)
+	}
+}
+
+func TestReportSearchCombinesDirectAndBranchMatches(t *testing.T) {
+	h, s, g, _ := fixture(t)
+	populateReport(s, g, 3)
+	s.records[2].Run.WorkflowID = 789
+	match := g.runs["1002/1"]
+	branch := "fix/issue-1001"
+	match.Branch = &branch
+	g.recent.Next = "more"
+	g.historyPages = map[string]githubHistory{"more": {Runs: []githubRun{match, g.runs["1001/1"]}, Next: "not-needed"}}
+	const path = "/example/project/data.json?view=report&workflow=456"
+	view := readReportResponse(t, searchReport(h, path, "1001", nil))
+	if len(view.Rows) != 2 || view.Rows[0].Run.ID != 1002 || view.Rows[1].Run.ID != 1001 ||
+		view.Summary.Labeled != 2 || view.Unlabeled != 0 || len(g.runCalls) != 0 || !reflect.DeepEqual(g.historyCalls, []string{"", "more"}) {
+		t.Fatalf("numeric search lost a match or read past the last candidate: %+v, history %v", view, g.historyCalls)
+	}
+	g.historyCalls, g.runCalls, s.hydrated = nil, nil, nil
+	empty := readReportResponse(t, searchReport(h, "/example/project/data.json?view=report&source=tag&page=5", "topic", nil))
+	if empty.Page != 1 || empty.Pages != 1 || len(empty.Rows) != 0 || empty.Summary.All.Runs != 0 || empty.Summary.Kept != 3 ||
+		len(s.hydrated) != 0 || len(g.runCalls) != 0 || !reflect.DeepEqual(g.historyCalls, []string{""}) {
+		t.Fatal("an empty selection should not load any commands, run labels or older history")
+	}
+}
+
+func TestReportSharedLinksIgnoreUnrelatedParametersOnlyOnHTML(t *testing.T) {
+	h, s, g, _ := fixture(t)
+	populateReport(s, g, 21)
+	const root = "/example/project"
+	view := readReportResponse(t, request(h, "GET", root+"?utm_source=chat&page=2", nil, nil))
+	if view.Page != 2 || len(view.Rows) != 1 || view.Rows[0].Run.ID != 1001 {
+		t.Fatalf("shared link lost the requested page: %+v", view)
+	}
+	for _, path := range []string{root + "?utm_source=chat&page=bad", root + "/data.json?view=report&utm_source=chat"} {
+		if w := request(h, "GET", path, nil, nil); w.Code != 400 {
+			t.Fatalf("invalid query %s: %d", path, w.Code)
+		}
+	}
+	s.listErr = ErrInvalidCursor
+	if w := request(h, "GET", root+"?utm_source=chat&before=stale", nil, nil); w.Code != 400 {
+		t.Fatalf("stale shared bookmark: %d", w.Code)
+	}
+}
+
+func TestReportHTMLCursorPreservesPosition(t *testing.T) {
+	h, s, g, _ := fixture(t)
+	populateReport(s, g, 43)
+	// One newer run arrived after a page of 20. The saved cursor now
+	// starts at rank 21 (run 1022), not page two's first run (1023).
+	s.afterCursor = s.records[21:22]
+	const root = "/example/project"
+	view := readReportResponse(t, request(h, "GET", root+"?before=valid", nil, nil))
+	if view.Offset == nil || *view.Offset != 21 || view.Page != 2 || view.Pages != 3 || view.Summary.All.Runs != 43 ||
+		len(view.Rows) != 19 || view.Rows[0].Run.ID != 1022 || view.Rows[18].Run.ID != 1004 || len(s.hydrated) != 19 {
+		t.Fatalf("bookmark went to the wrong position: %+v", view)
+	}
+	next := readReportResponse(t, request(h, "GET", root+"/data.json?view=report&page=3", nil, nil))
+	if next.Offset != nil || len(next.Rows) != 3 || next.Rows[0].Run.ID != 1003 {
+		t.Fatalf("next page was not contiguous: %+v", next)
+	}
+	for _, count := range []int{43, 40, 0} {
+		s.records = s.records[:count]
+		s.afterCursor = []RunRecord{}
+		s.hydrated, g.runCalls = nil, nil
+		end := readReportResponse(t, request(h, "GET", root+"?before=end", nil, nil))
+		if end.Offset == nil || *end.Offset != count || end.Page != end.Pages || end.Summary.All.Runs != count ||
+			len(end.Rows) != 0 || len(s.hydrated) != 0 || len(g.runCalls) != 0 {
+			t.Fatalf("exhausted bookmark repeated rows with %d retained: %+v", count, end)
+		}
+	}
+}
+
+func TestReportBreakdownOnlyOnCurrentClients(t *testing.T) {
+	h, s, _, _ := fixture(t)
+	s.rec.V = 2
+	s.rec.Cost = &Cost{Rates: "stoop-rates/2", PricedMS: 7000, ProjectedUnpricedMS: 9000}
+	s.rec.Comparison = &Comparison{WithoutMS: 9000, WithMS: 2000, Matched: 1}
+	s.rec.Breakdown = &Breakdown{
+		Jobs:    JobOutcomes{Mixed: 1, NotLaunched: 1, Other: 1},
+		Classes: []RateClass{{Class: "github-linux-x64", RealizedMS: 7000}},
+	}
+	const root = "/example/project"
+	single := fmt.Sprintf("%s/runs/%d/attempts/%d", root, s.rec.Run.ID, s.rec.Run.Attempt)
+	for _, path := range []string{root + "/data.json", root + "/data.json?before=valid", single + "/data.json"} {
+		w := request(h, "GET", path, nil, nil)
+		var legacy struct {
+			Schema string
+			Rows   []map[string]json.RawMessage
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &legacy) != nil || legacy.Schema != "stoop.hosted.history/1" ||
+			len(legacy.Rows) != 1 || legacy.Rows[0]["breakdown"] != nil || legacy.Rows[0]["cost"] == nil {
+			t.Fatalf("legacy shape changed on %s: %d %s", path, w.Code, w.Body.String())
+		}
+	}
+	for _, path := range []string{root, root + "/data.json?view=report", single} {
+		w := request(h, "GET", path, nil, nil)
+		body := w.Body.String()
+		if path == root || path == single {
+			_, _, body = dashboardInline(t, body)
+		}
+		var data historyData
+		if w.Code != 200 || json.Unmarshal([]byte(body), &data) != nil || len(data.Rows) != 1 ||
+			data.Rows[0].Breakdown == nil || data.Rows[0].Breakdown.Jobs.Mixed != 1 || len(data.Rows[0].Breakdown.Classes) != 1 {
+			t.Fatalf("current report lost evidence on %s: %d %s", path, w.Code, body)
+		}
+	}
+}
+
+func TestReportKeepsLegacyJSONAndSingleAttempt(t *testing.T) {
+	h, s, g, _ := fixture(t)
+	populateReport(s, g, 21)
+	s.next = "next-page"
+	for _, path := range []string{"/example/project/data.json", "/example/project/data.json?before=valid"} {
+		w := request(h, "GET", path, nil, nil)
+		var legacy historyData
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &legacy) != nil || legacy.Schema != "stoop.hosted.history/1" ||
+			len(legacy.Rows) != 20 || legacy.Next == nil || *legacy.Next != s.next || s.attemptReads != 0 {
+			t.Fatalf("unexpected legacy page: status %d, schema %q, rows %d", w.Code, legacy.Schema, len(legacy.Rows))
+		}
+	}
+	path := fmt.Sprintf("/example/project/runs/%d/attempts/%d", s.rec.Run.ID, s.rec.Run.Attempt)
+	for _, suffix := range []string{"", "/data.json", "/data.json?view=report"} {
+		w := request(h, "GET", path+suffix, nil, nil)
+		body := w.Body.String()
+		if suffix == "" {
+			_, _, body = dashboardInline(t, body)
+		}
+		var detail historyData
+		if w.Code != 200 || json.Unmarshal([]byte(body), &detail) != nil || detail.Schema != "stoop.hosted.history/1" ||
+			len(detail.Rows) != 1 || detail.Rows[0].Run.ID != s.rec.Run.ID || detail.Next != nil || s.attemptReads != 0 {
+			t.Fatalf("unexpected detail: status %d, schema %q, rows %d", w.Code, detail.Schema, len(detail.Rows))
+		}
+	}
+}
+
+func TestReportSearchRejectsFailedOrCyclicPagination(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		status int
+	}{
+		{errDenied, 404}, {errUnauthorized, 401}, {errGitHubTransient, 503}, {errGitHubQuota, 503}, {nil, 503},
+	} {
+		h, s, g, _ := pairedFixture(t)
+		populateReport(s, g, 2)
+		g.actionsToken = "user"
+		g.recent = githubHistory{Runs: []githubRun{g.runs["1002/1"]}, Next: "older"}
+		g.historyPages = map[string]githubHistory{"older": {Next: "older"}}
+		g.historyErrors = map[string]error{"older": tc.err}
+		w := searchReport(h, "/example/project/data.json?view=report", "topic", userCookie(t, h))
+		if w.Code != tc.status || len(s.hydrated) != 0 || strings.Contains(w.Body.String(), "topic") || len(g.historyCalls) != 2 {
+			t.Fatalf("%v: got %d %q, calls %v, hydrated %v", tc.err, w.Code, w.Body.String(), g.historyCalls, s.hydrated)
+		}
+		if tc.status == 401 && len(w.Result().Cookies()) == 0 {
+			t.Fatal("expired search session not cleared")
+		}
+	}
+}
+
+func TestReportSearchBudgetsOnlyAnonymousContinuations(t *testing.T) {
+	for _, mode := range []string{"public", "private"} {
+		h, s, g, _ := fixture(t)
+		s.repo.Mode, s.repo.Visibility, s.rec.Mode, g.repo.Visibility = mode, mode, mode, mode
+		var cookie *http.Cookie
+		if mode == "private" {
+			g.actionsToken = "user"
+			cookie = userCookie(t, h)
+		}
+		populateReport(s, g, 2)
+		g.recent.Next = "second"
+		g.historyPages = map[string]githubHistory{
+			"second": {Runs: []githubRun{g.runs["1002/1"]}, Next: "third"},
+			"third":  {Runs: []githubRun{g.runs["1001/1"]}},
+		}
+		h.limits = map[string]window{s.repo.ID: {start: time.Now(), count: 198}}
+		w := searchReport(h, "/example/project/data.json?view=report", "topic", cookie)
+		if mode == "public" {
+			if w.Code != 429 || w.Body.String() != "Too Many Requests\n" || len(s.hydrated) != 0 ||
+				!reflect.DeepEqual(g.historyCalls, []string{"", "second"}) {
+				t.Fatalf("public search passed the budget: %d, history %v, hydrated %v", w.Code, g.historyCalls, s.hydrated)
+			}
+		} else {
+			view := readReportResponse(t, w)
+			if view.Summary.All.Runs != 2 || len(view.Rows) != 2 || h.limits[s.repo.ID].count != 198 ||
+				!reflect.DeepEqual(g.historyCalls, []string{"", "second", "third"}) {
+				t.Fatal("private search was charged against the anonymous budget")
+			}
+		}
+	}
+}
+
+func TestReportChecksActionsBeforeInvalidQuery(t *testing.T) {
+	h, s, g, _ := pairedFixture(t)
+	cookie := userCookie(t, h)
+	g.actionsToken = "user"
+	for _, path := range []string{
+		"/example/project?page=bad",
+		"/example/project/data.json?view=report&page=0",
+		"/example/project/data.json?before=" + strings.Repeat("a", 1025),
+	} {
+		g.errorActions = errDenied
+		denied := request(h, "GET", path, nil, cookie)
+		s.missing = true
+		missing := request(h, "GET", path, nil, cookie)
+		s.missing = false
+		if denied.Code != 404 || denied.Code != missing.Code || denied.Body.String() != missing.Body.String() {
+			t.Fatalf("query disclosed enrollment: denied %d, missing %d", denied.Code, missing.Code)
+		}
+		g.errorActions = nil
+		if w := request(h, "GET", path, nil, cookie); w.Code != 400 {
+			t.Fatalf("authorized reader did not get a query error: %d", w.Code)
+		}
+	}
+	if s.attemptReads != 0 || s.lists != 0 {
+		t.Fatal("unauthorized or malformed request reached the run store")
+	}
+}
+
+func TestReportMissingAttemptAfterActionsAccess(t *testing.T) {
+	h, s, g, _ := pairedFixture(t)
+	cookie := userCookie(t, h)
+	g.actionsToken = "user"
+	g.runErrors = map[string]error{reportLabelKey(&s.rec.Run): errGitHubNotFound}
+	const path = "/example/project/data.json?view=report"
+	term := strconv.FormatInt(s.rec.Run.ID, 10)
+	view := readReportResponse(t, searchReport(h, path, term, cookie))
+	if view.Summary.All.Runs != 1 || len(view.Rows) != 1 || view.Rows[0].Run.ID != s.rec.Run.ID ||
+		view.Rows[0].Branch != nil || view.Rows[0].Workflow != nil || view.Unlabeled != 0 {
+		t.Fatalf("missing GitHub labels lost a direct match: %+v", view)
+	}
+	single := fmt.Sprintf("/example/project/runs/%d/attempts/%d/data.json", s.rec.Run.ID, s.rec.Run.Attempt)
+	if w := request(h, "GET", single, nil, cookie); w.Code != 404 {
+		t.Fatalf("single attempt bypassed live run check: %d", w.Code)
+	}
+	g.runErrors[reportLabelKey(&s.rec.Run)] = errDenied
+	if w := searchReport(h, path, term, cookie); w.Code != 404 {
+		t.Fatalf("attempt permission error treated as missing label: %d", w.Code)
+	}
+	g.runErrors, g.runCalls = nil, nil
+	g.errorActions = errGitHubNotFound
+	if w := searchReport(h, path, term, cookie); w.Code != 404 || len(g.runCalls) != 0 {
+		t.Fatalf("repository Actions failure treated as missing label: %d, calls %v", w.Code, g.runCalls)
+	}
+}
+
+func TestReportAccessAndSnapshotFailures(t *testing.T) {
+	const path = "/example/project/data.json?view=report&page=2"
+	h, s, g, _ := pairedFixture(t)
+	cookie := userCookie(t, h)
+	populateReport(s, g, 21)
+	if w := request(h, "GET", path, nil, nil); w.Code != 401 || g.calls != 0 || s.attemptReads != 0 {
+		t.Fatalf("private page without session: %d", w.Code)
+	}
+	g.errorActions = errDenied
+	if w := request(h, "GET", path, nil, cookie); w.Code != 404 || s.attemptReads != 0 {
+		t.Fatalf("revoked access reached history: %d", w.Code)
+	}
+	g.errorActions = nil
+	s.records[20].Mode = "public"
+	if w := request(h, "GET", path, nil, cookie); w.Code != 404 || len(s.hydrated) != 0 {
+		t.Fatalf("off-page mode mismatch exposed aggregate: %d", w.Code)
+	}
+	s.records[20].Mode = "private"
+	s.recordsErr = ErrHistoryChanged
+	if w := request(h, "GET", path, nil, cookie); w.Code != 409 || w.Body.String() != "Conflict\n" {
+		t.Fatalf("stale index: %d %q", w.Code, w.Body.String())
+	}
+	s.recordsErr = nil
+	g.runErrors = map[string]error{"1001/1": errDenied}
+	if w := request(h, "GET", path, nil, cookie); w.Code != 404 {
+		t.Fatalf("page with denied attempt: %d", w.Code)
+	}
+	for _, extra := range []string{"&page=1", "&q=private-name", "&before=stale", "&sort=bad"} {
+		if w := request(h, "GET", path+extra, nil, cookie); w.Code != 400 || w.Body.String() != "Bad Request\n" {
+			t.Fatalf("invalid report request: %d %q", w.Code, w.Body.String())
+		}
+	}
+	h, s, g, _ = fixture(t)
+	g.errorActions = errGitHubTransient
+	view := readReportResponse(t, request(h, "GET", path, nil, nil))
+	if view.Summary.All.Runs != 1 || view.Summary.Labeled != 0 || len(view.Rows) != 1 || view.Rows[0].Branch != nil {
+		t.Fatal("public report lost totals or supplied labels during GitHub outage")
+	}
+	if w := searchReport(h, path, "missing-label", nil); w.Code != 503 {
+		t.Fatalf("public branch search silently lost labels: %d", w.Code)
+	}
+	h.limits = map[string]window{s.repo.ID: {start: time.Now(), count: 200}}
+	if w := request(h, "GET", path, nil, nil); w.Code != 429 {
+		t.Fatalf("report ignored anonymous read budget: %d", w.Code)
 	}
 }
 

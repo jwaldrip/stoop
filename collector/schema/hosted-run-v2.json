@@ -1,0 +1,74 @@
+{
+  "v": 2,
+  "max_bytes": 262144,
+  "unknown_fields": "reject",
+  "duplicate_fields": "reject",
+  "required": ["v", "mode", "run", "totals", "savings", "commands", "truncated", "cost"],
+  "fields": {
+    "v": {"kind":"integer","min":2,"max":2},
+    "mode": {"kind":"enum","values":["public","private"]},
+    "run": {"kind":"object","fields":{
+      "id":{"kind":"integer","min":1,"max":9007199254740991},
+      "attempt":{"kind":"integer","min":1,"max":10000},
+      "workflow_id":{"kind":"integer","min":1,"max":9007199254740991},
+      "head_sha":{"kind":"hex","length":40},
+      "event":{"kind":"enum","values":["push","pull_request","pull_request_target","merge_group","schedule","workflow_dispatch","other"]},
+      "ref_kind":{"kind":"enum","values":["pull_request","merge_queue","branch","tag","other"]},
+      "pr_number":{"kind":"nullable_integer","min":1,"max":9007199254740991},
+      "started_at":{"kind":"integer","min":0,"max":9007199254740991},
+      "updated_at":{"kind":"integer","min":0,"max":9007199254740991},
+      "conclusion":{"kind":"enum","values":["success","failure","cancelled","timed_out","skipped","neutral","action_required","startup_failure","other"]}
+    }},
+    "totals":{"kind":"object","fields":{
+      "jobs":{"kind":"count","max":10000},"tracked":{"kind":"count"},"partial":{"kind":"count"},"unavailable":{"kind":"count"},"untracked":{"kind":"count"},"not_run":{"kind":"count"},"pending":{"kind":"count"},"commands":{"kind":"count"},"skipped":{"kind":"count"},"ran":{"kind":"count"},"exited_early":{"kind":"count"},"failed":{"kind":"count"},"command_ms":{"kind":"duration"},"lookup_ms":{"kind":"duration"},"runner_ms":{"kind":"duration"}
+    }},
+    "savings":{"kind":"object","fields":{
+      "realized_ms":{"kind":"duration"},"planner_ms":{"kind":"duration"},"post_launch_ms":{"kind":"duration"},"projected_ms":{"kind":"duration"},"overlap_commands":{"kind":"count"},"unknown":{"kind":"count"},"unverified":{"kind":"count"},"conflicts":{"kind":"count"}
+    }},
+    "commands":{"kind":"nullable_array","max_items":1024,"items":{"kind":"object","required":["cmd","decision","ms","lookup_ms","prior_ms"],"fields":{
+      "cmd":{"kind":"hex","length":32},"decision":{"kind":"enum","values":["run","skip","early","unknown"]},"ms":{"kind":"nullable_safe_integer"},"lookup_ms":{"kind":"nullable_safe_integer"},"prior_ms":{"kind":"nullable_safe_integer"},"without_ms":{"kind":"duration"},"with_ms":{"kind":"duration"}
+    }}},
+    "truncated":{"kind":"boolean"},
+    "cost":{"kind":"object","fields":{
+      "rates":{"kind":"string","pattern":"^stoop-rates/[1-9][0-9]{0,5}$"},"usd_micros":{"kind":"safe_integer"},"priced_ms":{"kind":"duration"},"unpriced_ms":{"kind":"duration"},"projected_usd_micros":{"kind":"safe_integer"},"projected_priced_ms":{"kind":"duration"},"projected_unpriced_ms":{"kind":"duration"}
+    }},
+    "comparison":{"kind":"object","fields":{
+      "without_ms":{"kind":"duration"},"with_ms":{"kind":"duration"},"matched":{"kind":"count"},"unmatched":{"kind":"count"}
+    }},
+    "badge_snapshot":{"kind":"object","fields":{
+      "as_of":{"kind":"integer","min":1,"max":253402300799},"jobs":{"kind":"integer","min":1,"max":9007199254740991},"net_saved_ms":{"kind":"integer","min":-9007199254740991,"max":9007199254740991}
+    }},
+    "breakdown":{"kind":"object","required":["jobs"],"fields":{
+      "jobs":{"kind":"object","fields":{
+        "full":{"kind":"count"},"stooped":{"kind":"count"},"mixed":{"kind":"count"},"not_launched":{"kind":"count"},"other":{"kind":"count"}
+      }},
+      "classes":{"kind":"array","max_items":9,"items":{"kind":"object","fields":{
+        "class":{"kind":"enum","values":["github-linux-arm64","github-linux-slim","github-linux-x64","github-macos","github-windows-arm64","github-windows-x64","namespace-linux-amd64-2x4","namespace-linux-amd64-4x8","namespace-linux-amd64-8x16"]},
+        "usd_micros_per_minute":{"kind":"integer","min":0,"max":62000},"realized_ms":{"kind":"duration","min":1},"usd_micros":{"kind":"safe_integer"}
+      }}}
+    }}
+  },
+  "bounds":{"count":{"min":0,"max":1000000},"duration":{"min":0,"max":4320000000000},"safe_integer":{"min":0,"max":9007199254740991},"nullable_safe_integer":{"min":0,"max":9007199254740991}},
+  "stoop-rates/2": {
+    "github-linux-arm64": 5000, "github-linux-slim": 2000, "github-linux-x64": 6000,
+    "github-macos": 62000, "github-windows-arm64": 10000, "github-windows-x64": 10000,
+    "namespace-linux-amd64-2x4": 2000, "namespace-linux-amd64-4x8": 4000, "namespace-linux-amd64-8x16": 8000
+  },
+  "rules": [
+    "All fields are required unless the containing object lists required fields. Optional fields cannot be null.",
+    "updated_at >= started_at",
+    "tracked + partial + unavailable + untracked + not_run + pending = jobs",
+    "skipped + ran + exited_early <= commands; failed <= commands",
+    "realized_ms = planner_ms + post_launch_ms; post_launch_ms > 0 requires skipped + exited_early > 0",
+    "truncated requires 1024 command entries",
+    "command without_ms and with_ms occur together; with_ms <= without_ms, equal for run, zero for skip, neither field for unknown",
+    "comparison.without_ms - comparison.with_ms = realized_ms; matched = 0 requires both durations zero",
+    "priced_ms + unpriced_ms = realized_ms; projected_priced_ms + projected_unpriced_ms = projected_ms",
+    "usd_micros <= 10 * priced_ms; projected_usd_micros <= 10 * projected_priced_ms",
+    "breakdown requires cost.rates = stoop-rates/2; absence means outcomes and class detail were not recorded",
+    "full + stooped + mixed <= tracked; full <= ran; stooped + mixed <= skipped + exited_early",
+    "0 <= totals.jobs - full - stooped - mixed - other <= min(not_run, not_launched); planner_ms > 0 requires not_launched > 0",
+    "classes strictly increase by class, omitting zero realized time. Use stoop-rates/2 in microdollars per minute except GitHub rates are zero on public repositories. Public mode requires a public repository; private mode can describe either visibility.",
+    "Each class usd_micros = floor(realized_ms * usd_micros_per_minute / 60000). Class times sum to cost.priced_ms and class amounts to cost.usd_micros."
+  ]
+}

@@ -2103,9 +2103,7 @@ fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven,
                 None
             };
             rows.push(json!({"name":leg.name,"key":leg.key,"digest":leg.digest,"commands":leg.commands,"decision":action,"would_skip":result.is_ok(),"reason":reason,"log":source}));
-            let runner_class = model::runner_labels(&leg.runner)
-                .and_then(|labels| crate::report::price::classify(&labels, None, false));
-            logs.push(json!({"what_if":false,"entry":{"job":job.id,"name":leg.name,"key":leg.key,"decision":action,"would_skip":result.is_ok(),"reason":reason,"log":source,"commands":measurements,"runner_class":runner_class}}));
+            logs.push(json!({"what_if":false,"entry":{"job":job.id,"name":leg.name,"key":leg.key,"decision":action,"would_skip":result.is_ok(),"reason":reason,"log":source,"commands":measurements,"declared_runner_class":leg.declared_runner_class}}));
         }
         let mut emitted = None;
         if job.gated && !job.legs.is_empty() {
@@ -2658,10 +2656,82 @@ jobs:
         assert!(!active.summary.contains(", recorded "));
         assert!(!active.outputs.contains("\"ms\""));
         assert_eq!(active.log[0]["entry"]["decision"], "skip");
-        assert_eq!(active.log[0]["entry"]["runner_class"], "github-linux-x64");
+        assert_eq!(
+            active.log[0]["entry"]["declared_runner_class"],
+            "github-linux-x64"
+        );
         assert!(active.log[0]["entry"].get("runs_on").is_none());
         assert_eq!(active.report["what_if"], false);
         assert_eq!(active.log[0]["what_if"], false);
+    }
+
+    #[test]
+    fn runner_mapping_does_not_substitute_a_github_price_for_the_declared_pool() {
+        let text = r#"name: CI
+on: push
+jobs:
+  planner:
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.plan.outputs.skip }}
+    steps:
+      - id: plan
+        shell: bash
+        run: stoop plan --ci --format github --runner POOL=linux/x86_64
+  test:
+    needs: planner
+    if: ${{ !cancelled() && (needs.planner.result != 'success' || !contains(needs.planner.outputs.skip, ',test,')) }}
+    runs-on: POOL
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: jwaldrip/stoop@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        with:
+          scope: test
+      - name: Check
+        shell: stoop sh {0}
+        run: cargo test
+"#;
+        for (pool, class) in [
+            (
+                "nscloud-ubuntu-24.04-amd64-2x4",
+                Some("namespace-linux-amd64-2x4"),
+            ),
+            ("custom-pool", None),
+        ] {
+            let args = options(&[
+                "--format".into(),
+                "github".into(),
+                "--runner".into(),
+                format!("{pool}=linux/x86_64").into(),
+            ])
+            .unwrap();
+            let w =
+                workflow::parse(".github/workflows/ci.yml", &text.replace("POOL", pool)).unwrap();
+            let entries = model::planning_inventory(
+                &w,
+                "planner",
+                &args.matrices,
+                None,
+                &args.runners,
+                &args.neutral,
+            )
+            .unwrap();
+            assert!(wired(&w, &entries, "planner", &args.argv));
+            assert_eq!(entries[0].legs[0].runner, "ubuntu-latest");
+            let plan = select(&entries, |_, leg| {
+                Ok(timed(
+                    "https://github.com/example/project/actions/runs/10/job/20",
+                    leg,
+                ))
+            });
+            let receipt = &plan.log[0]["entry"];
+            assert_eq!(receipt["decision"], "skip", "{receipt}");
+            assert_eq!(receipt["declared_runner_class"], json!(class));
+            assert!(receipt.get("runner_class").is_none());
+            assert!(!receipt.to_string().contains(pool));
+            assert!(!plan.outputs.contains("runner_class"));
+            assert!(!plan.report.to_string().contains("runner_class"));
+        }
     }
 
     #[test]

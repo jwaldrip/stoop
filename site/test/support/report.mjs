@@ -250,28 +250,41 @@ export function savingsReport() {
   return { schema: "stoop.ci.report/1", repo: REPO, runs: [a, b] };
 }
 
-// The same two runs with the runner cost stoop now records. Every figure follows stoop's rule: a
-// class's estimate is floor(time saved x its rate in millionths of a dollar a minute / 60,000), and
-// a run's totals are the sums of its classes. The rates are the published ones in src/report/price.rs.
-// - PR run, private: the planner's 52,000 ms ran on Namespace 4x8 (4,000/min): 3,466. lint and
-//   build saved 5,300 + 900 ms on GitHub Linux x64 (6,000/min): 620. typecheck ran on arm64 and
-//   saved nothing. e2e saved 61,000 ms on a self-hosted runner: not priced.
+// The same two runs with the runner cost and the job outcomes stoop now records. Every figure follows
+// stoop's rule: a class's estimate is floor(time saved x its rate in millionths of a dollar a minute /
+// 60,000), and a run's totals are the sums of its classes. The rates are the published ones in
+// src/report/price.rs. A leg is priced by the runner it asked for, its declared_runner_class.
+// - PR run, private: leg-5 asked for Namespace 4x8 (4,000/min), so the planner's 52,000 ms are 3,466.
+//   lint and build saved 5,300 + 900 ms on GitHub Linux x64 (6,000/min): 620. typecheck ran on arm64
+//   and saved nothing. e2e saved 61,000 ms on a self-hosted runner: not priced.
 // - Queue run, private: all 157,740 ms on GitHub Linux x64: 15,774. The shadow projection on e2e
 //   ran on the self-hosted runner, so all 61,000 projected ms are unpriced.
+// A job has an outcome of its own when it succeeded with a complete record of at least one command.
+// - PR run: typecheck, test (2/6), test (3/6) and bench ran in full; lint, test (1/6) and cleanup
+//   stooped; build was mixed. Of the three omitted legs only leg-5 has a usable log, so one job was not
+//   launched. The other seven of the 15 listed jobs ended some other way.
+// - Queue run: e2e and smoke ran in full, seven jobs stooped, build and test (2/6) were mixed, and the
+//   plan job and the two still running are other. Its planner only shadowed, so it left nothing out.
 export const PRICED = {
-  "github-linux-x64": "GitHub-hosted Linux x64",
   "github-linux-arm64": "GitHub-hosted Linux arm64",
+  "github-linux-slim": "GitHub-hosted Linux slim",
+  "github-linux-x64": "GitHub-hosted Linux x64",
+  "github-macos": "GitHub-hosted macOS",
+  "github-windows-arm64": "GitHub-hosted Windows arm64",
+  "github-windows-x64": "GitHub-hosted Windows x64",
+  "namespace-linux-amd64-2x4": "Namespace Linux amd64 2x4",
   "namespace-linux-amd64-4x8": "Namespace Linux amd64 4x8",
+  "namespace-linux-amd64-8x16": "Namespace Linux amd64 8x16",
 };
 export const classRow = (id, rate, realized, projected = 0) => ({
   class: id, name: PRICED[id], usd_micros_per_minute: rate, realized_ms: realized,
   usd_micros: Math.floor((realized * rate) / 60000), projected_ms: projected, projected_usd_micros: Math.floor((projected * rate) / 60000),
 });
-export function costOf(classes, realized, projected) {
+export function costOf(classes, realized, projected, rates = "stoop-rates/2") {
   const priced = classes.reduce((a, c) => a + c.realized_ms, 0);
   const projectedPriced = classes.reduce((a, c) => a + c.projected_ms, 0);
   return {
-    rates: "stoop-rates/1",
+    rates,
     usd_micros: classes.reduce((a, c) => a + c.usd_micros, 0), priced_ms: priced, unpriced_ms: realized - priced,
     projected_usd_micros: classes.reduce((a, c) => a + c.projected_usd_micros, 0), projected_priced_ms: projectedPriced, projected_unpriced_ms: projected - projectedPriced,
     classes,
@@ -284,23 +297,39 @@ export function pricedReport() {
   b.visibility = "private";
   const aClass = { 101: "github-linux-x64", 102: "github-linux-x64", 103: "github-linux-arm64", 104: "github-linux-x64" };
   a.jobs = a.jobs.map((j) => ({ ...j, runner_class: aClass[j.id] ?? null }));
-  a.plan.entries = a.plan.entries.map((e) => ({ ...e, runner_class: { "leg-5": "namespace-linux-amd64-4x8", "leg-b": "github-linux-x64" }[e.key] ?? null }));
+  a.plan.entries = a.plan.entries.map((e) => ({ ...e, declared_runner_class: { "leg-5": "namespace-linux-amd64-4x8", "leg-b": "github-linux-x64" }[e.key] ?? null }));
+  a.outcomes = { full: 4, stooped: 3, mixed: 1, not_launched: 1, other: 7 };
   a.savings.cost = costOf([classRow("github-linux-arm64", 5000, 0), classRow("github-linux-x64", 6000, 6200), classRow("namespace-linux-amd64-4x8", 4000, 52000)], a.savings.realized_ms, a.savings.projected_ms);
-  b.jobs = b.jobs.map((j) => ({ ...j, runner_class: j.name === "e2e" ? null : "github-linux-x64" }));
-  b.plan.entries = b.plan.entries.map((e) => ({ ...e, runner_class: e.key === "leg-e" ? null : "github-linux-x64" }));
+  b.jobs = b.jobs.map((j) => ({ ...j, attempt: b.attempt, runner_class: j.name === "e2e" ? null : "github-linux-x64" }));
+  b.plan.entries = b.plan.entries.map((e) => ({ ...e, declared_runner_class: e.key === "leg-e" ? null : "github-linux-x64" }));
+  b.outcomes = { full: 2, stooped: 7, mixed: 2, not_launched: 0, other: 3 };
   b.savings.cost = costOf([classRow("github-linux-x64", 6000, 157740)], b.savings.realized_ms, b.savings.projected_ms);
   return report;
 }
-// The priced runs with Full and Stooped command work, as stoop now records it (keys without_ms and
+// The priced runs as rate table 1 recorded them, before stoop kept the runner a leg asked for or how
+// its jobs ended. A leg names only its platform's class, GitHub Linux x64, and that is what priced it:
+// the PR run's 52,000 planner ms sit with the 6,200 ms of lint and build, 58,200 ms for 5,820.
+export function historicalReport() {
+  const report = pricedReport();
+  for (const run of report.runs) {
+    delete run.outcomes;
+    run.plan.entries = run.plan.entries.map(({ declared_runner_class, ...e }) => ({ ...e, runner_class: "github-linux-x64" }));
+  }
+  const [a, b] = report.runs;
+  a.savings.cost = costOf([classRow("github-linux-arm64", 5000, 0), classRow("github-linux-x64", 6000, 58200)], a.savings.realized_ms, a.savings.projected_ms, "stoop-rates/1");
+  b.savings.cost = costOf([classRow("github-linux-x64", 6000, 157740)], b.savings.realized_ms, b.savings.projected_ms, "stoop-rates/1");
+  return report;
+}
+// The priced runs with Full and Ran command work, as stoop now records it (keys without_ms and
 // with_ms). A command that ran does the same work either way, (d, d); a skip with prior D is (D, 0);
 // an early exit is (max(D, p), p). Stoop's own lookup, restore and replay time is on neither side.
 // - PR run: lint skips key 1 (4,000, 0) and key 2 (1,534, 0); typecheck key 3 ran (812, 812);
 //   build key 4 ran (41,250, 41,250), key 5 skipped (900, 0), and key 6 exited late, after 2,500
 //   ms against a 1,800 ms prior, so (2,500, 2,500). The omitted leg leg-5 adds (31,000, 0) and
-//   (21,000, 0). Full 102,996, Stooped 44,562, 8 paired, 11 other known commands unpaired.
+//   (21,000, 0). Full 102,996, Ran 44,562, 8 paired, 11 other known commands unpaired.
 //   Saved 58,434 = planner 52,000 + in-job 6,434, which the savings record and its cost carry:
 //   GitHub Linux x64 6,434 ms (643) and Namespace 4x8 52,000 ms (3,466), nothing unpriced.
-// - Queue run: command detail off, so only its totals: Full 170,940, Stooped 13,200, 9 of 17,
+// - Queue run: command detail off, so only its totals: Full 170,940, Ran 13,200, 9 of 17,
 //   Saved 157,740, its recorded savings.
 export const COMPARE_PAIRS = { 1: [4000, 0], 2: [1534, 0], 3: [812, 812], 4: [41250, 41250], 5: [900, 0], 6: [2500, 2500] };
 export function comparedReport() {

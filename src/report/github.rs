@@ -560,8 +560,12 @@ fn plan_entry(v: &Value, repo: &str) -> Option<Value> {
         .get("log")
         .and_then(Value::as_str)
         .filter(|s| valid_log(repo, s));
+    // Old planner runner_class values described the execution platform.
+    // Only a class derived from the actual declaration can price an omission.
+    let declared = field(v, "declared_runner_class")
+        .filter(|s| super::price::info(s, Some("private")).is_some());
     Some(
-        json!({"job":job,"name":name,"key":k,"decision":decision,"would_skip":would_skip,"reason":why,"log":log,"commands":commands,"runner_class":v.get("runner_class").and_then(Value::as_str).filter(|s| super::price::info(s, Some("private")).is_some())}),
+        json!({"job":job,"name":name,"key":k,"decision":decision,"would_skip":would_skip,"reason":why,"log":log,"commands":commands,"declared_runner_class":declared}),
     )
 }
 
@@ -2488,6 +2492,34 @@ mod tests {
         assert_eq!(e.plan[0]["reason"], "changed input");
         assert!(e.plan[0]["log"].is_null());
     }
+    #[test]
+    fn planner_prices_accept_only_an_allowlisted_declared_class() {
+        let mut entry = json!({"job":"unit","name":"Unit","key":"job-1","decision":"skip",
+            "would_skip":true,"reason":"proved","runner_class":"github-linux-x64",
+            "labels":["custom-pool"],"runner_name":"custom-pool"});
+        for (input, expected) in [
+            (None, None),
+            (Some("custom-pool"), None),
+            (
+                Some("namespace-linux-amd64-8x16"),
+                Some("namespace-linux-amd64-8x16"),
+            ),
+        ] {
+            if let Some(input) = input {
+                entry["declared_runner_class"] = json!(input);
+            }
+            let line = format!(
+                "stoop: ci-plan-v1 {}\n",
+                json!({"what_if":false,"entry":entry})
+            );
+            let evidence = parse_log(line.as_bytes(), "example/project");
+            let parsed = &evidence.plan[0];
+            assert_eq!(parsed["declared_runner_class"], json!(expected));
+            assert!(parsed.get("runner_class").is_none());
+            assert!(!parsed.to_string().contains("custom-pool"));
+        }
+    }
+
     #[test]
     fn multiple_command_receipts_reconcile_only_unambiguous_remainder() {
         let l = b"stoop: run first-1: no pass\nstoop: run second-2: changed input\nstoop: ci-time-v1 {\"key\":\"first-1\",\"ms\":12}\nstoop: totals {\"commands\":2,\"skipped\":0,\"exited_early\":0,\"untraced\":0,\"plain\":0,\"off\":0,\"ran\":0,\"recorded\":2,\"command_ms\":42}\n";

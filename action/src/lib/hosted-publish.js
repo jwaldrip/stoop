@@ -10,6 +10,12 @@ const events = new Set(['push', 'pull_request', 'pull_request_target', 'merge_gr
 const conclusions = new Set(['success', 'failure', 'cancelled', 'timed_out', 'skipped', 'neutral', 'action_required', 'startup_failure']);
 const decisions = new Set(['run', 'skip', 'early', 'unknown']);
 const savingsKeys = ['realized_ms', 'planner_ms', 'post_launch_ms', 'projected_ms', 'overlap_commands', 'unknown', 'unverified', 'conflicts'];
+const outcomeKeys = ['full', 'stooped', 'mixed', 'not_launched', 'other'];
+const ratesV2 = new Map([
+  ['github-linux-x64', 6000], ['github-linux-arm64', 5000], ['github-linux-slim', 2000],
+  ['github-windows-x64', 10000], ['github-windows-arm64', 10000], ['github-macos', 62000],
+  ['namespace-linux-amd64-2x4', 2000], ['namespace-linux-amd64-4x8', 4000], ['namespace-linux-amd64-8x16', 8000],
+]);
 
 function number(value, max = Number.MAX_SAFE_INTEGER) {
   if (!Number.isSafeInteger(value) || value < 0 || value > max) throw new Error('invalid hosted measurement');
@@ -57,6 +63,50 @@ export function comparisonOf(report) {
   return pair;
 }
 
+function breakdownOf(report, totals, visibility) {
+  const outcomes = report.outcomes;
+  if (!outcomes || typeof outcomes !== 'object' || Array.isArray(outcomes)) throw new Error('invalid hosted outcomes');
+  const jobs = {};
+  for (const key of outcomeKeys) jobs[key] = number(outcomes[key], MAX_COUNT);
+  const classified = jobs.full + jobs.stooped + jobs.mixed;
+  // GitHub may show a not-run row for a job the planner omitted.
+  const overlap = totals.jobs - classified - jobs.other;
+  if (classified > totals.tracked || jobs.full > totals.ran || jobs.stooped + jobs.mixed > totals.skipped + totals.exited_early ||
+      overlap < 0 || overlap > Math.min(totals.not_run, jobs.not_launched) ||
+      (report.savings.planner_ms > 0 && !jobs.not_launched)) throw new Error('inconsistent hosted outcomes');
+
+  const cost = report.savings.cost;
+  const rows = Object.hasOwn(cost, 'classes') ? cost.classes : [];
+  if (!Array.isArray(rows)) throw new Error('invalid hosted classes');
+  const classes = [];
+  let previous = '';
+  let ms = 0, micros = 0;
+  for (const row of rows) {
+    const id = row?.class;
+    let rate = ratesV2.get(id);
+    if (rate === undefined || id <= previous) throw new Error('invalid hosted runner class');
+    previous = id;
+    if (id.startsWith('github-')) {
+      // A private report can cover a public repository. All GitHub rows in
+      // an attempt must agree even when the input lacks a visibility field.
+      const pricedAs = row.usd_micros_per_minute === 0 ? 'public' : 'private';
+      if (visibility != null && visibility !== pricedAs) throw new Error('inconsistent hosted runner visibility');
+      visibility = pricedAs;
+      if (pricedAs === 'public') rate = 0;
+    }
+    const realized = number(row.realized_ms, MAX_TIME);
+    const amount = Number(BigInt(realized) * BigInt(rate) / 60000n);
+    if (row.usd_micros_per_minute !== rate || row.usd_micros !== amount) throw new Error('invalid hosted runner price');
+    // Local reports include observed runners with no savings and projections.
+    if (!realized) continue;
+    ms += realized;
+    micros += amount;
+    classes.push({class: id, usd_micros_per_minute: rate, realized_ms: realized, usd_micros: amount});
+  }
+  if (ms !== cost.priced_ms || micros !== cost.usd_micros) throw new Error('inconsistent hosted runner costs');
+  return classes.length ? {jobs, classes} : {jobs};
+}
+
 // Both ref namespaces must be readable; an error is not evidence that a ref is absent.
 export async function resolvePushRef(metadata, repo, api) {
   if (metadata.event !== 'push' || typeof metadata.head_branch !== 'string' ||
@@ -90,11 +140,13 @@ export async function resolvePushRef(metadata, repo, api) {
 }
 
 // Project only counters and fixed enums. No job metadata or raw command keys are copied.
-export function hostedRecord({document, metadata, repoId, mode, includeCommands, pushRefKind = 'other'}) {
+export function hostedRecord({document, metadata, repoId, mode, repoVisibility, includeCommands, pushRefKind = 'other'}) {
   if (!['public', 'private'].includes(mode) || !Number.isSafeInteger(repoId) || repoId < 1 ||
       document?.schema !== 'stoop.ci.report/1' || !Array.isArray(document.runs) || document.runs.length !== 1) throw new Error('invalid hosted report');
   const report = document.runs[0];
-  if (report.visibility != null && report.visibility !== mode) throw new Error('visibility mismatch');
+  const visibility = repoVisibility === 'internal' ? 'private' : repoVisibility ?? report.visibility;
+  if ((report.visibility != null && (!['public', 'private'].includes(report.visibility) || report.visibility !== visibility)) ||
+      (mode === 'public' && visibility != null && visibility !== 'public')) throw new Error('visibility mismatch');
   const run = {
     id: positive(metadata.id), attempt: positive(metadata.run_attempt, 10000), workflow_id: positive(metadata.workflow_id),
     head_sha: metadata.head_sha, event: events.has(metadata.event) ? metadata.event : 'other', ref_kind: 'other', pr_number: null,
@@ -185,6 +237,10 @@ export function hostedRecord({document, metadata, repoId, mode, includeCommands,
         cost.usd_micros > cost.priced_ms * 10 || cost.projected_usd_micros > cost.projected_priced_ms * 10) throw new Error('inconsistent hosted cost');
     record.v = 2;
     record.cost = cost;
+  }
+  if (Object.hasOwn(report, 'outcomes')) {
+    if (record.cost?.rates !== 'stoop-rates/2') throw new Error('outcomes require stoop-rates/2');
+    record.breakdown = breakdownOf(report, totals, mode === 'public' ? 'public' : visibility);
   }
   const comparison = comparisonOf(report);
   if (comparison) record.comparison = comparison;
@@ -287,24 +343,30 @@ export async function publishHosted({env, coreApi, execute, fetcher = fetch, oid
       metadata.workflow_id !== source.event.workflow_run.workflow_id ||
       metadata.head_sha !== source.event.workflow_run.head_sha || metadata.status !== 'completed') throw new Error('source run mismatch');
   const pushRefKind = await resolvePushRef(metadata, repo, api);
-  const record = hostedRecord({document, metadata, repoId: repository.id, mode, includeCommands, pushRefKind});
+  const repoVisibility = repository.visibility ?? (typeof repository.private === 'boolean' ? (repository.private ? 'private' : 'public') : undefined);
+  const record = hostedRecord({document, metadata, repoId: repository.id, mode, repoVisibility, includeCommands, pushRefKind});
   const oidc = await coreApi.getIDToken(ENDPOINT);
   if (!oidc) throw new Error('hosted publication failed');
   // Job metrics can be disabled independently of hosted history.
-  let withSnapshot;
   if (record.v === 2 && visibilityMatches && (env.STOOP_REPORT === undefined || /^(1|true|yes|on|end)$/i.test(env.STOOP_REPORT.trim()))) {
     const snapshot = await badgeSnapshot(coreApi, fetcher, oidcRequest);
-    if (snapshot) {
-      const body = JSON.stringify({...record, badge_snapshot: snapshot});
-      if (Buffer.byteLength(body) <= MAX_RECORD_BYTES) withSnapshot = body;
-    }
+    if (snapshot) record.badge_snapshot = snapshot;
+  }
+  let body = JSON.stringify(record);
+  if (record.badge_snapshot && Buffer.byteLength(body) > MAX_RECORD_BYTES) {
+    delete record.badge_snapshot;
+    body = JSON.stringify(record);
   }
   const send = (body) => fetcher(ENDPOINT, {method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30000),
     headers: {'content-type': 'application/json', authorization: `Bearer ${oidc}`}, body});
-  let response = await send(withSnapshot ?? JSON.stringify(record));
-  // Older servers reject unknown fields before storing the report.
-  if (withSnapshot && response.status === 400) {
+  let response = await send(body);
+  // Older servers reject unknown fields before storing the report. Keep the
+  // original badge reading until a server explicitly rejects that body too.
+  for (const key of ['breakdown', 'badge_snapshot']) {
+    if (response.status !== 400) break;
+    if (!Object.hasOwn(record, key)) continue;
     response.body?.cancel().catch(() => {});
+    delete record[key];
     response = await send(JSON.stringify(record));
   }
   if (response.status !== 204) throw new Error('hosted publication failed');

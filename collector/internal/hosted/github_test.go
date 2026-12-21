@@ -18,6 +18,68 @@ import (
 	"time"
 )
 
+func TestGitHubHistoryFollowsOnlyThisRepository(t *testing.T) {
+	const first = "/repos/example/project/actions/runs?per_page=100"
+	const second = "/repositories/1/actions/runs?cursor=A%2BB&per_page=100"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer reader" || r.Method != "GET" {
+			t.Error("history requested without reader access")
+		}
+		switch r.URL.RequestURI() {
+		case first:
+			w.Header().Set("Link", `<http://`+r.Host+second+`>; rel="next", <http://`+r.Host+`/unused>; rel="last"`)
+			// A list can exceed the size of one run even when all the
+			// fields we need are small.
+			fmt.Fprintf(w, `{"workflow_runs":[{"id":8,"run_attempt":2,"head_sha":"abc","head_branch":"topic","ignored":"%s"}]}`, strings.Repeat("x", 2<<20))
+		case second:
+			fmt.Fprint(w, `{"workflow_runs":[{"id":7,"run_attempt":1,"head_sha":"def","name":"Build"}]}`)
+		default:
+			t.Errorf("unexpected history request: %s", r.URL.RequestURI())
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	g := &githubClient{api: server.URL, client: server.Client()}
+	page, err := g.History(t.Context(), "example/project", "1", "reader", "")
+	if err != nil || len(page.Runs) != 1 || page.Runs[0].Attempt != 2 || page.Runs[0].Branch == nil || *page.Runs[0].Branch != "topic" || page.Next != server.URL+second {
+		t.Fatalf("first page %+v: %v", page, err)
+	}
+	page, err = g.History(t.Context(), "example/project", "1", "reader", page.Next)
+	if err != nil || len(page.Runs) != 1 || page.Runs[0].ID != 7 || page.Runs[0].Name == nil || *page.Runs[0].Name != "Build" || page.Next != "" {
+		t.Fatalf("second page %+v: %v", page, err)
+	}
+	for _, cursor := range []string{
+		server.URL + "/repositories/2/actions/runs?page=2",
+		server.URL + "/repos/example/other/actions/runs?page=2",
+		server.URL + "/repos/example/project/issues?page=2",
+		strings.Replace(server.URL, "http://", "http://other@", 1) + second,
+		strings.Replace(server.URL, "http://", "https://", 1) + second,
+	} {
+		if _, err := g.History(t.Context(), "example/project", "1", "reader", cursor); !errors.Is(err, errDenied) {
+			t.Fatalf("accepted an unrelated continuation: %v", err)
+		}
+	}
+}
+
+func TestGitHubHistoryRejectsMissingOrTruncatedRuns(t *testing.T) {
+	for _, body := range []string{`{}`, `{"workflow_runs":null}`, `{"workflow_runs":[`} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprint(w, body)
+		}))
+		g := &githubClient{api: server.URL, client: server.Client()}
+		_, err := g.History(t.Context(), "example/project", "1", "reader", "")
+		server.Close()
+		if err == nil {
+			t.Fatalf("accepted incomplete history: %s", body)
+		}
+	}
+	const prefix = `{"workflow_runs":[]}`
+	var page githubHistory
+	if err := githubJSON(strings.NewReader(prefix+"x"), &page, int64(len(prefix))); err == nil {
+		t.Fatal("accepted an oversized body with a valid prefix")
+	}
+}
+
 func TestGitHubInstallationAndNoRedirect(t *testing.T) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {

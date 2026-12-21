@@ -106700,6 +106700,18 @@ var events2 = /* @__PURE__ */ new Set(["push", "pull_request", "pull_request_tar
 var conclusions = /* @__PURE__ */ new Set(["success", "failure", "cancelled", "timed_out", "skipped", "neutral", "action_required", "startup_failure"]);
 var decisions = /* @__PURE__ */ new Set(["run", "skip", "early", "unknown"]);
 var savingsKeys = ["realized_ms", "planner_ms", "post_launch_ms", "projected_ms", "overlap_commands", "unknown", "unverified", "conflicts"];
+var outcomeKeys = ["full", "stooped", "mixed", "not_launched", "other"];
+var ratesV2 = /* @__PURE__ */ new Map([
+  ["github-linux-x64", 6e3],
+  ["github-linux-arm64", 5e3],
+  ["github-linux-slim", 2e3],
+  ["github-windows-x64", 1e4],
+  ["github-windows-arm64", 1e4],
+  ["github-macos", 62e3],
+  ["namespace-linux-amd64-2x4", 2e3],
+  ["namespace-linux-amd64-4x8", 4e3],
+  ["namespace-linux-amd64-8x16", 8e3]
+]);
 function number(value, max = Number.MAX_SAFE_INTEGER) {
   if (!Number.isSafeInteger(value) || value < 0 || value > max) throw new Error("invalid hosted measurement");
   return value;
@@ -106743,6 +106755,42 @@ function comparisonOf(report) {
   if (pair.matched === 0 && (pair.without_ms !== 0 || pair.with_ms !== 0) || pair.with_ms > pair.without_ms || pair.without_ms - pair.with_ms !== report.savings?.realized_ms) throw new Error("inconsistent hosted comparison");
   return pair;
 }
+function breakdownOf(report, totals, visibility) {
+  const outcomes = report.outcomes;
+  if (!outcomes || typeof outcomes !== "object" || Array.isArray(outcomes)) throw new Error("invalid hosted outcomes");
+  const jobs = {};
+  for (const key of outcomeKeys) jobs[key] = number(outcomes[key], MAX_COUNT);
+  const classified = jobs.full + jobs.stooped + jobs.mixed;
+  const overlap = totals.jobs - classified - jobs.other;
+  if (classified > totals.tracked || jobs.full > totals.ran || jobs.stooped + jobs.mixed > totals.skipped + totals.exited_early || overlap < 0 || overlap > Math.min(totals.not_run, jobs.not_launched) || report.savings.planner_ms > 0 && !jobs.not_launched) throw new Error("inconsistent hosted outcomes");
+  const cost = report.savings.cost;
+  const rows = Object.hasOwn(cost, "classes") ? cost.classes : [];
+  if (!Array.isArray(rows)) throw new Error("invalid hosted classes");
+  const classes = [];
+  let previous = "";
+  let ms = 0, micros = 0;
+  for (const row of rows) {
+    const id = row?.class;
+    let rate = ratesV2.get(id);
+    if (rate === void 0 || id <= previous) throw new Error("invalid hosted runner class");
+    previous = id;
+    if (id.startsWith("github-")) {
+      const pricedAs = row.usd_micros_per_minute === 0 ? "public" : "private";
+      if (visibility != null && visibility !== pricedAs) throw new Error("inconsistent hosted runner visibility");
+      visibility = pricedAs;
+      if (pricedAs === "public") rate = 0;
+    }
+    const realized = number(row.realized_ms, MAX_TIME);
+    const amount = Number(BigInt(realized) * BigInt(rate) / 60000n);
+    if (row.usd_micros_per_minute !== rate || row.usd_micros !== amount) throw new Error("invalid hosted runner price");
+    if (!realized) continue;
+    ms += realized;
+    micros += amount;
+    classes.push({ class: id, usd_micros_per_minute: rate, realized_ms: realized, usd_micros: amount });
+  }
+  if (ms !== cost.priced_ms || micros !== cost.usd_micros) throw new Error("inconsistent hosted runner costs");
+  return classes.length ? { jobs, classes } : { jobs };
+}
 async function resolvePushRef(metadata2, repo, api) {
   if (metadata2.event !== "push" || typeof metadata2.head_branch !== "string" || !metadata2.head_branch || metadata2.head_branch.length > 1024 || /[\u0000-\u001f\u007f]/.test(metadata2.head_branch)) return "other";
   const name = metadata2.head_branch;
@@ -106771,10 +106819,11 @@ async function resolvePushRef(metadata2, repo, api) {
     return "other";
   }
 }
-function hostedRecord({ document: document2, metadata: metadata2, repoId, mode, includeCommands, pushRefKind = "other" }) {
+function hostedRecord({ document: document2, metadata: metadata2, repoId, mode, repoVisibility, includeCommands, pushRefKind = "other" }) {
   if (!["public", "private"].includes(mode) || !Number.isSafeInteger(repoId) || repoId < 1 || document2?.schema !== "stoop.ci.report/1" || !Array.isArray(document2.runs) || document2.runs.length !== 1) throw new Error("invalid hosted report");
   const report = document2.runs[0];
-  if (report.visibility != null && report.visibility !== mode) throw new Error("visibility mismatch");
+  const visibility = repoVisibility === "internal" ? "private" : repoVisibility ?? report.visibility;
+  if (report.visibility != null && (!["public", "private"].includes(report.visibility) || report.visibility !== visibility) || mode === "public" && visibility != null && visibility !== "public") throw new Error("visibility mismatch");
   const run = {
     id: positive(metadata2.id),
     attempt: positive(metadata2.run_attempt, 1e4),
@@ -106888,6 +106937,10 @@ ${entry.key}`).digest("hex").slice(0, 32),
     record.v = 2;
     record.cost = cost;
   }
+  if (Object.hasOwn(report, "outcomes")) {
+    if (record.cost?.rates !== "stoop-rates/2") throw new Error("outcomes require stoop-rates/2");
+    record.breakdown = breakdownOf(report, totals, mode === "public" ? "public" : visibility);
+  }
   const comparison = comparisonOf(report);
   if (comparison) record.comparison = comparison;
   if (record.v !== 2 && (record.comparison || hasPairs)) throw new Error("comparison requires hosted v2 cost");
@@ -106976,28 +107029,33 @@ async function publishHosted({ env, coreApi, execute, fetcher = fetch, oidcReque
   const metadata2 = await api(`repos/${repo}/actions/runs/${source.id}/attempts/${source.attempt}`);
   if (String(metadata2.id) !== source.id || String(metadata2.run_attempt) !== source.attempt || metadata2.repository?.id !== repository.id || metadata2.head_repository?.id !== source.event.workflow_run.head_repository.id || metadata2.head_repository?.full_name !== source.event.workflow_run.head_repository.full_name || metadata2.workflow_id !== source.event.workflow_run.workflow_id || metadata2.head_sha !== source.event.workflow_run.head_sha || metadata2.status !== "completed") throw new Error("source run mismatch");
   const pushRefKind = await resolvePushRef(metadata2, repo, api);
-  const record = hostedRecord({ document: document2, metadata: metadata2, repoId: repository.id, mode, includeCommands, pushRefKind });
+  const repoVisibility = repository.visibility ?? (typeof repository.private === "boolean" ? repository.private ? "private" : "public" : void 0);
+  const record = hostedRecord({ document: document2, metadata: metadata2, repoId: repository.id, mode, repoVisibility, includeCommands, pushRefKind });
   const oidc = await coreApi.getIDToken(ENDPOINT);
   if (!oidc) throw new Error("hosted publication failed");
-  let withSnapshot;
   if (record.v === 2 && visibilityMatches && (env.STOOP_REPORT === void 0 || /^(1|true|yes|on|end)$/i.test(env.STOOP_REPORT.trim()))) {
     const snapshot2 = await badgeSnapshot(coreApi, fetcher, oidcRequest);
-    if (snapshot2) {
-      const body2 = JSON.stringify({ ...record, badge_snapshot: snapshot2 });
-      if (Buffer.byteLength(body2) <= MAX_RECORD_BYTES) withSnapshot = body2;
-    }
+    if (snapshot2) record.badge_snapshot = snapshot2;
   }
-  const send = (body2) => fetcher(ENDPOINT, {
+  let body2 = JSON.stringify(record);
+  if (record.badge_snapshot && Buffer.byteLength(body2) > MAX_RECORD_BYTES) {
+    delete record.badge_snapshot;
+    body2 = JSON.stringify(record);
+  }
+  const send = (body3) => fetcher(ENDPOINT, {
     method: "POST",
     redirect: "error",
     signal: AbortSignal.timeout(3e4),
     headers: { "content-type": "application/json", authorization: `Bearer ${oidc}` },
-    body: body2
+    body: body3
   });
-  let response = await send(withSnapshot ?? JSON.stringify(record));
-  if (withSnapshot && response.status === 400) {
+  let response = await send(body2);
+  for (const key of ["breakdown", "badge_snapshot"]) {
+    if (response.status !== 400) break;
+    if (!Object.hasOwn(record, key)) continue;
     response.body?.cancel().catch(() => {
     });
+    delete record[key];
     response = await send(JSON.stringify(record));
   }
   if (response.status !== 204) throw new Error("hosted publication failed");
@@ -107015,10 +107073,10 @@ function duration2(ms) {
 }
 function comparisonLines(pair) {
   if (!pair?.matched) {
-    return [`Full / Stooped / Saved: no paired command timings available.${pair?.unmatched ? ` Missing pairs: ${pair.unmatched}.` : ""}`, ""];
+    return [`Full / Ran / Saved: no paired command timings available.${pair?.unmatched ? ` Missing pairs: ${pair.unmatched}.` : ""}`, ""];
   }
   return [
-    "| Full (estimate) | Stooped | Saved |",
+    "| Full (estimate) | Ran | Saved |",
     "| ---: | ---: | ---: |",
     `| ${duration2(pair.without_ms)} | ${duration2(pair.with_ms)} | ${duration2(pair.without_ms - pair.with_ms)} |`,
     "",
@@ -107065,9 +107123,9 @@ function summaryFor(document2, repo, runId, attempt, artifactId, artifactRunId =
     "",
     `Jobs: ${run.jobs.length} total, ${coverage.complete} complete, ${coverage.partial} partial, ${coverage.unavailable} unavailable, ${coverage.untracked} untracked, ${coverage["not-run"]} not run.`,
     ...run.pending ? [`${run.pending} ${run.pending === 1 ? "job" : "jobs"} still running${isCurrentRun ? ", including this one" : ""}.`] : [],
-    `Observed commands${missingTotals ? " (incomplete counts)" : ""}: ${totals.commands} total, ${totals.ran} ran, ${totals.skipped} skipped, ${totals.recorded} recorded, ${totals.failed} failed.`,
+    `Observed commands${missingTotals ? " (incomplete counts)" : ""}: ${totals.commands} total, ${totals.ran} ran, ${totals.skipped} stooped, ${totals.recorded} recorded, ${totals.failed} failed.`,
     ...savings.projected_ms ? [`Historical projection: ${duration2(savings.projected_ms)}. Excluded from savings.`] : [],
-    ...totals.would_skip ? [`Historical skip predictions: ${totals.would_skip}.`] : [],
+    ...totals.would_skip ? [`Commands that would have stooped in shadow mode: ${totals.would_skip}.`] : [],
     `Unknown durations: ${savings.unknown}; unverified: ${savings.unverified}; conflicts: ${savings.conflicts}; overlapping commands: ${savings.overlap_commands}.`,
     "",
     "</details>",

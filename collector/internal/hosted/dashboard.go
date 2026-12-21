@@ -16,8 +16,8 @@ import (
 )
 
 // The hosted dashboard is one HTML page assembled from embedded files. Its style and script are
-// inlined and pinned by hash in the page's own Content-Security-Policy, the history it shows is an
-// inert JSON island, and nothing else is fetched except the page's own data.json.
+// inlined and pinned by hash in the page's own Content-Security-Policy. The JSON island contains
+// either one attempt or a server-computed summary and the requested page of attempts.
 
 //go:embed dashboard.html dashboard.css dashboard.js dashboard-logo.svg dashboard-fog.webp
 var dashboardFiles embed.FS
@@ -72,13 +72,9 @@ func Dashboard(w http.ResponseWriter, data any) error {
 	if dashboardErr != nil {
 		return dashboardErr
 	}
-	view, err := dashboardDecode(data)
+	view, island, err := dashboardPayload(data)
 	if err != nil {
 		return err
-	}
-	island, err := json.Marshal(view)
-	if err != nil {
-		return fmt.Errorf("dashboard: encode history: %w", err)
 	}
 	var page bytes.Buffer
 	for _, s := range dashboard.segments {
@@ -112,6 +108,66 @@ func Dashboard(w http.ResponseWriter, data any) error {
 	// The header is out, so a failed write (a reader who left) has no better answer than silence.
 	_, _ = w.Write(page.Bytes())
 	return nil
+}
+
+// The list comes from the authenticated query, not from the rows displayed on
+// this page. Only the selected records contain command detail. Keep the server's
+// typed summary intact and validate the same row contract as the detail route.
+func dashboardPayload(data any) (dashboardView, []byte, error) {
+	var meta dashboardView
+	var list *reportView
+	switch v := data.(type) {
+	case reportView:
+		list = &v
+	case *reportView:
+		list = v
+	}
+	if list == nil {
+		view, err := dashboardDecode(data)
+		if err != nil {
+			return meta, nil, err
+		}
+		island, err := json.Marshal(view)
+		return view, island, err
+	}
+	s := &list.Summary
+	t := &s.All
+	start := (list.Page - 1) * reportPageSize
+	if list.Offset != nil {
+		// A saved cursor can fall partway through a page after new
+		// publications. Do not repeat the rows before the bookmark.
+		if *list.Offset < start || *list.Offset > min(start+reportPageSize, t.Runs) {
+			return meta, nil, errors.New("dashboard: invalid bookmark")
+		}
+		start = *list.Offset
+	}
+	if list.Schema != "stoop.hosted.history/2" || !dashboardRepoName(list.Repo) ||
+		(list.Mode != "public" && list.Mode != "private") || list.Unlabeled < 0 ||
+		t.Runs < 0 || s.Kept < t.Runs || s.Last30.Runs > t.Runs ||
+		t.Measured+t.UnpairedRuns+t.Left != t.Runs ||
+		t.Without-t.With != t.Realized || t.Planner+t.Post != t.Realized ||
+		t.Priced+t.Unpriced != t.Realized ||
+		list.Pages != max(1, (t.Runs+reportPageSize-1)/reportPageSize) ||
+		list.Page < 1 || list.Page > list.Pages || list.Rows == nil ||
+		len(list.Rows) != min(list.Page*reportPageSize, t.Runs)-start {
+		return meta, nil, errors.New("dashboard: invalid aggregate or page")
+	}
+	for i := range list.Rows {
+		row := &list.Rows[i]
+		if row.Mode != list.Mode {
+			return meta, nil, errors.New("dashboard: row mode differs from the page")
+		}
+		raw, err := json.Marshal(row.RunRecord)
+		if err != nil {
+			return meta, nil, err
+		}
+		if _, err := DecodeRun(raw); err != nil {
+			return meta, nil, fmt.Errorf("dashboard: row %d: %w", i, err)
+		}
+	}
+	meta.Repo, meta.Mode = list.Repo, list.Mode
+	island, err := json.Marshal(list)
+	return meta, island, err
 }
 
 // dashboardDecode re-reads data through its JSON form and accepts only the closed history shape:

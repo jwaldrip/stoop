@@ -50,10 +50,14 @@ type labels struct {
 	Branch   *string
 	Workflow *string
 }
+type githubHistory struct {
+	Runs []githubRun `json:"workflow_runs"`
+	Next string      `json:"-"`
+}
 type githubAPI interface {
 	Installation(context.Context, string, string) (string, githubRepo, error)
 	Run(context.Context, string, string, int64, int64) (githubRun, error)
-	History(context.Context, string, string) (map[string]githubRun, error)
+	History(ctx context.Context, repo, repoID, token, cursor string) (githubHistory, error)
 	Jobs(context.Context, string, string, int64, int64) error
 	User(context.Context, string) (int64, error)
 	Exchange(context.Context, string, string) (string, time.Time, error)
@@ -99,6 +103,15 @@ func (g *githubClient) jwt() (string, error) {
 }
 
 func (g *githubClient) call(ctx context.Context, method, endpoint, token string, body io.Reader, out any) error {
+	return g.callResponse(ctx, method, endpoint, token, body, func(res *http.Response) error {
+		if out == nil {
+			return nil
+		}
+		return githubJSON(res.Body, out, 2<<20)
+	})
+}
+
+func (g *githubClient) callResponse(ctx context.Context, method, endpoint, token string, body io.Reader, read func(*http.Response) error) error {
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
 	if err != nil {
 		return errDenied
@@ -140,11 +153,12 @@ func (g *githubClient) call(ctx context.Context, method, endpoint, token string,
 			return errGitHubQuota
 		}
 	}
-	if out == nil {
-		return nil
-	}
-	data, err := io.ReadAll(io.LimitReader(res.Body, 2<<20))
-	if err != nil || json.Unmarshal(data, out) != nil {
+	return read(res)
+}
+
+func githubJSON(body io.Reader, out any, limit int64) error {
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil || int64(len(data)) > limit || json.Unmarshal(data, out) != nil {
 		return errDenied
 	}
 	return nil
@@ -188,18 +202,54 @@ func (g *githubClient) Run(ctx context.Context, repo, token string, id, attempt 
 	return out, err
 }
 
-func (g *githubClient) History(ctx context.Context, repo, token string) (map[string]githubRun, error) {
-	var out struct {
-		Runs []githubRun `json:"workflow_runs"`
+// GitHub can return the numeric repository path even when the first request
+// used owner/name. Keep its pagination query intact on either form.
+func (g *githubClient) History(ctx context.Context, repo, repoID, token, cursor string) (githubHistory, error) {
+	path := g.api + "/repos/" + repo + "/actions/runs"
+	endpoint := path + "?per_page=100"
+	if cursor != "" {
+		base, err := url.Parse(path)
+		if err != nil {
+			return githubHistory{}, errDenied
+		}
+		u, err := base.Parse(cursor)
+		if err != nil || u.RawQuery == "" {
+			return githubHistory{}, errDenied
+		}
+		endpoint = u.String()
+		u.RawQuery = ""
+		if u.String() != path && u.String() != g.api+"/repositories/"+repoID+"/actions/runs" {
+			return githubHistory{}, errDenied
+		}
 	}
-	if err := g.call(ctx, "GET", g.api+"/repos/"+repo+"/actions/runs?per_page=100", token, nil, &out); err != nil {
-		return nil, err
-	}
-	m := make(map[string]githubRun, len(out.Runs))
-	for _, r := range out.Runs {
-		m[fmt.Sprintf("%d/%d", r.ID, r.Attempt)] = r
-	}
-	return m, nil
+	var page githubHistory
+	err := g.callResponse(ctx, "GET", endpoint, token, nil, func(res *http.Response) error {
+		// A page includes up to 100 full GitHub run objects, including
+		// repositories, actors and pull requests that we don't retain.
+		if err := githubJSON(res.Body, &page, 8<<20); err != nil || page.Runs == nil {
+			return errDenied
+		}
+		for _, header := range res.Header.Values("Link") {
+			for header != "" {
+				target, rest, ok := strings.Cut(strings.TrimSpace(header), ">")
+				if !ok || len(target) < 2 || target[0] != '<' {
+					return errDenied
+				}
+				var params string
+				params, header, _ = strings.Cut(rest, ",")
+				for param := range strings.SplitSeq(params, ";") {
+					if rel := strings.TrimSpace(param); rel == `rel="next"` || rel == "rel=next" {
+						if page.Next != "" {
+							return errDenied
+						}
+						page.Next = target[1:]
+					}
+				}
+			}
+		}
+		return nil
+	})
+	return page, err
 }
 
 func (g *githubClient) Jobs(ctx context.Context, repo, token string, id, attempt int64) error {
