@@ -8,7 +8,7 @@
 //! - `n`         witnessed missing protected input, compared against disk, not Git
 //! - `pf:`/`px:` protected regular input, optionally keyed with the proof salt
 //! - `d`         directory that was looked at, not listed
-//! - `pd`        protected-named directory looked at, not listed, reached through real directories
+//! - `pd:<mode>` protected-named directory looked at, not listed: its type and permission bits, four octal digits
 //! - `dl:<hash>` directory whose entries were listed
 //! - `l:<text>`  symbolic link (its target is recorded as a separate input)
 
@@ -86,86 +86,272 @@ pub(crate) fn is_presence(id: &str) -> bool {
     matches!(id, "fp" | "xp")
 }
 
-/// Whether a directory with this name may be witnessed by name alone, as `pd`. Its name matches a rule
-/// for protected files, and no rule that names a directory does (`.aws`, `.ssh`, `.gnupg`,
-/// `.docker/config.json`), because what lies beneath those is the secret itself.
+/// The permission bits a `pd:<mode>` id binds. Its one spelling is `pd:` and the four octal digits of
+/// `st_mode & 0o7777`, with leading zeros. A bare `pd`, a shorter or longer number and any other digit
+/// are not this kind, so a recording cannot carry a spelling that the comparison reads another way.
+pub(crate) fn protected_dir_mode(id: &str) -> Option<u32> {
+    let digits = id.strip_prefix("pd:")?;
+    if digits.len() != 4 || !digits.bytes().all(|byte| (b'0'..=b'7').contains(&byte)) {
+        return None;
+    }
+    u32::from_str_radix(digits, 8).ok()
+}
+
+/// The `pd:<mode>` id of a directory with these permission bits. The file type bits are dropped.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn protected_dir_id(mode: u32) -> String {
+    format!("pd:{:04o}", mode & 0o7777)
+}
+
+/// Whether a path component names the Git directory in any ASCII case, which a case-insensitive volume
+/// resolves to it.
+fn names_git(part: &str) -> bool {
+    part.eq_ignore_ascii_case(".git") || crate::pathutil::is_git_name(std::ffi::OsStr::new(part))
+}
+
+/// Whether a directory with this name may be witnessed by its name and permission bits alone, as
+/// `pd:<mode>`. Its name matches a rule for protected files, and no rule that names a directory does
+/// (`.aws`, `.ssh`, `.gnupg`, `.docker/config.json`), because what lies beneath those is the secret
+/// itself. No component may name the Git directory, under any case.
 ///
-/// `pd` is a kind of its own and is not `d`. A client that does not know it refuses the pass, where it
-/// would compare a plain `d` without looking for a link above the directory.
+/// `pd:<mode>` is a kind of its own and is not `d`. A client that does not know it refuses the pass,
+/// where it would compare a plain `d` without looking for a link above the directory.
 pub(crate) fn protected_dir_allowed(path: &str) -> bool {
     crate::capture_guard::protected_input(path)
         && crate::capture_guard::path_category(path, true).is_none()
+        && !path.split('/').any(names_git)
 }
 
 /// Whether the protection of `path` agrees with the kind of `id`: a protected name holds a protected
-/// id and any other name an ordinary one. `pd` is the one exception, for a directory
-/// `protected_dir_allowed` accepts. A plain `d` or `dl:` on a protected name still disagrees.
+/// id and any other name an ordinary one. `pd:<mode>` is the one exception, for a directory
+/// `protected_dir_allowed` accepts, and only where the walk that compares it exists. A plain `d` or
+/// `dl:` on a protected name still disagrees.
 pub(crate) fn protection_matches(path: &str, id: &str) -> bool {
-    if id == "pd" {
-        return protected_dir_allowed(path);
+    if protected_dir_mode(id).is_some() {
+        return cfg!(unix) && protected_dir_allowed(path);
     }
     crate::capture_guard::protected_input(path) == protected_id(id)
 }
 
-/// What every level of a root-relative path is on disk, read with `lstat` alone.
+/// The names of a root-relative path when every one is plain: not empty, not `.` or `..`, no NUL, and
+/// never the Git directory.
+#[cfg(unix)]
+fn plain_components(rel: &str) -> Option<Vec<&str>> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    parts
+        .iter()
+        .all(|part| !matches!(*part, "" | "." | "..") && !part.contains('\0') && !names_git(part))
+        .then_some(parts)
+}
+
+/// What the walk down a root-relative directory path found.
+#[cfg(unix)]
 enum DirChain {
-    /// Every level, the leaf included, is a real directory and not a link.
-    Real,
-    /// A level does not exist, or lies beneath something that is not a directory.
+    /// Every level, the leaf included, is a real directory. The leaf's own descriptor says which.
+    Real(DirIdentity),
+    /// A level does not exist, or a plain file stands where a directory should.
     Missing,
-    /// A link, another kind of file, a level that cannot be read, or a path that is not a plain name.
+    /// A link at any level, a level that cannot be opened, or a path that is not made of plain names.
     Other,
 }
 
-fn dir_chain(root: &Path, rel: &str) -> DirChain {
-    if rel.split('/').any(|part| matches!(part, "" | "." | "..")) {
+/// The leaf directory as its pinned descriptor reports it.
+#[cfg(unix)]
+struct DirIdentity {
+    dev: u64,
+    ino: u64,
+    /// Permission bits: `st_mode & 0o7777`.
+    mode: u32,
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn dir_identity(stat: &libc::stat) -> DirIdentity {
+    DirIdentity {
+        dev: stat.st_dev as u64,
+        ino: stat.st_ino as u64,
+        mode: (stat.st_mode as u32) & 0o7777,
+    }
+}
+
+/// A refused open of one level, told apart by what the name is in `parent`. Opening a link with both
+/// `O_DIRECTORY` and `O_NOFOLLOW` fails with `ENOTDIR` on Linux and `ELOOP` on macOS, so the error alone
+/// cannot separate a link, which vouches for nothing, from a plain file standing where a directory
+/// should.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn classify_refused_open(
+    parent: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+    error: io::Error,
+) -> DirChain {
+    match error.raw_os_error() {
+        Some(libc::ENOENT) => DirChain::Missing,
+        Some(libc::ENOTDIR | libc::ELOOP) => {
+            // SAFETY: a zeroed `stat` is a valid output buffer.
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: `parent` is an open directory descriptor, `name` is NUL-terminated and `stat`
+            // is writable.
+            let found = unsafe {
+                libc::fstatat(parent, name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW)
+            };
+            if found != 0 {
+                return if io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+                    DirChain::Missing
+                } else {
+                    DirChain::Other
+                };
+            }
+            match (stat.st_mode as u32) & (libc::S_IFMT as u32) {
+                kind if kind == libc::S_IFLNK as u32 || kind == libc::S_IFDIR as u32 => {
+                    DirChain::Other
+                }
+                _ => DirChain::Missing,
+            }
+        }
+        _ => DirChain::Other,
+    }
+}
+
+/// What a test runs after each level of a walk is open: it is given the depth of that level.
+#[cfg(all(unix, test))]
+type LevelHook = Box<dyn FnMut(usize)>;
+
+#[cfg(all(unix, test))]
+thread_local! {
+    static AFTER_LEVEL: std::cell::RefCell<Option<LevelHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs after each level of a walk is open, so a test can change the tree between two levels.
+#[cfg(all(unix, test))]
+fn after_level(depth: usize) {
+    AFTER_LEVEL.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(depth);
+        }
+    });
+}
+
+#[cfg(all(unix, not(test)))]
+fn after_level(_depth: usize) {}
+
+/// Walks `rel` below `root` one level at a time, each level opened relative to the descriptor of the
+/// level above it and never through a link (`O_NOFOLLOW`). The walk stays inside the directories it
+/// opened: a name swapped for a link after its directory was opened is never looked up again, so the
+/// answer never comes from a path that no real chain of directories contained. The leaf is described by
+/// its own descriptor. Nothing is listed or read.
+#[cfg(unix)]
+fn walk_dirs(root: &Path, rel: &str) -> DirChain {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let Some(parts) = plain_components(rel) else {
+        return DirChain::Other;
+    };
+    let Ok(start) = CString::new(root.as_os_str().as_bytes()) else {
+        return DirChain::Other;
+    };
+    // The checkout root is the folder the user named and may be reached through links. Nothing below
+    // it is.
+    // SAFETY: `start` is NUL-terminated, and a failed call opens nothing.
+    let fd = unsafe {
+        libc::open(
+            start.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
         return DirChain::Other;
     }
-    let levels = rel
-        .match_indices('/')
-        .map(|(end, _)| &rel[..end])
-        .chain(std::iter::once(rel));
-    for level in levels {
-        match fs::symlink_metadata(from_key(root, level)) {
-            Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => return DirChain::Other,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return DirChain::Missing
-            }
-            Err(_) => return DirChain::Other,
+    // SAFETY: `fd` was just opened and nothing else owns it.
+    let mut dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    for (depth, part) in parts.into_iter().enumerate() {
+        let Ok(name) = CString::new(part) else {
+            return DirChain::Other;
+        };
+        // SAFETY: `dir` is an open directory descriptor and `name` is NUL-terminated.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return classify_refused_open(dir.as_raw_fd(), &name, io::Error::last_os_error());
         }
+        // SAFETY: `fd` was just opened and nothing else owns it. The level above closes here.
+        dir = unsafe { OwnedFd::from_raw_fd(fd) };
+        after_level(depth);
     }
-    DirChain::Real
+    // SAFETY: a zeroed `stat` is a valid output buffer.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir` is an open descriptor and `stat` is writable.
+    if unsafe { libc::fstat(dir.as_raw_fd(), &mut stat) } != 0 {
+        return DirChain::Other;
+    }
+    DirChain::Real(dir_identity(&stat))
 }
 
-/// Whether every level of `rel` below `root`, the leaf included, is a real directory. Nothing is
-/// followed, opened or listed. A parent that is a link would move the leaf somewhere else, so it counts
-/// as much as the leaf does.
-pub(crate) fn real_dir_chain(root: &Path, rel: &str) -> bool {
-    matches!(dir_chain(root, rel), DirChain::Real)
-}
-
-/// The identity a `pd` input has now, from names on disk alone. It is `pd` while every level is a real
+/// The identity a `pd:<mode>` input has now, from the names on disk and the leaf's own descriptor. It
+/// is `pd:<mode>` with the permission bits the directory has now while every level is a real
 /// directory, and `n` once a level is missing. Any other state has no identity: a name the guard does
-/// not allow, a link at any level, another kind of file, or a level that cannot be read.
-fn protected_dir_now(root: &Path, rel: &str) -> Option<String> {
+/// not allow, a link at any level, a level that cannot be opened, or no walk on this platform.
+#[cfg(unix)]
+pub(crate) fn protected_dir_now(root: &Path, rel: &str) -> Option<String> {
     if !protected_dir_allowed(rel) {
         return None;
     }
-    match dir_chain(root, rel) {
-        DirChain::Real => Some("pd".to_owned()),
+    match walk_dirs(root, rel) {
+        DirChain::Real(leaf) => Some(protected_dir_id(leaf.mode)),
         DirChain::Missing => Some("n".to_owned()),
         DirChain::Other => None,
     }
 }
 
+#[cfg(not(unix))]
+pub(crate) fn protected_dir_now(_root: &Path, _rel: &str) -> Option<String> {
+    None
+}
+
+/// The `pd:<mode>` id to record for the directory `rel` that a run looked at and never listed, or
+/// `None`, which leaves the input as it was and refused. `first` is what the run's own first look at
+/// the path found. It is witnessed only when the directory on disk now, reached through real
+/// directories alone and described by its own descriptor, is the directory that look found (same
+/// device, inode and permission bits), so the bits recorded are the bits the run saw.
+#[cfg(unix)]
+pub(crate) fn witness_protected_dir(
+    root: &Path,
+    rel: &str,
+    first: &identity::Seen,
+) -> Option<String> {
+    let identity::Seen::Dir(first) = first else {
+        return None;
+    };
+    if !protected_dir_allowed(rel) {
+        return None;
+    }
+    let DirChain::Real(leaf) = walk_dirs(root, rel) else {
+        return None;
+    };
+    (leaf.dev == first.dev && leaf.ino == first.ino && leaf.mode == first.mode)
+        .then(|| protected_dir_id(leaf.mode))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn witness_protected_dir(
+    _root: &Path,
+    _rel: &str,
+    _first: &identity::Seen,
+) -> Option<String> {
+    None
+}
+
 pub(crate) fn known_id(id: &str) -> bool {
-    matches!(id, "a" | "d" | "pd" | "u")
+    matches!(id, "a" | "d" | "u")
+        || (cfg!(unix) && protected_dir_mode(id).is_some())
         || is_presence(id)
         || protected_id(id)
         || ["f:", "x:", "dl:", "l:"]
@@ -970,7 +1156,7 @@ pub fn verify_with(
         if !known_id(&inp.id) {
             stop.store(true, Ordering::Relaxed);
             return Some(Mismatch {
-                path: inp.path.clone(),
+                path: mismatch_path(inp),
                 why: "changed",
             });
         }
@@ -992,7 +1178,7 @@ pub(crate) fn current_id(
     ignore: &crate::ignore::Ignore,
     names: &std::sync::OnceLock<Result<TrackedNames, String>>,
 ) -> Option<String> {
-    if inp.id == "pd" {
+    if protected_dir_mode(&inp.id).is_some() {
         return protected_dir_now(root, &inp.path);
     }
     let inside = !inp.path.starts_with('/');
@@ -1027,9 +1213,22 @@ fn mismatch(inp: &Input, now: Option<&str>) -> Option<Mismatch> {
         Some(_) => "changed",
     };
     Some(Mismatch {
-        path: inp.path.clone(),
+        path: mismatch_path(inp),
         why,
     })
+}
+
+/// What a mismatch names in place of the path of a directory held as `pd:<mode>`. It is a fixed word
+/// whatever the redaction setting, because the name is the one thing a protected directory's proof
+/// never shows.
+pub(crate) const PROTECTED_DIR_LABEL: &str = "[protected directory]";
+
+fn mismatch_path(inp: &Input) -> String {
+    if protected_dir_mode(&inp.id).is_some() {
+        PROTECTED_DIR_LABEL.to_owned()
+    } else {
+        inp.path.clone()
+    }
 }
 
 #[cfg(test)]
@@ -1643,6 +1842,14 @@ mod protected_directory_tests {
         fs::canonicalize(dir).unwrap()
     }
 
+    /// A real directory with exactly these permission bits.
+    #[cfg(unix)]
+    fn dir(root: &Path, rel: &str, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(root.join(rel)).unwrap();
+        fs::set_permissions(root.join(rel), fs::Permissions::from_mode(mode)).unwrap();
+    }
+
     #[cfg(unix)]
     fn input(path: &str, id: &str) -> Input {
         Input {
@@ -1653,13 +1860,55 @@ mod protected_directory_tests {
         }
     }
 
+    #[cfg(unix)]
+    fn git(root: &Path, args: &[&str]) {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+    }
+
     #[test]
-    fn pd_is_a_known_kind_and_not_a_protected_id() {
-        assert!(known_id("pd"));
-        assert!(!protected_id("pd"));
-        for id in ["p", "pdl", "pd:", "pd:abc", "PD", "pf", "px", "dp"] {
-            assert!(!known_id(id), "{id}");
+    fn pd_has_one_spelling_and_is_not_a_protected_id() {
+        assert_eq!(protected_dir_mode("pd:0755"), Some(0o755));
+        assert_eq!(protected_dir_mode("pd:2775"), Some(0o2775));
+        assert_eq!(protected_dir_mode("pd:0000"), Some(0));
+        assert_eq!(protected_dir_mode("pd:7777"), Some(0o7777));
+        for id in [
+            "pd",
+            "pd:",
+            "pd:755",
+            "pd:07555",
+            "pd:0758",
+            "pd:075a",
+            "pd:-755",
+            "pd:+755",
+            "pd: 755",
+            "PD:0755",
+            "pd:0755 ",
+            "pf:0755",
+            "p:0755",
+            "pd0755",
+            "dp:0755",
+            "pd:0x75",
+            "pd:0755\n",
+        ] {
+            assert_eq!(protected_dir_mode(id), None, "{id:?}");
+            assert!(!known_id(id), "{id:?}");
         }
+        // The file type bits are not part of it, and what is written reads back.
+        assert_eq!(protected_dir_id(0o40755), "pd:0755");
+        assert_eq!(protected_dir_id(0o1777), "pd:1777");
+        assert_eq!(protected_dir_id(0), "pd:0000");
+        for mode in [0, 0o700, 0o755, 0o1777, 0o2755, 0o4755, 0o7777] {
+            assert_eq!(protected_dir_mode(&protected_dir_id(mode)), Some(mode));
+        }
+        assert!(!protected_id("pd:0755"));
+        assert_eq!(known_id("pd:0755"), cfg!(unix));
     }
 
     #[test]
@@ -1696,10 +1945,15 @@ mod protected_directory_tests {
             "./credentials-fixture",
             "../credentials-fixture",
             "a/../credentials-fixture",
-            ".git/credentials-fixture",
             "a\\credentials-fixture",
             "c:credentials-fixture",
             "credentials\n",
+            // The Git directory under any case: a case-insensitive volume resolves each to it.
+            ".git/credentials-fixture",
+            ".GIT/credentials-fixture",
+            ".Git/credentials-fixture",
+            "a/.gIt/credentials-fixture",
+            "a/.GIT/b/credentials-fixture",
         ] {
             assert!(!protected_dir_allowed(path), "{path:?}");
         }
@@ -1710,22 +1964,28 @@ mod protected_directory_tests {
         let keyed = format!("pf:{}", "a".repeat(64));
         let listing = format!("dl:{}", "b".repeat(64));
         for (path, id, expected) in [
-            ("credentials-fixture", "pd", true),
+            ("credentials-fixture", "pd:0755", cfg!(unix)),
+            ("credentials-fixture", "pd:0700", cfg!(unix)),
             ("credentials-fixture", "n", true),
             ("credentials-fixture", keyed.as_str(), true),
+            // A bare or misspelled kind is no kind: it is a plain file kind, which a directory name
+            // does not hold.
+            ("credentials-fixture", "pd", false),
+            ("credentials-fixture", "pd:755", false),
             ("credentials-fixture", "d", false),
             ("credentials-fixture", listing.as_str(), false),
             ("credentials-fixture", "a", false),
             ("credentials-fixture", "l:elsewhere", false),
             ("credentials-fixture", "f:1", false),
-            ("src", "pd", false),
+            ("src", "pd:0755", false),
             ("src", "d", true),
             ("src", "a", true),
             ("src", "f:1", true),
             ("src", "n", false),
-            (".aws", "pd", false),
-            (".ssh/id_rsa", "pd", false),
-            (".docker/config.json", "pd", false),
+            (".aws", "pd:0755", false),
+            (".ssh/id_rsa", "pd:0755", false),
+            (".docker/config.json", "pd:0755", false),
+            (".GIT/credentials-fixture", "pd:0755", false),
             (".aws", "d", false),
             (".aws", "n", true),
         ] {
@@ -1741,19 +2001,18 @@ mod protected_directory_tests {
         let root = tmp("levels");
         let ignore = crate::ignore::Ignore::new(&[], None, &[]);
         let names = std::sync::OnceLock::new();
-        let now = |path: &str| current_id(&root, &input(path, "pd"), &ignore, &names);
+        let now = |path: &str| current_id(&root, &input(path, "pd:0755"), &ignore, &names);
         let why = |path: &str| {
-            verify(&root, &[input(path, "pd")], true)
+            verify(&root, &[input(path, "pd:0755")], true)
                 .first()
                 .map(|mismatch| mismatch.why)
         };
 
-        fs::create_dir_all(root.join("fixtures/credentials-dir")).unwrap();
-        fs::create_dir(root.join("credentials-fixture")).unwrap();
+        dir(&root, "fixtures/credentials-dir", 0o755);
+        dir(&root, "credentials-fixture", 0o755);
         for path in ["credentials-fixture", "fixtures/credentials-dir"] {
-            assert_eq!(now(path).as_deref(), Some("pd"), "{path}");
+            assert_eq!(now(path).as_deref(), Some("pd:0755"), "{path}");
             assert_eq!(why(path), None, "{path}");
-            assert!(real_dir_chain(&root, path), "{path}");
         }
 
         // A missing level is a witnessed absence.
@@ -1765,27 +2024,29 @@ mod protected_directory_tests {
         ] {
             assert_eq!(now(path).as_deref(), Some("n"), "{path}");
             assert_eq!(why(path), Some("removed"), "{path}");
-            assert!(!real_dir_chain(&root, path), "{path}");
         }
 
-        // Anything else at any level has no identity: a file, a link to a directory, a link that
-        // leads nowhere, and a link above a leaf that is really there beyond it.
+        // A plain file where a directory should be is not that directory either.
         fs::write(root.join("credentials-file"), b"bytes").unwrap();
         fs::write(root.join("a-file"), b"bytes").unwrap();
+        for path in ["credentials-file", "a-file/credentials-dir"] {
+            assert_eq!(now(path).as_deref(), Some("n"), "{path}");
+            assert_eq!(why(path), Some("removed"), "{path}");
+        }
+
+        // A link at any level has no identity, whatever it leads to: a link to a directory, a link that
+        // leads nowhere, and a link above a leaf that is really there beyond it.
         symlink("fixtures/credentials-dir", root.join("credentials-link")).unwrap();
         symlink("nowhere", root.join("credentials-dangling")).unwrap();
         symlink("fixtures", root.join("linked")).unwrap();
         assert!(root.join("linked/credentials-dir").is_dir());
         for path in [
-            "credentials-file",
-            "a-file/credentials-dir",
             "credentials-link",
             "credentials-dangling",
             "linked/credentials-dir",
         ] {
             assert_eq!(now(path), None, "{path}");
             assert_eq!(why(path), Some("unreadable"), "{path}");
-            assert!(!real_dir_chain(&root, path), "{path}");
         }
 
         // A name the guard does not allow never holds, whatever is on disk.
@@ -1801,12 +2062,12 @@ mod protected_directory_tests {
             assert_eq!(why(path), Some("unreadable"), "{path}");
         }
 
-        // A level that cannot be examined is not a missing one.
-        fs::create_dir_all(root.join("locked/credentials-dir")).unwrap();
+        // A level that cannot be opened is not a missing one. The superuser can open it, and that is
+        // the answer for a plain real directory.
+        dir(&root, "locked/credentials-dir", 0o755);
         fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
-        // The superuser can examine it, and that is the same answer as a plain real directory.
         let expected = if unsafe { libc::geteuid() } == 0 {
-            Some("pd")
+            Some("pd:0755")
         } else {
             None
         };
@@ -1817,61 +2078,316 @@ mod protected_directory_tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_pd_input_is_decided_by_its_name_and_never_by_what_is_beneath_it() {
+    fn the_root_may_be_a_link_but_nothing_below_it_may() {
+        use std::os::unix::fs::symlink;
+
+        let base = tmp("root-link");
+        dir(&base, "real/credentials-dir", 0o755);
+        symlink(base.join("real"), base.join("root")).unwrap();
+        // The folder the user named is followed. The directories below it are not.
+        assert_eq!(
+            protected_dir_now(&base.join("root"), "credentials-dir").as_deref(),
+            Some("pd:0755")
+        );
+        symlink(base.join("real"), base.join("real/inner")).unwrap();
+        assert_eq!(
+            protected_dir_now(&base.join("root"), "inner/credentials-dir"),
+            None
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_permission_bits_are_part_of_what_a_pd_input_holds() {
         use std::os::unix::fs::PermissionsExt;
 
-        let root = tmp("name-only");
-        let dir = root.join("credentials-fixture");
-        fs::create_dir(&dir).unwrap();
-        fs::write(dir.join("secret.txt"), b"private bytes").unwrap();
+        let root = tmp("mode");
+        dir(&root, "credentials-fixture", 0o755);
         let ignore = crate::ignore::Ignore::new(&[], None, &[]);
         let names = std::sync::OnceLock::new();
-        let now = || current_id(&root, &input("credentials-fixture", "pd"), &ignore, &names);
-        let listing = identify(&dir, true, true).unwrap();
-        assert_eq!(now().as_deref(), Some("pd"));
+        let held = input("credentials-fixture", "pd:0755");
+        let now = || current_id(&root, &held, &ignore, &names);
+        let chmod = |bits: u32| {
+            fs::set_permissions(
+                root.join("credentials-fixture"),
+                fs::Permissions::from_mode(bits),
+            )
+            .unwrap()
+        };
+        assert_eq!(now().as_deref(), Some("pd:0755"));
+        assert!(verify(&root, std::slice::from_ref(&held), true).is_empty());
 
-        // Entries come and go. A listing would change with them and a name does not.
-        fs::write(dir.join("another"), b"more").unwrap();
-        fs::remove_file(dir.join("secret.txt")).unwrap();
-        assert_ne!(identify(&dir, true, true).unwrap(), listing);
-        assert_eq!(now().as_deref(), Some("pd"));
+        // Another mode is another identity, so the recorded one no longer holds. The sticky bit is the
+        // fourth digit.
+        for (bits, id) in [
+            (0o700, "pd:0700"),
+            (0o775, "pd:0775"),
+            (0o555, "pd:0555"),
+            (0o1755, "pd:1755"),
+        ] {
+            chmod(bits);
+            assert_eq!(now().as_deref(), Some(id), "{bits:o}");
+            let found = verify(&root, std::slice::from_ref(&held), true);
+            assert_eq!(found.len(), 1, "{bits:o}");
+            assert_eq!(found[0].why, "changed", "{bits:o}");
+            assert_eq!(found[0].path, PROTECTED_DIR_LABEL, "{bits:o}");
+        }
 
-        // Nothing is opened or listed, so a directory nobody may read is still held by its name.
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
-        assert_eq!(now().as_deref(), Some("pd"));
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        // Back to the recorded bits, it holds again. A directory recorded with other bits holds for
+        // those.
+        chmod(0o755);
+        assert!(verify(&root, std::slice::from_ref(&held), true).is_empty());
+        chmod(0o700);
+        assert!(verify(&root, &[input("credentials-fixture", "pd:0700")], true).is_empty());
+        chmod(0o755);
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// What the recorder keeps for a trace that only looked at `touched` under `root`: each name and
-    /// whether the run listed it.
     #[cfg(unix)]
-    fn recorded(root: &Path, touched: &[(&str, bool)]) -> Vec<Input> {
-        let mut phys = crate::pathutil::Physical::new(root, root);
-        recorded_with(root, &mut phys, touched)
+    #[test]
+    fn a_pd_input_is_decided_by_its_name_and_bits_never_by_what_is_beneath_it() {
+        let root = tmp("name-only");
+        dir(&root, "credentials-fixture", 0o755);
+        let path = root.join("credentials-fixture");
+        fs::write(path.join("secret.txt"), b"private bytes").unwrap();
+        let ignore = crate::ignore::Ignore::new(&[], None, &[]);
+        let names = std::sync::OnceLock::new();
+        let held = input("credentials-fixture", "pd:0755");
+        let now = || current_id(&root, &held, &ignore, &names);
+        let listing = identify(&path, true, true).unwrap();
+        assert_eq!(now().as_deref(), Some("pd:0755"));
+
+        // Entries come and go. A listing would change with them and the name and bits do not.
+        fs::write(path.join("another"), b"more").unwrap();
+        fs::remove_file(path.join("secret.txt")).unwrap();
+        assert_ne!(identify(&path, true, true).unwrap(), listing);
+        assert_eq!(now().as_deref(), Some("pd:0755"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The walk is pinned to the directories it opened. A level swapped for a link after its parent was
+    /// opened is never looked up again: the answer is never taken from a path that no real chain of
+    /// directories contained.
+    #[cfg(unix)]
+    #[test]
+    fn a_level_swapped_for_a_link_after_it_was_opened_is_not_looked_up_again() {
+        use std::os::unix::fs::symlink;
+
+        let set_hook = |hook: Option<LevelHook>| {
+            AFTER_LEVEL.with(|slot| *slot.borrow_mut() = hook);
+        };
+
+        // The parent is swapped for a link to a directory that does have the leaf. Looking the whole path
+        // up again would find it. The walk is still inside the parent it opened, which does not.
+        let root = tmp("swap-parent");
+        dir(&root, "nest", 0o755);
+        dir(&root, "other/credentials-dir", 0o755);
+        let nest = root.join("nest");
+        let other = root.join("other");
+        set_hook(Some(Box::new(move |depth| {
+            if depth == 0 {
+                fs::remove_dir(&nest).unwrap();
+                symlink(&other, &nest).unwrap();
+            }
+        })));
+        let found = protected_dir_now(&root, "nest/credentials-dir");
+        set_hook(None);
+        assert_eq!(found.as_deref(), Some("n"));
+        assert!(root.join("nest/credentials-dir").is_dir());
+        // A fresh walk refuses the link.
+        assert_eq!(protected_dir_now(&root, "nest/credentials-dir"), None);
+        fs::remove_dir_all(root).unwrap();
+
+        // The leaf is swapped for a link after its parent was opened. It is opened without following
+        // links, so it has no identity.
+        let root = tmp("swap-leaf");
+        dir(&root, "nest/credentials-dir", 0o755);
+        dir(&root, "other", 0o755);
+        let leaf = root.join("nest/credentials-dir");
+        let other = root.join("other");
+        set_hook(Some(Box::new(move |depth| {
+            if depth == 0 {
+                fs::remove_dir(&leaf).unwrap();
+                symlink(&other, &leaf).unwrap();
+            }
+        })));
+        let found = protected_dir_now(&root, "nest/credentials-dir");
+        set_hook(None);
+        assert_eq!(found, None);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
-    fn recorded_with(
-        root: &Path,
-        phys: &mut crate::pathutil::Physical,
-        touched: &[(&str, bool)],
-    ) -> Vec<Input> {
+    #[test]
+    fn the_walk_takes_only_plain_names() {
+        let root = tmp("plain");
+        dir(&root, "credentials-dir", 0o755);
+        dir(&root, ".git/credentials-dir", 0o755);
+        for rel in [
+            "",
+            "/credentials-dir",
+            "credentials-dir/",
+            "a//b",
+            "./credentials-dir",
+            "../credentials-dir",
+            "credentials-dir/..",
+            "a/../credentials-dir",
+            ".git/credentials-dir",
+            ".GIT/credentials-dir",
+            ".Git/credentials-dir",
+            "a/.gIt/b",
+            "a/\0/b",
+            "credentials-dir\0",
+        ] {
+            assert!(matches!(walk_dirs(&root, rel), DirChain::Other), "{rel:?}");
+            assert_eq!(protected_dir_now(&root, rel), None, "{rel:?}");
+        }
+        // Nothing decodes a name. A percent escape is the name it spells, which is not a separator or a
+        // parent.
+        dir(&root, "a%2Fb/credentials-dir", 0o755);
+        assert_eq!(
+            protected_dir_now(&root, "a%2Fb/credentials-dir").as_deref(),
+            Some("pd:0755")
+        );
+        assert_eq!(
+            protected_dir_now(&root, "%2E%2E/credentials-dir").as_deref(),
+            Some("n")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pd_mismatch_names_a_fixed_word_and_never_the_directory() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = tmp("label");
+        dir(&root, "credentials-fixture", 0o755);
+        let held = input("credentials-fixture", "pd:0755");
+        let report = |root: &Path| verify(root, std::slice::from_ref(&held), true);
+        assert!(report(&root).is_empty());
+
+        fs::set_permissions(
+            root.join("credentials-fixture"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let found = report(&root);
+        assert_eq!(
+            (found[0].path.as_str(), found[0].why),
+            (PROTECTED_DIR_LABEL, "changed")
+        );
+
+        fs::remove_dir(root.join("credentials-fixture")).unwrap();
+        let found = report(&root);
+        assert_eq!(
+            (found[0].path.as_str(), found[0].why),
+            (PROTECTED_DIR_LABEL, "removed")
+        );
+
+        symlink("elsewhere", root.join("credentials-fixture")).unwrap();
+        let found = report(&root);
+        assert_eq!(
+            (found[0].path.as_str(), found[0].why),
+            (PROTECTED_DIR_LABEL, "unreadable")
+        );
+
+        // A misspelled kind is no kind: it is refused without a walk, and still without the name.
+        for id in ["pd:755", "pd"] {
+            let found = verify(&root, &[input("credentials-fixture", id)], true);
+            assert_eq!(found[0].why, "changed", "{id}");
+            assert_eq!(found[0].path, "credentials-fixture", "{id}");
+        }
+        // Another kind keeps showing its path.
+        let found = verify(&root, &[input("plain-file", "f:abc")], true);
+        assert_eq!(found[0].path, "plain-file");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn a_protected_directory_is_not_witnessed_where_there_is_no_descriptor_walk() {
+        let root = std::env::temp_dir();
+        assert!(!known_id("pd:0755"));
+        assert!(!protection_matches("credentials-fixture", "pd:0755"));
+        assert_eq!(protected_dir_now(&root, "credentials-fixture"), None);
+        let held = Input {
+            path: "credentials-fixture".into(),
+            id: "pd:0755".into(),
+            oid: None,
+            oid_basis: None,
+        };
+        let found = verify(&root, std::slice::from_ref(&held), true);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].why, "changed");
+        assert_eq!(found[0].path, PROTECTED_DIR_LABEL);
+    }
+
+    /// The trace of a run that only looked at `touched` under `root` (each name and whether it listed
+    /// it), with the run's first look at every directory it touched, taken now. A link has no look of its
+    /// own: the directory it leads to has one, under its real name.
+    #[cfg(unix)]
+    fn trace_of(root: &Path, touched: &[(&str, bool)]) -> crate::trace::Trace {
         let mut trace = crate::trace::Trace::default();
+        let mut looks = std::collections::HashMap::new();
         for (name, listed) in touched {
+            let path = root.join(name);
             trace.touched.insert(
-                root.join(name),
+                path.clone(),
                 crate::trace::Touch {
                     read: true,
                     listed: *listed,
                     ..Default::default()
                 },
             );
+            let real = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            for candidate in [path.clone(), real] {
+                if let Ok(metadata) = fs::symlink_metadata(&candidate) {
+                    if metadata.is_dir() {
+                        looks.insert(
+                            candidate,
+                            identity::Observation {
+                                seen: identity::Seen::Dir(identity::dir_stat(&metadata)),
+                                route_physical: true,
+                                appeared: false,
+                            },
+                        );
+                    }
+                }
+            }
+            // A directory the run listed has its listing recorded, which is what makes the first look
+            // a verified one. Without it a listed directory is never compared at all.
+            if *listed && fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+                trace.listings.insert(
+                    path.clone(),
+                    identity::ListSeen {
+                        stat: identity::dir_stat(&fs::symlink_metadata(&path).unwrap()),
+                        names: identity::read_names_capped(&path, identity::MAX_LISTED_NAMES),
+                    },
+                );
+            }
         }
+        trace.seen = Some(looks);
+        trace
+    }
+
+    #[cfg(unix)]
+    fn record(root: &Path, trace: &crate::trace::Trace) -> Vec<Input> {
+        let mut phys = crate::pathutil::Physical::new(root, root);
+        record_with(root, &mut phys, trace)
+    }
+
+    #[cfg(unix)]
+    fn record_with(
+        root: &Path,
+        phys: &mut crate::pathutil::Physical,
+        trace: &crate::trace::Trace,
+    ) -> Vec<Input> {
         let (inputs, _) = crate::run::build_inputs(
             root,
             phys,
-            &trace,
+            trace,
             &crate::ignore::Ignore::new(&[], None, &[]),
             &std::collections::BTreeSet::new(),
         )
@@ -1889,46 +2405,40 @@ mod protected_directory_tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_recorder_keeps_a_protected_directory_by_name_only_under_every_condition() {
+    fn the_recorder_keeps_a_protected_directory_by_name_and_bits_under_every_condition() {
         use std::os::unix::fs::symlink;
 
-        for git in [false, true] {
-            let root = tmp(if git {
+        for git_repo in [false, true] {
+            let root = tmp(if git_repo {
                 "recorder-git"
             } else {
                 "recorder-plain"
             });
-            if git {
-                assert!(std::process::Command::new("git")
-                    .args(["init", "-q"])
-                    .env("GIT_CONFIG_NOSYSTEM", "1")
-                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                    .current_dir(&root)
-                    .status()
-                    .unwrap()
-                    .success());
+            if git_repo {
+                git(&root, &["init", "-q"]);
             }
-            for dir in [
+            for rel in [
                 "credentials-fixture",
                 "src",
                 ".aws",
                 ".docker/config.json",
                 "real/credentials-dir",
-                "nest/credentials-dir",
                 "other/credentials-dir",
             ] {
-                fs::create_dir_all(root.join(dir)).unwrap();
+                dir(&root, rel, 0o755);
             }
+            dir(&root, "tight/credentials-dir", 0o700);
 
-            // Looked at and not listed, by a name the file rules protect: kept by name alone, and
-            // carrying no blob id or attribute evidence. An ordinary directory keeps the id it had:
-            // `d`, or Git's absence marker where Git tracks nothing beneath it.
-            let seen = recorded(&root, &[("credentials-fixture", false), ("src", false)]);
-            let ordinary = if git { "a" } else { "d" };
+            // Looked at and not listed, by a name the file rules protect: kept by its name and the bits
+            // the run saw, with no blob id or attribute evidence. An ordinary directory keeps the id it
+            // had: `d`, or Git's absence marker where Git tracks nothing beneath it.
+            let trace = trace_of(&root, &[("credentials-fixture", false), ("src", false)]);
+            let seen = record(&root, &trace);
+            let ordinary = if git_repo { "a" } else { "d" };
             assert_eq!(
                 ids(&seen),
-                [("credentials-fixture", "pd"), ("src", ordinary)],
-                "git={git}"
+                [("credentials-fixture", "pd:0755"), ("src", ordinary)],
+                "git={git_repo}"
             );
             assert!(seen
                 .iter()
@@ -1936,80 +2446,247 @@ mod protected_directory_tests {
             assert!(seen
                 .iter()
                 .all(|input| protection_matches(&input.path, &input.id)));
+            let trace = trace_of(&root, &[("tight/credentials-dir", false)]);
+            assert_eq!(
+                ids(&record(&root, &trace)),
+                [("tight/credentials-dir", "pd:0700")],
+                "git={git_repo}"
+            );
 
-            // Listed: the listing stays raw and is refused when shared. It is never turned into a name.
-            let listed = recorded(&root, &[("credentials-fixture", true)]);
+            // Listed: the listing stays raw and is refused when shared. It is never turned into a name,
+            // though the run's look at it is a verified one (its listing is recorded).
+            let trace = trace_of(&root, &[("credentials-fixture", true)]);
+            assert!(trace
+                .listings
+                .contains_key(&root.join("credentials-fixture")));
+            let listed = record(&root, &trace);
             assert_eq!(listed.len(), 1);
             assert!(listed[0].id.starts_with("dl:"), "{:?}", listed[0]);
             assert!(!protection_matches(&listed[0].path, &listed[0].id));
 
             // A name a directory rule protects is never witnessed by name.
-            let refused = recorded(&root, &[(".aws", false), (".docker/config.json", false)]);
+            let trace = trace_of(&root, &[(".aws", false), (".docker/config.json", false)]);
             assert_eq!(
-                ids(&refused),
+                ids(&record(&root, &trace)),
                 [(".aws", "d"), (".docker/config.json", "d")],
-                "git={git}"
+                "git={git_repo}"
             );
 
             // Reached through a link above it, a name is an alias of the real one: the spelled name
             // stays raw and only the real name, reached through real directories, is witnessed.
             symlink("real", root.join("link")).unwrap();
-            let alias = recorded(&root, &[("link/credentials-dir", false)]);
+            let trace = trace_of(&root, &[("link/credentials-dir", false)]);
             assert_eq!(
-                ids(&alias),
+                ids(&record(&root, &trace)),
                 [
                     ("link/credentials-dir", "d"),
-                    ("real/credentials-dir", "pd")
+                    ("real/credentials-dir", "pd:0755")
                 ],
-                "git={git}"
+                "git={git_repo}"
             );
 
             // A link at the leaf stays a link. Where it leads is a separate input, held by name.
             symlink("real/credentials-dir", root.join("credentials-link")).unwrap();
-            let leaf = recorded(&root, &[("credentials-link", false)]);
+            let trace = trace_of(&root, &[("credentials-link", false)]);
             assert_eq!(
-                ids(&leaf),
+                ids(&record(&root, &trace)),
                 [
                     ("credentials-link", "l:real/credentials-dir"),
-                    ("real/credentials-dir", "pd")
+                    ("real/credentials-dir", "pd:0755")
                 ],
-                "git={git}"
+                "git={git_repo}"
             );
             fs::remove_dir_all(root).unwrap();
         }
     }
 
-    /// The recorder resolves parents once and keeps the answer. A parent that changes after that is not
-    /// what the answer says, so the name must be its own physical name and the chain is checked on disk
-    /// when the input is recorded.
+    /// The bits recorded are the bits the run saw, never the bits of a later look. Anything the run did
+    /// not see, or saw as another directory, stays raw and is refused when shared.
     #[cfg(unix)]
     #[test]
-    fn the_recorder_checks_the_name_and_the_chain_when_a_cached_parent_has_changed() {
+    fn the_recorder_does_not_keep_what_the_run_did_not_see() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tmp("recorder-unseen");
+        dir(&root, "credentials-fixture", 0o755);
+        let path = root.join("credentials-fixture");
+        let touched = [("credentials-fixture", false)];
+        let held = |trace: &crate::trace::Trace| {
+            let inputs = record(&root, trace);
+            assert_eq!(inputs.len(), 1);
+            inputs[0].id.clone()
+        };
+        assert_eq!(held(&trace_of(&root, &touched)), "pd:0755");
+
+        // No look at all.
+        let mut trace = trace_of(&root, &touched);
+        trace.seen = None;
+        assert_eq!(held(&trace), "d");
+
+        // The look is of another route than the physical one.
+        let mut trace = trace_of(&root, &touched);
+        trace
+            .seen
+            .as_mut()
+            .unwrap()
+            .get_mut(&path)
+            .unwrap()
+            .route_physical = false;
+        assert_eq!(held(&trace), "d");
+
+        // The run itself changed the directory or something above it.
+        let mut trace = trace_of(&root, &touched);
+        trace.footprint.entries.insert(path.clone());
+        assert_eq!(held(&trace), "d");
+
+        // The bits changed after the run looked: what it saw is not what is there.
+        let trace = trace_of(&root, &touched);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(held(&trace), "d");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(held(&trace), "pd:0755");
+
+        // The directory it looked at was replaced by another with the same name and bits. The old one
+        // stays alive under another name, so the new one cannot reuse its inode.
+        let trace = trace_of(&root, &touched);
+        dir(&root, "replacement", 0o755);
+        fs::rename(&path, root.join("old")).unwrap();
+        fs::rename(root.join("replacement"), &path).unwrap();
+        assert_eq!(held(&trace), "d");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An untracked child of an untracked protected-named directory is held as absent from Git at its
+    /// topmost untracked prefix, which is the directory itself. Keeping the directory by name would take
+    /// that key and drop the marker, so adding the child to Git would not change the proof. It stays raw
+    /// and is refused, as before.
+    #[cfg(unix)]
+    #[test]
+    fn an_untracked_child_keeps_its_git_marker_so_the_directory_stays_raw() {
+        let root = tmp("recorder-marker");
+        git(&root, &["init", "-q"]);
+        dir(&root, "credentials-fixture", 0o755);
+        fs::write(root.join("credentials-fixture/child"), b"untracked").unwrap();
+
+        // The touched names live in a hash map, whose order differs from trace to trace.
+        for round in 0..16 {
+            let trace = trace_of(
+                &root,
+                &[
+                    ("credentials-fixture", false),
+                    ("credentials-fixture/child", false),
+                ],
+            );
+            assert_eq!(
+                ids(&record(&root, &trace)),
+                [("credentials-fixture", "d")],
+                "round {round}"
+            );
+        }
+        // Without the child the directory is kept by name, so it is the marker that decides.
+        let trace = trace_of(&root, &[("credentials-fixture", false)]);
+        assert_eq!(
+            ids(&record(&root, &trace)),
+            [("credentials-fixture", "pd:0755")]
+        );
+
+        // A tracked child is its own input beneath the directory, and the proof is refused for it.
+        git(&root, &["add", "--", "credentials-fixture/child"]);
+        let trace = trace_of(
+            &root,
+            &[
+                ("credentials-fixture", false),
+                ("credentials-fixture/child", false),
+            ],
+        );
+        let inputs = record(&root, &trace);
+        assert_eq!(inputs.len(), 2, "{inputs:?}");
+        assert_eq!(
+            (inputs[0].path.as_str(), inputs[0].id.as_str()),
+            ("credentials-fixture", "pd:0755")
+        );
+        assert_eq!(inputs[1].path, "credentials-fixture/child");
+        fs::remove_dir_all(root).unwrap();
+
+        // Outside Git there are no markers: the child is an input of its own beneath the directory.
+        let root = tmp("recorder-no-marker");
+        dir(&root, "credentials-fixture", 0o755);
+        fs::write(root.join("credentials-fixture/child"), b"plain").unwrap();
+        let trace = trace_of(
+            &root,
+            &[
+                ("credentials-fixture", false),
+                ("credentials-fixture/child", false),
+            ],
+        );
+        let inputs = record(&root, &trace);
+        assert_eq!(inputs.len(), 2, "{inputs:?}");
+        assert_eq!(inputs[0].id, "pd:0755");
+        assert_eq!(inputs[1].path, "credentials-fixture/child");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A protected-named directory inside an untracked tree is held by name, and the untracked names
+    /// around it are held by the topmost untracked prefix. Nothing is recorded beneath the directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_protected_directory_in_an_untracked_tree_is_kept_beside_the_marker_of_the_tree() {
+        let touched = [
+            ("deps", false),
+            ("deps/pkg", false),
+            ("deps/pkg/index.js", false),
+            ("deps/pkg/credentials-dir", false),
+        ];
+        let root = tmp("recorder-tree-git");
+        git(&root, &["init", "-q"]);
+        dir(&root, "deps/pkg/credentials-dir", 0o755);
+        fs::write(root.join("deps/pkg/index.js"), b"module.exports = 1").unwrap();
+        let inputs = record(&root, &trace_of(&root, &touched));
+        assert_eq!(
+            ids(&inputs),
+            [("deps", "a"), ("deps/pkg/credentials-dir", "pd:0755")]
+        );
+        fs::remove_dir_all(root).unwrap();
+
+        let root = tmp("recorder-tree-plain");
+        dir(&root, "deps/pkg/credentials-dir", 0o755);
+        fs::write(root.join("deps/pkg/index.js"), b"module.exports = 1").unwrap();
+        let inputs = record(&root, &trace_of(&root, &touched));
+        let held = inputs
+            .iter()
+            .find(|input| input.path == "deps/pkg/credentials-dir")
+            .unwrap();
+        assert_eq!(held.id, "pd:0755");
+        assert!(inputs
+            .iter()
+            .all(|input| !input.path.starts_with("deps/pkg/credentials-dir/")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The recorder resolves parents once and keeps the answer. A parent that changes after that is not
+    /// what the answer says, so the name must be its own physical name and the walk is made on disk when
+    /// the input is recorded.
+    #[cfg(unix)]
+    #[test]
+    fn the_recorder_checks_the_name_and_the_walk_when_a_cached_parent_has_changed() {
         use std::os::unix::fs::symlink;
 
         // A real parent that becomes a link after it was resolved still shows its leaf as a directory.
         let root = tmp("recorder-stale-parent");
-        fs::create_dir_all(root.join("nest/credentials-dir")).unwrap();
-        fs::create_dir_all(root.join("other/credentials-dir")).unwrap();
+        dir(&root, "nest/credentials-dir", 0o755);
+        dir(&root, "other/credentials-dir", 0o755);
         let mut phys = crate::pathutil::Physical::new(&root, &root);
         let spelled = root.join("nest/credentials-dir");
         assert_eq!(phys.locate(&spelled).unwrap().path, spelled);
+        let trace = trace_of(&root, &[("nest/credentials-dir", false)]);
         assert_eq!(
-            ids(&recorded_with(
-                &root,
-                &mut phys,
-                &[("nest/credentials-dir", false)]
-            )),
-            [("nest/credentials-dir", "pd")]
+            ids(&record_with(&root, &mut phys, &trace)),
+            [("nest/credentials-dir", "pd:0755")]
         );
         fs::remove_dir_all(root.join("nest")).unwrap();
         symlink("other", root.join("nest")).unwrap();
         assert_eq!(
-            ids(&recorded_with(
-                &root,
-                &mut phys,
-                &[("nest/credentials-dir", false)]
-            )),
+            ids(&record_with(&root, &mut phys, &trace)),
             [("nest/credentials-dir", "d")]
         );
         fs::remove_dir_all(root).unwrap();
@@ -2017,7 +2694,7 @@ mod protected_directory_tests {
         // A link that was resolved and became a real parent again is not the place its name was
         // resolved to: the spelled name stays raw, and only the physical one is held.
         let root = tmp("recorder-restored-parent");
-        fs::create_dir_all(root.join("other/credentials-dir")).unwrap();
+        dir(&root, "other/credentials-dir", 0o755);
         symlink("other", root.join("nest")).unwrap();
         let mut phys = crate::pathutil::Physical::new(&root, &root);
         let spelled = root.join("nest/credentials-dir");
@@ -2026,16 +2703,19 @@ mod protected_directory_tests {
             root.join("other/credentials-dir")
         );
         fs::remove_file(root.join("nest")).unwrap();
-        fs::create_dir_all(root.join("nest/credentials-dir")).unwrap();
+        dir(&root, "nest/credentials-dir", 0o755);
+        let trace = trace_of(
+            &root,
+            &[
+                ("nest/credentials-dir", false),
+                ("other/credentials-dir", false),
+            ],
+        );
         assert_eq!(
-            ids(&recorded_with(
-                &root,
-                &mut phys,
-                &[("nest/credentials-dir", false)]
-            )),
+            ids(&record_with(&root, &mut phys, &trace)),
             [
                 ("nest/credentials-dir", "d"),
-                ("other/credentials-dir", "pd")
+                ("other/credentials-dir", "pd:0755")
             ]
         );
         fs::remove_dir_all(root).unwrap();

@@ -585,6 +585,7 @@ fn listing_verification_detects_external_entries_with_unchanged_stat() {
         ino: 2,
         mtime_ns: 3,
         ctime_ns: 4,
+        mode: 0o755,
     };
     let seen = Seen::Dir(stat);
     let recorder = Recorder::new(root);
@@ -617,6 +618,7 @@ fn listing_verification_exempts_the_runs_own_entry_changes() {
         ino: 2,
         mtime_ns: 3,
         ctime_ns: 4,
+        mode: 0o755,
     };
     let seen = Seen::Dir(stat);
     let recorder = Recorder::new(root);
