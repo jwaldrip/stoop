@@ -231,6 +231,7 @@ impl<'a> Lookup<'a> {
         client: &impl BatchClient,
         keys: impl IntoIterator<Item = &'b str>,
         deadline: Instant,
+        disqualifies: impl Fn(&str, &Result<Vec<Candidate>, CallError>) -> bool,
     ) -> (Vec<Resolution>, Result<(), &'static str>) {
         let mut finished = Vec::new();
         for needed in keys {
@@ -251,8 +252,10 @@ impl<'a> Lookup<'a> {
                     Ok(rows) => rows,
                     Err(stop) => return (finished, Err(stop)),
                 };
+                let mut dead = false;
                 for (key, result) in rows {
                     self.position.get_mut(key.as_str()).unwrap().resolved = true;
+                    dead |= disqualifies(&key, &result);
                     let limited = matches!(&result, Err(error) if error.code == "rate_limited");
                     if result.is_ok() {
                         self.stats.complete += 1;
@@ -263,6 +266,11 @@ impl<'a> Lookup<'a> {
                     if limited || self.access_failed {
                         return (finished, Err("hosted pass service unavailable"));
                     }
+                }
+                // Retain other terminal results and cursors from this reply,
+                // but never demand another page for a disqualified leg.
+                if dead {
+                    return (finished, Ok(()));
                 }
             }
         }
@@ -539,7 +547,7 @@ mod tests {
                 .collect())
         });
         let mut lookup = Lookup::new(keys());
-        let (rows, status) = lookup.complete(&client, keys(), client.deadline);
+        let (rows, status) = lookup.complete(&client, keys(), client.deadline, |_, _| false);
         status.unwrap();
         let by_key: BTreeMap<_, _> = rows.into_iter().collect();
         assert_eq!(by_key["0"].as_ref().unwrap_err().code, "too_large");
@@ -566,7 +574,7 @@ mod tests {
             _ => panic!("unexpected request"),
         });
         let mut lookup = Lookup::new(["a", "b"]);
-        let (rows, status) = lookup.complete(&client, ["a", "b"], client.deadline);
+        let (rows, status) = lookup.complete(&client, ["a", "b"], client.deadline, |_, _| false);
         status.unwrap();
         assert_eq!(
             rows.iter()
@@ -582,7 +590,7 @@ mod tests {
         });
         let mut lookup = Lookup::new(["a", "b"]);
         let deadline = client.start + ms(5);
-        let (rows, status) = lookup.complete(&client, ["a", "b"], deadline);
+        let (rows, status) = lookup.complete(&client, ["a", "b"], deadline, |_, _| false);
         assert_eq!(status, Err("budget exhausted"));
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, "a");
@@ -592,10 +600,42 @@ mod tests {
         );
         assert_eq!(lookup.time().0, ms(5));
         assert_eq!(
-            lookup.complete(&client, ["b"], deadline).1,
+            lookup.complete(&client, ["b"], deadline, |_, _| false).1,
             Err("budget exhausted")
         );
         assert_eq!(client.calls.get(), 2);
+    }
+
+    #[test]
+    fn a_cold_command_stops_its_leg_without_losing_other_terminal_rows_or_cursors() {
+        let client = fake(|queries, n| {
+            assert_eq!(n, 1, "cold leg kept paging");
+            let mut cold = page(&queries[0], 1, false);
+            cold.page.as_mut().unwrap().candidates.clear();
+            Ok(vec![
+                cold,
+                page(&queries[1], 2, true),
+                page(&queries[2], 3, false),
+            ])
+        });
+        let mut lookup = Lookup::new(["cold", "paging", "next"]);
+        let (rows, status) =
+            lookup.complete(&client, ["cold", "paging"], client.deadline, |key, rows| {
+                key == "cold" && rows.as_ref().unwrap().is_empty()
+            });
+        status.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].0, "next");
+        assert_eq!(rows[1].1.as_ref().unwrap().len(), 1);
+        assert_eq!(lookup.partial["paging"].cursor, format!("s-{:064x}", 2));
+        assert_eq!(
+            lookup.reach(),
+            json!({"listed":3,"complete":2,"refused":0,"incomplete":1})
+        );
+        let (rows, status) = lookup.complete(&client, ["next"], client.deadline, |_, _| false);
+        status.unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(client.calls.borrow().len(), 1);
     }
 
     #[test]
