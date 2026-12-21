@@ -29,7 +29,9 @@ struct ManagedFixture {
     envelopes: BTreeMap<String, Value>,
     second_envelope: Option<Value>,
     pr_envelope: Option<Value>,
+    extra_producers: BTreeMap<String, Vec<Value>>,
     blobs: BTreeMap<String, (String, u64)>,
+    withheld_blob: Option<String>,
     scenario: String,
     pr_checkout: Option<Value>,
     batches: Vec<Vec<String>>,
@@ -57,7 +59,7 @@ impl ManagedFixture {
             "batch-veto" => "contest-after-fetch",
             "batch-changed-content" => "changed-content-after-fetch",
             "batch-later-producer-removed" => "later-producer-removed",
-            "batch-mixed" if index == 0 => "contest-after-fetch",
+            "batch-mixed" | "batch-stop-and-contest" if index == 0 => "contest-after-fetch",
             other => other,
         };
         let synthetic;
@@ -113,6 +115,8 @@ impl ManagedFixture {
             };
             let producers = if repeated && !(changed && scenario == "producer-removed") {
                 json!([{"origin":{"run_id":"10","run_attempt":1},"proof_hash":envelope["proof_hash"]}])
+            } else if let Some(producers) = self.extra_producers.get(key) {
+                json!(producers)
             } else {
                 json!([])
             };
@@ -161,6 +165,19 @@ impl ManagedFixture {
                 .map(|q| q["key"].as_str().unwrap().to_owned())
                 .collect(),
         );
+        // The turns fixture has two discovery batches. Blob reads already
+        // happen between them, so proof_read alone cannot identify refresh.
+        if matches!(
+            (self.scenario.as_str(), self.batches.len()),
+            ("batch-throttle", _)
+                | ("batch-stop-discovery" | "batch-stop-and-contest", 2)
+                | ("batch-refresh-once" | "batch-refresh-twice", 3)
+                | ("batch-refresh-twice", 4)
+        ) {
+            return Some(json!({
+                "type":"error", "code":"rate_limited", "message":"rate limit exceeded"
+            }));
+        }
         match (self.scenario.as_str(), self.proof_read) {
             ("service-unsupported" | "service-denied", _) | ("batch-older-at-refresh", true) => {
                 return Some(json!({
@@ -175,11 +192,6 @@ impl ManagedFixture {
                 }));
             }
             ("batch-admission-eof", _) => return None,
-            ("batch-throttle", _) => {
-                return Some(json!({
-                    "type":"error", "code":"rate_limited", "message":"rate limit exceeded"
-                }));
-            }
             ("batch-unavailable", _) => {
                 return Some(json!({
                     "type":"error", "code":"unavailable", "message":"fixture unavailable"
@@ -296,6 +308,16 @@ fn plan_reach(stderr: &str, report: &Value) -> Option<Value> {
         assert_eq!(count(row, "reached"), reached);
         assert_eq!(count(row, "eligible"), reached + stopped);
     }
+    let second = &reach["second_pass"];
+    assert!(count(second, "legs") <= count(&reach["legs"], "eligible"));
+    assert!(count(second, "unreached") <= count(second, "legs"));
+    assert!(
+        count(second, "unreached")
+            <= total(
+                &reach["legs"]["unreached"],
+                &["wall", "github_requests", "service"]
+            )
+    );
     let github = &reach["github"];
     assert_eq!(
         count(github, "used"),
@@ -393,7 +415,13 @@ fn managed_relay(
                     );
                     json!({"type":"ok"})
                 }
-                "blob_get" if state.scenario == "batch-no-logs" => {
+                "blob_get"
+                    if state.scenario == "batch-no-logs"
+                        || state
+                            .withheld_blob
+                            .as_ref()
+                            .is_some_and(|hash| request["hash"] == *hash) =>
+                {
                     if let Some(signal) = state.release_log.take() {
                         fs::write(signal, "").unwrap();
                     }
@@ -1713,6 +1741,12 @@ fn slow_job_logs_still_prove_twenty_four_independent_recordings_in_one_budget() 
     dynamic_fixture("slow");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_planning_gives_each_leg_a_turn_and_rechecks_survivors_after_throttling() {
+    dynamic_fixture("turns");
+}
+
 #[test]
 fn missing_logs_incomplete_indexes_and_local_refusals_never_remove_a_leg() {
     dynamic_fixture("refused");
@@ -1810,7 +1844,7 @@ jobs:
     git(&["add", "."]);
     git(&["commit", "-qm", "fixture"]);
     let old = git(&["rev-parse", "HEAD"]);
-    let legs = if mode == "slow" {
+    let legs = if matches!(mode, "slow" | "turns") {
         (0..24)
             .map(|i| json!({"leg":{"id":format!("role-{i}"),"install":"one"}}))
             .collect()
@@ -1880,13 +1914,15 @@ jobs:
             )
             .unwrap();
         }
-        let recorded = recording()
-            .env("STOOP_PASS_SEALED", "1")
-            .env("STOOP_PASS_MODE", "on")
-            .env("STOOP_PASS", &managed_socket)
-            .env("GITHUB_RUN_ID", "10")
-            .output()
-            .unwrap();
+        let hosted = |run_id: &str| {
+            let mut cmd = recording();
+            cmd.env("STOOP_PASS_SEALED", "1")
+                .env("STOOP_PASS_MODE", "on")
+                .env("STOOP_PASS", &managed_socket)
+                .env("GITHUB_RUN_ID", run_id);
+            cmd
+        };
+        let recorded = hosted("10").output().unwrap();
         assert!(
             recorded.status.success(),
             "{}",
@@ -1904,6 +1940,38 @@ jobs:
             format!("2026-01-01T00:00:00.001Z {receipt}\n"),
         )
         .unwrap();
+        if mode == "turns" {
+            // Each newer candidate must really belong to that run and leg.
+            // Only its GitHub log will be changed or withheld below.
+            for (run_id, count) in [("11", 8), ("12", 1)] {
+                if index >= count {
+                    continue;
+                }
+                managed_state.lock().unwrap().scenario = "force-miss".into();
+                let other = hosted(run_id)
+                    .env("STOOP_STORE", dir.0.join(format!("producer-{run_id}")))
+                    .output()
+                    .unwrap();
+                assert!(
+                    other.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&other.stderr)
+                );
+                let mut state = managed_state.lock().unwrap();
+                state.scenario.clear();
+                let extra = state.second_envelope.take().expect("new producer");
+                assert_eq!(extra["key"], key);
+                assert_eq!(extra["signature"], state.envelopes[key]["signature"]);
+                state
+                    .extra_producers
+                    .entry(key.into())
+                    .or_default()
+                    .push(json!({
+                        "origin":{"run_id":run_id,"run_attempt":1},
+                        "proof_hash":extra["proof_hash"]
+                    }));
+            }
+        }
     }
     let now = Command::new("date")
         .args(["-u", "+%Y-%m-%dT%H:%M:%SZ"])
@@ -1955,11 +2023,13 @@ case "$6" in
     if [ "$name" = log20 ] && [ -f "$HOME/stall" ]; then exec sleep 9; fi
     if [ -f "$HOME/slow" ]; then sleep 0.5; fi
     if [ ! -f "$HOME/$name" ]; then printf '{"status":"404"}\n'; exit 1; fi;;
+  */actions/runs/12/attempts/1/jobs\?*) name=jobs12;;
   */actions/runs/11/attempts/1/jobs\?*) if [ -f "$HOME/jobs11" ]; then name=jobs11; else name=jobs; fi;;
   */actions/runs/10/attempts/1/jobs\?*) name=jobs;;
   */actions/workflows/5/runs\?*) name=runs;;
   */actions/workflows/5) name=workflow;;
   */actions/runs/99) name=current;;
+  */actions/runs/12) name=run12;;
   */actions/runs/11) if [ -f "$HOME/run11" ]; then name=run11; else name=run; fi;;
   */actions/runs/10) name=run;;
   /repos/example/project) name=repo;;
@@ -2078,7 +2148,7 @@ exec cat "$HOME/$name"
             assert_eq!(receipt["what_if"], false);
             if row["would_skip"] == true {
                 assert!(leg["commands"][0]["ms"].is_u64(), "{leg}");
-                if mode == "slow" {
+                if matches!(mode, "slow" | "turns") {
                     let index = row["name"]
                         .as_str()
                         .unwrap()
@@ -2333,6 +2403,233 @@ exec cat "$HOME/$name"
             last_reach.borrow().as_ref().unwrap()["github"]["sources"],
             0
         );
+    }
+    if mode == "turns" {
+        write_jobs(legs.len());
+        let keys: Vec<_> = expected_uses
+            .iter()
+            .map(|entry| entry["key"].as_str().unwrap())
+            .collect();
+        let calls = dir.0.join("gh-calls");
+        let check = |scenario: &str,
+                     kept: std::ops::Range<usize>,
+                     refresh: &[&[&str]],
+                     rounds: &[&[usize]]| {
+            managed_state.lock().unwrap().begin_plan(scenario);
+            fs::write(&calls, "").unwrap();
+            let (report, emitted) = plan(&legs, false, Some(&managed_socket));
+            let reach = last_reach.borrow().clone().unwrap();
+            let state = managed_state.lock().unwrap();
+            assert_eq!(state.candidate_reads, 0);
+            assert_eq!(state.batches[0], keys[..16]);
+            assert_eq!(state.batches[1], keys[16..]);
+            assert_eq!(state.batches.len(), 2 + refresh.len(), "{scenario}");
+            for (actual, expected) in state.batches[2..].iter().zip(refresh) {
+                assert_eq!(actual.as_slice(), *expected, "{scenario}");
+            }
+            assert_eq!(
+                report["pass_lookup"]["revalidation_requests"],
+                refresh.len()
+            );
+            assert_eq!(state.uses.len(), kept.len(), "{scenario}: {report}");
+            let mut remaining = Vec::new();
+            for (i, leg) in legs.iter().enumerate() {
+                let row = &report["jobs"][0]["legs"][i];
+                if kept.contains(&i) {
+                    assert_eq!(row["decision"], "skip", "{scenario}: {row}");
+                    assert_eq!(
+                        row["log"],
+                        format!(
+                            "https://github.com/example/project/actions/runs/10/job/{}",
+                            20 + i
+                        )
+                    );
+                    assert!(state.uses.contains(&expected_uses[i]));
+                } else {
+                    assert_eq!(row["decision"], "run", "{scenario}: {row}");
+                    remaining.push(leg);
+                }
+            }
+            if remaining.is_empty() {
+                assert_eq!(report["skip"], ",test,");
+                assert!(emitted.is_none());
+            } else {
+                assert_eq!(report["skip"], ",");
+                assert_eq!(emitted.unwrap()["include"], json!(remaining));
+            }
+
+            // GitHub workers may start in any order within a round, never
+            // across rounds. Exact IDs also catch duplicate reads on resume.
+            let mut logs = fs::read_to_string(&calls)
+                .unwrap()
+                .lines()
+                .filter(|s| s.ends_with("/logs"))
+                .map(|s| s.split('/').nth_back(1).unwrap().parse::<usize>().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(reach["github"]["logs"], logs.len());
+            let mut rest = logs.as_mut_slice();
+            for expected in rounds {
+                let (wave, tail) = rest.split_at_mut(expected.len());
+                wave.sort_unstable();
+                assert_eq!(wave, *expected, "{scenario}");
+                rest = tail;
+            }
+            assert!(rest.is_empty(), "{scenario}: extra logs {rest:?}");
+            (report, reach)
+        };
+
+        // An unmarked limit on batch two ends discovery. Only the first
+        // batch gets a fresh read, and a new contest there still wins.
+        let direct: Vec<_> = (20..20 + legs.len()).collect();
+        for (scenario, first) in [("batch-stop-discovery", 0), ("batch-stop-and-contest", 1)] {
+            let (report, reach) = check(scenario, first..16, &[&keys[..16]], &[&direct[..16]]);
+            assert_eq!(report["pass_lookup"]["throttled"], true);
+            assert_eq!(reach["legs"]["unreached"]["service"], legs.len() - 16);
+            assert_eq!(reach["revalidation"]["vetoed"], first);
+            assert_eq!(reach["second_pass"], json!({"legs":0,"unreached":0}));
+            if first == 1 {
+                assert_eq!(
+                    report["jobs"][0]["legs"][0]["reason"],
+                    "hosted pass unavailable or contested"
+                );
+            }
+        }
+
+        // Refresh can retry the demanded key alone, not its whole batch.
+        let (recovered, _) = check(
+            "batch-refresh-once",
+            0..legs.len(),
+            &[&keys[..16], &keys[..1], &keys[1..17], &keys[17..]],
+            &[&direct],
+        );
+        assert_eq!(recovered["pass_lookup"]["revalidation_keys"], legs.len());
+        let (limited, reach) = check(
+            "batch-refresh-twice",
+            0..0,
+            &[&keys[..16], &keys[..1]],
+            &[&direct],
+        );
+        assert_eq!(limited["pass_lookup"]["throttled"], true);
+        assert_eq!(reach["revalidation"]["stopped"], legs.len());
+        assert_eq!(
+            limited["jobs"][0]["legs"][0]["reason"],
+            "hosted pass service unavailable: rate limited"
+        );
+
+        // Jobs 20..43 all have exact receipts. Eight have newer producers;
+        // job 20 has two. The newest failure for 20 must survive both yields.
+        let mut newer = run.clone();
+        newer["id"] = json!(11);
+        let mut newest = run.clone();
+        newest["id"] = json!(12);
+        fs::write(dir.0.join("run11"), newer.to_string()).unwrap();
+        fs::write(dir.0.join("run12"), newest.to_string()).unwrap();
+        write_history("jobs11", 11, 110, 8);
+        write_history("jobs12", 12, 120, 1);
+        for (i, id) in [(0, 120), (1, 111)] {
+            let fail = json!({"key":keys[i],"signature":expected_uses[i]["signature"]});
+            fs::write(
+                dir.0.join(format!("log{id}")),
+                format!("2026-01-01T00:00:00.001Z stoop: ci-fail-v1 {fail}\n"),
+            )
+            .unwrap();
+        }
+
+        // A queued comparison is still discovery work. The throttle stops
+        // it, but the fifteen proven siblings must get their final read.
+        fs::write(
+            dir.0.join("runs"),
+            json!({"total_count":2,"workflow_runs":[newest,run]}).to_string(),
+        )
+        .unwrap();
+        let before_stop: Vec<_> = (21..36).chain([120]).collect();
+        let (_, reach) = check(
+            "batch-stop-discovery",
+            1..16,
+            &[&keys[1..16]],
+            &[&before_stop],
+        );
+        assert_eq!(reach["second_pass"], json!({"legs":1,"unreached":1}));
+        assert_eq!(reach["legs"]["unreached"]["service"], legs.len() - 15);
+
+        fs::write(
+            dir.0.join("runs"),
+            json!({"total_count":3,"workflow_runs":[newest,newer,run]}).to_string(),
+        )
+        .unwrap();
+        let jobs = dir.0.join("jobs");
+        let mut old_jobs: Value = serde_json::from_slice(&fs::read(&jobs).unwrap()).unwrap();
+        let mut collision = old_jobs["jobs"][4].clone();
+        collision["id"] = json!(144);
+        old_jobs["jobs"].as_array_mut().unwrap().push(collision);
+        old_jobs["total_count"] = json!(legs.len() + 1);
+        fs::write(jobs, old_jobs.to_string()).unwrap();
+        fs::write(
+            dir.0.join("log112"),
+            format!("2026-01-01T00:00:00.001Z stoop: run {}: no pass\n", keys[2]),
+        )
+        .unwrap();
+        // Leave log 113 unavailable. The other newer jobs have no receipt.
+        for id in [110, 114, 115, 116, 117] {
+            fs::write(
+                dir.0.join(format!("log{id}")),
+                "2026-01-01T00:00:00.001Z unrelated step\n",
+            )
+            .unwrap();
+        }
+        managed_state.lock().unwrap().withheld_blob =
+            Some(expected_uses[5]["proof_hash"].as_str().unwrap().into());
+        let first: Vec<_> = (28..44).chain(111..118).chain([120]).collect();
+        let (broad, reach) = check(
+            "batch",
+            6..legs.len(),
+            &[&keys[6..22], &keys[22..]],
+            &[&first, &[21, 25, 26, 27, 110], &[20]],
+        );
+        assert_eq!(reach["second_pass"], json!({"legs":7,"unreached":0}));
+        assert_eq!(managed_state.lock().unwrap().blob_reads, 21);
+        for (i, reason) in [
+            "pass-contradicted",
+            "pass-contradicted",
+            "later-outcome-unknown",
+            "GitHub job log: not found",
+            "Ambiguous GitHub job names",
+            // The earlier equal-rank refusal survives a missing older blob.
+            "leg value changed",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(broad["jobs"][0]["legs"][i]["reason"], *reason, "{broad}");
+        }
+
+        // One read per first look, then only enough for the FIFO head.
+        // Neither cap may displace the last sixteen direct recordings.
+        let history = reach["github"]["history"].as_u64().unwrap();
+        for extra in [0, 1] {
+            let cap = history + legs.len() as u64 + extra;
+            fs::write(
+                dir.0.join("rate"),
+                json!({"resources":{"core":{"limit":5000,"remaining":2500+cap}}}).to_string(),
+            )
+            .unwrap();
+            let (limited, reach) = check(
+                "batch",
+                8..legs.len(),
+                &[&keys[8..]],
+                &[&first, &[110][..extra as usize]],
+            );
+            assert_eq!(reach["github"]["used"], cap);
+            assert_eq!(reach["github"]["cap"], cap);
+            assert_eq!(reach["second_pass"], json!({"legs":7,"unreached":5}));
+            assert_eq!(managed_state.lock().unwrap().blob_reads, 16);
+            for i in [0, 1, 5, 6, 7] {
+                assert_eq!(
+                    limited["jobs"][0]["legs"][i]["reason"],
+                    "GitHub request budget exhausted"
+                );
+            }
+        }
     }
     if mode == "slow" {
         write_jobs(legs.len());

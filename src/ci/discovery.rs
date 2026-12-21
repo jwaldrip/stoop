@@ -290,9 +290,9 @@ impl<'a> Lookup<'a> {
         (self.stats.discovery_time, self.stats.revalidation_time)
     }
 
-    // One request at a time so completed legs can be decided before another
-    // read spends their budget. Only a marked admission refusal permits a
-    // narrower retry, with the original cursor and transfer deadline.
+    // Discovery retries only a marked admission refusal. A fresh veto check
+    // may also retry a plain throttle, but only for the required key, once,
+    // with the original cursor and transfer deadline.
     fn fetch_untimed(
         &mut self,
         client: &impl BatchClient,
@@ -326,7 +326,9 @@ impl<'a> Lookup<'a> {
         let end = deadline.min(start + Duration::from_secs(5));
         self.count_request(&queries);
         let mut response = client.batch_candidates(&queries, Some(end));
-        if matches!(&response, Err(BatchError::Call(e)) if e.code == "admission_limited") {
+        if matches!(&response, Err(BatchError::Call(e)) if e.code == "admission_limited"
+            || (self.revalidating && e.code == "rate_limited"))
+        {
             queries.retain(|q| q.key == needed);
             // Do not downgrade or resend speculative keys on a failed retry.
             response =
@@ -1005,6 +1007,48 @@ mod tests {
                 assert_eq!(lookup.stats.fallback, None);
             }
         }
+    }
+
+    #[test]
+    fn fresh_checks_retry_just_the_needed_key_once_on_a_plain_throttle() {
+        for recover in [false, true] {
+            let client = fake(|queries, n| {
+                if recover && n == 2 {
+                    Ok(vec![page(&queries[0], 1, false)])
+                } else {
+                    Err(BatchError::Call(refusal("rate_limited")))
+                }
+            });
+            let mut lookup = Lookup::new(["a", "b"]);
+            lookup.begin_revalidation(["a", "b"]);
+            let rows = lookup
+                .fetch(&client, "b", |_| false, client.deadline)
+                .unwrap();
+            let calls = client.calls.borrow();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].len(), 2);
+            assert_eq!(calls[1].as_slice(), &calls[0][1..]);
+            assert_eq!(client.pauses.get(), 1);
+            assert!(client.legacy.borrow().is_empty());
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].0, "b");
+            if recover {
+                assert_eq!(rows[0].1.as_ref().unwrap().len(), 1);
+            } else {
+                assert_eq!(rows[0].1.as_ref().unwrap_err().code, "rate_limited");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pause_that_uses_the_refresh_deadline_issues_no_second_read() {
+        let mut client = clocked(&[10], |_, _| Err(BatchError::Call(refusal("rate_limited"))));
+        client.pause_ms = 100;
+        let mut lookup = Lookup::new(["a"]);
+        lookup.begin_revalidation(["a"]);
+        let result = lookup.fetch(&client, "a", |_| false, client.start + ms(100));
+        assert_eq!(result.unwrap_err(), "budget exhausted");
+        assert_eq!(client.calls.get(), 1);
     }
 
     #[test]

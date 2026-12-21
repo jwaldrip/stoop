@@ -37,6 +37,16 @@ const MAX_SOURCE_RUNS: usize = 8;
 const MAX_JOB_RETRIES: u8 = 3;
 const MAX_LOGS_IN_FLIGHT: usize = 4;
 const BUDGET_EXHAUSTED: &str = "GitHub request budget exhausted";
+const PAGE_UNAVAILABLE: &str = "GitHub job listing: service unavailable";
+const LOG_UNAVAILABLE: &str = "GitHub job log: service unavailable";
+
+fn managed_failure(error: String) -> String {
+    if error.contains("rate limited") {
+        BUDGET_EXHAUSTED.to_owned()
+    } else {
+        error
+    }
+}
 
 /// Shared across all history, source-tree and log requests in one plan.
 pub(crate) struct Budget {
@@ -65,13 +75,7 @@ impl Budget {
         if !managed {
             return Ok(Self::with_cap(false, 0));
         }
-        let response = fetch().map_err(|err| {
-            if err.contains("rate limited") {
-                BUDGET_EXHAUSTED.to_owned()
-            } else {
-                err
-            }
-        })?;
+        let response = fetch().map_err(managed_failure)?;
         let core = response
             .get("resources")
             .and_then(|v| v.get("core"))
@@ -173,7 +177,7 @@ impl Budget {
         let result = self.request(&mut fetch);
         if matches!(
             result.as_ref().err().map(String::as_str),
-            Some("GitHub job listing: service unavailable" | "GitHub job log: service unavailable")
+            Some(PAGE_UNAVAILABLE | LOG_UNAVAILABLE)
         ) && self.retries_left.get() > 0
             && !self.exhausted()
             && Instant::now() < deadline
@@ -755,6 +759,40 @@ fn job_seconds(job: &Value) -> Option<u64> {
     timestamp(job.get("completed_at")?.as_str()?)?.checked_sub(start)
 }
 
+trait Pages {
+    fn one(&mut self, endpoint: &str) -> Result<Value, String>;
+
+    fn many(&mut self, endpoints: &[String]) -> Vec<Result<Value, String>> {
+        endpoints.iter().map(|path| self.one(path)).collect()
+    }
+}
+
+impl<F: FnMut(&str) -> Result<Value, String>> Pages for F {
+    fn one(&mut self, endpoint: &str) -> Result<Value, String> {
+        self(endpoint)
+    }
+}
+
+struct GitHubPages<'a> {
+    budget: &'a Budget,
+    deadline: Instant,
+}
+
+impl Pages for GitHubPages<'_> {
+    fn one(&mut self, endpoint: &str) -> Result<Value, String> {
+        self.budget.history_request(self.deadline, || {
+            json(endpoint, self.deadline, self.budget.managed)
+        })
+    }
+
+    fn many(&mut self, endpoints: &[String]) -> Vec<Result<Value, String>> {
+        let deadline = self.deadline;
+        history_pages_with(endpoints, deadline, self.budget, Instant::now, |endpoint| {
+            json(endpoint, deadline, true)
+        })
+    }
+}
+
 pub(crate) fn recent(
     repo: &str,
     workflow: &str,
@@ -774,32 +812,29 @@ pub(crate) fn recent(
         max_age,
         now,
         budget.managed,
-        |endpoint| budget.history_request(deadline, || json(endpoint, deadline, budget.managed)),
+        GitHubPages { budget, deadline },
     )
 }
 
-fn recent_with<F>(
+fn recent_with(
     repo: &str,
     workflow: &str,
     current_run: u64,
     max_age: u64,
     now: u64,
     managed: bool,
-    mut fetch: F,
-) -> Result<Vec<PastJob>, String>
-where
-    F: FnMut(&str) -> Result<Value, String>,
-{
+    mut fetch: impl Pages,
+) -> Result<Vec<PastJob>, String> {
     if !valid_repo(repo) || !valid_workflow(workflow) || current_run == 0 {
         return Err("Invalid GitHub history request".into());
     }
     let base = format!("/repos/{repo}");
-    let r = fetch(&base)?;
+    let r = fetch.one(&base)?;
     let repo_id = num(&r, "id")?;
     if !text(&r, "full_name")?.eq_ignore_ascii_case(repo) {
         return Err("GitHub repository mismatch".into());
     }
-    let current = fetch(&format!("{base}/actions/runs/{current_run}"))?;
+    let current = fetch.one(&format!("{base}/actions/runs/{current_run}"))?;
     let workflow_id = num(&current, "workflow_id")?;
     if num(&current, "id")? != current_run
         || repository_id(&current, "repository")? != repo_id
@@ -807,7 +842,7 @@ where
     {
         return Err("GitHub workflow mismatch".into());
     }
-    let wf = fetch(&format!("{base}/actions/workflows/{workflow_id}"))?;
+    let wf = fetch.one(&format!("{base}/actions/workflows/{workflow_id}"))?;
     if num(&wf, "id")? != workflow_id || text(&wf, "path")? != workflow {
         return Err("GitHub workflow mismatch".into());
     }
@@ -829,7 +864,7 @@ where
     let mut idle_runs = 0usize;
     let mut finished = false;
     'pages: for page in 1..=MAX_RUN_PAGES {
-        let listing = fetch(&format!("{base}/actions/workflows/{workflow_id}/runs?status=completed&per_page={RUNS_PER_PAGE}&page={page}"))?;
+        let listing = fetch.one(&format!("{base}/actions/workflows/{workflow_id}/runs?status=completed&per_page={RUNS_PER_PAGE}&page={page}"))?;
         let total = listing
             .get("total_count")
             .and_then(Value::as_u64)
@@ -902,11 +937,32 @@ where
             let mut cancelled = conclusion == "cancelled";
             let mut ids = HashSet::new();
             let mut fetched = 0usize;
-            let mut expected = None;
+            let mut expected: Option<usize> = None;
             let mut all_idle = true;
             let width = jobs_per_page(attempt);
+            let job_path = |page| {
+                format!(
+                    "{base}/actions/runs/{id}/attempts/{attempt}/jobs?per_page={width}&page={page}"
+                )
+            };
+            let mut pages = Vec::new().into_iter();
             for job_page in 1..=MAX_JOBS.div_ceil(width) {
-                let listing = fetch(&format!("{base}/actions/runs/{id}/attempts/{attempt}/jobs?per_page={width}&page={job_page}"))?;
+                // Only a validated total proves more pages are mandatory. Keep at most
+                // one wave in memory; read any short-page tail one page at a time.
+                if managed && pages.as_slice().is_empty() {
+                    let last = expected.unwrap_or(0).div_ceil(width);
+                    if job_page < last {
+                        let end = last.min(job_page + MAX_LOGS_IN_FLIGHT - 1);
+                        let paths: Vec<_> = (job_page..=end).map(job_path).collect();
+                        pages = fetch.many(&paths).into_iter();
+                        if pages.len() != paths.len() {
+                            return Err("Incomplete GitHub jobs".into());
+                        }
+                    }
+                }
+                let listing = pages
+                    .next()
+                    .unwrap_or_else(|| fetch.one(&job_path(job_page)))?;
                 let total = listing
                     .get("total_count")
                     .and_then(Value::as_u64)
@@ -1008,7 +1064,7 @@ where
                 return Err("Incomplete GitHub jobs".into());
             }
             // A rerun may have started while its jobs were paged. Do not use an older attempt.
-            let final_run = fetch(&format!("{base}/actions/runs/{id}"))?;
+            let final_run = fetch.one(&format!("{base}/actions/runs/{id}"))?;
             if num(&final_run, "id")? != id
                 || num(&final_run, "run_attempt")? != attempt
                 || num(&final_run, "workflow_id")? != workflow_id
@@ -1130,8 +1186,6 @@ pub(super) fn job_logs<T>(
     )
 }
 
-// Charge and settle whole waves on the caller. No worker owns a budget,
-// and a throttle anywhere in a wave precludes both retries and new work.
 fn job_logs_with<T>(
     repo: &str,
     ids: &[u64],
@@ -1139,14 +1193,77 @@ fn job_logs_with<T>(
     budget: &Budget,
     now: impl Fn() -> Instant + Sync,
     fetch: impl Fn(&str) -> Result<Vec<u8>, String> + Sync,
-    mut ready: impl FnMut(usize, String) -> T,
+    ready: impl FnMut(usize, String) -> T,
 ) -> Vec<Result<T, &'static str>> {
-    let mut logs: Vec<_> = ids.iter().map(|_| Err(BUDGET_EXHAUSTED)).collect();
-    let mut pending: std::collections::VecDeque<_> = (0..ids.len()).map(|i| (i, false)).collect();
+    job_reads_with(
+        JobRead::Log,
+        ids.len(),
+        deadline,
+        budget,
+        now,
+        |i| {
+            job_log_with(repo, ids[i], |endpoint| {
+                fetch(endpoint).map_err(managed_failure)
+            })
+        },
+        ready,
+    )
+}
+
+fn history_pages_with(
+    endpoints: &[String],
+    deadline: Instant,
+    budget: &Budget,
+    now: impl Fn() -> Instant + Sync,
+    fetch: impl Fn(&str) -> Result<Value, String> + Sync,
+) -> Vec<Result<Value, String>> {
+    job_reads_with(
+        JobRead::Page,
+        endpoints.len(),
+        deadline,
+        budget,
+        now,
+        |i| fetch(&endpoints[i]).map_err(managed_failure),
+        |_, page| page,
+    )
+}
+
+enum JobRead {
+    Page,
+    Log,
+}
+
+// Charge and settle whole waves on the caller. No worker owns a budget,
+// and a throttle anywhere in a wave precludes both retries and new work.
+fn job_reads_with<T: Send, E: Send + AsRef<str> + From<&'static str>, R>(
+    kind: JobRead,
+    count: usize,
+    deadline: Instant,
+    budget: &Budget,
+    now: impl Fn() -> Instant + Sync,
+    fetch: impl Fn(usize) -> Result<T, E> + Sync,
+    mut ready: impl FnMut(usize, T) -> R,
+) -> Vec<Result<R, E>> {
+    let (calls, retry_calls, timeout, unavailable) = match kind {
+        JobRead::Page => (
+            &budget.history,
+            &budget.history,
+            "GitHub request timed out",
+            PAGE_UNAVAILABLE,
+        ),
+        JobRead::Log => (
+            &budget.logs,
+            &budget.log_retries,
+            "budget exhausted",
+            LOG_UNAVAILABLE,
+        ),
+    };
+    let mut results: Vec<_> = (0..count).map(|_| None).collect();
+    let mut pending: std::collections::VecDeque<_> = (0..count).map(|i| (i, false)).collect();
     while !pending.is_empty() && !budget.exhausted() {
         if now() >= deadline {
             for (i, _) in pending {
-                logs[i] = Err("budget exhausted");
+                results[i] = Some(Err(E::from(timeout)));
             }
             break;
         }
@@ -1160,50 +1277,40 @@ fn job_logs_with<T>(
                 if retry {
                     budget.retries_left.set(budget.retries_left.get() - 1);
                 }
-                let counter = if retry {
-                    &budget.log_retries
-                } else {
-                    &budget.logs
-                };
+                let counter = if retry { retry_calls } else { calls };
                 budget.charge(counter).expect("checked request budget");
-                let job_id = ids[i];
                 let (now, fetch) = (&now, &fetch);
                 let tx = tx.clone();
                 scope.spawn(move || {
-                    let log = if now() >= deadline {
-                        Err("budget exhausted")
+                    let result = if now() >= deadline {
+                        Err(E::from(timeout))
                     } else {
-                        job_log_with(repo, job_id, |endpoint| {
-                            fetch(endpoint).map_err(|e| {
-                                if e.contains("rate limited") {
-                                    BUDGET_EXHAUSTED.to_owned()
-                                } else {
-                                    e
-                                }
-                            })
-                        })
+                        fetch(i)
                     };
                     // Timestamp completion here. A blocked sibling, or the
                     // caller checking another log, cannot make this one late.
-                    let _ = tx.send((i, log, now() < deadline));
+                    let _ = tx.send((i, result, now() < deadline));
                 });
                 wave.push((i, retry));
             }
             drop(tx);
-            for (i, log, timely) in rx {
-                if matches!(log, Err(BUDGET_EXHAUSTED)) {
+            for (i, result, timely) in rx {
+                if result
+                    .as_ref()
+                    .is_err_and(|e| e.as_ref() == BUDGET_EXHAUSTED)
+                {
                     budget.remaining.set(0);
                 }
-                logs[i] = if timely {
-                    log.map(|text| ready(i, text))
+                results[i] = Some(if timely {
+                    result.map(|data| ready(i, data))
                 } else {
-                    Err("budget exhausted")
-                };
+                    Err(E::from(timeout))
+                });
             }
             // Retry in request order, after every possible rate-limit reply.
             let mut retries = 0;
             for (i, retry) in wave {
-                if matches!(logs[i], Err("GitHub job log: service unavailable"))
+                if matches!(&results[i], Some(Err(e)) if e.as_ref() == unavailable)
                     && !retry
                     && retries < budget.retries_left.get()
                 {
@@ -1213,7 +1320,10 @@ fn job_logs_with<T>(
             }
         });
     }
-    logs
+    results
+        .into_iter()
+        .map(|result| result.unwrap_or_else(|| Err(E::from(BUDGET_EXHAUSTED))))
+        .collect()
 }
 
 pub(crate) fn job_log(
@@ -1570,7 +1680,7 @@ mod tests {
         age: u64,
         managed: bool,
     ) -> Result<Vec<PastJob>, String> {
-        recent_with(REPO, WORKFLOW, 99, age, NOW, managed, |path| {
+        recent_with(REPO, WORKFLOW, 99, age, NOW, managed, |path: &str| {
             f.get(path)
                 .cloned()
                 .ok_or_else(|| "fixture missing".to_owned())
@@ -1919,7 +2029,7 @@ mod tests {
         .unwrap();
         let calls = Cell::new(0);
         let f = pr_fixture();
-        let result = recent_with(REPO, WORKFLOW, 99, 100_000, NOW, true, |endpoint| {
+        let result = recent_with(REPO, WORKFLOW, 99, 100_000, NOW, true, |endpoint: &str| {
             budget.request(|| {
                 calls.set(calls.get() + 1);
                 f.get(endpoint)
@@ -2156,6 +2266,232 @@ mod tests {
         assert_eq!(calls, 3);
     }
 
+    fn page_path(page: usize) -> String {
+        format!("/repos/{REPO}/actions/runs/10/attempts/1/jobs?per_page=50&page={page}")
+    }
+
+    fn paged_fixture(sizes: &[usize]) -> HashMap<String, Value> {
+        let mut f = fixtures_with_attempt(1);
+        let job = jobs(&mut f)["jobs"][0].take();
+        let total: usize = sizes.iter().sum();
+        let mut id = 0;
+        for (i, &size) in sizes.iter().enumerate() {
+            let rows: Vec<_> = (0..size)
+                .map(|_| {
+                    id += 1;
+                    let mut row = job.clone();
+                    row["id"] = json!(id);
+                    row
+                })
+                .collect();
+            f.insert(page_path(i + 1), json!({"total_count":total,"jobs":rows}));
+        }
+        f
+    }
+
+    struct TracedPages<'a> {
+        responses: HashMap<String, Value>,
+        calls: &'a mut Vec<Vec<String>>,
+        omit_last: bool,
+    }
+
+    impl Pages for TracedPages<'_> {
+        fn one(&mut self, endpoint: &str) -> Result<Value, String> {
+            self.calls.push(vec![endpoint.to_owned()]);
+            self.responses.remove(endpoint).ok_or("missing page".into())
+        }
+
+        fn many(&mut self, endpoints: &[String]) -> Vec<Result<Value, String>> {
+            assert!(endpoints.len() > 1);
+            self.calls.push(endpoints.to_vec());
+            let mut responses: Vec<_> = endpoints
+                .iter()
+                .map(|path| self.responses.remove(path).ok_or("missing page".into()))
+                .collect();
+            if self.omit_last {
+                responses.pop();
+            }
+            responses
+        }
+    }
+
+    #[test]
+    fn managed_batches_only_required_pages_then_rechecks_the_run() {
+        let wave = || vec![page_path(2), page_path(3), page_path(4)];
+        for (sizes, managed, tail) in [
+            (&[50, 50, 50, 10][..], true, vec![wave()]),
+            (&[50, 49, 50, 10, 1], true, vec![wave(), vec![page_path(5)]]),
+            (&[50], true, vec![]),
+            (
+                &[50, 50, 50, 10],
+                false,
+                (2..=4).map(|p| vec![page_path(p)]).collect(),
+            ),
+        ] {
+            let responses = paged_fixture(sizes);
+            let mut calls = Vec::new();
+            let reader = TracedPages {
+                responses,
+                calls: &mut calls,
+                omit_last: false,
+            };
+            let rows = recent_with(REPO, WORKFLOW, 99, 100_000, NOW, managed, reader).unwrap();
+            let mut expected = vec![vec![page_path(1)]];
+            expected.extend(tail);
+            expected.push(vec![format!("/repos/{REPO}/actions/runs/10")]);
+            assert_eq!(&calls[4..], expected);
+            assert_eq!(rows.len(), sizes.iter().sum::<usize>());
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!((row.job_id, row.run_id, row.attempt), (i as u64 + 1, 10, 1));
+                assert!(row.success);
+            }
+        }
+    }
+
+    #[test]
+    fn an_earlier_bad_page_wins_and_a_missing_wave_result_never_falls_back() {
+        for bad_page in [Some(1), Some(2), None] {
+            let mut responses = paged_fixture(&[50, 50, 50, 10]);
+            if let Some(page) = bad_page {
+                responses.get_mut(&page_path(page)).unwrap()["jobs"][0]["run_attempt"] = json!(2);
+                responses.remove(&page_path(3));
+            }
+            let mut calls = Vec::new();
+            let reader = TracedPages {
+                responses,
+                calls: &mut calls,
+                omit_last: bad_page.is_none(),
+            };
+            let error = recent_with(REPO, WORKFLOW, 99, 100_000, NOW, true, reader).unwrap_err();
+            if bad_page.is_some() {
+                assert_eq!(error, "Inconsistent GitHub job");
+            } else {
+                assert_eq!(error, "Incomplete GitHub jobs");
+            }
+            assert_eq!(calls.len(), if bad_page == Some(1) { 5 } else { 6 });
+        }
+    }
+
+    #[test]
+    fn history_waves_overlap_four_reads_and_never_dispatch_past_the_cap() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Barrier,
+        };
+        let now = Instant::now();
+        let budget = Budget::with_cap(true, 5);
+        let endpoints = ["2", "3", "4", "5", "6", "7"].map(str::to_owned);
+        let first = Barrier::new(4);
+        let finished = AtomicUsize::new(0);
+        let pages = history_pages_with(
+            &endpoints,
+            now + Duration::from_secs(1),
+            &budget,
+            || now,
+            |page| {
+                match page {
+                    "2" | "3" | "4" | "5" => {
+                        first.wait();
+                    }
+                    "6" => assert_eq!(finished.load(Ordering::SeqCst), 4),
+                    _ => panic!("read beyond cap"),
+                }
+                finished.fetch_add(1, Ordering::SeqCst);
+                Ok(json!(page))
+            },
+        );
+        for (i, result) in pages[..5].iter().enumerate() {
+            assert_eq!(result, &Ok(json!(endpoints[i])));
+        }
+        assert_eq!(pages[5], Err(BUDGET_EXHAUSTED.into()));
+        assert_eq!(budget.usage(0)["history"], 5);
+        assert!(budget.exhausted());
+    }
+
+    #[test]
+    fn page_throttle_and_deadline_stop_new_calls_and_preserve_error_order() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(1);
+        let budget = Budget::with_cap(true, 10);
+        let endpoints = ["2", "3", "4", "5", "6"].map(str::to_owned);
+        let pages = history_pages_with(
+            &endpoints,
+            deadline,
+            &budget,
+            || now,
+            |page| match page {
+                "2" => Err(PAGE_UNAVAILABLE.into()),
+                "3" => Err("GitHub request: rate limited".into()),
+                "4" | "5" => Ok(json!(page)),
+                _ => panic!("read after throttle"),
+            },
+        );
+        assert_eq!(pages[0], Err(PAGE_UNAVAILABLE.into()));
+        assert_eq!(pages[1], Err(BUDGET_EXHAUSTED.into()));
+        assert_eq!(pages[2], Ok(json!("4")));
+        assert_eq!(pages[4], Err(BUDGET_EXHAUSTED.into()));
+        assert_eq!(budget.usage(0)["history"], 4);
+        assert_eq!(budget.retries_left.get(), MAX_JOB_RETRIES);
+        assert!(budget.exhausted());
+
+        let budget = Budget::with_cap(true, 10);
+        let pages = history_pages_with(
+            &endpoints,
+            deadline,
+            &budget,
+            || deadline,
+            |_| panic!("expired read"),
+        );
+        assert_eq!(pages, vec![Err("GitHub request timed out".into()); 5]);
+        assert_eq!(budget.remaining(), 10);
+    }
+
+    #[test]
+    fn page_retries_use_the_shared_log_allowance_in_request_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(1);
+        let budget = Budget::with_cap(true, 10);
+        let logs = job_logs_with(
+            REPO,
+            &[1],
+            deadline,
+            &budget,
+            || now,
+            |_| Err(LOG_UNAVAILABLE.into()),
+            |_, _| panic!("refused log"),
+        );
+        assert_eq!(logs, [Err(LOG_UNAVAILABLE)]);
+        let endpoints = ["2", "3", "4"].map(str::to_owned);
+        let calls = [0; 3].map(AtomicUsize::new);
+        let pages = history_pages_with(
+            &endpoints,
+            deadline,
+            &budget,
+            || now,
+            |page| {
+                let i = page.parse::<usize>().unwrap() - 2;
+                if calls[i].fetch_add(1, Ordering::SeqCst) == 1 && i == 0 {
+                    Ok(json!(page))
+                } else {
+                    Err(PAGE_UNAVAILABLE.into())
+                }
+            },
+        );
+        assert_eq!(calls.map(AtomicUsize::into_inner), [2, 2, 1]);
+        assert_eq!(
+            pages,
+            [
+                Ok(json!("2")),
+                Err(PAGE_UNAVAILABLE.into()),
+                Err(PAGE_UNAVAILABLE.into())
+            ]
+        );
+        assert_eq!(budget.retries_left.get(), 0);
+        assert_eq!(budget.usage(0)["history"], 5);
+        assert_eq!(budget.usage(0)["used"], 7);
+    }
+
     #[test]
     fn retrieves_jobs_beyond_the_first_page_without_truncation() {
         let mut f = fixtures();
@@ -2175,9 +2511,11 @@ mod tests {
                     json!({"total_count": count, "jobs": chunk.iter().copied().map(make_job).collect::<Vec<_>>()}),
                 );
             }
-            let all = run(&f, 100_000).unwrap();
-            assert_eq!(all.len() as u64, count);
-            assert_eq!(all.last().unwrap().job_id, count);
+            for managed in [false, true] {
+                let all = run_managed(&f, 100_000, managed).unwrap();
+                assert_eq!(all.len() as u64, count);
+                assert_eq!(all.last().unwrap().job_id, count);
+            }
         }
         f.remove(&path(10));
         assert!(run(&f, 100_000).is_err());
