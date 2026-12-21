@@ -12990,6 +12990,50 @@ mod discovery_scan_tests {
     }
 
     #[test]
+    fn a_protected_file_does_not_disable_ordering_on_a_large_ambiguous_list() {
+        let checkout = Checkout::new();
+        checkout.git();
+        let names: Vec<_> = (0..8).map(|n| format!("loose{n}")).collect();
+        for name in &names {
+            checkout.write(name, "local");
+        }
+        checkout.write(".npmrc", "current");
+        let record = |contents: &str, loose: &str, run| {
+            let id = crate::input::protected_identity(".npmrc", &held(contents)).unwrap();
+            let mut inputs = vec![(".npmrc", id.as_str())];
+            inputs.extend(names.iter().map(|path| (path.as_str(), loose)));
+            Row::served(&recording(&inputs), run)
+        };
+        let seed = record("old", "a", 400);
+        let matched = record("current", "a", 1);
+        let mut rows = vec![seed.clone()];
+        rows.extend((2..311).map(|n| Row::dead(&seed, n, n)));
+        rows.push(matched.clone());
+        let relay = Relay::serve(&checkout.dir, &rows, |_| {});
+        let (mut scan, _) = relay.scan();
+        assert_eq!(
+            next(&mut scan, &relay, &checkout.root).unwrap(),
+            Some(matched.content())
+        );
+        assert_eq!(relay.reads(), [seed.hash(), matched.hash()]);
+        assert_eq!(scan.counts.views_primary, 1);
+        assert_eq!(scan.counts.deferred, 309);
+
+        // File observations in place of Git absence still get a full check
+        // when there is no match for the preferred combination.
+        let alternate = record("current", &held("local"), 2);
+        let dir = checkout.dir.join("alternative");
+        std::fs::create_dir_all(&dir).unwrap();
+        let relay = Relay::serve(&dir, &[seed, alternate.clone()], |_| {});
+        let (mut scan, _) = relay.scan();
+        assert_eq!(
+            next(&mut scan, &relay, &checkout.root).unwrap(),
+            Some(alternate.content())
+        );
+        assert_eq!(scan.counts.deferred, 1);
+    }
+
+    #[test]
     fn a_git_index_that_cannot_be_read_leaves_every_row_to_the_comparison() {
         let checkout = Checkout::new();
         checkout.git();

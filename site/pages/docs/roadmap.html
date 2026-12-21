@@ -16,7 +16,14 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.21.19</h2>
+<h2 id="shipped">Released in 0.21.20</h2>
+<ul>
+  <li>The managed planner checks the newest usable recording for each job before spending time on older ones. It reads required pages of the same GitHub job list in parallel.</li>
+  <li>If the service limits the search, the planner can still recheck earlier matches before omitting those jobs. Any job it cannot verify still runs.</li>
+  <li>For a large input list with both untracked names and protected files, runners try the likely match first. They still verify the recording before skipping.</li>
+</ul>
+
+<h2 id="release-0-21-19">Released in 0.21.19</h2>
 <ul>
   <li>The managed planner checks more jobs in parallel within the same request limit. Its log separates eligible commands it reached from those it had to run without a decision.</li>
   <li>Runners can rule out incompatible passes for the same set of files before downloading them. A possible match still needs a full check.</li>
