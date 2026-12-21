@@ -361,6 +361,12 @@ fn managed_relay(
     let state = Arc::new(Mutex::new(ManagedFixture::default()));
     let worker_state = state.clone();
     let worker = std::thread::spawn(move || {
+        let reply = |mut stream: UnixStream, response: &Value| {
+            let body = serde_json::to_vec(response).unwrap();
+            stream.write_all(&(body.len() as u32).to_be_bytes())?;
+            stream.write_all(&body)
+        };
+        let mut held_blob = None::<(UnixStream, Value)>;
         for connection in listener.incoming() {
             let mut stream = connection.unwrap();
             let mut size = [0; 4];
@@ -464,12 +470,22 @@ fn managed_relay(
                 }
                 _ => json!({"type":"error", "code":"unavailable", "message":"fixture unsupported"}),
             };
+            let overlap = state.scenario == "batch-overlap" && response["type"] == "blob";
             drop(state);
-            let body = serde_json::to_vec(&response).unwrap();
-            stream
-                .write_all(&(body.len() as u32).to_be_bytes())
-                .unwrap();
-            stream.write_all(&body).unwrap();
+            if overlap {
+                // Hold the first reply until both distinct requests arrive,
+                // then answer in reverse. The client's per-call deadline
+                // bounds a serial planner, independently of the plan budget.
+                let Some((first, saved)) = held_blob.take() else {
+                    held_blob = Some((stream, response));
+                    continue;
+                };
+                assert_ne!(saved["hash"], response["hash"]);
+                reply(stream, &response).unwrap();
+                reply(first, &saved).expect("first blob read expired before its sibling arrived");
+            } else {
+                reply(stream, &response).unwrap();
+            }
         }
     });
     (state, worker)
@@ -1737,6 +1753,12 @@ fn dynamic_recorded_proofs_select_partial_then_full_and_reject_changed_leg() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn overlapping_blob_reads_keep_each_leg_bound_to_its_recording() {
+    dynamic_fixture("overlap");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn slow_job_logs_still_prove_twenty_four_independent_recordings_in_one_budget() {
     dynamic_fixture("slow");
 }
@@ -2020,6 +2042,10 @@ case "$6" in
       : > "$HOME/$name-started"
       until [ -f "$HOME/log141-started" ] && [ -f "$HOME/log142-started" ]; do sleep 0.02; done
     fi
+    if [ -f "$HOME/sync-logs" ]; then
+      : > "$HOME/$name-ready"
+      until [ -f "$HOME/log20-ready" ] && [ -f "$HOME/log21-ready" ] && [ -f "$HOME/log22-ready" ]; do sleep 0.02; done
+    fi
     if [ "$name" = log20 ] && [ -f "$HOME/wait-for-sibling" ]; then
       until [ -f "$HOME/blob-requested" ]; do sleep 0.02; done
       printf '{"status":"404"}\n'; exit 1
@@ -2142,16 +2168,22 @@ exec cat "$HOME/$name"
             .map(|s| serde_json::from_str(s).unwrap())
             .collect();
         assert_eq!(receipts.len(), universe.len());
-        for (receipt, row) in receipts
+        for (position, (receipt, row)) in receipts
             .iter()
             .zip(report["jobs"][0]["legs"].as_array().unwrap())
+            .enumerate()
         {
             assert!(row.get("commands").is_none());
             let leg = &receipt["entry"];
             assert_eq!(leg["key"], row["key"]);
+            assert_eq!(leg["decision"], row["decision"]);
+            assert_eq!(leg["log"], row["log"]);
             assert_eq!(receipt["what_if"], false);
             if row["would_skip"] == true {
                 assert!(leg["commands"][0]["ms"].is_u64(), "{leg}");
+                if mode == "overlap" {
+                    assert_eq!(leg["commands"][0]["key"], expected_uses[position]["key"]);
+                }
                 if matches!(mode, "slow" | "turns") {
                     let index = row["name"]
                         .as_str()
@@ -2742,6 +2774,59 @@ exec cat "$HOME/$name"
                     "GitHub request budget exhausted"
                 );
             }
+        }
+    }
+    if mode == "overlap" {
+        write_jobs(legs.len());
+        managed_state.lock().unwrap().begin_plan("batch");
+        let (control, emitted) = plan(&legs, false, Some(&managed_socket));
+        assert_eq!(control["skip"], ",test,", "{control}");
+        assert!(emitted.is_none());
+
+        // Keep all three receipts intact, but point b at a's valid blob.
+        // Whichever leg starts that transfer, only a and c may use the pair.
+        let keys: Vec<_> = expected_uses
+            .iter()
+            .map(|notice| notice["key"].as_str().unwrap())
+            .collect();
+        {
+            let mut state = managed_state.lock().unwrap();
+            state.begin_plan("batch-overlap");
+            state.envelopes.get_mut(keys[1]).unwrap()["proof_hash"] =
+                expected_uses[0]["proof_hash"].clone();
+        }
+        // Start the blob handshake only once all fake GitHub processes have
+        // started. Their startup time does not belong to the relay deadline.
+        fs::write(dir.0.join("sync-logs"), "").unwrap();
+        let (report, emitted) = plan(&legs, false, Some(&managed_socket));
+        assert_eq!(report["sha"], old);
+        assert_eq!(report["skip"], ",", "{report}");
+        assert_eq!(emitted.unwrap()["include"], json!([legs[1]]), "{report}");
+        let rows = &report["jobs"][0]["legs"];
+        assert_eq!(rows[1]["decision"], "run");
+        assert_eq!(rows[1]["reason"], "recorded proof unavailable");
+        assert!(rows[1]["log"].is_null());
+        let reach = last_reach.borrow();
+        let reach = reach.as_ref().unwrap();
+        assert_eq!(reach["legs"]["eligible"], legs.len());
+        assert_eq!(reach["commands"]["eligible"], legs.len());
+        assert_eq!(reach["revalidation"]["omitted_commands"], 2);
+        assert_eq!(last_timing.borrow().as_ref().unwrap()["blob_gets"], 2);
+        let state = managed_state.lock().unwrap();
+        assert_eq!(state.blob_reads, 2);
+        assert_eq!(state.batches, [keys.clone(), vec![keys[0], keys[2]]]);
+        assert_eq!(state.uses.len(), 2);
+        for i in [0, 2] {
+            assert_eq!(rows[i], control["jobs"][0]["legs"][i]);
+            assert_eq!(rows[i]["decision"], "skip");
+            assert_eq!(
+                rows[i]["log"],
+                format!(
+                    "https://github.com/example/project/actions/runs/10/job/{}",
+                    20 + i
+                )
+            );
+            assert!(state.uses.contains(&expected_uses[i]));
         }
     }
     if mode == "slow" {
