@@ -35,6 +35,7 @@ struct ManagedFixture {
     batches: Vec<Vec<String>>,
     candidate_reads: usize,
     blob_reads: usize,
+    release_log: Option<PathBuf>,
     proof_read: bool,
     uses: Vec<Value>,
 }
@@ -393,6 +394,9 @@ fn managed_relay(
                     json!({"type":"ok"})
                 }
                 "blob_get" if state.scenario == "batch-no-logs" => {
+                    if let Some(signal) = state.release_log.take() {
+                        fs::write(signal, "").unwrap();
+                    }
                     json!({"type":"error","code":"unavailable","message":"missing"})
                 }
                 "blob_get" => {
@@ -1717,11 +1721,9 @@ fn missing_logs_incomplete_indexes_and_local_refusals_never_remove_a_leg() {
 fn dynamic_fixture(mode: &str) {
     let dir =
         Scratch(std::env::temp_dir().join(format!("stoop-dyn-{mode}-{}", std::process::id())));
-    let budget = match mode {
-        "slow" => "8",
-        "refused" => "4",
-        _ => "180",
-    };
+    // Only the slow fixture tests elapsed time. Refusal cases coordinate
+    // through the fake services, independently of process startup latency.
+    let budget = if mode == "slow" { "8" } else { "180" };
     let root = dir.0.join("checkout");
     let store = dir.0.join("store");
     fs::create_dir_all(root.join(".github/workflows")).unwrap();
@@ -1946,6 +1948,10 @@ case "$6" in
   */actions/jobs/*/logs)
     [ "$7" = --allow-escape-sequences ] || exit 2
     id=${6%/logs}; name=log${id##*/}
+    if [ "$name" = log20 ] && [ -f "$HOME/wait-for-sibling" ]; then
+      until [ -f "$HOME/blob-requested" ]; do sleep 0.02; done
+      printf '{"status":"404"}\n'; exit 1
+    fi
     if [ "$name" = log20 ] && [ -f "$HOME/stall" ]; then exec sleep 9; fi
     if [ -f "$HOME/slow" ]; then sleep 0.5; fi
     if [ ! -f "$HOME/$name" ]; then printf '{"status":"404"}\n'; exit 1; fi;;
@@ -2149,11 +2155,22 @@ exec cat "$HOME/$name"
                 managed_state.lock().unwrap().begin_plan(scenario);
                 let (failed, _) = plan(&legs, false, Some(&managed_socket));
                 assert_eq!(managed_state.lock().unwrap().blob_reads, 1);
-                fs::write(dir.0.join("stall"), "").unwrap();
-                managed_state.lock().unwrap().begin_plan(scenario);
+                // The first log cannot finish until a sibling has reached the
+                // relay. A dispatcher that waits for the whole wave deadlocks
+                // until its individual request deadline and fails this check.
+                fs::write(dir.0.join("wait-for-sibling"), "").unwrap();
+                {
+                    let mut state = managed_state.lock().unwrap();
+                    state.begin_plan(scenario);
+                    state.release_log = Some(dir.0.join("blob-requested"));
+                }
                 let (delayed, _) = plan(&legs, false, Some(&managed_socket));
-                fs::remove_file(dir.0.join("stall")).unwrap();
-                assert_eq!(delayed["jobs"][0]["legs"][0]["reason"], "budget exhausted");
+                fs::remove_file(dir.0.join("wait-for-sibling")).unwrap();
+                assert!(dir.0.join("blob-requested").is_file());
+                assert_eq!(
+                    delayed["jobs"][0]["legs"][0]["reason"],
+                    "GitHub job log: not found"
+                );
                 for i in [1, 2] {
                     assert_eq!(
                         delayed["jobs"][0]["legs"][i]["reason"],
@@ -2164,8 +2181,8 @@ exec cat "$HOME/$name"
                 let reach = last_reach.borrow();
                 let reach = reach.as_ref().unwrap();
                 assert_eq!(reach["github"]["logs_unused"], 0);
-                assert_eq!(reach["legs"]["unreached"]["wall"], 1);
-                assert_eq!(reach["legs"]["refused_proof"], 2);
+                assert_eq!(reach["legs"]["unreached"]["wall"], 0);
+                assert_eq!(reach["legs"]["refused_proof"], 3);
                 for (i, row) in failed["jobs"][0]["legs"]
                     .as_array()
                     .unwrap()

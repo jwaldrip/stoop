@@ -1833,10 +1833,10 @@ mod tests {
         let expired = AtomicBool::new(false);
         let (checked, release) = mpsc::channel();
         let release = Mutex::new(release);
-        let budget = Budget::with_cap(true, 2);
+        let budget = Budget::with_cap(true, 3);
         let logs = job_logs_with(
             REPO,
-            &[1, 2],
+            &[1, 2, 3],
             deadline,
             &budget,
             || {
@@ -1849,24 +1849,27 @@ mod tests {
             |endpoint| {
                 assert!(!expired.load(Ordering::SeqCst));
                 if endpoint.ends_with("/1/logs") {
-                    release
-                        .lock()
-                        .unwrap()
-                        .recv_timeout(Duration::from_secs(2))
-                        .unwrap();
+                    let rx = release.lock().unwrap();
+                    let mut siblings = [0; 2];
+                    for id in &mut siblings {
+                        *id = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    }
+                    siblings.sort_unstable();
+                    assert_eq!(siblings, [1, 2]);
                     expired.store(true, Ordering::SeqCst);
                 }
                 Ok(b"2026-01-01T00:00:00.001Z real log\n".to_vec())
             },
             |i, log| {
-                assert_eq!(i, 1);
+                assert!(i == 1 || i == 2);
                 assert!(log.ends_with("real log\n"));
-                checked.send(()).unwrap();
+                checked.send(i).unwrap();
                 log
             },
         );
         assert_eq!(logs[0], Err("budget exhausted"));
         assert!(logs[1].is_ok());
+        assert!(logs[2].is_ok());
     }
 
     #[test]
