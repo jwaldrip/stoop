@@ -250,7 +250,9 @@ async function installRelease({env, binDir, release, assetTarget, target, testBa
     await rm(file, {force: true});
     await copyFile(extracted, file);
     await chmod(file, 0o555);
-    return {shim: false, file, version: release.version, target, custom: false};
+    const installed = {shim: false, file, version: release.version, target, custom: false};
+    if (release.cacheGeneration !== undefined) installed.cacheGeneration = release.cacheGeneration;
+    return installed;
   } finally {
     await rm(work, {recursive: true, force: true});
   }

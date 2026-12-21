@@ -8,11 +8,11 @@ import {projectFor} from '../src/lib/metrics-line.js';
 
 const body = JSON.stringify({v: 1, source: 'github-actions', report: '0'.repeat(32), seq: 1, project: projectFor('owner/repo'), checks: 1, skipped: 0, skipped_unknown: 0, saved_ms: 0, overhead_ms: 0, largest_saved_ms: 0, longest_unchanged_s: 0, inputs_checked: 0});
 
-async function fixture(fn) {
+async function fixture(fn, attempt = 2) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'stoop-report-'));
   try {
     const file = path.join(dir, 'event');
-    await writeFile(file, JSON.stringify({repository: {full_name: 'owner/repo'}, workflow_run: {id: 1, run_attempt: 2, head_repository: {full_name: 'owner/repo'}}}));
+    await writeFile(file, JSON.stringify({repository: {full_name: 'owner/repo'}, workflow_run: {id: 1, run_attempt: attempt, head_repository: {full_name: 'owner/repo'}}}));
     const env = {GITHUB_EVENT_NAME: 'workflow_run', GITHUB_EVENT_PATH: file, GITHUB_REPOSITORY: 'owner/repo'};
     const calls = [];
     const coreApi = {getInput: () => '', warning() {}, setSecret: (x) => calls.push(['secret', x]), getIDToken: async (x) => { calls.push(['token', x]); return 'token'; }, summary: {addTable() { return this; }, async write() { calls.push(['summary']); }}};
@@ -49,7 +49,7 @@ test('a complete 50-job page leaves the last available read for its log', () => 
   const result = await report({env, coreApi, fetcher});
   assert.equal(result.reported, 1);
   assert.equal(pages, 1);
-}));
+}, 1));
 
 test('the summary distinguishes an API reserve stop from no eligible jobs', () => fixture(async ({env, coreApi}) => {
   const warnings = [];
@@ -69,7 +69,7 @@ test('the summary distinguishes an API reserve stop from no eligible jobs', () =
     assert.equal(table[1].at(-1), 'GitHub API reserve reached');
   }
   assert.equal(warnings.length, 2);
-}));
+}, 1));
 
 test('a failed second page reports incomplete coverage instead of a clean zero', () => fixture(async ({env, coreApi}) => {
   const warnings = [];
@@ -80,7 +80,7 @@ test('a failed second page reports incomplete coverage instead of a clean zero',
   }});
   assert.equal(result.failed, 1);
   assert.match(warnings[0], /incomplete coverage/);
-}));
+}, 1));
 
 test('refreshes a rejected OIDC token once', () => fixture(async ({env, coreApi, calls}) => {
   let posts = 0;

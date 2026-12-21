@@ -1,6 +1,6 @@
-//! The Linux runner records real overlay proofs. Only the Actions API and
-//! the relay transport are fixtures; the CLI does all identity and input checks.
-#![cfg(target_os = "linux")]
+//! The Linux runner records real overlay proofs. The Actions API and relay
+//! are fixtures. Refusal cases that need no recording run on any Unix host.
+#![cfg(unix)]
 mod support;
 use serde_json::{json, Value};
 use std::{
@@ -34,6 +34,8 @@ struct ManagedFixture {
     pr_checkout: Option<Value>,
     batches: Vec<Vec<String>>,
     candidate_reads: usize,
+    blob_reads: usize,
+    release_log: Option<PathBuf>,
     proof_read: bool,
     uses: Vec<Value>,
 }
@@ -43,6 +45,7 @@ impl ManagedFixture {
         self.scenario = scenario.to_owned();
         self.proof_read = false;
         self.candidate_reads = 0;
+        self.blob_reads = 0;
         self.batches.clear();
         self.uses.clear();
     }
@@ -57,7 +60,17 @@ impl ManagedFixture {
             "batch-mixed" if index == 0 => "contest-after-fetch",
             other => other,
         };
-        let envelope = if self.pr_checkout.is_some() {
+        let synthetic;
+        let envelope = if scenario == "batch-no-logs" {
+            // Valid metadata alone must not authorize an omission.
+            synthetic = json!({
+                "signature":format!("s-{}", "1".repeat(64)),
+                "proof_hash":"2".repeat(64),
+                "pathset":{"id":format!("ps-{}", "3".repeat(64)), "blob_hash":"3".repeat(64)},
+                "content":format!("c-{}", "4".repeat(64)),
+            });
+            Some(&synthetic)
+        } else if self.pr_checkout.is_some() {
             self.pr_envelope.as_ref()
         } else {
             self.envelopes.get(key)
@@ -205,6 +218,9 @@ impl ManagedFixture {
                 result
             })
             .collect();
+        if self.scenario == "batch-partial" {
+            results.pop();
+        }
         if self.scenario == "batch-bad-echo"
             || (self.scenario == "batch-bad-refresh" && self.proof_read)
         {
@@ -212,6 +228,99 @@ impl ManagedFixture {
         }
         Some(json!({"type":"batch_candidates", "results":results}))
     }
+}
+
+// The timing line has seven whole-number fields and nothing else. Overlap
+// belongs to one category only, so the spans still fit inside the window.
+fn plan_timing(stderr: &str, scenario: &str) -> Option<Value> {
+    let mut lines = stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("stoop: ci-plan-timing-v1 "));
+    let line = lines.next()?;
+    assert!(lines.next().is_none(), "{scenario}: two timing lines");
+    let timing: Value = serde_json::from_str(line).unwrap_or_else(|_| panic!("{scenario}: {line}"));
+    let fields = [
+        "window_ms",
+        "discovery_ms",
+        "revalidation_ms",
+        "blob_gets",
+        "blob_ms",
+        "github_calls",
+        "github_ms",
+    ];
+    let object = timing.as_object().unwrap();
+    assert_eq!(object.len(), fields.len(), "{scenario}: {line}");
+    let [window, discovery, revalidation, blob_gets, blob_ms, github_calls, github_ms] = fields
+        .map(|field| {
+            object
+                .get(field)
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| panic!("{scenario}: {field} in {line}"))
+        });
+    assert!(
+        discovery + revalidation + blob_ms + github_ms <= window,
+        "{scenario}: {line}"
+    );
+    // The rate limit and the history listing come before any decision.
+    assert!(github_calls >= 2, "{scenario}: {line}");
+    // Without a download there is no download time.
+    assert!(blob_gets > 0 || blob_ms == 0, "{scenario}: {line}");
+    Some(timing)
+}
+
+fn plan_reach(stderr: &str, report: &Value) -> Option<Value> {
+    let mut lines = stderr
+        .lines()
+        .filter_map(|s| s.strip_prefix("stoop: ci-plan-reach-v1 "));
+    let line = lines.next()?;
+    assert!(lines.next().is_none());
+    let reach: Value = serde_json::from_str(line).unwrap();
+    fn count(row: &Value, key: &str) -> u64 {
+        row[key]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{key} in {row}"))
+    }
+    fn total(row: &Value, fields: &[&str]) -> u64 {
+        fields.iter().map(|key| count(row, key)).sum()
+    }
+    fn counts_only(row: &Value) -> bool {
+        row.is_u64() || row.as_object().is_some_and(|o| o.values().all(counts_only))
+    }
+    assert!(counts_only(&reach), "{line}");
+    for row in [&reach["legs"], &reach["commands"]] {
+        let reached = total(
+            row,
+            &["refused_local", "refused_index", "refused_proof", "proven"],
+        );
+        let stopped = total(&row["unreached"], &["wall", "github_requests", "service"]);
+        assert_eq!(count(row, "reached"), reached);
+        assert_eq!(count(row, "eligible"), reached + stopped);
+    }
+    let github = &reach["github"];
+    assert_eq!(
+        count(github, "used"),
+        total(github, &["history", "sources", "logs", "log_retries"])
+    );
+    assert!(count(github, "used") <= count(github, "cap"));
+    let keys = &reach["keys"];
+    assert_eq!(
+        count(keys, "listed"),
+        total(keys, &["complete", "refused", "incomplete"])
+    );
+    let review = &reach["revalidation"];
+    assert_eq!(
+        count(&reach["legs"], "proven"),
+        total(review, &["kept", "vetoed", "stopped"])
+    );
+    let omitted = report["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|job| job["legs"].as_array().unwrap())
+        .filter(|leg| leg["decision"] == "skip")
+        .count();
+    assert_eq!(count(review, "kept"), omitted as u64);
+    Some(reach)
 }
 
 fn use_request(envelope: &Value) -> Value {
@@ -243,6 +352,9 @@ fn managed_relay(
             let op = request["op"].as_str().unwrap();
             if op == "candidates" {
                 state.candidate_reads += 1;
+            }
+            if op == "blob_get" {
+                state.blob_reads += 1;
             }
             let response = match op {
                 "candidates" if state.scenario == "service-denied" => {
@@ -280,6 +392,12 @@ fn managed_relay(
                         ),
                     );
                     json!({"type":"ok"})
+                }
+                "blob_get" if state.scenario == "batch-no-logs" => {
+                    if let Some(signal) = state.release_log.take() {
+                        fs::write(signal, "").unwrap();
+                    }
+                    json!({"type":"error","code":"unavailable","message":"missing"})
                 }
                 "blob_get" => {
                     assert_eq!(request["offset"], 0);
@@ -329,6 +447,7 @@ fn managed_relay(
     (state, worker)
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn original_log_and_inputs_are_both_required_before_skipping_a_runner() {
     let dir =
@@ -638,6 +757,10 @@ exec cat "$HOME/$name"
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("stoop: ci-plan-v1 "));
         assert!(!stderr.contains("stoop: ci-plan-candidates-v1 "));
+        // A plan on the peer relay never reads candidates or downloads a blob.
+        // A line of zeros would claim those cost nothing.
+        assert!(!stderr.contains("stoop: ci-plan-timing-v1 "));
+        assert!(!stderr.contains("stoop: ci-plan-reach-v1 "));
         serde_json::from_str::<Value>(report).unwrap()
     };
     fs::write(root.join("unrelated"), "unchanged work on another revision").unwrap();
@@ -682,6 +805,7 @@ exec cat "$HOME/$name"
             .args(["plan", "--ci"]);
         cmd
     };
+    let last_timing = std::cell::RefCell::new(None::<Value>);
     let managed_plan = |scenario: &str, sha: &str| {
         let result = managed_command(scenario, sha)
             .args(["--format", "github"])
@@ -710,7 +834,30 @@ exec cat "$HOME/$name"
             "{scenario}"
         );
         assert!(counts.next().is_none(), "{scenario}");
+        // The timing line is printed with the candidate counts or not at all.
+        let timed = plan_timing(&stderr, scenario);
+        assert_eq!(
+            timed.is_some(),
+            report.get("pass_lookup").is_some(),
+            "{scenario}"
+        );
+        *last_timing.borrow_mut() = timed.clone();
+        let reach = plan_reach(&stderr, &report);
+        assert!(reach.is_some(), "{scenario}: {stderr}");
+        if scenario == "pr-limited" {
+            let reach = reach.unwrap();
+            assert_eq!(reach["commands"]["unreached"]["github_requests"], 1);
+            assert_eq!(reach["github"]["cap"], 0);
+        }
         let state = managed_state.lock().unwrap();
+        if let Some(timed) = &timed {
+            // A proof blob is downloaded exactly when the relay served one.
+            assert_eq!(
+                timed["blob_gets"].as_u64().unwrap() > 0,
+                state.proof_read,
+                "{scenario}"
+            );
+        }
         if report["skip"] == ",test," {
             // The log always selects run 10, even when run 11 is the winner
             // or its receipt was also fetched to rule out a later conflict.
@@ -755,6 +902,13 @@ exec cat "$HOME/$name"
             "refused_keys":0, "throttled":false
         })
     );
+    // The hit read the rate limit, listed the history and read the one job log
+    // it needed. It downloaded the single proof it selected.
+    {
+        let timed = last_timing.borrow().clone().unwrap();
+        assert_eq!(timed["github_calls"], 3, "{timed}");
+        assert_eq!(timed["blob_gets"], 1, "{timed}");
+    }
     {
         let state = managed_state.lock().unwrap();
         assert_eq!(state.batches, [vec![key], vec![key]]);
@@ -1547,11 +1701,29 @@ exec cat "$HOME/$name"
     managed_worker.join().unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn dynamic_recorded_proofs_select_partial_then_full_and_reject_changed_leg() {
-    let dir = Scratch(
-        std::env::temp_dir().join(format!("stoop-plan-dynamic-proof-{}", std::process::id())),
-    );
+    dynamic_fixture("recorded");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn slow_job_logs_still_prove_twenty_four_independent_recordings_in_one_budget() {
+    dynamic_fixture("slow");
+}
+
+#[test]
+fn missing_logs_incomplete_indexes_and_local_refusals_never_remove_a_leg() {
+    dynamic_fixture("refused");
+}
+
+fn dynamic_fixture(mode: &str) {
+    let dir =
+        Scratch(std::env::temp_dir().join(format!("stoop-dyn-{mode}-{}", std::process::id())));
+    // Only the slow fixture tests elapsed time. Refusal cases coordinate
+    // through the fake services, independently of process startup latency.
+    let budget = if mode == "slow" { "8" } else { "180" };
     let root = dir.0.join("checkout");
     let store = dir.0.join("store");
     fs::create_dir_all(root.join(".github/workflows")).unwrap();
@@ -1607,7 +1779,7 @@ jobs:
     steps:
       - id: plan
         shell: bash
-        run: stoop plan --ci --format github --matrix test=matrix.json --budget 180 --neutral-setup test --setup-input setup.sh
+        run: stoop plan --ci --format github --matrix test=matrix.json --budget {budget} --neutral-setup test --setup-input setup.sh
   test:
     name: Part ${{{{ matrix.leg.id }}}}
     needs: [stoop-plan]
@@ -1638,11 +1810,17 @@ jobs:
     git(&["add", "."]);
     git(&["commit", "-qm", "fixture"]);
     let old = git(&["rev-parse", "HEAD"]);
-    let legs = [
-        json!({"leg":{"id":"a","install":"one"}}),
-        json!({"leg":{"id":"b","install":"two"}}),
-        json!({"leg":{"id":"c","install":"three"}}),
-    ];
+    let legs = if mode == "slow" {
+        (0..24)
+            .map(|i| json!({"leg":{"id":format!("role-{i}"),"install":"one"}}))
+            .collect()
+    } else {
+        vec![
+            json!({"leg":{"id":"a","install":"one"}}),
+            json!({"leg":{"id":"b","install":"two"}}),
+            json!({"leg":{"id":"c","install":"three"}}),
+        ]
+    };
     let stoop = || {
         let mut c = support::stoop();
         c.clear_stoop_env()
@@ -1667,6 +1845,9 @@ jobs:
     let (managed_state, managed_worker) = managed_relay(&managed_socket);
     let mut expected_uses = Vec::new();
     for (index, leg) in legs.iter().enumerate() {
+        if mode == "refused" {
+            break;
+        }
         let id = leg["leg"]["id"].as_str().unwrap();
         let recording = || {
             let mut cmd = stoop();
@@ -1681,22 +1862,24 @@ jobs:
                 .arg(dir.0.join("script"));
             cmd
         };
-        let local = recording()
-            .env("GITHUB_RUN_ID", "11")
-            .env("STOOP_STORE", dir.0.join("unshared"))
-            .output()
+        if mode == "recorded" {
+            let local = recording()
+                .env("GITHUB_RUN_ID", "11")
+                .env("STOOP_STORE", dir.0.join("unshared"))
+                .output()
+                .unwrap();
+            let local_log = String::from_utf8(local.stderr).unwrap();
+            assert!(local.status.success(), "{local_log}");
+            let receipt = local_log
+                .lines()
+                .find(|line| line.starts_with("stoop: ci-pass-v2 "))
+                .unwrap_or_else(|| panic!("{local_log}"));
+            fs::write(
+                dir.0.join(format!("log{}", 30 + index)),
+                format!("2026-01-01T00:00:00.001Z {receipt}\n"),
+            )
             .unwrap();
-        let local_log = String::from_utf8(local.stderr).unwrap();
-        assert!(local.status.success(), "{local_log}");
-        let receipt = local_log
-            .lines()
-            .find(|line| line.starts_with("stoop: ci-pass-v2 "))
-            .unwrap_or_else(|| panic!("{local_log}"));
-        fs::write(
-            dir.0.join(format!("log{}", 30 + index)),
-            format!("2026-01-01T00:00:00.001Z {receipt}\n"),
-        )
-        .unwrap();
+        }
         let recorded = recording()
             .env("STOOP_PASS_SEALED", "1")
             .env("STOOP_PASS_MODE", "on")
@@ -1762,12 +1945,16 @@ printf '%s\n' "$6" >> "$HOME/gh-calls"
 case "$6" in
   /rate_limit) if [ -f "$HOME/rate" ]; then exec cat "$HOME/rate"; fi
     printf '{"resources":{"core":{"limit":5000,"remaining":5000}}}\n'; exit 0;;
-  */actions/jobs/30/logs) name=log30;;
-  */actions/jobs/31/logs) name=log31;;
-  */actions/jobs/32/logs) name=log32;;
-  */actions/jobs/20/logs) [ "$7" = --allow-escape-sequences ] || exit 2; name=log20;;
-  */actions/jobs/21/logs) [ "$7" = --allow-escape-sequences ] || exit 2; name=log21;;
-  */actions/jobs/22/logs) [ "$7" = --allow-escape-sequences ] || exit 2; name=log22;;
+  */actions/jobs/*/logs)
+    [ "$7" = --allow-escape-sequences ] || exit 2
+    id=${6%/logs}; name=log${id##*/}
+    if [ "$name" = log20 ] && [ -f "$HOME/wait-for-sibling" ]; then
+      until [ -f "$HOME/blob-requested" ]; do sleep 0.02; done
+      printf '{"status":"404"}\n'; exit 1
+    fi
+    if [ "$name" = log20 ] && [ -f "$HOME/stall" ]; then exec sleep 9; fi
+    if [ -f "$HOME/slow" ]; then sleep 0.5; fi
+    if [ ! -f "$HOME/$name" ]; then printf '{"status":"404"}\n'; exit 1; fi;;
   */actions/runs/11/attempts/1/jobs\?*) if [ -f "$HOME/jobs11" ]; then name=jobs11; else name=jobs; fi;;
   */actions/runs/10/attempts/1/jobs\?*) name=jobs;;
   */actions/workflows/5/runs\?*) name=runs;;
@@ -1806,6 +1993,8 @@ exec cat "$HOME/$name"
     let matrix = root.join("matrix.json");
     let output = dir.0.join("output");
     let summary = dir.0.join("summary");
+    let last_reach = std::cell::RefCell::new(None::<Value>);
+    let last_timing = std::cell::RefCell::new(None::<Value>);
     let plan = |universe: &[Value], stale_shadow: bool, relay: Option<&std::path::Path>| {
         let current = git(&["rev-parse", "HEAD"]);
         fs::write(&matrix, json!({"include":universe}).to_string()).unwrap();
@@ -1829,7 +2018,7 @@ exec cat "$HOME/$name"
                 "--matrix",
                 "test=matrix.json",
                 "--budget",
-                "180",
+                budget,
                 "--neutral-setup",
                 "test",
                 "--setup-input",
@@ -1855,10 +2044,25 @@ exec cat "$HOME/$name"
         let report: Value =
             serde_json::from_str(out.lines().find_map(|l| l.strip_prefix("report=")).unwrap())
                 .unwrap();
+        let stderr = String::from_utf8(process.stderr).unwrap();
+        // Only a plan that used the hosted service reports its timing, and it
+        // does so exactly when it reports its candidate counts.
+        let timing = plan_timing(&stderr, "dynamic");
+        assert_eq!(
+            timing.is_some(),
+            relay.is_some() && report.get("pass_lookup").is_some()
+        );
+        *last_timing.borrow_mut() = timing;
+        let reach = plan_reach(&stderr, &report);
+        assert_eq!(
+            reach.is_some(),
+            report.get("pass_lookup").is_some(),
+            "{stderr}"
+        );
+        *last_reach.borrow_mut() = reach;
         // The eligibility receipt, not the scheduler's limited job output,
         // carries the matched command clock for the later run report.
-        let receipts: Vec<Value> = String::from_utf8(process.stderr)
-            .unwrap()
+        let receipts: Vec<Value> = stderr
             .lines()
             .filter_map(|s| s.strip_prefix("stoop: ci-plan-v1 "))
             .map(|s| serde_json::from_str(s).unwrap())
@@ -1874,6 +2078,16 @@ exec cat "$HOME/$name"
             assert_eq!(receipt["what_if"], false);
             if row["would_skip"] == true {
                 assert!(leg["commands"][0]["ms"].is_u64(), "{leg}");
+                if mode == "slow" {
+                    let index = row["name"]
+                        .as_str()
+                        .unwrap()
+                        .strip_prefix("Part role-")
+                        .unwrap()
+                        .parse::<usize>()
+                        .unwrap();
+                    assert_eq!(leg["commands"][0]["key"], expected_uses[index]["key"]);
+                }
                 assert!(leg["commands"][0]["key"]
                     .as_str()
                     .unwrap()
@@ -1888,6 +2102,317 @@ exec cat "$HOME/$name"
             .map(|s| serde_json::from_str::<Value>(s).unwrap());
         (report, emitted)
     };
+    if mode == "refused" {
+        let calls = dir.0.join("gh-calls");
+        for (scenario, count, logs) in [
+            ("batch", 0, 0),
+            ("batch-partial", 3, 0),
+            ("batch-no-logs", 3, 3),
+        ] {
+            write_jobs(count);
+            fs::write(&calls, "").unwrap();
+            managed_state.lock().unwrap().begin_plan(scenario);
+            let (report, remaining) = plan(&legs, false, Some(&managed_socket));
+            assert_eq!(remaining.unwrap()["include"], json!(legs));
+            let observed = last_reach.borrow();
+            let reached = observed.as_ref().unwrap();
+            assert_eq!(reached["legs"]["eligible"], 3);
+            assert_eq!(reached["commands"]["eligible"], 3);
+            assert_eq!(reached["legs"]["refused_local"], 3 - count);
+            assert_eq!(reached["keys"]["listed"], count);
+            assert_eq!(reached["github"]["logs"], logs);
+            assert_eq!(reached["legs"]["refused_proof"], logs);
+            assert_eq!(report["pass_lookup"]["revalidation_requests"], 0);
+            let requests = fs::read_to_string(&calls).unwrap();
+            assert_eq!(
+                requests
+                    .lines()
+                    .filter(|line| line.ends_with("/logs"))
+                    .count(),
+                logs
+            );
+            if scenario == "batch-partial" {
+                assert_eq!(reached["keys"]["refused"], 3);
+                assert_eq!(reached["keys"]["complete"], 0);
+            }
+            if scenario == "batch-no-logs" {
+                for row in report["jobs"][0]["legs"].as_array().unwrap() {
+                    assert_eq!(row["reason"], "GitHub job log: not found");
+                }
+                assert_eq!(managed_state.lock().unwrap().blob_reads, 0);
+                // All three candidate rows name one hash. Even on transport
+                // failure only one required transfer may run, and none ran
+                // speculatively before obtaining these receipts.
+                let keys = managed_state.lock().unwrap().batches[0].clone();
+                for (i, key) in keys.iter().enumerate() {
+                    let digest = report["jobs"][0]["legs"][i]["digest"].as_str().unwrap();
+                    fs::write(
+                        dir.0.join(format!("log{}", 20 + i)),
+                        format!("2026-01-01T00:00:00.001Z stoop: ci-pass-v2 test {old} {key} p-{} {digest}\n", "0".repeat(32)),
+                    ).unwrap();
+                }
+                drop(observed);
+                managed_state.lock().unwrap().begin_plan(scenario);
+                let (failed, _) = plan(&legs, false, Some(&managed_socket));
+                assert_eq!(managed_state.lock().unwrap().blob_reads, 1);
+                // The first log cannot finish until a sibling has reached the
+                // relay. A dispatcher that waits for the whole wave deadlocks
+                // until its individual request deadline and fails this check.
+                fs::write(dir.0.join("wait-for-sibling"), "").unwrap();
+                {
+                    let mut state = managed_state.lock().unwrap();
+                    state.begin_plan(scenario);
+                    state.release_log = Some(dir.0.join("blob-requested"));
+                }
+                let (delayed, _) = plan(&legs, false, Some(&managed_socket));
+                fs::remove_file(dir.0.join("wait-for-sibling")).unwrap();
+                assert!(dir.0.join("blob-requested").is_file());
+                assert_eq!(
+                    delayed["jobs"][0]["legs"][0]["reason"],
+                    "GitHub job log: not found"
+                );
+                for i in [1, 2] {
+                    assert_eq!(
+                        delayed["jobs"][0]["legs"][i]["reason"],
+                        "recorded proof unavailable"
+                    );
+                }
+                assert_eq!(managed_state.lock().unwrap().blob_reads, 1);
+                let reach = last_reach.borrow();
+                let reach = reach.as_ref().unwrap();
+                assert_eq!(reach["github"]["logs_unused"], 0);
+                assert_eq!(reach["legs"]["unreached"]["wall"], 0);
+                assert_eq!(reach["legs"]["refused_proof"], 3);
+                for (i, row) in failed["jobs"][0]["legs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                {
+                    assert_eq!(row["reason"], "recorded proof unavailable");
+                    fs::remove_file(dir.0.join(format!("log{}", 20 + i))).unwrap();
+                }
+            }
+            assert!(managed_state.lock().unwrap().uses.is_empty());
+        }
+
+        // The first leg needs the newer log and the original. Another
+        // worker's 404 must neither clear that veto nor mask its diagnostic.
+        let key = managed_state.lock().unwrap().batches[0][0].clone();
+        let mut newer = run.clone();
+        newer["id"] = json!(11);
+        fs::write(dir.0.join("run11"), newer.to_string()).unwrap();
+        fs::write(
+            dir.0.join("runs"),
+            json!({"total_count":2,"workflow_runs":[newer,run]}).to_string(),
+        )
+        .unwrap();
+        write_history("jobs11", 11, 30, 1);
+        fs::write(
+            dir.0.join("log30"),
+            format!("2026-01-01T00:00:00.001Z stoop: run {key}: no pass\n"),
+        )
+        .unwrap();
+        let refused = || {
+            managed_state.lock().unwrap().begin_plan("batch-no-logs");
+            fs::write(&calls, "").unwrap();
+            let (report, remaining) = plan(&legs, false, Some(&managed_socket));
+            assert_eq!(remaining.unwrap()["include"], json!(legs));
+            assert!(managed_state.lock().unwrap().uses.is_empty());
+            let mut requests = fs::read_to_string(&calls)
+                .unwrap()
+                .lines()
+                .filter(|s| s.ends_with("/logs"))
+                .map(|s| s.split('/').nth_back(1).unwrap().parse::<u64>().unwrap())
+                .collect::<Vec<_>>();
+            requests.sort_unstable();
+            (report, requests, last_reach.borrow().clone().unwrap())
+        };
+        let (report, requests, reach) = refused();
+        assert_eq!(requests, [21, 22, 30]);
+        assert_eq!(
+            report["jobs"][0]["legs"][0]["reason"],
+            "later-outcome-unknown"
+        );
+        assert_eq!(
+            report["jobs"][0]["legs"][1]["reason"],
+            "GitHub job log: not found"
+        );
+
+        // With one request left, skip the unaffordable two-log search
+        // without charging it. The next leg gets the only read.
+        let history = reach["github"]["history"].as_u64().unwrap();
+        fs::write(
+            dir.0.join("rate"),
+            json!({"resources":{"core":{
+                "limit": 5000, "remaining": 2500 + history + 1
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let (report, requests, reach) = refused();
+        assert_eq!(requests, [21]);
+        assert_eq!(
+            report["jobs"][0]["legs"][0]["reason"],
+            "GitHub request budget exhausted"
+        );
+        assert_eq!(
+            report["jobs"][0]["legs"][1]["reason"],
+            "GitHub job log: not found"
+        );
+        assert_eq!(reach["commands"]["unreached"]["github_requests"], 2);
+        assert_eq!(reach["commands"]["reached"], 1);
+        assert_eq!(reach["github"]["used"], history + 1);
+        assert_eq!(reach["github"]["used"], reach["github"]["cap"]);
+
+        // A's newer log releases its reservation for the older log. B
+        // now fits both remaining reads; C must not displace it.
+        write_history("jobs11", 11, 30, 2);
+        fs::write(
+            dir.0.join("log31"),
+            "2026-01-01T00:00:00.001Z unrelated step\n",
+        )
+        .unwrap();
+        let allowance = |extra| {
+            fs::write(
+                dir.0.join("rate"),
+                json!({"resources":{"core":{
+                    "limit":5000,"remaining":2500 + history + extra
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        allowance(3_u64);
+        let (report, requests, reach) = refused();
+        assert_eq!(requests, [21, 30, 31]);
+        assert_eq!(
+            report["jobs"][0]["legs"][0]["reason"],
+            "later-outcome-unknown"
+        );
+        assert_eq!(
+            report["jobs"][0]["legs"][1]["reason"],
+            "GitHub job log: not found"
+        );
+        assert_eq!(reach["github"]["used"], history + 3);
+
+        // B's history starts on a remote checkout. A already qualified
+        // on the local checkout and must get its read before B compares.
+        let mut remote: Value =
+            serde_json::from_slice(&fs::read(dir.0.join("jobs11")).unwrap()).unwrap();
+        remote["jobs"].as_array_mut().unwrap().remove(0);
+        remote["total_count"] = json!(1);
+        fs::write(dir.0.join("jobs11"), remote.to_string()).unwrap();
+        newer["head_sha"] = json!("f".repeat(40));
+        fs::write(dir.0.join("run11"), newer.to_string()).unwrap();
+        fs::write(
+            dir.0.join("runs"),
+            json!({"total_count":2,"workflow_runs":[newer,run]}).to_string(),
+        )
+        .unwrap();
+        allowance(2_u64);
+        let (_, requests, reach) = refused();
+        assert_eq!(requests, [20]);
+        let order = fs::read_to_string(&calls).unwrap();
+        assert!(
+            order.find("/actions/jobs/20/logs").unwrap() < order.find("/git/commits/").unwrap(),
+            "{order}"
+        );
+        assert_eq!(reach["github"]["sources"], 1);
+        assert_eq!(reach["github"]["used"], history + 2);
+
+        // An empty terminal index disqualifies the same remote job
+        // without spending any of the GitHub allowance on its checkout.
+        managed_state.lock().unwrap().begin_plan("batch");
+        let (report, _) = plan(&legs, false, Some(&managed_socket));
+        assert_eq!(
+            report["jobs"][0]["legs"][1]["reason"],
+            "no candidate: no usable hosted pass"
+        );
+        assert_eq!(
+            last_reach.borrow().as_ref().unwrap()["github"]["sources"],
+            0
+        );
+    }
+    if mode == "slow" {
+        write_jobs(legs.len());
+        let mut reference = None;
+        for slow in [false, true] {
+            if slow {
+                // 24 serial reads need at least 12 seconds. Eight seconds
+                // of budget leave six for discovery, enough for six waves.
+                fs::write(dir.0.join("slow"), "").unwrap();
+            }
+            managed_state.lock().unwrap().begin_plan("batch");
+            let (report, remaining) = plan(&legs, false, Some(&managed_socket));
+            assert!(remaining.is_none(), "{report}");
+            let rows = &report["jobs"][0]["legs"];
+            if let Some(reference) = &reference {
+                assert_eq!(rows, reference);
+            } else {
+                reference = Some(rows.clone());
+            }
+            let reach = last_reach.borrow();
+            let reach = reach.as_ref().unwrap();
+            assert_eq!(reach["legs"]["unreached"]["wall"], 0);
+            assert_eq!(reach["revalidation"]["omitted_commands"], legs.len());
+            assert_eq!(reach["github"]["logs"], legs.len());
+            if slow {
+                // The latency actually ran. At 500 ms per log, serial
+                // retrieval could never omit more than 12 of these legs.
+                let timing = last_timing.borrow();
+                let ms = timing.as_ref().unwrap()["window_ms"].as_u64().unwrap();
+                assert!(ms >= 3_000, "missing fixture latency: {ms} ms");
+                assert!(ms < 8_000, "over planner budget: {ms} ms");
+            }
+            let state = managed_state.lock().unwrap();
+            assert_eq!(state.uses.len(), legs.len());
+            for (i, notice) in expected_uses.iter().enumerate() {
+                assert_eq!(rows[i]["decision"], "skip");
+                assert_eq!(
+                    rows[i]["log"],
+                    format!(
+                        "https://github.com/example/project/actions/runs/10/job/{}",
+                        20 + i
+                    )
+                );
+                assert_eq!(state.uses.iter().filter(|item| *item == notice).count(), 1);
+            }
+        }
+
+        // Stall the first read to the discovery deadline. The other three
+        // workers have exact timely receipts. They still need a fresh veto
+        // in the remaining quarter, and no second wave may start.
+        fs::write(dir.0.join("stall"), "").unwrap();
+        managed_state.lock().unwrap().begin_plan("batch");
+        let (report, remaining) = plan(&legs, false, Some(&managed_socket));
+        assert_eq!(report["jobs"][0]["legs"][0]["reason"], "budget exhausted");
+        assert_eq!(
+            remaining.unwrap()["include"].as_array().unwrap().len(),
+            legs.len() - 3
+        );
+        let reach = last_reach.borrow();
+        let reach = reach.as_ref().unwrap();
+        assert_eq!(reach["github"]["logs"], 4);
+        assert_eq!(reach["github"]["logs_unused"], 0);
+        assert_eq!(reach["revalidation"]["kept"], 3);
+        assert_eq!(report["pass_lookup"]["revalidation_keys"], 3);
+        let state = managed_state.lock().unwrap();
+        assert_eq!(state.blob_reads, 3);
+        assert_eq!(state.uses.len(), 3);
+        for (i, notice) in expected_uses.iter().enumerate().skip(1).take(3) {
+            assert_eq!(report["jobs"][0]["legs"][i]["decision"], "skip");
+            assert!(state.uses.contains(notice));
+        }
+    }
+    if mode != "recorded" {
+        drop(UnixStream::connect(&socket).unwrap());
+        worker.join().unwrap();
+        drop(UnixStream::connect(&managed_socket).unwrap());
+        managed_worker.join().unwrap();
+        return;
+    }
+
     // The push can be the exact commit the merge group just tested.
     // Only the two checks with source jobs may be omitted on that push.
     let calls = dir.0.join("gh-calls");
@@ -1974,8 +2499,7 @@ exec cat "$HOME/$name"
     }
     write_jobs(2);
 
-    // A prefetched key without a matching job has no reason to follow a
-    // continuation. Its incomplete page must not delay either selected leg.
+    // A leg without a matching job must never enter discovery at all.
     managed_state.lock().unwrap().begin_plan("batch-deferred");
     let (deferred, emitted) = plan(&legs, false, Some(&managed_socket));
     assert_eq!(emitted.unwrap()["include"], json!([legs[2]]));
@@ -1984,8 +2508,8 @@ exec cat "$HOME/$name"
     {
         let mut state = managed_state.lock().unwrap();
         assert_eq!(state.batches.len(), 2);
-        assert_eq!(state.batches[0].len(), 3);
-        assert_eq!(state.batches[1], state.batches[0][..2]);
+        assert_eq!(state.batches[0].len(), 2);
+        assert_eq!(state.batches[1], state.batches[0]);
         assert_eq!(state.uses.len(), 2);
         state.begin_plan("legacy");
     }
@@ -2014,7 +2538,8 @@ exec cat "$HOME/$name"
         "no candidate: no hosted pass from a prior run of this job"
     );
     let requests = fs::read_to_string(calls).unwrap();
-    let logs: Vec<_> = requests.lines().filter(|s| s.ends_with("/logs")).collect();
+    let mut logs: Vec<_> = requests.lines().filter(|s| s.ends_with("/logs")).collect();
+    logs.sort_unstable();
     assert_eq!(
         logs,
         [

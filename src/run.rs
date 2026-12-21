@@ -4393,6 +4393,37 @@ fn verify_outside_restore(
 struct LookupControl {
     abandoned: AtomicBool,
     probe: Mutex<Option<u32>>,
+    /// What the scan of the shared index has done so far. The worker keeps it up to date, so the lookup
+    /// can report it even when it gives up on the worker.
+    #[cfg(unix)]
+    scan: Mutex<ScanCounts>,
+}
+
+#[cfg(unix)]
+impl LookupControl {
+    fn scan_counts(&self) -> ScanCounts {
+        *self.scan.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Note that the index was listed, how long that took, and whether it worked.
+    fn scan_listed(&self, took: Duration, listed: bool) {
+        let mut scan = self.scan.lock().unwrap_or_else(|error| error.into_inner());
+        scan.listed = true;
+        scan.listing_ms = took.as_millis() as u64;
+        if !listed {
+            scan.end = ScanEnd::Failed;
+        }
+    }
+
+    /// Keep what the scan has counted, leaving what the listing recorded as it was.
+    fn record_scan(&self, counts: ScanCounts) {
+        let mut scan = self.scan.lock().unwrap_or_else(|error| error.into_inner());
+        *scan = ScanCounts {
+            listed: scan.listed,
+            listing_ms: scan.listing_ms,
+            ..counts
+        };
+    }
 }
 
 // The proof digest deliberately excludes the replay log. An unavailable
@@ -4779,6 +4810,13 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
                 .ok(),
             None => receive.recv().ok(),
         };
+        #[cfg(unix)]
+        let mut scan_report = ScanReport {
+            control: &control,
+            quiet: cx.o.quiet,
+            deadline,
+            hit: false,
+        };
         let Some(mut result) = result.filter(|_| deadline.is_none_or(|end| Instant::now() < end))
         else {
             control.abandon();
@@ -5014,6 +5052,10 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
                 let proof = &result.lookup.proofs[index];
                 // Retain the exact blob we verified, not the local proof digest.
                 let source = result.shared_origins.remove(&proof.digest());
+                #[cfg(unix)]
+                {
+                    scan_report.hit = source.is_some();
+                }
                 (runtime.report.origin, runtime.matched_shared_hash) = source
                     .map(|source| (source.origin, source.proof_hash))
                     .unzip();
@@ -5022,6 +5064,81 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
         });
         return Some(result.lookup);
     }
+}
+
+/// Report each scan on exit, including retries after a rejected log or output transfer.
+/// A worker's provisional match is not a hit until the caller accepts it.
+#[cfg(unix)]
+struct ScanReport<'a> {
+    control: &'a LookupControl,
+    quiet: bool,
+    deadline: Option<Instant>,
+    hit: bool,
+}
+
+#[cfg(unix)]
+impl Drop for ScanReport<'_> {
+    fn drop(&mut self) {
+        if !self.quiet && env_switch("GITHUB_ACTIONS", true) {
+            report_pass_lookup(self);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn report_pass_lookup(report: &ScanReport<'_>) {
+    #[derive(serde::Serialize)]
+    struct Line {
+        rows: u64,
+        seeds: u64,
+        views_exact: u64,
+        views_empty: u64,
+        views_primary: u64,
+        views_unknown: u64,
+        prefiltered: u64,
+        deferred: u64,
+        proof_downloads: u64,
+        listing_ms: u64,
+        scan_ms: u64,
+        incomplete: bool,
+        outcome: &'static str,
+    }
+    let counts = report.control.scan_counts();
+    if !counts.listed {
+        return;
+    }
+    let incomplete = report.control.abandoned.load(Ordering::SeqCst);
+    let outcome = if report.hit {
+        "hit"
+    } else if incomplete
+        || counts.end == ScanEnd::Budget
+        || report.deadline.is_some_and(|end| Instant::now() >= end)
+    {
+        "budget"
+    } else if counts.end == ScanEnd::Failed {
+        "error"
+    } else {
+        "miss"
+    };
+    let line = Line {
+        rows: counts.rows,
+        seeds: counts.seeds,
+        views_exact: counts.views_exact,
+        views_empty: counts.views_empty,
+        views_primary: counts.views_primary,
+        views_unknown: counts.views_unknown,
+        prefiltered: counts.prefiltered,
+        deferred: counts.deferred,
+        proof_downloads: counts.proof_downloads,
+        listing_ms: counts.listing_ms,
+        scan_ms: counts.scan_ms,
+        incomplete,
+        outcome,
+    };
+    eprintln!(
+        "stoop: pass-lookup-v1 {}",
+        serde_json::to_string(&line).expect("lookup counts serialize")
+    );
 }
 
 fn stored_proof(store: &Store, key: &str, digest: &str) -> Option<Proof> {
@@ -5308,11 +5425,85 @@ fn publish_shared(
         .map_err(|error| SharedPublishError::Failed(error.to_string()))
 }
 
+/// What a lookup's scan of the shared index did, as counts and milliseconds only. The one line the lookup
+/// prints carries nothing else.
+#[cfg(unix)]
+#[derive(Clone, Copy, Default)]
+struct ScanCounts {
+    /// The index was listed: the lookup consulted the shared passes at all.
+    listed: bool,
+    rows: u64,
+    /// Rows checked in full because their path list had no view: the first recording of each path list,
+    /// and every row when the ignore rules could not be read.
+    seeds: u64,
+    views_exact: u64,
+    views_empty: u64,
+    views_primary: u64,
+    views_unknown: u64,
+    /// Rows ruled out by a view without a download.
+    prefiltered: u64,
+    /// Rows a view put off until every other row had been tried.
+    deferred: u64,
+    proof_downloads: u64,
+    listing_ms: u64,
+    scan_ms: u64,
+    end: ScanEnd,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum ScanEnd {
+    /// A row went to the worker, or nothing has asked for the next one yet.
+    #[default]
+    Open,
+    /// Every row was looked at.
+    Exhausted,
+    /// The lookup ran out of time, or was abandoned.
+    Budget,
+    /// The pass service failed a request.
+    Failed,
+}
+
+/// The message of the error that ends a scan which ran out of time.
+#[cfg(unix)]
+const DISCOVERY_BUDGET: &str = "shared discovery budget exhausted";
+
+#[cfg(unix)]
+fn discovery_budget() -> crate::pass::CallError {
+    crate::pass::CallError {
+        code: "unavailable".into(),
+        message: DISCOVERY_BUDGET.into(),
+    }
+}
+
+/// What the scan knows of one path list: its entries, from a recording that passed every check up to the
+/// comparison of its inputs, and, once another row of the same path list turns up, what the disk lets it
+/// be.
+#[cfg(unix)]
+struct PathsetViewState {
+    paths: Vec<crate::pass::PathEntry>,
+    view: Option<crate::proof::PathsetView>,
+    /// How many downloads had finished when the files were read. A later download took time they could
+    /// change in.
+    read_at: u64,
+}
+
 #[cfg(unix)]
 struct SharedCandidates {
     entries: std::vec::IntoIter<crate::pass::Candidate>,
+    /// Rows a view could neither rule out nor confirm, tried once every other row has been.
+    deferred: Vec<crate::pass::Candidate>,
+    second: Option<std::vec::IntoIter<crate::pass::Candidate>>,
     remaining: usize,
     rejection: Option<(&'static str, &'static str)>,
+    /// Every path list a verified recording has shown the scan, by pathset ID. The disk is read for one
+    /// only when a second row of it needs a verdict: a recording that matches ends the scan, and a path
+    /// list with a single row is never asked about again.
+    pathsets: HashMap<String, PathsetViewState>,
+    observations: crate::input::Observations,
+    /// The current rules, as a recording stores them. `None` once they could not be read.
+    ignore: Option<Option<Ignore>>,
+    counts: ScanCounts,
 }
 
 #[cfg(unix)]
@@ -5347,6 +5538,7 @@ impl SharedCandidates {
         existing: &BTreeSet<String>,
         vetoes: &mut HashMap<String, crate::pass::Origin>,
     ) -> Self {
+        let rows = candidates.len() as u64;
         // Never try a recording before the entire index, including vetoes,
         // has been read. Numeric run ids are a preference, not evidence.
         for candidate in &candidates {
@@ -5371,11 +5563,22 @@ impl SharedCandidates {
         });
         Self {
             entries: candidates.into_iter(),
+            deferred: Vec::new(),
+            second: None,
             remaining: (2 * crate::pass::MAX_BLOB_SIZE) as usize,
             rejection: None,
+            pathsets: HashMap::new(),
+            observations: crate::input::Observations::new(),
+            ignore: None,
+            counts: ScanCounts {
+                rows,
+                ..ScanCounts::default()
+            },
         }
     }
 
+    /// The next recording that passes every check up to the comparison of its inputs, with the lookup's
+    /// own counts brought up to date.
     fn next(
         &mut self,
         client: &crate::pass::Client,
@@ -5385,31 +5588,82 @@ impl SharedCandidates {
         deadline: Option<Instant>,
         control: &LookupControl,
     ) -> Result<Option<(Proof, SharedSource)>, crate::pass::CallError> {
-        let mut last_miss: Option<(String, String)> = None;
-        for candidate in &mut self.entries {
-            if control.abandoned.load(Ordering::SeqCst)
-                || deadline.is_some_and(|end| Instant::now() >= end)
+        let started = Instant::now();
+        let found = self.advance(client, key, o, root, deadline, control);
+        self.counts.scan_ms = self
+            .counts
+            .scan_ms
+            .saturating_add(started.elapsed().as_millis() as u64);
+        self.counts.end = match &found {
+            Ok(Some(_)) => ScanEnd::Open,
+            Ok(None) => ScanEnd::Exhausted,
+            Err(error)
+                if error.message == DISCOVERY_BUDGET
+                    || control.abandoned.load(Ordering::SeqCst)
+                    || deadline.is_some_and(|end| Instant::now() >= end) =>
             {
-                return Err(crate::pass::CallError {
-                    code: "unavailable".into(),
-                    message: "shared discovery budget exhausted".into(),
-                });
+                ScanEnd::Budget
             }
-            // An absence marker and a byte hash can share a pathset ID.
-            // Only the same recorded content commits to the same observation.
-            if last_miss.as_ref().is_some_and(|(id, content)| {
-                *id == candidate.pathset.id && *content == candidate.content
-            }) {
-                continue;
+            Err(_) => ScanEnd::Failed,
+        };
+        control.record_scan(self.counts);
+        found
+    }
+
+    fn advance(
+        &mut self,
+        client: &crate::pass::Client,
+        key: &str,
+        o: &Opts,
+        root: &Path,
+        deadline: Option<Instant>,
+        control: &LookupControl,
+    ) -> Result<Option<(Proof, SharedSource)>, crate::pass::CallError> {
+        let out_of_time = || {
+            control.abandoned.load(Ordering::SeqCst)
+                || deadline.is_some_and(|end| Instant::now() >= end)
+        };
+        loop {
+            let (candidate, second_pass) = match self.entries.next() {
+                Some(candidate) => (candidate, false),
+                None => match self
+                    .second
+                    .get_or_insert_with(|| std::mem::take(&mut self.deferred).into_iter())
+                    .next()
+                {
+                    Some(candidate) => (candidate, true),
+                    None => return Ok(None),
+                },
+            };
+            if out_of_time() {
+                return Err(discovery_budget());
             }
-            // Files can change while a download or a probe is in flight.
-            last_miss = None;
+            match self.verdict(&candidate, root, o, &out_of_time)? {
+                Some(crate::proof::Admit::Never) => {
+                    self.counts.prefiltered += 1;
+                    self.rejection
+                        .get_or_insert(("input", "shared input or prior changed"));
+                    continue;
+                }
+                Some(crate::proof::Admit::Later) if !second_pass => {
+                    self.counts.deferred += 1;
+                    self.deferred.push(candidate);
+                    continue;
+                }
+                Some(_) => {}
+                None => self.counts.seeds += 1,
+            }
             let pass = candidate.pass;
             let mut blob = SharedBlobBudget {
                 bytes: Vec::new(),
                 remaining: &mut self.remaining,
             };
+            self.counts.proof_downloads += 1;
+            control.record_scan(self.counts);
             client.get_blob(&pass.proof_hash, &mut blob, deadline)?;
+            // The next view must see an index or ignore rule changed during this transfer.
+            self.observations = crate::input::Observations::new();
+            self.ignore = None;
             self.rejection
                 .get_or_insert(("other", "unusable shared recording"));
             let Some(recording) = Proof::from_shared(&blob.bytes) else {
@@ -5435,32 +5689,101 @@ impl SharedCandidates {
             if pathset.id != candidate.pathset.id || content != candidate.content {
                 continue;
             }
-            let current = match crate::proof::pathset_content(root, &proof) {
-                Ok(current) => current,
-                Err(cause) => {
-                    self.rejection = Some(("input", cause.reason()));
-                    continue;
+            // Only a recording that got this far vouches for its path list.
+            self.pathsets
+                .entry(pathset.id)
+                .or_insert_with(|| PathsetViewState {
+                    paths: pathset.paths,
+                    view: None,
+                    read_at: 0,
+                });
+            match crate::proof::pathset_content(root, &proof) {
+                Ok(current) if current == content => {
+                    return Ok(Some((
+                        proof,
+                        SharedSource {
+                            origin: pass.origin,
+                            proof_hash: pass.proof_hash,
+                            output_packs: recording.output_packs,
+                        },
+                    )));
                 }
-            };
-            if current != content {
-                self.rejection = Some(("input", "shared input or prior changed"));
-                // Listing identities also depend on the recording's ignore
-                // rules, which are absent from the candidate index.
-                if !pathset.paths.iter().any(|item| item.listed) {
-                    last_miss = Some((pathset.id, content));
-                }
-                continue;
+                Ok(_) => self.rejection = Some(("input", "shared input or prior changed")),
+                Err(cause) => self.rejection = Some(("input", cause.reason())),
             }
-            return Ok(Some((
-                proof,
-                SharedSource {
-                    origin: pass.origin,
-                    proof_hash: pass.proof_hash,
-                    output_packs: recording.output_packs,
-                },
-            )));
         }
-        Ok(None)
+    }
+
+    /// What the view of the row's path list says of it, or `None` when no recording has vouched for the
+    /// path list yet, or the disk cannot be read for it.
+    fn verdict(
+        &mut self,
+        candidate: &crate::pass::Candidate,
+        root: &Path,
+        o: &Opts,
+        out_of_time: &dyn Fn() -> bool,
+    ) -> Result<Option<crate::proof::Admit>, crate::pass::CallError> {
+        let id = candidate.pathset.id.as_str();
+        let Some(state) = self.pathsets.get(id) else {
+            return Ok(None);
+        };
+        let admit = state
+            .view
+            .as_ref()
+            .map(|view| view.admit(&candidate.content));
+        // Files can change while a download or a probe is in flight, so a row is only ruled out by files
+        // read after the last download. A row let through is compared in full in any case.
+        if admit.is_some_and(|admit| {
+            admit != crate::proof::Admit::Never || state.read_at == self.counts.proof_downloads
+        }) {
+            return Ok(admit);
+        }
+        self.observe(id, root, o, out_of_time)?;
+        Ok(self
+            .pathsets
+            .get(id)
+            .and_then(|state| state.view.as_ref())
+            .map(|view| view.admit(&candidate.content)))
+    }
+
+    /// Read the disk for a path list and keep what it can have. Without the current ignore rules there is
+    /// no view, and every row of the path list is checked in full.
+    fn observe(
+        &mut self,
+        id: &str,
+        root: &Path,
+        o: &Opts,
+        out_of_time: &dyn Fn() -> bool,
+    ) -> Result<(), crate::pass::CallError> {
+        let ignore = self.ignore.get_or_insert_with(|| {
+            let patterns = crate::ignore::catalog_ignore(root, &o.ignore, &o.transient)
+                .ok()?
+                .patterns();
+            Some(Ignore::recorded(Some(patterns.as_slice())))
+        });
+        let (Some(ignore), Some(state)) = (ignore.as_ref(), self.pathsets.get_mut(id)) else {
+            return Ok(());
+        };
+        let Some(view) = crate::proof::pathset_view(
+            root,
+            &state.paths,
+            ignore,
+            &mut self.observations,
+            out_of_time,
+        ) else {
+            return Err(discovery_budget());
+        };
+        match &view {
+            crate::proof::PathsetView::Exact(contents) if contents.is_empty() => {
+                self.counts.views_empty += 1
+            }
+            crate::proof::PathsetView::Exact(_) => self.counts.views_exact += 1,
+            crate::proof::PathsetView::Primary(_) => self.counts.views_primary += 1,
+            crate::proof::PathsetView::Unknown => self.counts.views_unknown += 1,
+        }
+        state.view = Some(view);
+        state.read_at = self.counts.proof_downloads;
+        Ok(())
     }
 }
 
@@ -6102,13 +6425,18 @@ fn lookup_worker(
                 });
                 let next = (|| {
                     if let Some(first) = first_page.take() {
-                        let rows = client.candidates_from(key, first, discovery_end)?;
+                        let listing = Instant::now();
+                        let rows = client.candidates_from(key, first, discovery_end);
+                        control.scan_listed(listing.elapsed(), rows.is_ok());
+                        let rows = rows?;
                         #[cfg(target_os = "linux")]
                         {
                             hosted_snapshot = Some(peer::race::snapshot(&rows));
                         }
                         let existing = proofs.iter().map(|p| p.signature(key)).collect();
-                        shared = Some(SharedCandidates::new(rows, &existing, &mut vetoes));
+                        let cursor = SharedCandidates::new(rows, &existing, &mut vetoes);
+                        control.record_scan(cursor.counts);
+                        shared = Some(cursor);
                         proofs.retain(|p| !vetoes.contains_key(&p.signature(key)));
                     }
                     match &mut shared {
@@ -9882,10 +10210,19 @@ mod tests {
                 let mut first = candidates[0].clone();
                 first.pass.signature = other.signature(key);
                 first.pass.proof_hash = hash.clone();
-                first.pass.origin.run_id = "43".into();
+                first.pass.origin.run_id = "44".into();
                 first.content = content;
                 blobs.insert(hash, bytes);
+                // A recording of the same path list with a content that neither state of `optional`
+                // gives. Once the first has been compared, the view of the path list rules this one
+                // out, so nothing is asked for its blob.
+                let mut third = candidates[0].clone();
+                third.pass.signature = format!("s-{:064x}", 3);
+                third.pass.proof_hash = format!("{:064x}", 3);
+                third.pass.origin.run_id = "43".into();
+                third.content = format!("c-{:064x}", 3);
                 candidates.push(first);
+                candidates.push(third);
                 candidates.sort_by(|a, b| a.pass.signature.cmp(&b.pass.signature));
             }
             let server = std::thread::spawn(move || {
@@ -12009,6 +12346,754 @@ mod maintenance_guard_tests {
             drop(guard);
             assert_eq!(std::env::var("GIT_CONFIG_COUNT").unwrap(), value);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod discovery_scan_tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::AtomicUsize;
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    /// A checkout in a temporary directory.
+    struct Checkout {
+        dir: PathBuf,
+        root: PathBuf,
+    }
+
+    impl Checkout {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "stoop-scan-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let root = dir.join("root");
+            std::fs::create_dir_all(&root).unwrap();
+            Self { dir, root }
+        }
+
+        fn write(&self, path: &str, bytes: &str) {
+            let target = self.root.join(path);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(target, bytes).unwrap();
+        }
+
+        fn git(&self) {
+            let status = Command::new("git")
+                .current_dir(&self.root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["init", "-q"])
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+    }
+
+    impl Drop for Checkout {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn argv() -> Vec<OsString> {
+        vec![OsString::from("echo"), OsString::from("ok")]
+    }
+
+    fn key() -> String {
+        default_key(&argv(), "", None)
+    }
+
+    fn opts() -> Opts {
+        Opts {
+            argv: argv(),
+            ..Opts::default()
+        }
+    }
+
+    /// The id of a plain file holding `bytes`.
+    fn held(bytes: &str) -> String {
+        format!("f:{}", blake3::hash(bytes.as_bytes()).to_hex())
+    }
+
+    /// A recording that read each of `inputs`, as (path, id).
+    fn recording(inputs: &[(&str, &str)]) -> Proof {
+        let mut proof: Proof = serde_json::from_value(serde_json::json!({
+            "created": now(), "argv": ["echo", "ok"], "cwd": "", "env": {}, "inputs": []
+        }))
+        .unwrap();
+        for (path, id) in inputs {
+            proof.inputs.push(Input {
+                path: (*path).into(),
+                id: (*id).into(),
+                oid: None,
+                oid_basis: None,
+            });
+        }
+        proof
+    }
+
+    /// One row of the index, and the blob that backs it when the relay is meant to have one.
+    #[derive(Clone)]
+    struct Row {
+        candidate: crate::pass::Candidate,
+        blob: Option<(String, Vec<u8>)>,
+    }
+
+    impl Row {
+        /// A recording the relay serves.
+        fn served(proof: &Proof, run: u64) -> Self {
+            let (pathset, content) = proof.shared_index().unwrap();
+            let blob_hash = blake3::hash(&serde_json::to_vec(&pathset.paths).unwrap())
+                .to_hex()
+                .to_string();
+            let bytes = proof.shared_bytes(&argv(), None);
+            let proof_hash = blake3::hash(&bytes).to_hex().to_string();
+            Self {
+                candidate: crate::pass::Candidate {
+                    pass: crate::pass::Pass {
+                        signature: proof.signature(&key()),
+                        proof_hash: proof_hash.clone(),
+                        origin: crate::pass::Origin {
+                            run_id: run.to_string(),
+                            run_attempt: 1,
+                        },
+                        contested_by: None,
+                    },
+                    pr_checkout: None,
+                    producers: Vec::new(),
+                    pathset: crate::pass::PathsetRef {
+                        id: pathset.id,
+                        blob_hash,
+                    },
+                    content,
+                },
+                blob: Some((proof_hash, bytes)),
+            }
+        }
+
+        /// A row of the same path list as `like` with a content of its own, which nothing serves. A scan
+        /// that asks for its blob fails.
+        fn dead(like: &Row, n: u64, run: u64) -> Self {
+            let mut row = like.clone();
+            row.candidate.pass.signature = format!("s-{n:064x}");
+            row.candidate.pass.proof_hash = format!("{n:064x}");
+            row.candidate.pass.origin.run_id = run.to_string();
+            row.candidate.content = format!("c-{n:064x}");
+            row.blob = None;
+            row
+        }
+
+        fn contested(mut self) -> Self {
+            self.candidate.pass.contested_by = Some(crate::pass::Origin {
+                run_id: "999".into(),
+                run_attempt: 1,
+            });
+            self
+        }
+
+        fn hash(&self) -> String {
+            self.candidate.pass.proof_hash.clone()
+        }
+
+        fn content(&self) -> String {
+            self.candidate.content.clone()
+        }
+    }
+
+    /// A pass service that holds some rows and counts the blobs it is asked for.
+    struct Relay {
+        socket: PathBuf,
+        reads: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Relay {
+        /// `on_read` runs on the relay's thread, before it answers, each time a blob is first asked for.
+        fn serve(dir: &Path, rows: &[Row], on_read: impl Fn(&str) + Send + 'static) -> Self {
+            let socket = dir.join("relay.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let mut candidates: Vec<_> = rows.iter().map(|row| row.candidate.clone()).collect();
+            candidates.sort_by(|a, b| a.pass.signature.cmp(&b.pass.signature));
+            let blobs: HashMap<String, Vec<u8>> =
+                rows.iter().filter_map(|row| row.blob.clone()).collect();
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (served, halted) = (Arc::clone(&reads), Arc::clone(&stop));
+            let thread = std::thread::spawn(move || {
+                while !halted.load(Ordering::Relaxed) {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
+                        Err(error) => panic!("scan relay accept: {error}"),
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let Ok(request) = crate::pass::read_frame::<crate::pass::Request>(&mut stream)
+                    else {
+                        continue;
+                    };
+                    let response = match request {
+                        crate::pass::Request::Candidates { cursor, .. } => {
+                            let page = crate::pass::MAX_CANDIDATES_PER_PAGE;
+                            let mut rows: Vec<_> = candidates
+                                .iter()
+                                .filter(|row| {
+                                    cursor
+                                        .as_ref()
+                                        .is_none_or(|after| row.pass.signature > *after)
+                                })
+                                .take(page + 1)
+                                .cloned()
+                                .collect();
+                            let next_cursor = (rows.len() > page).then(|| {
+                                rows.truncate(page);
+                                rows.last().unwrap().pass.signature.clone()
+                            });
+                            crate::pass::Response::Candidates {
+                                candidates: rows,
+                                next_cursor,
+                            }
+                        }
+                        crate::pass::Request::BlobGet {
+                            hash,
+                            offset,
+                            length,
+                        } => {
+                            if offset == 0 {
+                                served.lock().unwrap().push(hash.clone());
+                                on_read(&hash);
+                            }
+                            match blobs.get(&hash) {
+                                Some(blob) => {
+                                    let start = offset as usize;
+                                    let end = (start + length as usize).min(blob.len());
+                                    crate::pass::Response::Blob {
+                                        hash,
+                                        offset,
+                                        total: blob.len() as u64,
+                                        data: crate::pass::encode_chunk(&blob[start..end]),
+                                    }
+                                }
+                                None => crate::pass::Response::Error {
+                                    code: "missing".into(),
+                                    message: "missing".into(),
+                                },
+                            }
+                        }
+                        _ => crate::pass::Response::Error {
+                            code: "unsupported".into(),
+                            message: "unsupported".into(),
+                        },
+                    };
+                    let _ = crate::pass::write_frame(&mut stream, &response);
+                }
+            });
+            Self {
+                socket,
+                reads,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        fn client(&self) -> crate::pass::Client {
+            crate::pass::Client::for_test(self.socket.clone())
+        }
+
+        fn reads(&self) -> Vec<String> {
+            self.reads.lock().unwrap().clone()
+        }
+
+        /// The scan over everything the relay holds, with the vetoes it reads.
+        fn scan(&self) -> (SharedCandidates, HashMap<String, crate::pass::Origin>) {
+            let rows = self.client().candidates(&key(), None).unwrap();
+            let mut vetoes = HashMap::new();
+            let scan = SharedCandidates::new(rows, &BTreeSet::new(), &mut vetoes);
+            (scan, vetoes)
+        }
+    }
+
+    impl Drop for Relay {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// Ask the scan for its next row, as the worker does, and name it by its content.
+    fn next(
+        scan: &mut SharedCandidates,
+        relay: &Relay,
+        root: &Path,
+    ) -> Result<Option<String>, crate::pass::CallError> {
+        Ok(scan
+            .next(
+                &relay.client(),
+                &key(),
+                &opts(),
+                root,
+                None,
+                &LookupControl::default(),
+            )?
+            .map(|(proof, _)| proof.shared_index().unwrap().1))
+    }
+
+    #[test]
+    fn a_thousand_rows_over_three_path_lists_cost_one_download_each_and_the_match() {
+        for matching in [true, false] {
+            let checkout = Checkout::new();
+            checkout.write("a", if matching { "match" } else { "nothing matches" });
+            // Three path lists: each reads `a` and one other name, which the checkout does not have.
+            let lists = ["b", "c", "d"];
+            let mut rows: Vec<Row> = (0..999u64)
+                .map(|n| {
+                    let other = lists[(n % 3) as usize];
+                    let a = held(&format!("version {n}"));
+                    Row::served(&recording(&[("a", &a), (other, "a")]), 5000 - n)
+                })
+                .collect();
+            let mut want = None;
+            if matching {
+                let last = Row::served(&recording(&[("a", &held("match")), ("d", "a")]), 1);
+                want = Some(last.content());
+                rows.push(last);
+            } else {
+                rows.push(Row::served(
+                    &recording(&[("a", &held("version last")), ("d", "a")]),
+                    1,
+                ));
+            }
+            assert_eq!(rows.len(), 1000);
+            let relay = Relay::serve(&checkout.dir, &rows, |_| {});
+            let (mut scan, _) = relay.scan();
+            let started = Instant::now();
+            let found = next(&mut scan, &relay, &checkout.root).unwrap();
+            let took = started.elapsed();
+            assert_eq!(found, want);
+            let reads = relay.reads();
+            if matching {
+                // The first row of each path list, and the match.
+                assert_eq!(reads.len(), 4);
+                assert_eq!(reads[3], rows[999].hash());
+            } else {
+                assert_eq!(reads.len(), 3);
+                assert_eq!(scan.counts.prefiltered, 997);
+            }
+            assert_eq!(scan.counts.seeds, 3);
+            assert_eq!(scan.counts.views_exact, 3);
+            assert_eq!(scan.counts.proof_downloads as usize, reads.len());
+            assert_eq!(scan.counts.rows, 1000);
+            eprintln!(
+                "1000 rows, matching={matching}: {} downloads, {} prefiltered, {took:?}",
+                reads.len(),
+                scan.counts.prefiltered
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_the_view_rules_out_is_never_asked_for() {
+        let checkout = Checkout::new();
+        checkout.write("a", "now");
+        let seed = Row::served(&recording(&[("a", &held("then"))]), 30);
+        let rows = vec![
+            seed.clone(),
+            Row::dead(&seed, 1, 20),
+            Row::dead(&seed, 2, 10),
+        ];
+        let relay = Relay::serve(&checkout.dir, &rows, |_| {});
+        let (mut scan, _) = relay.scan();
+        assert_eq!(next(&mut scan, &relay, &checkout.root).unwrap(), None);
+        assert_eq!(relay.reads(), [seed.hash()]);
+        assert_eq!(scan.counts.prefiltered, 2);
+        assert_eq!(scan.counts.proof_downloads, 1);
+        assert_eq!(
+            scan.rejection,
+            Some(("input", "shared input or prior changed"))
+        );
+    }
+
+    #[test]
+    fn a_recording_that_matches_is_handed_over_before_its_path_list_is_read() {
+        let checkout = Checkout::new();
+        checkout.write("a", "now");
+        let matching = Row::served(&recording(&[("a", &held("now"))]), 30);
+        let rows = vec![matching.clone(), Row::dead(&matching, 1, 20)];
+        let relay = Relay::serve(&checkout.dir, &rows, |_| {});
+        let (mut scan, _) = relay.scan();
+        assert_eq!(
+            next(&mut scan, &relay, &checkout.root).unwrap(),
+            Some(matching.content())
+        );
+        // A match ends the scan, so reading the disk for the rest of its path list would be wasted.
+        assert!(scan.pathsets.values().all(|state| state.view.is_none()));
+        assert_eq!(scan.counts.views_exact, 0);
+        // The worker turned it down and asked for another row: now the path list is read, and the row,
+        // which has a content the disk cannot give, is ruled out.
+        assert_eq!(next(&mut scan, &relay, &checkout.root).unwrap(), None);
+        assert_eq!(scan.counts.views_exact, 1);
+        // The dead row has the same path list and a content nothing gives, so it was ruled out unread.
+        assert_eq!(scan.counts.prefiltered, 1);
+        assert_eq!(relay.reads(), [matching.hash()]);
+        assert_eq!(scan.counts.proof_downloads, 1);
+        assert_eq!(scan.counts.rows, 2);
+    }
+
+    #[test]
+    fn a_recording_of_another_command_seeds_no_view() {
+        let checkout = Checkout::new();
+        checkout.write("a", "now");
+        let then = held("then");
+        let inputs = [("a", then.as_str())];
+        let genuine = Row::served(&recording(&inputs), 20);
+        // The path list and content of the genuine row, recorded for another command.
+        let mut other_command = recording(&inputs);
+        other_command.argv[1] = "forged".into();
+        let forged = {
+            let mut row = Row::served(&other_command, 30);
+            row.candidate.pass.signature = format!("s-{:064x}", 7);
+            row
+        };
+        assert_eq!(forged.content(), genuine.content());
+        let other = Row::served(&recording(&[("a", &held("other"))]), 10);
+        let rows = vec![forged.clone(), genuine.clone(), other.clone()];
+        let relay = Relay::serve(&checkout.dir, &rows, |_| {});
+        let (mut scan, _) = relay.scan();
+        assert_eq!(next(&mut scan, &relay, &checkout.root).unwrap(), None);
+        // The forged row is read and refused, and no view comes of it: the genuine row, read next, is
+        // still the path list's first. Only then is the last row ruled out, unread.
+        assert_eq!(relay.reads(), [forged.hash(), genuine.hash()]);
+        assert_eq!(scan.counts.seeds, 2);
+        assert_eq!(scan.counts.views_exact, 1);
+        assert_eq!(scan.counts.prefiltered, 1);
+    }
+
+    #[test]
+    fn a_path_list_naming_a_parent_directory_rules_out_every_later_row_unread() {
+        let checkout = Checkout::new();
+        let first = Row::served(&recording(&[("../outside", &held("x"))]), 30);
+        let rows = vec![
+            first.clone(),
+            Row::served(&recording(&[("../outside", &held("y"))]), 20),
+            Row::served(&recording(&[("../outside", &held("z"))]), 10),
+        ];
+        let relay = Relay::serve(&checkout.dir, &rows, |_| {});
+        let (mut scan, _) = relay.scan();
+        assert_eq!(next(&mut scan, &relay, &checkout.root).unwrap(), None);
+        assert_eq!(relay.reads(), [first.hash()]);
+        assert_eq!(scan.counts.views_empty, 1);
+        assert_eq!(scan.counts.prefiltered, 2);
+        // The first row says why, and the rest do not take that from it.
+        assert_eq!(
+            scan.rejection,
+            Some(("input", crate::proof::PathsetError::ParentPath.reason()))
+        );
+    }
+
+    #[test]
+    fn a_row_with_the_right_path_list_and_content_but_the_wrong_proof_is_read_and_refused() {
+        let checkout = Checkout::new();
+        checkout.write("a", "now");
+        let seed = Row::served(&recording(&[("a", &held("then"))]), 30);
+        let matching = Row::served(&recording(&[("a", &held("now"))]), 10);
+        // Claims the content the disk has now and is backed by a recording of another command.
+        let mut other_command = recording(&[("a", &held("now"))]);
+        other_command.argv[1] = "forged".into();
+        let forged = {
+            let backing = Row::served(&other_command, 20);
+            let mut row = backing.clone();
+            row.candidate.pass.signature = format!("s-{:064x}", 7);
+            row
+        };
+        let rows = vec![seed.clone(), forged.clone(), matching.clone()];
+        let relay = Relay::serve(&checkout.dir, &rows, |_| {});
+        let (mut scan, _) = relay.scan();
+        assert_eq!(
+            next(&mut scan, &relay, &checkout.root).unwrap(),
+            Some(matching.content())
+        );
+        assert_eq!(relay.reads(), [seed.hash(), forged.hash(), matching.hash()]);
+        assert_eq!(scan.counts.prefiltered, 0);
+    }
+
+    #[test]
+    fn a_view_does_not_vouch_for_a_row_a_changed_file_has_already_moved() {
+        let checkout = Checkout::new();
+        checkout.write("a", "b state");
+        let seed = Row::served(&recording(&[("a", &held("seed state"))]), 30);
+        // Matches the file as the view saw it, not as it is by the time the row is read.
+        let old = Row::served(&recording(&[("a", &held("b state"))]), 20);
+        let rows = vec![seed.clone(), old.clone()];
+        let moved = checkout.root.join("a");
+        let hash = old.hash();
+        let relay = Relay::serve(&checkout.dir, &rows, move |read| {
+            if read == hash {
+                std::fs::write(&moved, "a state").unwrap();
+            }
+        });
+        let (mut scan, _) = relay.scan();
+        assert_eq!(next(&mut scan, &relay, &checkout.root).unwrap(), None);
+        // The row was let through by the view and refused by the comparison against the disk.
+        assert_eq!(relay.reads(), [seed.hash(), old.hash()]);
+        assert_eq!(scan.counts.prefiltered, 0);
+    }
+
+    #[test]
+    fn a_view_is_read_again_before_it_rules_a_row_out_after_a_download() {
+        let checkout = Checkout::new();
+        checkout.write("a", "old state");
+        let list = |state: &str| recording(&[("a", &held(state)), ("b", "a")]);
+        // The first row only teaches the scan the path list.
+        let first = Row::served(&list("seed"), 30);
+        // The disk gives this content when the view of the path list is read, so the row is let through.
+        let second = Row::served(&list("old state"), 20);
+        // And this one is what the file becomes while the second row is being read.
+        let third = Row::served(&list("new state"), 10);
+        let rows = vec![first.clone(), second.clone(), third.clone()];
+        let moved = checkout.root.join("a");
+        let hash = second.hash();
+        let relay = Relay::serve(&checkout.dir, &rows, move |read| {
+            if read == hash {
+                std::fs::write(&moved, "new state").unwrap();
+            }
+        });
+        let (mut scan, _) = relay.scan();
+        assert_eq!(
+            next(&mut scan, &relay, &checkout.root).unwrap(),
+            Some(third.content())
+        );
+        assert_eq!(relay.reads(), [first.hash(), second.hash(), third.hash()]);
+        // The view made for the second row ruled the third out, until a download had passed. Then it
+        // was made again, and let the third through.
+        assert_eq!(scan.counts.views_exact, 2);
+        assert_eq!(scan.counts.prefiltered, 0);
+    }
+
+    #[test]
+    fn a_download_can_change_which_files_git_tracks_without_changing_their_bytes() {
+        let checkout = Checkout::new();
+        checkout.git();
+        checkout.write("a", "unchanged");
+        assert!(Command::new("git")
+            .current_dir(&checkout.root)
+            .args(["add", "--", "a"])
+            .status()
+            .unwrap()
+            .success());
+        let seed = Row::served(&recording(&[("a", &held("old"))]), 40);
+        let other = Row::served(&recording(&[("b", &held("other"))]), 20);
+        let untracked = Row::served(&recording(&[("a", "a")]), 10);
+        let rows = [
+            seed.clone(),
+            Row::dead(&seed, 31, 30),
+            other.clone(),
+            untracked.clone(),
+        ];
+        let index = checkout.root.join(".git/index");
+        let hash = other.hash();
+        let relay = Relay::serve(&checkout.dir, &rows, move |read| {
+            if read == hash {
+                std::fs::remove_file(&index).unwrap();
+            }
+        });
+        let (mut scan, _) = relay.scan();
+        assert_eq!(
+            next(&mut scan, &relay, &checkout.root).unwrap(),
+            Some(untracked.content())
+        );
+        assert_eq!(relay.reads(), [seed.hash(), other.hash(), untracked.hash()]);
+    }
+
+    #[test]
+    fn a_contested_row_is_not_read_and_records_its_veto() {
+        let checkout = Checkout::new();
+        checkout.write("a", "now");
+        let seed = Row::served(&recording(&[("a", &held("then"))]), 30);
+        let contested = Row::served(&recording(&[("a", &held("now"))]), 20).contested();
+        let rows = vec![seed.clone(), contested.clone()];
+        let relay = Relay::serve(&checkout.dir, &rows, |_| {});
+        let (mut scan, vetoes) = relay.scan();
+        assert!(vetoes.contains_key(&contested.candidate.pass.signature));
+        assert_eq!(next(&mut scan, &relay, &checkout.root).unwrap(), None);
+        assert_eq!(relay.reads(), [seed.hash()]);
+    }
+
+    #[test]
+    fn nine_ambiguous_names_put_every_row_but_the_likeliest_off_until_the_rest_are_tried() {
+        let checkout = Checkout::new();
+        checkout.git();
+        let names: Vec<String> = (0..9).map(|n| format!("loose{n}")).collect();
+        for name in &names {
+            checkout.write(name, "x");
+        }
+        let held_x = held("x");
+        let other = held("other");
+        let different = held("different");
+        let with = |ids: Vec<&str>| {
+            let inputs: Vec<(&str, &str)> = names.iter().map(String::as_str).zip(ids).collect();
+            recording(&inputs)
+        };
+        // Nothing here matches, and it is read first because the path list has no view until it is.
+        let seed = Row::served(&with(vec![other.as_str(); 9]), 40);
+        // Not the likeliest content, and not what the disk has.
+        let wrong = Row::served(&with(vec![different.as_str(); 9]), 30);
+        // Four names held as absent and five by their bytes: the disk gives that content too.
+        let mut mixed: Vec<&str> = vec!["a"; 4];
+        mixed.extend(vec![held_x.as_str(); 5]);
+        let mixed = Row::served(&with(mixed), 20);
+        let likeliest = Row::served(&with(vec!["a"; 9]), 10);
+
+        // The likeliest content is read before the older rows it was put ahead of.
+        let rows = vec![
+            seed.clone(),
+            wrong.clone(),
+            mixed.clone(),
+            likeliest.clone(),
+        ];
+        let relay = Relay::serve(&checkout.dir, &rows, |_| {});
+        let (mut scan, _) = relay.scan();
+        assert_eq!(
+            next(&mut scan, &relay, &checkout.root).unwrap(),
+            Some(likeliest.content())
+        );
+        assert_eq!(relay.reads(), [seed.hash(), likeliest.hash()]);
+        assert_eq!(scan.counts.views_primary, 1);
+        assert_eq!(scan.counts.deferred, 2);
+
+        // Without it, the row that is not the likeliest content is found in the second pass, after the
+        // other row that was put off.
+        let rows = vec![seed.clone(), wrong.clone(), mixed.clone()];
+        let other_dir = checkout.dir.join("second");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let relay = Relay::serve(&other_dir, &rows, |_| {});
+        let (mut scan, _) = relay.scan();
+        assert_eq!(
+            next(&mut scan, &relay, &checkout.root).unwrap(),
+            Some(mixed.content())
+        );
+        assert_eq!(relay.reads(), [seed.hash(), wrong.hash(), mixed.hash()]);
+        assert_eq!(scan.counts.deferred, 2);
+    }
+
+    #[test]
+    fn a_git_index_that_cannot_be_read_leaves_every_row_to_the_comparison() {
+        let checkout = Checkout::new();
+        checkout.git();
+        checkout.write("a", "now");
+        std::fs::write(checkout.root.join(".git/index"), b"not an index").unwrap();
+        let seed = Row::served(&recording(&[("a", "a")]), 30);
+        let rows = vec![
+            seed.clone(),
+            Row::served(&recording(&[("a", &held("one"))]), 20),
+            Row::served(&recording(&[("a", &held("two"))]), 10),
+        ];
+        let relay = Relay::serve(&checkout.dir, &rows, |_| {});
+        let (mut scan, _) = relay.scan();
+        assert_eq!(next(&mut scan, &relay, &checkout.root).unwrap(), None);
+        // Nothing could be ruled out, so every row was read.
+        assert_eq!(relay.reads().len(), 3);
+        assert_eq!(scan.counts.views_unknown, 1);
+        assert_eq!(scan.counts.prefiltered, 0);
+    }
+
+    #[test]
+    fn a_scan_out_of_time_says_so_before_it_reads_anything() {
+        let checkout = Checkout::new();
+        checkout.write("a", "now");
+        let rows = vec![
+            Row::served(&recording(&[("a", &held("then"))]), 30),
+            Row::served(&recording(&[("a", &held("again"))]), 20),
+        ];
+        let relay = Relay::serve(&checkout.dir, &rows, |_| {});
+        let (mut scan, _) = relay.scan();
+        let control = LookupControl::default();
+        let error = scan
+            .next(
+                &relay.client(),
+                &key(),
+                &opts(),
+                &checkout.root,
+                Some(Instant::now()),
+                &control,
+            )
+            .err()
+            .expect("a scan with no time left fails");
+        assert_eq!(error.code, "unavailable");
+        assert_eq!(error.message, "shared discovery budget exhausted");
+        assert!(relay.reads().is_empty());
+        assert!(control.scan_counts().end == ScanEnd::Budget);
+        // An abandoned lookup stops the same way.
+        let (mut scan, _) = relay.scan();
+        let control = LookupControl::default();
+        control.abandon();
+        assert!(scan
+            .next(
+                &relay.client(),
+                &key(),
+                &opts(),
+                &checkout.root,
+                None,
+                &control
+            )
+            .is_err());
+        assert!(relay.reads().is_empty());
+    }
+
+    #[test]
+    fn the_counts_a_scan_publishes_are_the_ones_it_made() {
+        let checkout = Checkout::new();
+        checkout.write("a", "now");
+        let seed = Row::served(&recording(&[("a", &held("then"))]), 30);
+        let rows = vec![
+            seed.clone(),
+            Row::dead(&seed, 1, 20),
+            Row::dead(&seed, 2, 10),
+        ];
+        let relay = Relay::serve(&checkout.dir, &rows, |_| {});
+        let (mut scan, _) = relay.scan();
+        let control = LookupControl::default();
+        control.scan_listed(Duration::from_millis(7), true);
+        assert_eq!(
+            scan.next(
+                &relay.client(),
+                &key(),
+                &opts(),
+                &checkout.root,
+                None,
+                &control
+            )
+            .unwrap()
+            .map(|_| ()),
+            None
+        );
+        let counts = control.scan_counts();
+        assert!(counts.listed);
+        assert_eq!(counts.listing_ms, 7);
+        assert_eq!(
+            (
+                counts.rows,
+                counts.seeds,
+                counts.views_exact,
+                counts.prefiltered
+            ),
+            (3, 1, 1, 2)
+        );
+        assert_eq!(counts.proof_downloads, 1);
+        assert!(counts.end == ScanEnd::Exhausted);
     }
 }
 

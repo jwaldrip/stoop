@@ -106413,6 +106413,14 @@ var targets = {
 function targetFor(os9, arch2) {
   return targets[os9]?.[arch2];
 }
+function releaseGeneration(manifest) {
+  if (!Object.hasOwn(manifest, "cacheGeneration")) return void 0;
+  const generation = manifest.cacheGeneration;
+  if (typeof generation !== "string" || !/^g[0-9a-f]{16}$/.test(generation)) {
+    throw new Error("invalid release cache generation");
+  }
+  return generation;
+}
 function validateRelease(manifest, target) {
   if (!manifest || typeof manifest !== "object" || manifest.v !== 1) throw new Error("invalid release manifest");
   if (manifest.version === null) throw new Error("pin a release");
@@ -106422,7 +106430,7 @@ function validateRelease(manifest, target) {
   if (!target) throw new Error("unsupported runner");
   const digest = manifest.assets?.[target];
   if (typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest)) throw new Error("missing release digest");
-  return { version: manifest.version, digest };
+  return { version: manifest.version, digest, cacheGeneration: releaseGeneration(manifest) };
 }
 
 // src/lib/install.js
@@ -106646,7 +106654,9 @@ async function installRelease({ env, binDir, release, assetTarget, target, testB
     await (0, import_promises4.rm)(file, { force: true });
     await (0, import_promises4.copyFile)(extracted, file);
     await (0, import_promises4.chmod)(file, 365);
-    return { shim: false, file, version: release.version, target, custom: false };
+    const installed = { shim: false, file, version: release.version, target, custom: false };
+    if (release.cacheGeneration !== void 0) installed.cacheGeneration = release.cacheGeneration;
+    return installed;
   } finally {
     await (0, import_promises4.rm)(work, { recursive: true, force: true });
   }
@@ -106681,6 +106691,9 @@ async function install(options) {
 // src/lib/hosted-publish.js
 var import_node_crypto5 = require("node:crypto");
 var ENDPOINT = "https://reports.stoop.build/v1/runs";
+var CLAIM_ORIGIN = "https://metrics.stoop.build";
+var MAX_RECORD_BYTES = 256 * 1024;
+var badgeKeys = ["as_of", "jobs", "net_saved_ms"];
 var MAX_TIME = 432e10;
 var MAX_COUNT = 1e6;
 var events2 = /* @__PURE__ */ new Set(["push", "pull_request", "pull_request_target", "merge_group", "schedule", "workflow_dispatch"]);
@@ -106878,12 +106891,75 @@ ${entry.key}`).digest("hex").slice(0, 32),
   const comparison = comparisonOf(report);
   if (comparison) record.comparison = comparison;
   if (record.v !== 2 && (record.comparison || hasPairs)) throw new Error("comparison requires hosted v2 cost");
-  if (Buffer.byteLength(JSON.stringify(record)) > 256 * 1024) throw new Error("hosted record too large");
+  if (Buffer.byteLength(JSON.stringify(record)) > MAX_RECORD_BYTES) throw new Error("hosted record too large");
   return record;
 }
-async function publishHosted({ env, coreApi, execute, fetcher = fetch, token, repo, source, document: document2, mode, includeCommands }) {
+function validBearer(value) {
+  return typeof value === "string" && value.length > 0 && value.length <= 8192 && !/[^\x21-\x7e]/.test(value);
+}
+async function limitedText(response, remaining) {
+  if (response.status !== 200) {
+    response.body?.cancel().catch(() => {
+    });
+    return;
+  }
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let text = "";
+  for await (const chunk of response.body) {
+    remaining -= chunk.byteLength;
+    if (remaining < 0) return;
+    text += decoder.decode(chunk, { stream: true });
+  }
+  return text + decoder.decode();
+}
+function parseSnapshot(text) {
+  if (!text || text.match(/:/g)?.length !== 4) return;
+  const body2 = JSON.parse(text, (_2, value, context5) => typeof value === "number" && String(value) !== context5.source ? null : value);
+  if (!body2 || Object.keys(body2).length !== 1 || !Object.hasOwn(body2, "badge_snapshot")) return;
+  const snapshot2 = body2.badge_snapshot;
+  if (!snapshot2 || Object.keys(snapshot2).length !== badgeKeys.length || !badgeKeys.every((key) => Object.hasOwn(snapshot2, key) && Number.isSafeInteger(snapshot2[key]))) return;
+  const { as_of, jobs, net_saved_ms } = snapshot2;
+  const now = Math.floor(Date.now() / 1e3);
+  if (jobs < 1 || as_of < 1 || as_of > 253402300799 || as_of < now - 300 || as_of > now + 60) return;
+  return { as_of, jobs, net_saved_ms };
+}
+async function badgeSnapshot(coreApi, fetcher, request2) {
+  if (!validBearer(request2?.token) || typeof request2.url !== "string" || /[\s\\#]/.test(request2.url)) return;
+  const controller = new AbortController();
+  const { signal } = controller;
+  const timer = setTimeout(() => controller.abort(), 3e3);
+  try {
+    const url2 = new URL(request2.url);
+    if (url2.protocol !== "https:" || url2.username || url2.password || url2.port || url2.searchParams.has("audience") || !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+actions\.githubusercontent\.com$/.test(url2.hostname)) return;
+    const separator = request2.url.includes("?") ? "&" : "?";
+    const endpoint2 = `${request2.url}${separator}audience=${encodeURIComponent(CLAIM_ORIGIN)}`;
+    const mint = await fetcher(endpoint2, {
+      method: "GET",
+      redirect: "error",
+      signal,
+      headers: { accept: "application/json", authorization: `Bearer ${request2.token}` }
+    });
+    const tokenText = await limitedText(mint, 16 * 1024);
+    if (!tokenText || signal.aborted) return;
+    const oidc = JSON.parse(tokenText)?.value;
+    if (!validBearer(oidc)) return;
+    coreApi.setSecret(oidc);
+    const response = await fetcher(`${CLAIM_ORIGIN}/v1/claim`, {
+      method: "POST",
+      redirect: "error",
+      signal,
+      headers: { "X-Stoop-Badge-Snapshot": "1", authorization: `Bearer ${oidc}` }
+    });
+    return parseSnapshot(await limitedText(response, 1024));
+  } catch {
+    return;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function publishHosted({ env, coreApi, execute, fetcher = fetch, oidcRequest, token, repo, source, document: document2, mode, includeCommands }) {
   if (mode === "off" || env.DO_NOT_TRACK) return false;
-  if (!["public", "private"].includes(mode) || env.GITHUB_EVENT_NAME !== "workflow_run" || !source.event || source.event.repository?.full_name !== repo) throw new Error("untrusted publishing context");
+  if (!["public", "private"].includes(mode) || env.GITHUB_EVENT_NAME !== "workflow_run" || !source.event || source.event.repository?.full_name !== repo || document2?.repo !== repo) throw new Error("untrusted publishing context");
   const child2 = { ...env, GH_TOKEN: token };
   const api = async (endpoint2, paginate2 = false) => {
     const result = await execute(
@@ -106894,19 +106970,36 @@ async function publishHosted({ env, coreApi, execute, fetcher = fetch, token, re
     return JSON.parse(result.stdout);
   };
   const repository = await api(`repos/${repo}`);
-  if (!Number.isSafeInteger(repository.id) || repository.id < 1 || String(repository.id) !== env.GITHUB_REPOSITORY_ID || repository.full_name !== repo || source.event.repository?.id !== repository.id || !Number.isSafeInteger(source.event.workflow_run.head_repository?.id) || source.event.workflow_run.head_repository.id < 1 || String(source.event.workflow_run.id) !== source.id || String(source.event.workflow_run.run_attempt) !== source.attempt || typeof repository.default_branch !== "string" || env.GITHUB_WORKFLOW_REF !== `${repo}/.github/workflows/stoop-report.yml@refs/heads/${repository.default_branch}`) throw new Error("untrusted reporting workflow");
+  if (!Number.isSafeInteger(repository.id) || repository.id < 1 || String(repository.id) !== env.GITHUB_REPOSITORY_ID || repository.full_name !== repo || source.event.repository?.id !== repository.id || !Number.isSafeInteger(source.event.workflow_run.head_repository?.id) || source.event.workflow_run.head_repository.id < 1 || String(source.event.workflow_run.id) !== source.id || String(source.event.workflow_run.run_attempt) !== source.attempt || typeof repository.default_branch !== "string" || !repository.default_branch || env.GITHUB_WORKFLOW_REF !== `${repo}/.github/workflows/stoop-report.yml@refs/heads/${repository.default_branch}`) throw new Error("untrusted reporting workflow");
+  const visibilityMatches = (repository.visibility !== void 0 || repository.private !== void 0) && (repository.visibility === void 0 || repository.visibility === mode) && (repository.private === void 0 || repository.private === (mode === "private"));
+  if (mode === "public" && !visibilityMatches) throw new Error("live repository visibility mismatch");
   const metadata2 = await api(`repos/${repo}/actions/runs/${source.id}/attempts/${source.attempt}`);
   if (String(metadata2.id) !== source.id || String(metadata2.run_attempt) !== source.attempt || metadata2.repository?.id !== repository.id || metadata2.head_repository?.id !== source.event.workflow_run.head_repository.id || metadata2.head_repository?.full_name !== source.event.workflow_run.head_repository.full_name || metadata2.workflow_id !== source.event.workflow_run.workflow_id || metadata2.head_sha !== source.event.workflow_run.head_sha || metadata2.status !== "completed") throw new Error("source run mismatch");
   const pushRefKind = await resolvePushRef(metadata2, repo, api);
   const record = hostedRecord({ document: document2, metadata: metadata2, repoId: repository.id, mode, includeCommands, pushRefKind });
   const oidc = await coreApi.getIDToken(ENDPOINT);
-  const response = await fetcher(ENDPOINT, {
+  if (!oidc) throw new Error("hosted publication failed");
+  let withSnapshot;
+  if (record.v === 2 && visibilityMatches && (env.STOOP_REPORT === void 0 || /^(1|true|yes|on|end)$/i.test(env.STOOP_REPORT.trim()))) {
+    const snapshot2 = await badgeSnapshot(coreApi, fetcher, oidcRequest);
+    if (snapshot2) {
+      const body2 = JSON.stringify({ ...record, badge_snapshot: snapshot2 });
+      if (Buffer.byteLength(body2) <= MAX_RECORD_BYTES) withSnapshot = body2;
+    }
+  }
+  const send = (body2) => fetcher(ENDPOINT, {
     method: "POST",
     redirect: "error",
     signal: AbortSignal.timeout(3e4),
     headers: { "content-type": "application/json", authorization: `Bearer ${oidc}` },
-    body: JSON.stringify(record)
+    body: body2
   });
+  let response = await send(withSnapshot ?? JSON.stringify(record));
+  if (withSnapshot && response.status === 400) {
+    response.body?.cancel().catch(() => {
+    });
+    response = await send(JSON.stringify(record));
+  }
   if (response.status !== 204) throw new Error("hosted publication failed");
   return true;
 }
@@ -107035,6 +107128,7 @@ async function ciReport({ env, coreApi, artifact, installer = install, execute =
       published = await publisher({
         env: { ...safeEnv, GITHUB_REPOSITORY_ID: env.GITHUB_REPOSITORY_ID },
         coreApi,
+        oidcRequest: { url: env.ACTIONS_ID_TOKEN_REQUEST_URL, token: env.ACTIONS_ID_TOKEN_REQUEST_TOKEN },
         execute,
         fetcher,
         token,

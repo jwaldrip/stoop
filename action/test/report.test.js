@@ -173,11 +173,13 @@ test('a metrics job beyond a full page survives a provider limit on response siz
   const fetcher = async (url, options) => {
     const {pathname, searchParams} = new URL(url);
     if (pathname.endsWith('/attempts/3/jobs')) {
-      if (Number(searchParams.get('per_page')) > 50) return new Response(null, {status: 502});
-      if (searchParams.get('page') === '1') {
-        return Response.json({jobs: Array.from({length: 50}, (_, id) => ({id: id + 1, status: 'completed', conclusion: 'skipped'}))});
+      const width = Number(searchParams.get('per_page'));
+      if (width > 25) return new Response(null, {status: 502});
+      const offset = (Number(searchParams.get('page')) - 1) * width;
+      if (offset < 50) {
+        return Response.json({total_count: 51, jobs: Array.from({length: width}, (_, id) => ({id: offset + id + 1, status: 'completed', conclusion: 'skipped'}))});
       }
-      return Response.json({jobs: [{id: 51, status: 'completed', conclusion: 'success',
+      return Response.json({total_count: 51, jobs: [{id: 51, status: 'completed', conclusion: 'success',
         check_run_url: 'https://api.github.com/repos/owner/repo/check-runs/51'}]});
     }
     if (pathname.endsWith('/jobs/51/logs')) return new Response(`stoop: metrics-v1 ${body()}`);

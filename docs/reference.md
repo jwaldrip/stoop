@@ -54,7 +54,7 @@ Use `stoop run --always -- COMMAND` or `stoop sh --always SCRIPT` when a verdict
 
 The [CI report Action](https://stoop.build/docs/ci.html#ci-report-action) writes a GitHub summary, uploads HTML and JSON, and returns `artifact-id`. It accepts `github-token` (defaults to the workflow token), `retention-days` (1 to 90, default 7), and an optional local `binary`. A final workflow job reports on its own attempt. A `workflow_run` reporter reads the completed source attempt. Hosting defaults to `publish: 'off'`. The opt-in pilot accepts `public` or `private` only from the default branch's `.github/workflows/stoop-report.yml`. `publish-commands` defaults to `'false'`. See [hosted history privacy](https://stoop.build/docs/privacy.html#hosted-history).
 
-The savings total combines verified omissions and skips inside jobs. Missing evidence, command overlap and unverified reruns never earn a second credit. Shadow projections are separate. These estimates describe command time, not workflow elapsed time, billed runner minutes or measured emissions.
+Gross savings combine verified omissions and skips inside jobs. A rerun excludes copied jobs that finished before the attempt began. Missing evidence, overlapping commands and unverified reruns do not earn extra credit. Historical projections stay separate. A dated README badge reading shows accepted CI job time saved after overhead across 30 UTC dates. Neither figure measures billed runner minutes or emissions.
 
 ## Experimental job planning
 

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {resolveMode} from '../src/lib/mode.js';
 import {resolveRole} from '../src/lib/role.js';
-import {cacheKeys, validScope} from '../src/lib/key.js';
+import {cacheKeys, matchesCacheKey, validScope} from '../src/lib/key.js';
 import {canReadCache, canWriteCache} from '../src/lib/store.js';
 
 test('mode table, overrides and malformed entries', () => {
@@ -53,6 +53,27 @@ test('cache keys follow the explicit scope across jobs', () => {
   assert.equal(cacheKeys('0.4.0', env, 'e1-a').key, expected);
   assert.equal(cacheKeys('0.4.0', {...env, GITHUB_JOB: 'check'}, 'e1-a').key, expected);
   assert.notEqual(cacheKeys('0.4.0', env, 'e1-b').prefix, cacheKeys('0.4.0', env, 'e1-a').prefix);
+});
+
+test('compatible releases share a cache prefix that no versioned key can match', () => {
+  const env = {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64', GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '2'};
+  const generation = 'g0123456789abcdef';
+  const saved = cacheKeys('0.4.0', env, 'e1-a', generation);
+  assert.equal(saved.key, 'stoop.g0123456789abcdef-Linux-X64-e1-a.123-2');
+  const next = cacheKeys('0.4.1', {...env, GITHUB_RUN_ID: '456'}, 'e1-a', generation);
+  assert.equal(saved.prefix, next.prefix);
+  assert.ok(matchesCacheKey(next.prefix, saved.key));
+  for (const other of [
+    cacheKeys('0.4.0', env, 'e1-a', 'g0123456789abcdee'),
+    cacheKeys('0.4.0', env, 'e1-a-docs', generation),
+    cacheKeys('0.4.0', {...env, RUNNER_OS: 'macOS'}, 'e1-a', generation),
+    cacheKeys('0.4.0', {...env, RUNNER_ARCH: 'ARM64'}, 'e1-a', generation),
+  ]) assert.equal(matchesCacheKey(other.prefix, saved.key), false);
+  for (const version of ['0.4.0', 'unreleased', generation, `.${generation}`, `stoop.${generation}`, `${generation}-Linux-X64-e1-a.123-2`]) {
+    const legacy = cacheKeys(version, env, 'e1-a');
+    assert.equal(matchesCacheKey(next.prefix, legacy.key), false);
+    assert.equal(matchesCacheKey(legacy.prefix, saved.key), false);
+  }
 });
 
 test('scope is literal and validates exactly 1 to 128 permitted characters', () => {

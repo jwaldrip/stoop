@@ -135,6 +135,7 @@ export async function ciReport({env, coreApi, artifact, installer = install, exe
     let published;
     try {
       published = await publisher({env: {...safeEnv, GITHUB_REPOSITORY_ID: env.GITHUB_REPOSITORY_ID}, coreApi,
+        oidcRequest: {url: env.ACTIONS_ID_TOKEN_REQUEST_URL, token: env.ACTIONS_ID_TOKEN_REQUEST_TOKEN},
         execute, fetcher, token, repo, source: {id: runId, attempt, event}, document, mode, includeCommands: commandChoice === 'true'});
     } catch {
       await coreApi.summary.addRaw(summary.text).write();

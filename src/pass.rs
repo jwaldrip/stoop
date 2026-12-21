@@ -1950,6 +1950,9 @@ pub(crate) mod tests {
         let next = client.batch_candidates(&q, None).unwrap();
         assert!(next[0].page.as_ref().unwrap().candidates.is_empty());
         assert_eq!(server.join().unwrap().len(), 7);
+        // Make the connection failure independent of the OS closing the last
+        // listener descriptor. The next fixture tests an accepted, empty reply.
+        std::fs::remove_file(root.join("relay.sock")).unwrap();
         assert!(matches!(
             client.batch_candidates(&q, None),
             Err(BatchError::Call(_))

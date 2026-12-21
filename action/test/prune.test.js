@@ -6,6 +6,7 @@ import {copyFile, mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import {cacheKeys} from '../src/lib/key.js';
 import {planPrune, pruneCaches} from '../src/prune.js';
 
 const options = {version: '0.5.0', defaultBranch: 'main', keep: 2, keepRefs: 1,
@@ -79,6 +80,46 @@ test('prune selects the exact obsolete and excess entries with independent ref l
   assert.throws(() => planPrune(fixture, {...options, keepRefs: -1}), /nonnegative integer/);
 });
 
+test('prune keeps generations independent and applies ref limits only to exact keys', async () => {
+  const generation = 'g0123456789abcdef';
+  const generated = (id, overrides = {}, scope = 'e1-a', stamp = generation) => cacheKeys('0.4.0', {
+    RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64', GITHUB_RUN_ID: String(id), GITHUB_RUN_ATTEMPT: '1', ...overrides,
+  }, scope, stamp).key;
+  const entries = [
+    entry(1, generated(1)),
+    entry(2, generated(2)),
+    entry(3, generated(3)),
+    entry(4, generated(4, {}, 'e1-a', 'g0000000000000000')),
+    entry(5, generated(5, {}, 'e1-a', 'gffffffffffffffff')),
+    entry(6, generated(6, {RUNNER_OS: 'macOS'})),
+    entry(7, generated(7, {RUNNER_ARCH: 'ARM64'})),
+    entry(8, generated(8, {}, 'e1-b')),
+    entry(9, generated(9), 'refs/heads/feature'),
+    entry(10, generated(10), 'refs/heads/feature'),
+    entry(11, generated(11), 'refs/heads/deleted'),
+    entry(12, generated(12), 'refs/pull/3/merge'),
+    entry(13, generated(13), 'refs/pull/2/merge'),
+    entry(14, key('e1-a', 14)),
+  ];
+  const calls = [];
+  const ids = await pruneCaches({api: 'https://api.github.com', repository: 'owner/repo', token: 'test',
+    version: '9.9.9', keep: 2, keepRefs: 1, dryRun: true, fetcher: async (url, init) => {
+      calls.push(init.method);
+      return {ok: true, json: async () => apiResponse(url, entries)};
+    }});
+  assert.deepEqual(ids, [9, 11, 12, 1, 14]);
+  assert.ok(calls.every((method) => method === 'GET'));
+  assert.deepEqual(planPrune(entries, {...options, keep: 1, keepRefs: 2}), [11, 12, 1, 2]);
+
+  const invalid = [
+    generated(1, {}, 'e1-a', generation.slice(0, -1)), generated(1, {}, 'e1-a', `${generation}0`),
+    generated(1, {}, 'e1-a', generation.toUpperCase()), generated(1).replace('stoop.', 'stoop-'),
+    generated(1, {RUNNER_OS: 'Other'}), generated(1, {RUNNER_ARCH: 'X42'}), generated(1, {}, ''),
+    generated(1, {}, 'a'.repeat(129)), generated(1, {}, 'e1.a'), `${generated(1)}\n`, `${generated(1)}-2`,
+  ].map((key, i) => entry(100 + i, key, 'refs/heads/deleted'));
+  assert.deepEqual(planPrune(invalid, {...options, keep: 0, keepRefs: 0}), []);
+});
+
 test('prune inventories caches and refs before deletion and honors dry-run', async () => {
   const calls = [];
   const padded = [...fixture, ...Array.from({length: 100 - fixture.length}, (_, i) => entry(100 + i, 'other-cache'))];
@@ -120,7 +161,9 @@ test('bundled prune action lists and deletes the selected IDs through the API', 
   const root = await mkdtemp(path.join(os.tmpdir(), 'stoop-prune-test-'));
   const bundle = path.join(root, 'prune', 'dist', 'main.cjs');
   const deletes = [];
+  let requests = 0;
   const server = createServer((req, res) => {
+    requests++;
     assert.equal(req.headers.authorization, 'Bearer fixture');
     res.setHeader('content-type', 'application/json');
     if (req.method === 'DELETE' && /^\/repos\/owner\/repo\/actions\/caches\/\d+$/.test(req.url)) {
@@ -137,8 +180,9 @@ test('bundled prune action lists and deletes the selected IDs through the API', 
     await mkdir(path.dirname(bundle), {recursive: true});
     await mkdir(path.join(root, 'action'));
     await copyFile(new URL('../../prune/dist/main.cjs', import.meta.url), bundle);
-    await writeFile(path.join(root, 'action', 'release.json'), JSON.stringify({version: '0.5.0'}));
-    for (const dryRun of ['true', 'false']) {
+    for (const [dryRun, cacheGeneration] of [['true', undefined], ['false', 'g0123456789abcdef'], ['false', 'bad']]) {
+      await writeFile(path.join(root, 'action', 'release.json'), JSON.stringify({version: '0.5.0', cacheGeneration}));
+      const before = requests;
       const env = {...process.env, GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`,
         GITHUB_REPOSITORY: 'owner/repo', INPUT_TOKEN: 'fixture', INPUT_KEEP: '2', 'INPUT_KEEP-REFS': '1', 'INPUT_DRY-RUN': dryRun};
       const child = spawn(process.execPath, [bundle], {env, stdio: ['ignore', 'pipe', 'pipe']});
@@ -146,8 +190,14 @@ test('bundled prune action lists and deletes the selected IDs through the API', 
       child.stdout.on('data', (chunk) => { output += chunk; });
       child.stderr.on('data', (chunk) => { output += chunk; });
       const [status] = await once(child, 'close');
-      assert.equal(status, 0, output);
-      assert.deepEqual(deletes, dryRun === 'true' ? [] : expected);
+      if (cacheGeneration === 'bad') {
+        assert.equal(status, 1, output);
+        assert.match(output, /invalid release cache generation/);
+        assert.equal(requests, before);
+      } else {
+        assert.equal(status, 0, output);
+        assert.deepEqual(deletes, dryRun === 'true' ? [] : expected);
+      }
     }
   } finally {
     server.closeAllConnections();

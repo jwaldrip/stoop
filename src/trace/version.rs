@@ -1,7 +1,11 @@
-//! Recorder versions, in one place. A change that makes earlier observations or
-//! proofs unsound bumps the block below, and nothing else.
+//! Releases share a cache only when each can safely read the other's observations,
+//! proofs and store. Change the block below if either direction breaks. This includes
+//! observation kinds an older planner would ignore, proof fields, store layout and
+//! attestation files. The release generator hashes every line between the markers,
+//! including comments, so even a comment change starts a new cache generation.
 
 // BEGIN recorder versions
+// Shared proofs distinguish metadata observations on directories with protected-looking names.
 /// Increment when a change to the tracer invalidates existing observations.
 // Integration tests include this module without every recorder.
 #[allow(dead_code)]

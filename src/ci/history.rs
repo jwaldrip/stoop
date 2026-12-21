@@ -4,7 +4,7 @@
 //! Older runs end the search only after that order has been checked. API bodies and diagnostic
 //! output are never displayed.
 
-use crate::gh::JOBS_PER_PAGE;
+use crate::gh::jobs_per_page;
 use serde_json::Value;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -33,9 +33,9 @@ const MAX_BODY: usize = 4 * 1024 * 1024;
 const RUNS_PER_PAGE: usize = 100;
 const MAX_RUN_PAGES: usize = 5;
 const MAX_JOBS: usize = 500;
-const MAX_JOB_PAGES: usize = MAX_JOBS.div_ceil(JOBS_PER_PAGE);
 const MAX_SOURCE_RUNS: usize = 8;
 const MAX_JOB_RETRIES: u8 = 3;
+const MAX_LOGS_IN_FLIGHT: usize = 4;
 const BUDGET_EXHAUSTED: &str = "GitHub request budget exhausted";
 
 /// Shared across all history, source-tree and log requests in one plan.
@@ -43,6 +43,11 @@ pub(crate) struct Budget {
     managed: bool,
     remaining: Cell<u64>,
     retries_left: Cell<u8>,
+    cap: u64,
+    history: Cell<u64>,
+    sources: Cell<u64>,
+    logs: Cell<u64>,
+    log_retries: Cell<u64>,
 }
 
 impl Budget {
@@ -58,11 +63,7 @@ impl Budget {
         F: FnOnce() -> Result<Value, String>,
     {
         if !managed {
-            return Ok(Self {
-                managed,
-                remaining: Cell::new(0),
-                retries_left: Cell::new(MAX_JOB_RETRIES),
-            });
+            return Ok(Self::with_cap(false, 0));
         }
         let response = fetch().map_err(|err| {
             if err.contains("rate limited") {
@@ -86,10 +87,40 @@ impl Budget {
             .filter(|n| *n <= limit)
             .ok_or("Invalid GitHub rate limit")?;
         let reserve = limit / 2 + limit % 2;
-        Ok(Self {
+        Ok(Self::with_cap(
+            true,
+            remaining.saturating_sub(reserve).min(400),
+        ))
+    }
+
+    fn with_cap(managed: bool, cap: u64) -> Self {
+        Self {
             managed,
-            remaining: Cell::new(remaining.saturating_sub(reserve).min(400)),
+            remaining: Cell::new(cap),
             retries_left: Cell::new(MAX_JOB_RETRIES),
+            cap,
+            history: Cell::new(0),
+            sources: Cell::new(0),
+            logs: Cell::new(0),
+            log_retries: Cell::new(0),
+        }
+    }
+
+    pub(super) fn remaining(&self) -> u64 {
+        self.remaining.get()
+    }
+
+    pub(super) fn log_calls(&self) -> u64 {
+        self.logs.get()
+    }
+
+    pub(super) fn usage(&self, unused: usize) -> Value {
+        let used =
+            self.history.get() + self.sources.get() + self.logs.get() + self.log_retries.get();
+        serde_json::json!({
+            "cap": self.cap, "used": used, "history": self.history.get(),
+            "sources": self.sources.get(), "logs": self.logs.get(),
+            "log_retries": self.log_retries.get(), "logs_unused": unused,
         })
     }
 
@@ -97,14 +128,28 @@ impl Budget {
         self.managed && self.remaining.get() == 0
     }
 
-    fn request<T>(&self, fetch: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    fn charge(&self, counter: &Cell<u64>) -> Result<(), &'static str> {
         if self.managed {
             let left = self.remaining.get();
             if left == 0 {
-                return Err(BUDGET_EXHAUSTED.into());
+                return Err(BUDGET_EXHAUSTED);
             }
             self.remaining.set(left - 1);
+            counter.set(counter.get() + 1);
         }
+        Ok(())
+    }
+
+    fn request<T>(&self, fetch: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        self.request_as(&self.history, fetch)
+    }
+
+    fn request_as<T>(
+        &self,
+        counter: &Cell<u64>,
+        fetch: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.charge(counter)?;
         let result = fetch();
         if self.managed
             && result
@@ -461,7 +506,7 @@ pub(crate) fn source_matches(
         return false;
     };
     source_matches_with(repo, sha, workflow, setup, &local, |endpoint| {
-        budget.request(|| json(endpoint, deadline, budget.managed))
+        budget.request_as(&budget.sources, || json(endpoint, deadline, budget.managed))
     })
 }
 
@@ -859,8 +904,9 @@ where
             let mut fetched = 0usize;
             let mut expected = None;
             let mut all_idle = true;
-            for job_page in 1..=MAX_JOB_PAGES {
-                let listing = fetch(&format!("{base}/actions/runs/{id}/attempts/{attempt}/jobs?per_page={JOBS_PER_PAGE}&page={job_page}"))?;
+            let width = jobs_per_page(attempt);
+            for job_page in 1..=MAX_JOBS.div_ceil(width) {
+                let listing = fetch(&format!("{base}/actions/runs/{id}/attempts/{attempt}/jobs?per_page={width}&page={job_page}"))?;
                 let total = listing
                     .get("total_count")
                     .and_then(Value::as_u64)
@@ -873,7 +919,7 @@ where
                     .get("jobs")
                     .and_then(Value::as_array)
                     .ok_or("Incomplete GitHub response")?;
-                if jobs.len() > JOBS_PER_PAGE || fetched + jobs.len() > total {
+                if jobs.len() > width || fetched + jobs.len() > total {
                     return Err("Invalid GitHub jobs".into());
                 }
                 for job in jobs {
@@ -1066,14 +1112,123 @@ fn is_log(bytes: &[u8]) -> bool {
     })
 }
 
+pub(super) fn job_logs<T>(
+    repo: &str,
+    ids: &[u64],
+    deadline: Instant,
+    budget: &Budget,
+    ready: impl FnMut(usize, String) -> T,
+) -> Vec<Result<T, &'static str>> {
+    job_logs_with(
+        repo,
+        ids,
+        deadline,
+        budget,
+        Instant::now,
+        |endpoint| get(endpoint, deadline, true),
+        ready,
+    )
+}
+
+// Charge and settle whole waves on the caller. No worker owns a budget,
+// and a throttle anywhere in a wave precludes both retries and new work.
+fn job_logs_with<T>(
+    repo: &str,
+    ids: &[u64],
+    deadline: Instant,
+    budget: &Budget,
+    now: impl Fn() -> Instant + Sync,
+    fetch: impl Fn(&str) -> Result<Vec<u8>, String> + Sync,
+    mut ready: impl FnMut(usize, String) -> T,
+) -> Vec<Result<T, &'static str>> {
+    let mut logs: Vec<_> = ids.iter().map(|_| Err(BUDGET_EXHAUSTED)).collect();
+    let mut pending: std::collections::VecDeque<_> = (0..ids.len()).map(|i| (i, false)).collect();
+    while !pending.is_empty() && !budget.exhausted() {
+        if now() >= deadline {
+            for (i, _) in pending {
+                logs[i] = Err("budget exhausted");
+            }
+            break;
+        }
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            let mut wave = Vec::with_capacity(MAX_LOGS_IN_FLIGHT);
+            while wave.len() < MAX_LOGS_IN_FLIGHT && now() < deadline && !budget.exhausted() {
+                let Some((i, retry)) = pending.pop_front() else {
+                    break;
+                };
+                if retry {
+                    budget.retries_left.set(budget.retries_left.get() - 1);
+                }
+                let counter = if retry {
+                    &budget.log_retries
+                } else {
+                    &budget.logs
+                };
+                budget.charge(counter).expect("checked request budget");
+                let job_id = ids[i];
+                let (now, fetch) = (&now, &fetch);
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    let log = if now() >= deadline {
+                        Err("budget exhausted")
+                    } else {
+                        job_log_with(repo, job_id, |endpoint| {
+                            fetch(endpoint).map_err(|e| {
+                                if e.contains("rate limited") {
+                                    BUDGET_EXHAUSTED.to_owned()
+                                } else {
+                                    e
+                                }
+                            })
+                        })
+                    };
+                    // Timestamp completion here. A blocked sibling, or the
+                    // caller checking another log, cannot make this one late.
+                    let _ = tx.send((i, log, now() < deadline));
+                });
+                wave.push((i, retry));
+            }
+            drop(tx);
+            for (i, log, timely) in rx {
+                if matches!(log, Err(BUDGET_EXHAUSTED)) {
+                    budget.remaining.set(0);
+                }
+                logs[i] = if timely {
+                    log.map(|text| ready(i, text))
+                } else {
+                    Err("budget exhausted")
+                };
+            }
+            // Retry in request order, after every possible rate-limit reply.
+            let mut retries = 0;
+            for (i, retry) in wave {
+                if matches!(logs[i], Err("GitHub job log: service unavailable"))
+                    && !retry
+                    && retries < budget.retries_left.get()
+                {
+                    pending.insert(retries as usize, (i, true));
+                    retries += 1;
+                }
+            }
+        });
+    }
+    logs
+}
+
 pub(crate) fn job_log(
     repo: &str,
     job_id: u64,
     deadline: Instant,
     budget: &Budget,
 ) -> Result<String, &'static str> {
+    if budget.managed {
+        return job_logs(repo, &[job_id], deadline, budget, |_, log| log)
+            .pop()
+            .unwrap();
+    }
     job_log_with(repo, job_id, |endpoint| {
-        budget.history_request(deadline, || get(endpoint, deadline, budget.managed))
+        budget.history_request(deadline, || get(endpoint, deadline, false))
     })
 }
 
@@ -1391,7 +1546,10 @@ mod tests {
             ),
             (format!("{base}/actions/runs/10"), run),
             (
-                format!("{base}/actions/runs/10/attempts/{attempt}/jobs?per_page=50&page=1"),
+                format!(
+                    "{base}/actions/runs/10/attempts/{attempt}/jobs?per_page={}&page=1",
+                    jobs_per_page(attempt)
+                ),
                 json!({
                     "total_count": 1, "jobs": [{
                         "id": 20, "run_id": 10, "run_attempt": attempt, "name": "test (linux)",
@@ -1440,7 +1598,8 @@ mod tests {
             .as_u64()
             .unwrap();
         f.get_mut(&format!(
-            "/repos/{REPO}/actions/runs/10/attempts/{attempt}/jobs?per_page=50&page=1"
+            "/repos/{REPO}/actions/runs/10/attempts/{attempt}/jobs?per_page={}&page=1",
+            jobs_per_page(attempt)
         ))
         .unwrap()
     }
@@ -1537,7 +1696,7 @@ mod tests {
             entry["id"] = json!(id + 1000);
             f.insert(format!("/repos/{REPO}/actions/runs/{id}"), row.clone());
             f.insert(
-                format!("/repos/{REPO}/actions/runs/{id}/attempts/2/jobs?per_page=50&page=1"),
+                format!("/repos/{REPO}/actions/runs/{id}/attempts/2/jobs?per_page=25&page=1"),
                 json!({"total_count": 1, "jobs": [entry]}),
             );
             runs.push(row);
@@ -1548,6 +1707,208 @@ mod tests {
             result.iter().map(|j| j.run_id).collect::<Vec<_>>(),
             (100..108).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn log_waves_are_bounded_ordered_and_share_the_history_ceiling() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Barrier,
+        };
+
+        let budget = Budget::with_cap(true, 8);
+        budget.request(|| Ok(())).unwrap();
+        budget.request_as(&budget.sources, || Ok(())).unwrap();
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let barrier = Barrier::new(4);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let logs = job_logs_with(
+            REPO,
+            &[1, 2, 3, 4, 5, 6, 7],
+            deadline,
+            &budget,
+            Instant::now,
+            |endpoint| {
+                let id = endpoint
+                    .split('/')
+                    .nth_back(1)
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+                peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                if id <= 4 {
+                    barrier.wait();
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(format!("2026-01-01T00:00:00.001Z log {id}\n").into_bytes())
+            },
+            |_, log| log,
+        );
+        assert_eq!(peak.load(Ordering::SeqCst), 4);
+        for (i, row) in logs[..6].iter().enumerate() {
+            assert_eq!(
+                row.as_ref().unwrap(),
+                &format!("2026-01-01T00:00:00.001Z log {}\n", i + 1)
+            );
+        }
+        assert_eq!(logs[6], Err(BUDGET_EXHAUSTED));
+        assert_eq!(
+            budget.usage(0),
+            json!({"cap":8,"used":8,"history":1,"sources":1,"logs":6,"log_retries":0,"logs_unused":0})
+        );
+
+        let budget = Budget::with_cap(true, 3);
+        let logs = job_logs_with(
+            REPO,
+            &[1, 2, 3, 4, 5],
+            deadline,
+            &budget,
+            Instant::now,
+            |_| Ok(b"truncated".to_vec()),
+            |_, _| panic!("invalid log offered for verification"),
+        );
+        assert!(logs[..3]
+            .iter()
+            .all(|r| matches!(r, Err("GitHub job log: invalid content"))));
+        assert!(logs[3..].iter().all(|r| matches!(r, Err(BUDGET_EXHAUSTED))));
+        assert_eq!(budget.log_calls(), 3);
+    }
+
+    #[test]
+    fn log_throttle_stops_unstarted_work_and_retries_spend_the_same_cap() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let budget = Budget::with_cap(true, 10);
+        let logs = job_logs_with(
+            REPO,
+            &[1, 2, 3, 4, 5],
+            deadline,
+            &budget,
+            Instant::now,
+            |endpoint| {
+                if endpoint.ends_with("/4/logs") {
+                    Err("GitHub request: rate limited".into())
+                } else {
+                    Err("GitHub job log: service unavailable".into())
+                }
+            },
+            |_, _| panic!("refused log offered for verification"),
+        );
+        assert_eq!(logs[0], Err("GitHub job log: service unavailable"));
+        assert!(logs[3..].iter().all(|r| matches!(r, Err(BUDGET_EXHAUSTED))));
+        assert!(budget.exhausted());
+        assert_eq!(budget.usage(0)["used"], 4);
+
+        let budget = Budget::with_cap(true, 8);
+        budget
+            .history_request(deadline, || {
+                Err::<(), _>("GitHub job listing: service unavailable".into())
+            })
+            .unwrap_err();
+        let logs = job_logs_with(
+            REPO,
+            &[1, 2, 3, 4],
+            deadline,
+            &budget,
+            Instant::now,
+            |_| Err("GitHub job log: service unavailable".into()),
+            |_, _| panic!("refused log offered for verification"),
+        );
+        assert!(logs
+            .iter()
+            .all(|l| matches!(l, Err("GitHub job log: service unavailable"))));
+        assert_eq!(budget.usage(0)["log_retries"], 2);
+        assert_eq!(budget.usage(0)["used"], 8);
+        assert_eq!(budget.retries_left.get(), 0);
+    }
+
+    #[test]
+    fn a_stalled_first_log_cannot_make_a_timely_sibling_late() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Mutex,
+        };
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(1);
+        let expired = AtomicBool::new(false);
+        let (checked, release) = mpsc::channel();
+        let release = Mutex::new(release);
+        let budget = Budget::with_cap(true, 3);
+        let logs = job_logs_with(
+            REPO,
+            &[1, 2, 3],
+            deadline,
+            &budget,
+            || {
+                if expired.load(Ordering::SeqCst) {
+                    deadline
+                } else {
+                    start
+                }
+            },
+            |endpoint| {
+                assert!(!expired.load(Ordering::SeqCst));
+                if endpoint.ends_with("/1/logs") {
+                    let rx = release.lock().unwrap();
+                    let mut siblings = [0; 2];
+                    for id in &mut siblings {
+                        *id = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    }
+                    siblings.sort_unstable();
+                    assert_eq!(siblings, [1, 2]);
+                    expired.store(true, Ordering::SeqCst);
+                }
+                Ok(b"2026-01-01T00:00:00.001Z real log\n".to_vec())
+            },
+            |i, log| {
+                assert!(i == 1 || i == 2);
+                assert!(log.ends_with("real log\n"));
+                checked.send(i).unwrap();
+                log
+            },
+        );
+        assert_eq!(logs[0], Err("budget exhausted"));
+        assert!(logs[1].is_ok());
+        assert!(logs[2].is_ok());
+    }
+
+    #[test]
+    fn no_late_log_can_resolve_a_leg_or_launch_another_wave() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(1);
+        let expired = AtomicBool::new(false);
+        let budget = Budget::with_cap(true, 10);
+        let logs = job_logs_with(
+            REPO,
+            &[1, 2, 3, 4, 5],
+            deadline,
+            &budget,
+            || {
+                if expired.load(Ordering::SeqCst) {
+                    deadline
+                } else {
+                    start
+                }
+            },
+            |_| {
+                expired.store(true, Ordering::SeqCst);
+                Ok(b"2026-01-01T00:00:00.001Z real log\n".to_vec())
+            },
+            |_, _| panic!("late log offered for verification"),
+        );
+        assert!(logs.iter().all(|l| matches!(l, Err("budget exhausted"))));
+        assert!((1..=4).contains(&budget.log_calls()));
+        let logs = job_logs_with(
+            REPO,
+            &[6],
+            deadline,
+            &budget,
+            || deadline,
+            |_| panic!("late read"),
+            |_, _| panic!("late log offered for verification"),
+        );
+        assert_eq!(logs, [Err("budget exhausted")]);
     }
 
     #[test]
@@ -1806,9 +2167,9 @@ mod tests {
             })
         };
         let path =
-            |page| format!("/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=50&page={page}");
-        for count in [51, 194, 500] {
-            for (index, chunk) in (1..=count).collect::<Vec<_>>().chunks(50).enumerate() {
+            |page| format!("/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=25&page={page}");
+        for count in [51, 166, 194, 500] {
+            for (index, chunk) in (1..=count).collect::<Vec<_>>().chunks(25).enumerate() {
                 f.insert(
                     path(index + 1),
                     json!({"total_count": count, "jobs": chunk.iter().copied().map(make_job).collect::<Vec<_>>()}),
@@ -2042,7 +2403,8 @@ mod tests {
             f.insert(format!("/repos/{REPO}/actions/runs/{id}"), row.clone());
             f.insert(
                 format!(
-                    "/repos/{REPO}/actions/runs/{id}/attempts/{attempt}/jobs?per_page=50&page=1"
+                    "/repos/{REPO}/actions/runs/{id}/attempts/{attempt}/jobs?per_page={}&page=1",
+                    jobs_per_page(attempt)
                 ),
                 json!({"total_count":1,"jobs":[job]}),
             );
@@ -2058,7 +2420,7 @@ mod tests {
         for attempt in [2, 3] {
             let f = cancelled_prefix(1, attempt);
             let path =
-                format!("/repos/{REPO}/actions/runs/11/attempts/{attempt}/jobs?per_page=50&page=1");
+                format!("/repos/{REPO}/actions/runs/11/attempts/{attempt}/jobs?per_page=25&page=1");
             for runner_id in [Value::Null, json!(0)] {
                 let mut changed = f.clone();
                 changed.get_mut(&path).unwrap()["jobs"][0]["runner_id"] = runner_id;
@@ -2349,7 +2711,7 @@ mod tests {
         run_list(&mut f)["workflow_runs"][8] = rerun.clone();
         f.insert(format!("/repos/{REPO}/actions/runs/19"), rerun);
         f.insert(
-            jobs19.replace("attempts/1", "attempts/2"),
+            jobs19.replace("attempts/1/jobs?per_page=50", "attempts/2/jobs?per_page=25"),
             json!({"total_count":0,"jobs":[]}),
         );
         assert_eq!(run_managed(&f, 100_000, true).unwrap().len(), 8);
@@ -2369,7 +2731,7 @@ mod tests {
             if id < 18 {
                 f.insert(format!("/repos/{REPO}/actions/runs/{id}"), item);
                 let mut job = f
-                    [&format!("/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=50&page=1")]
+                    [&format!("/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=25&page=1")]
                     .clone();
                 job["jobs"][0]["run_id"] = json!(id);
                 job["jobs"][0]["id"] = json!(id + 100);
@@ -2377,7 +2739,7 @@ mod tests {
                     job["jobs"][0]["conclusion"] = json!("failure");
                 }
                 f.insert(
-                    format!("/repos/{REPO}/actions/runs/{id}/attempts/2/jobs?per_page=50&page=1"),
+                    format!("/repos/{REPO}/actions/runs/{id}/attempts/2/jobs?per_page=25&page=1"),
                     job,
                 );
             }

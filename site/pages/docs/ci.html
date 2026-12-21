@@ -91,6 +91,8 @@ steps:
 <p>The managed GitHub planner looks up candidates for up to 16 command keys at once. When a check needs another page, the same request can fetch the next page for other unfinished checks. Each key still counts as one operation per page against the repository's rate limit. Before omitting a job, the planner checks the selected passes again for changes or vetoes. If an older relay or service lacks batch support, the planner switches to individual lookups for the rest of that plan.</p>
 <p>The request rate limit is separate from the upload allowance. On a rate-limited single-command lookup, Stoop can retry the page once within the original deadline. Background polls wait for their next turn.</p>
 <p>For a batch, the planner retries only the key it needs now, once, and only if the service confirms it refused the request before processing it. An unmarked or repeated throttle stops further lookups. Affected checks run. In GitHub mode, <code>stoop: ci-plan-candidates-v1</code> reports the lookup counts, fallback mode and throttle status without command keys or file names.</p>
+<p>Use <code>stoop: ci-plan-reach-v1</code> to see how many eligible commands the planner reached. A command can be checked and still need to run. The <code>unreached</code> counts separate the wall clock, GitHub request limit and service failures. Only omissions that survive the final check count under <code>revalidation.kept</code>.</p>
+<p><code>stoop: ci-plan-timing-v1</code> reports time spent reading GitHub history and logs, finding passes, downloading records and checking them again. These operations can overlap. Use the total window for elapsed time and the request counts in the reach report for quota use.</p>
 <p>The relay retries a publication step up to three times only when the service marks the request as rate limited before work began. Retries must fit within the transfer deadline and any flush deadline covering that delivery. The relay never retries a storage quota refusal.</p>
 <p>The managed service uses a five-day idle window. New passes expire five days after publication or the last reported skip, whichever came later. Starting in 0.21.5, the relay reports a shared command skip or a job omitted by the GitHub planner. No pass can extend past seven days from its original publication. Looking up a candidate or publishing the same pass again does not reset the clock.</p>
 <p>The service can only extend a pass when it receives the notice and can retain all its files. Older clients and publications with more than 8,192 objects omit the file list, so those passes keep their original deadline.</p>
@@ -102,6 +104,23 @@ steps:
   <li><a href="https://github.com/jwaldrip/stoop/issues/271">An individual proof, pathset, manifest or output object over 64 MiB</a>.</li>
 </ul>
 <p>The job summary distinguishes passes queued at the relay from passes the service confirmed at flush. Queued passes without a confirmation remain unconfirmed. Any process running as the job's user can publish a pass for that repository, so run jobs that can request its identity only with code you trust.</p>
+
+<h3 id="pass-lookup-counters">Read lookup counters</h3>
+<p>In GitHub Actions, each scan of the shared passes prints one line to standard error: <code>stoop: pass-lookup-v1</code> followed by a JSON object. It holds counts and milliseconds only, never a command key, a file name or a pass identifier. <code>--quiet</code> omits it, and nothing prints outside GitHub Actions.</p>
+<p>The service lists every pass recorded for the command. Stoop downloads and checks in full the first pass of each path list it meets. When a second pass of a path list needs a decision, Stoop reads the files that list covers and rules out the passes that cannot match them, without downloading those passes. A pass the files do not rule out is still compared with them in full before the command is skipped, so reading the files never grants a skip.</p>
+<ul>
+  <li><code>rows</code>: passes the service listed for the command.</li>
+  <li><code>seeds</code>: passes downloaded and checked in full because their path list had no view: the first pass of each path list, and every pass when the ignore rules could not be read.</li>
+  <li><code>views_exact</code>, <code>views_empty</code>, <code>views_primary</code>, <code>views_unknown</code>: path lists read from disk, by result. <code>exact</code> lists every content the files can have. <code>empty</code> found an entry no recording of it can match on this disk, so every pass of that path list is ruled out. <code>primary</code> had more than 256 possible contents and kept the likeliest one, so passes with another content wait until the rest have been tried. <code>unknown</code> could not read the Git index, so no pass is ruled out.</li>
+  <li><code>prefiltered</code>: passes ruled out without a download.</li>
+  <li><code>deferred</code>: passes put off until every other pass had been tried.</li>
+  <li><code>proof_downloads</code>: recordings downloaded.</li>
+  <li><code>listing_ms</code>: milliseconds spent listing the passes.</li>
+  <li><code>scan_ms</code>: milliseconds spent choosing and checking passes, downloads included.</li>
+  <li><code>incomplete</code>: the caller stopped waiting for the worker. The counts cover only the progress it reported before the cutoff.</li>
+  <li><code>outcome</code>: <code>hit</code> after the lookup accepts the shared pass, including any required log and output checks, <code>miss</code>, <code>budget</code> when time ran out, or <code>error</code> when the service failed a request.</li>
+</ul>
+<p>A lookup whose match is the first pass of its path list builds no view. A lookup that ends on <code>budget</code> with a high <code>proof_downloads</code> and a low <code>prefiltered</code> spent its time on downloads that reading the files did not avoid.</p>
 
 <h2 id="github-actions">GitHub Actions</h2>
 <p>Pin a release tag: main is not a release and its action falls back to plain command execution. For supply-chain hardening, you may pin the commit SHA behind the release tag instead. To test a custom or locally built binary, pass its path with the action's <code>binary</code> input.</p>
@@ -238,6 +257,7 @@ steps:
 <h3 id="action-inputs">Configure action inputs</h3>
 <p>The action's setup and post steps need host access to the release, Actions cache, and GitHub keys. Wrapped commands need no network access for the integration itself. A sandbox must pass through <code>STOOP_*</code>, <code>RUNNER_TEMP</code>, <code>GITHUB_*</code> and the installed binary's <code>PATH</code>. A command that depends on a network service needs a probe for the external state that can change its result.</p>
 <p>Set <code>scope</code> to name the job cache. Use 1 to 128 ASCII letters, digits, underscores or hyphens. The action exports the name as <code>STOOP_SCOPE</code> and never restores or saves an invalid scope.</p>
+<p>Starting with 0.21.19, verified releases can share the same cache generation across patch updates. The generation changes when the recording format or compatibility rules change. A new generation starts cold. Older manifests and custom binaries keep version-specific cache keys. Finding a cache does not by itself let a command skip.</p>
 <ul>
   <li>Share a scope across jobs or workflows that should reuse the same proofs.</li>
   <li>Give matrix legs separate scopes to keep their stores apart.</li>
@@ -266,6 +286,8 @@ steps:
 </ol>
 <p>After publication, the job summary links to <code>reports.stoop.build/OWNER/REPO</code> and the specific run attempt. For owners named <code>auth</code>, <code>v1</code> or <code>github</code>, the path starts with <code>/github/</code>.</p>
 <p>Publishing the same attempt again replaces it. A new attempt counts separately. The report estimates the value of time saved from the runner's published rate. It leaves time unpriced when it can't identify the runner.</p>
+<p>When GitHub reruns only failed jobs, it can list earlier successes with new job IDs. Stoop excludes work that finished before the current attempt began. If it cannot establish when an omission happened, it withholds that credit.</p>
+<p>The history totals gross command time for the attempts it loaded, including jobs that never started because the planner omitted them. The README badge covers CI job reports accepted over 30 UTC dates and subtracts Stoop overhead. When the reporter can read the badge total, history shows the latest reading with its date. Filters affect gross work, not that repository-wide reading.</p>
 <p><a href="https://docs.github.com/en/billing/reference/actions-runner-pricing">GitHub's standard rates</a> apply to private repositories. Standard GitHub runners are free for public repositories. For supported <a href="https://namespace.so/pricing#shape-unit-minutes">Namespace shapes</a>, the estimate uses prepaid rates. The estimate excludes billing increments, included minutes and discounts.</p>
 <h3 id="metrics-privacy">Control job metrics</h3>
 <p>On github.com, the Action reports counts at the end of each job by default. The choice of pass service does not change where Stoop sends <a href="privacy.html#reports">job counts</a> or publishes an opted-in history.</p>

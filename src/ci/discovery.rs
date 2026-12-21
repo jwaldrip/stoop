@@ -1,5 +1,5 @@
-//! Prefetch first pages only. An unfinished scan stays private to its phase
-//! until a leg actually needs that key. The final veto check starts over.
+//! Discovery fills vacant batch slots with the next open keys, even when
+//! earlier keys need another page. The final veto starts over from scratch.
 use crate::pass::{
     BatchError, BatchResult, CallError, Candidate, CandidateQuery, Client, Unsupported,
     MAX_BATCH_KEYS, MAX_CANDIDATE_PAGES,
@@ -53,6 +53,16 @@ struct LookupStats {
     revalidation_requests: usize,
     revalidation_keys: usize,
     per_key_lookups: usize,
+    // Unlike discovery_keys (the batch counter), this includes keys first
+    // seen after negotiating a legacy transport.
+    listed: usize,
+    complete: usize,
+    refused: usize,
+    // Time spent inside `fetch`, by phase, as the client's clock reads it. It
+    // is not part of `report`, so the plan report and the counter line that
+    // copies it stay exactly as they were.
+    discovery_time: Duration,
+    revalidation_time: Duration,
 }
 
 #[derive(Default)]
@@ -68,6 +78,7 @@ pub(super) struct Lookup<'a> {
 struct Position {
     index: usize,
     requested: bool,
+    resolved: bool,
 }
 
 struct Scan {
@@ -95,6 +106,7 @@ impl<'a> Lookup<'a> {
                 Position {
                     index,
                     requested: false,
+                    resolved: false,
                 }
             });
         }
@@ -153,6 +165,7 @@ impl<'a> Lookup<'a> {
         } else {
             self.stats.discovery_requests += 1;
             self.stats.discovery_keys += starts;
+            self.stats.listed += starts;
         }
     }
 
@@ -167,6 +180,9 @@ impl<'a> Lookup<'a> {
             return Err("budget exhausted");
         }
         self.stats.per_key_lookups += 1;
+        if !self.revalidating && !self.position[needed].requested {
+            self.stats.listed += 1;
+        }
         let rows = client.candidates(needed, deadline);
         if client.now() >= deadline {
             return Err("budget exhausted");
@@ -183,14 +199,105 @@ impl<'a> Lookup<'a> {
         Ok(vec![(needed.to_owned(), rows)])
     }
 
-    // One request at a time so completed legs can be decided before another
-    // read spends their budget. Only a marked admission refusal permits a
-    // narrower retry, with the original cursor and transfer deadline.
+    // The wall time of every read, whatever its outcome: pages, retries and
+    // their pause, and per-key reads after a fallback. Only `begin_revalidation`
+    // changes the phase, and it never runs inside a read.
     pub fn fetch(
         &mut self,
         client: &impl BatchClient,
         needed: &str,
         settled: impl Fn(&str) -> bool,
+        deadline: Instant,
+    ) -> Result<Vec<Resolution>, &'static str> {
+        let revalidating = self.revalidating;
+        let start = client.now();
+        let keys = self.fill(needed, settled);
+        let result = self.fetch_untimed(client, needed, keys, deadline);
+        let spent = client.now().saturating_duration_since(start);
+        let total = if revalidating {
+            &mut self.stats.revalidation_time
+        } else {
+            &mut self.stats.discovery_time
+        };
+        *total = total.saturating_add(spent);
+        result
+    }
+
+    // Drain the demanded prefix, carrying nearby open scans on each read.
+    // Return *all* terminal replies, including those received before a stop.
+    // An unfinished key never supplies candidate rows to the planner.
+    pub fn complete<'b>(
+        &mut self,
+        client: &impl BatchClient,
+        keys: impl IntoIterator<Item = &'b str>,
+        deadline: Instant,
+        disqualifies: impl Fn(&str, &Result<Vec<Candidate>, CallError>) -> bool,
+    ) -> (Vec<Resolution>, Result<(), &'static str>) {
+        let mut finished = Vec::new();
+        for needed in keys {
+            while !self.position[needed].resolved {
+                let start = client.now();
+                let index = self.position[needed].index;
+                let mut batch: Vec<_> = self.inventory[index..]
+                    .iter()
+                    .chain(&self.inventory[..index])
+                    .copied()
+                    .filter(|key| !self.position[key].resolved)
+                    .take(MAX_BATCH_KEYS)
+                    .collect();
+                batch.sort_unstable_by_key(|key| self.position[*key].index);
+                let response = self.fetch_untimed(client, needed, batch, deadline);
+                self.stats.discovery_time += client.now().saturating_duration_since(start);
+                let rows = match response {
+                    Ok(rows) => rows,
+                    Err(stop) => return (finished, Err(stop)),
+                };
+                let mut dead = false;
+                for (key, result) in rows {
+                    self.position.get_mut(key.as_str()).unwrap().resolved = true;
+                    dead |= disqualifies(&key, &result);
+                    let limited = matches!(&result, Err(error) if error.code == "rate_limited");
+                    if result.is_ok() {
+                        self.stats.complete += 1;
+                    } else {
+                        self.stats.refused += 1;
+                    }
+                    finished.push((key, result));
+                    if limited || self.access_failed {
+                        return (finished, Err("hosted pass service unavailable"));
+                    }
+                }
+                // Retain other terminal results and cursors from this reply,
+                // but never demand another page for a disqualified leg.
+                if dead {
+                    return (finished, Ok(()));
+                }
+            }
+        }
+        (finished, Ok(()))
+    }
+
+    pub fn reach(&self) -> Value {
+        let stats = &self.stats;
+        json!({
+            "listed": stats.listed, "complete": stats.complete, "refused": stats.refused,
+            "incomplete": stats.listed - stats.complete - stats.refused,
+        })
+    }
+
+    // Time spent in reads so far: (discovery, revalidation).
+    pub fn time(&self) -> (Duration, Duration) {
+        (self.stats.discovery_time, self.stats.revalidation_time)
+    }
+
+    // One request at a time so completed legs can be decided before another
+    // read spends their budget. Only a marked admission refusal permits a
+    // narrower retry, with the original cursor and transfer deadline.
+    fn fetch_untimed(
+        &mut self,
+        client: &impl BatchClient,
+        needed: &str,
+        keys: Vec<&'a str>,
         deadline: Instant,
     ) -> Result<Vec<Resolution>, &'static str> {
         if client.now() >= deadline {
@@ -204,8 +311,7 @@ impl<'a> Lookup<'a> {
         }
         // Leave each scan in place until its own response arrives. A
         // narrower retry must not lose the other keys' cursors or rows.
-        let mut queries: Vec<_> = self
-            .fill(needed, settled)
+        let mut queries: Vec<_> = keys
             .into_iter()
             .map(|key| CandidateQuery {
                 key: key.to_owned(),
@@ -421,6 +527,115 @@ mod tests {
             }),
             refusal: None,
         }
+    }
+
+    #[test]
+    fn discovery_mixes_pages_with_new_keys_and_limits_only_the_endless_scan() {
+        let names: Vec<_> = (0..34).map(|i| i.to_string()).collect();
+        let keys = || names.iter().map(String::as_str);
+        let client = fake(|queries, n| {
+            if n <= 3 {
+                assert_eq!(queries.len(), if n == 3 { 6 } else { MAX_BATCH_KEYS });
+                if n > 1 {
+                    assert!(queries[0].cursor.is_some() && queries[1].cursor.is_some());
+                    assert!(queries[2..].iter().all(|q| q.cursor.is_none()));
+                }
+            }
+            Ok(queries
+                .iter()
+                .map(|q| page(q, n, q.key == "0" || (q.key == "1" && n < 3)))
+                .collect())
+        });
+        let mut lookup = Lookup::new(keys());
+        let (rows, status) = lookup.complete(&client, keys(), client.deadline, |_, _| false);
+        status.unwrap();
+        let by_key: BTreeMap<_, _> = rows.into_iter().collect();
+        assert_eq!(by_key["0"].as_ref().unwrap_err().code, "too_large");
+        assert_eq!(by_key["1"].as_ref().unwrap().len(), 3);
+        assert_eq!(by_key["2"].as_ref().unwrap().len(), 1);
+        assert_eq!(client.calls.borrow().len(), MAX_CANDIDATE_PAGES);
+        assert_eq!(
+            lookup.reach(),
+            json!({"listed":34,"complete":33,"refused":1,"incomplete":0})
+        );
+    }
+
+    #[test]
+    fn discovery_retry_preserves_other_scans_and_returns_early_results_before_a_stop() {
+        let client = fake(|q, n| match n {
+            1 => Ok(vec![page(&q[0], 1, true), page(&q[1], 1, true)]),
+            2 => Err(BatchError::Call(refusal("admission_limited"))),
+            3 | 4 => {
+                assert_eq!(q.len(), 1);
+                assert_eq!(q[0].key, if n == 3 { "a" } else { "b" });
+                assert_eq!(q[0].cursor, Some(format!("s-{:064x}", 1)));
+                Ok(vec![page(&q[0], 2, false)])
+            }
+            _ => panic!("unexpected request"),
+        });
+        let mut lookup = Lookup::new(["a", "b"]);
+        let (rows, status) = lookup.complete(&client, ["a", "b"], client.deadline, |_, _| false);
+        status.unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|r| r.1.as_ref().unwrap().len())
+                .collect::<Vec<_>>(),
+            [2, 2]
+        );
+
+        let client = clocked(&[1, 4], |q, n| {
+            Ok(q.iter()
+                .map(|query| page(query, n, query.key == "b"))
+                .collect())
+        });
+        let mut lookup = Lookup::new(["a", "b"]);
+        let deadline = client.start + ms(5);
+        let (rows, status) = lookup.complete(&client, ["a", "b"], deadline, |_, _| false);
+        assert_eq!(status, Err("budget exhausted"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "a");
+        assert_eq!(
+            lookup.reach(),
+            json!({"listed":2,"complete":1,"refused":0,"incomplete":1})
+        );
+        assert_eq!(lookup.time().0, ms(5));
+        assert_eq!(
+            lookup.complete(&client, ["b"], deadline, |_, _| false).1,
+            Err("budget exhausted")
+        );
+        assert_eq!(client.calls.get(), 2);
+    }
+
+    #[test]
+    fn a_cold_command_stops_its_leg_without_losing_other_terminal_rows_or_cursors() {
+        let client = fake(|queries, n| {
+            assert_eq!(n, 1, "cold leg kept paging");
+            let mut cold = page(&queries[0], 1, false);
+            cold.page.as_mut().unwrap().candidates.clear();
+            Ok(vec![
+                cold,
+                page(&queries[1], 2, true),
+                page(&queries[2], 3, false),
+            ])
+        });
+        let mut lookup = Lookup::new(["cold", "paging", "next"]);
+        let (rows, status) =
+            lookup.complete(&client, ["cold", "paging"], client.deadline, |key, rows| {
+                key == "cold" && rows.as_ref().unwrap().is_empty()
+            });
+        status.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].0, "next");
+        assert_eq!(rows[1].1.as_ref().unwrap().len(), 1);
+        assert_eq!(lookup.partial["paging"].cursor, format!("s-{:064x}", 2));
+        assert_eq!(
+            lookup.reach(),
+            json!({"listed":3,"complete":2,"refused":0,"incomplete":1})
+        );
+        let (rows, status) = lookup.complete(&client, ["next"], client.deadline, |_, _| false);
+        status.unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(client.calls.borrow().len(), 1);
     }
 
     #[test]
@@ -799,5 +1014,167 @@ mod tests {
         let fetched = lookup.fetch(&client, "key", |_| false, client.start);
         assert_eq!(fetched.unwrap_err(), "budget exhausted");
         assert!(client.calls.borrow().is_empty());
+    }
+
+    // A clock that moves only when the fake service spends time, so every
+    // duration below is exact. Batch request n costs `costs[n - 1]`; a per-key
+    // read and the pause before a retry have one price each.
+    struct Clocked<F> {
+        answer: F,
+        start: Instant,
+        clock: Cell<Instant>,
+        costs: Vec<u64>,
+        calls: Cell<usize>,
+        per_key_ms: u64,
+        pause_ms: u64,
+    }
+
+    fn clocked<F>(costs: &[u64], answer: F) -> Clocked<F>
+    where
+        F: Fn(&[CandidateQuery], usize) -> Result<Vec<BatchResult>, BatchError>,
+    {
+        let start = Instant::now();
+        Clocked {
+            answer,
+            start,
+            clock: Cell::new(start),
+            costs: costs.to_vec(),
+            calls: Cell::new(0),
+            per_key_ms: 0,
+            pause_ms: 0,
+        }
+    }
+
+    impl<F> Clocked<F> {
+        fn spend(&self, ms: u64) {
+            self.clock.set(self.clock.get() + Duration::from_millis(ms));
+        }
+
+        fn deadline(&self) -> Instant {
+            self.start + Duration::from_secs(60)
+        }
+    }
+
+    impl<F> BatchClient for Clocked<F>
+    where
+        F: Fn(&[CandidateQuery], usize) -> Result<Vec<BatchResult>, BatchError>,
+    {
+        fn batch_candidates(
+            &self,
+            queries: &[CandidateQuery],
+            _: Option<Instant>,
+        ) -> Result<Vec<BatchResult>, BatchError> {
+            let n = self.calls.get() + 1;
+            self.calls.set(n);
+            self.spend(self.costs[n - 1]);
+            (self.answer)(queries, n)
+        }
+
+        fn candidates(&self, _: &str, _: Instant) -> Result<Vec<Candidate>, CallError> {
+            self.spend(self.per_key_ms);
+            Ok(Vec::new())
+        }
+
+        fn now(&self) -> Instant {
+            self.clock.get()
+        }
+
+        fn pause_for_retry(&self, _: Instant, _: Instant) -> bool {
+            self.spend(self.pause_ms);
+            true
+        }
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn each_phase_keeps_the_wall_time_of_its_own_reads() {
+        // Discovery pages "a" in two reads of 120 and 70 ms. Revalidation
+        // starts over and reads it once, in 30 ms.
+        let client = clocked(&[120, 70, 30], |queries, n| {
+            Ok(queries.iter().map(|q| page(q, n, n == 1)).collect())
+        });
+        let mut lookup = Lookup::new(["a"]);
+        assert_eq!(lookup.time(), (Duration::ZERO, Duration::ZERO));
+        let read = |lookup: &mut Lookup<'_>| {
+            lookup
+                .fetch(&client, "a", |_| false, client.deadline())
+                .unwrap()
+        };
+        assert!(read(&mut lookup).is_empty());
+        assert_eq!(lookup.time(), (ms(120), Duration::ZERO));
+        assert_eq!(read(&mut lookup).len(), 1);
+        assert_eq!(lookup.time(), (ms(190), Duration::ZERO));
+        lookup.begin_revalidation(["a"]);
+        assert_eq!(lookup.time(), (ms(190), Duration::ZERO));
+        assert_eq!(read(&mut lookup).len(), 1);
+        assert_eq!(lookup.time(), (ms(190), ms(30)));
+        // The counters that were already reported are untouched by timing.
+        assert_eq!(
+            lookup.report(0, false).to_string(),
+            concat!(
+                r#"{"discovery_keys":1,"discovery_pages":2,"discovery_requests":2,"#,
+                r#""fallback":null,"mode":"batch","per_key_lookups":0,"refused_keys":0,"#,
+                r#""revalidation_keys":1,"revalidation_requests":1,"throttled":false}"#
+            )
+        );
+    }
+
+    #[test]
+    fn a_retry_and_its_pause_belong_to_the_read_that_needed_them() {
+        // The first request is refused after 50 ms, the pause takes 40 ms and
+        // the narrower retry 60 ms.
+        let mut client = clocked(&[50, 60], |queries, n| match n {
+            1 => Err(BatchError::Call(refusal("admission_limited"))),
+            _ => Ok(vec![page(&queries[0], n, false)]),
+        });
+        client.pause_ms = 40;
+        let mut lookup = Lookup::new(["other", "needed"]);
+        let rows = lookup
+            .fetch(&client, "needed", |_| false, client.deadline())
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(client.calls.get(), 2);
+        assert_eq!(lookup.time(), (ms(150), Duration::ZERO));
+    }
+
+    #[test]
+    fn per_key_reads_after_a_fallback_are_timed_like_pages() {
+        // The refused batch costs 20 ms. Each per-key read costs 80 ms, and
+        // once the relay has refused batches nothing tries one again.
+        let mut client = clocked(&[20], |_, _| {
+            Err(BatchError::Unsupported(Unsupported::Relay))
+        });
+        client.per_key_ms = 80;
+        let mut lookup = Lookup::new(["a", "b"]);
+        lookup
+            .fetch(&client, "a", |_| false, client.deadline())
+            .unwrap();
+        assert_eq!(lookup.time().0, ms(100));
+        lookup
+            .fetch(&client, "b", |_| false, client.deadline())
+            .unwrap();
+        assert_eq!(lookup.time().0, ms(180));
+        assert_eq!(client.calls.get(), 1);
+    }
+
+    #[test]
+    fn a_read_past_the_budget_counts_and_an_expired_budget_adds_nothing() {
+        let client = clocked(&[150], |queries, n| {
+            Ok(queries.iter().map(|q| page(q, n, false)).collect())
+        });
+        let mut lookup = Lookup::new(["a"]);
+        let deadline = client.start + ms(100);
+        // The request ends 50 ms after the deadline and its answer is dropped.
+        let late = lookup.fetch(&client, "a", |_| false, deadline);
+        assert_eq!(late.unwrap_err(), "budget exhausted");
+        assert_eq!(lookup.time().0, ms(150));
+        // No request starts after the deadline, so no time is added.
+        let expired = lookup.fetch(&client, "a", |_| false, deadline);
+        assert_eq!(expired.unwrap_err(), "budget exhausted");
+        assert_eq!(client.calls.get(), 1);
+        assert_eq!(lookup.time().0, ms(150));
     }
 }

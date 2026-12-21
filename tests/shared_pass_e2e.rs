@@ -603,15 +603,18 @@ fn shared_log_fetch_rechecks_input_and_contest() {
         }
         let result = command(&consumer, &relay.path, SCRIPT, &[])
             .env_remove("STOOP_NO_OUTPUTS")
+            .env("GITHUB_ACTIONS", "true")
             .output()
             .unwrap();
-        assert!(result.status.success(), "{}", stderr(&result));
-        assert_eq!(result.stdout, b"ran");
-        assert!(
-            !stderr(&result).contains("stoop: skip"),
-            "{}",
-            stderr(&result)
-        );
+        ran_without_skipping(&result);
+        let log = stderr(&result);
+        let scans: Vec<serde_json::Value> = log
+            .lines()
+            .filter_map(|line| line.strip_prefix("stoop: pass-lookup-v1 "))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(!scans.is_empty(), "{log}");
+        assert!(scans.iter().all(|s| s["outcome"] != "hit"), "{log}");
         let state = relay.state.lock().unwrap();
         assert!(state.uses.is_empty());
         if contest {
@@ -1425,10 +1428,21 @@ fn slow_discovery_after_admission_runs_and_publishes_the_new_result() {
     recorded(&output(&producer, &relay.path, SCRIPT, &[]));
     relay.state.lock().unwrap().stall_discovery_blob = true;
     let result = command(&consumer, &relay.path, SCRIPT, &[])
+        .env("GITHUB_ACTIONS", "true")
         .env("STOOP_LOOKUP_TIMEOUT", "1s")
         .output()
         .unwrap();
     recorded(&result);
+    let log = stderr(&result);
+    let scan: serde_json::Value = serde_json::from_str(
+        log.lines()
+            .find_map(|line| line.strip_prefix("stoop: pass-lookup-v1 "))
+            .expect("deadline scan"),
+    )
+    .unwrap();
+    assert_eq!(scan["rows"], 1, "{log}");
+    assert_eq!(scan["proof_downloads"], 1, "{log}");
+    assert_ne!(scan["outcome"], "hit", "{log}");
     assert!(
         stderr(&result).contains("relay deadline elapsed"),
         "{}",
@@ -1485,6 +1499,364 @@ fn a_cold_lookup_checks_all_pages_but_does_not_fetch_every_recording() {
     assert_eq!(state.blob_reads, [recorded_hash]);
     assert!(state.find_probes.is_empty());
     assert_eq!(state.uses.len(), 1);
+}
+
+/// A command that takes one of three paths through its script, so each state of the checkout reads a
+/// different list of paths.
+const BRANCHING: &str = "if test -f s1; then cat p1 >/dev/null; elif test -f s2; then cat p2 >/dev/null; else cat p3 >/dev/null; fi; printf ran";
+
+/// A row for the same path list as `like`, with a signature and a content of its own and no blob behind
+/// it. A lookup that asks the relay for the blob fails, so a test that holds one shows the lookup did not.
+fn dead_row(like: &Record, n: usize, run: usize) -> Record {
+    let mut row = like.clone();
+    row.envelope.signature = format!("s-{n:064x}");
+    row.envelope.proof_hash = format!("{n:064x}");
+    row.envelope.content = format!("c-{n:064x}");
+    row.origin.run_id = run.to_string();
+    row
+}
+
+/// Record `script` from `root`, and return the row it published, as run `run`.
+fn record_row(relay: &Relay, root: &Path, script: &str, opts: &[&str], run: usize) -> Record {
+    let before: std::collections::HashSet<String> = relay
+        .state
+        .lock()
+        .unwrap()
+        .records
+        .keys()
+        .cloned()
+        .collect();
+    recorded(&output(root, &relay.path, script, opts));
+    let mut state = relay.state.lock().unwrap();
+    let signature = state
+        .records
+        .keys()
+        .find(|signature| !before.contains(*signature))
+        .expect("the run published a pass")
+        .clone();
+    let row = state.records.get_mut(&signature).unwrap();
+    row.origin.run_id = run.to_string();
+    row.clone()
+}
+
+/// A relay holding `dead` rows that nothing serves, ahead of four that are real: one for each of two path
+/// lists, and two for a third, of which the older matches a checkout whose `p3` holds "p3 bytes".
+fn branching_rows(temp: &Temp, relay: &Relay, dead: usize) -> Vec<Record> {
+    let root = |name: &str, files: &[(&str, &str)]| {
+        let root = workspace(&temp.0, name);
+        for (file, bytes) in files {
+            fs::write(root.join(file), bytes).unwrap();
+        }
+        root
+    };
+    let first = root("first", &[("s1", "1"), ("p1", "one")]);
+    let second = root("second", &[("s2", "2"), ("p2", "two")]);
+    let third_other = root("third-other", &[("p3", "other bytes")]);
+    let third = root("third", &[("p3", "p3 bytes")]);
+    let rows: Vec<Record> = [
+        (first, 9004),
+        (second, 9003),
+        (third_other, 9002),
+        (third, 1),
+    ]
+    .iter()
+    .map(|(root, run)| record_row(relay, root, BRANCHING, &[], *run))
+    .collect();
+    let mut state = relay.state.lock().unwrap();
+    for n in 0..dead {
+        let row = dead_row(&rows[n % 3], n, 2000 - n);
+        state.records.insert(row.envelope.signature.clone(), row);
+    }
+    rows
+}
+
+#[test]
+fn a_thousand_rows_over_three_path_lists_cost_one_read_each_and_the_match() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let rows = branching_rows(&temp, &relay, 996);
+    assert_eq!(relay.state.lock().unwrap().records.len(), 1000);
+    let hashes: Vec<String> = rows
+        .iter()
+        .map(|row| row.envelope.proof_hash.clone())
+        .collect();
+    for matching in [true, false] {
+        let consumer = workspace(&temp.0, if matching { "hit" } else { "miss" });
+        let bytes = if matching { "p3 bytes" } else { "changed" };
+        fs::write(consumer.join("p3"), bytes).unwrap();
+        relay.state.lock().unwrap().blob_reads.clear();
+        let started = std::time::Instant::now();
+        let result = output(&consumer, &relay.path, BRANCHING, &[]);
+        let took = started.elapsed();
+        let reads = relay.state.lock().unwrap().blob_reads.clone();
+        eprintln!(
+            "1000 rows, match={matching}: {} reads, {took:?}",
+            reads.len()
+        );
+        if matching {
+            // The first row of each path list, and the match: no other row is asked for.
+            skipped(&result);
+            assert_eq!(reads, hashes);
+        } else {
+            // One read for each path list, and the rest are ruled out.
+            recorded(&result);
+            assert_eq!(reads, hashes[..3]);
+        }
+    }
+}
+
+#[test]
+fn a_lookup_in_github_actions_prints_one_line_of_counts_and_no_other_does() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    branching_rows(&temp, &relay, 6);
+    let consumer = workspace(&temp.0, "consumer");
+    fs::write(consumer.join("p3"), "p3 bytes").unwrap();
+    let lookup = |env: &[(&str, &str)]| {
+        let mut command = command(&consumer, &relay.path, BRANCHING, &["--no-record"]);
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        command.output().unwrap()
+    };
+    let counted = |result: &Output| -> Vec<String> {
+        stderr(result)
+            .lines()
+            .filter(|line| line.starts_with("stoop: pass-lookup-v1 "))
+            .map(str::to_owned)
+            .collect()
+    };
+    let result = lookup(&[("GITHUB_ACTIONS", "true")]);
+    skipped(&result);
+    let lines = counted(&result);
+    assert_eq!(lines.len(), 1, "{}", stderr(&result));
+    let json = lines[0].trim_start_matches("stoop: pass-lookup-v1 ");
+    assert!(
+        json.starts_with(
+            r#"{"rows":10,"seeds":3,"views_exact":3,"views_empty":0,"views_primary":0,"views_unknown":0,"prefiltered":6,"deferred":0,"proof_downloads":4,"listing_ms":"#
+        ),
+        "{json}"
+    );
+    let counts: serde_json::Value = serde_json::from_str(json).unwrap();
+    assert_eq!(counts["outcome"], "hit");
+    assert!(counts["scan_ms"].is_u64());
+    // The line is counts only: nothing names a key, a path or a file.
+    assert!(!json.contains("p3") && !json.contains("sh-"), "{json}");
+    // Quiet, and outside GitHub Actions, a lookup prints none.
+    for env in [
+        &[("GITHUB_ACTIONS", "true"), ("STOOP_QUIET", "1")][..],
+        &[][..],
+    ] {
+        let result = lookup(env);
+        assert!(result.status.success(), "{}", stderr(&result));
+        assert!(counted(&result).is_empty(), "{}", stderr(&result));
+    }
+    // A lookup that misses says so.
+    fs::write(consumer.join("p3"), "changed").unwrap();
+    let result = lookup(&[("GITHUB_ACTIONS", "true")]);
+    let lines = counted(&result);
+    assert_eq!(lines.len(), 1, "{}", stderr(&result));
+    let counts: serde_json::Value =
+        serde_json::from_str(lines[0].trim_start_matches("stoop: pass-lookup-v1 ")).unwrap();
+    assert_eq!(counts["outcome"], "miss");
+    assert_eq!(counts["proof_downloads"], 3);
+}
+
+/// A Git checkout with a tracked directory `lib` and a tracked `input` holding `bytes`.
+fn listed_checkout(parent: &Path, name: &str, bytes: &str) -> PathBuf {
+    let root = workspace(parent, name);
+    fs::write(root.join("input"), bytes).unwrap();
+    fs::create_dir_all(root.join("lib")).unwrap();
+    fs::write(root.join("lib/tracked"), b"tracked").unwrap();
+    support::git(&root, &["init", "-q"]);
+    support::git(&root, &["add", "--", "input", "lib"]);
+    root
+}
+
+const LISTED: &str = "ls lib >/dev/null; cat input >/dev/null; printf ran";
+
+fn ran_without_skipping(result: &Output) {
+    assert!(result.status.success(), "{}", stderr(result));
+    assert_eq!(result.stdout, b"ran", "{}", stderr(result));
+    assert!(
+        !stderr(result).contains("stoop: skip"),
+        "{}",
+        stderr(result)
+    );
+}
+
+#[test]
+fn what_a_listed_directory_holds_decides_which_rows_are_read() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    // One path list, recorded twice: the newer for other bytes, and the older for the bytes below.
+    let other = record_row(
+        &relay,
+        &listed_checkout(&temp.0, "other", "other bytes"),
+        LISTED,
+        &[],
+        43,
+    );
+    let matching = record_row(
+        &relay,
+        &listed_checkout(&temp.0, "matching", "same bytes"),
+        LISTED,
+        &[],
+        41,
+    );
+    let dead = dead_row(&matching, 1, 42);
+    relay
+        .state
+        .lock()
+        .unwrap()
+        .records
+        .insert(dead.envelope.signature.clone(), dead);
+    let reads = || relay.state.lock().unwrap().blob_reads.clone();
+    relay.state.lock().unwrap().blob_reads.clear();
+
+    // A file Git does not track is not in the listing, so the older row still matches. The row between
+    // them has a content the directory cannot give, and is not read.
+    let untracked = listed_checkout(&temp.0, "untracked", "same bytes");
+    fs::write(untracked.join("lib/extra"), b"untracked").unwrap();
+    skipped(&output(&untracked, &relay.path, LISTED, &["--no-record"]));
+    assert_eq!(
+        reads(),
+        [&other, &matching].map(|row| row.envelope.proof_hash.clone())
+    );
+
+    // A tracked file is, so no row matches. One read, for the first row, rules out the rest.
+    relay.state.lock().unwrap().blob_reads.clear();
+    let tracked = listed_checkout(&temp.0, "tracked", "same bytes");
+    fs::write(tracked.join("lib/extra"), b"tracked").unwrap();
+    support::git(&tracked, &["add", "--", "lib/extra"]);
+    ran_without_skipping(&output(&tracked, &relay.path, LISTED, &["--no-record"]));
+    assert_eq!(reads(), std::slice::from_ref(&other.envelope.proof_hash));
+}
+
+#[test]
+fn a_recording_made_under_other_ignore_rules_is_never_a_hit() {
+    let temp = Temp::new();
+    // One recording whose rules leave out a file the command lists, and one whose rules touch nothing it
+    // reads. Both ran for the bytes the consumer has, so only their rules say they are not a match.
+    for (variant, ignore) in [("moved", "lib/extra"), ("same", "unrelated-name")] {
+        let relay = Relay::new(temp.0.join(format!("relay-{variant}.sock")));
+        let tree = |name: &str, bytes: &str| {
+            let root = listed_checkout(&temp.0, &format!("{variant}-{name}"), bytes);
+            fs::write(root.join("lib/extra"), b"tracked").unwrap();
+            support::git(&root, &["add", "--", "lib/extra"]);
+            root
+        };
+        let other = record_row(&relay, &tree("other", "other bytes"), LISTED, &[], 43);
+        let ignoring = record_row(
+            &relay,
+            &tree("ignoring", "same bytes"),
+            LISTED,
+            &["--ignore", ignore],
+            42,
+        );
+        relay.state.lock().unwrap().blob_reads.clear();
+        let consumer = tree("consumer", "same bytes");
+        ran_without_skipping(&output(&consumer, &relay.path, LISTED, &["--no-record"]));
+        let reads = relay.state.lock().unwrap().blob_reads.clone();
+        // No row is asked for twice, and none outside the two.
+        let mut once = reads.clone();
+        once.sort();
+        once.dedup();
+        assert_eq!(once.len(), reads.len(), "{variant}: {reads:?}");
+        assert!(
+            reads.iter().all(|hash| {
+                *hash == other.envelope.proof_hash || *hash == ignoring.envelope.proof_hash
+            }),
+            "{variant}: {reads:?}"
+        );
+        if variant == "same" {
+            // The same path list and the same content as the consumer's: the row is let through to the
+            // comparison, and the rules it ran under are what turn it away.
+            assert_eq!(other.envelope.pathset.id, ignoring.envelope.pathset.id);
+            assert_eq!(
+                reads,
+                [&other, &ignoring].map(|row| row.envelope.proof_hash.clone())
+            );
+        }
+    }
+}
+
+#[test]
+fn a_path_list_is_read_again_once_a_download_has_changed_the_files() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let consumer = workspace(&temp.0, "consumer");
+    fs::write(consumer.join("input"), b"neither").unwrap();
+    // Three rows for one path list, newest first. The second is ruled out as soon as the files are read.
+    let rows: Vec<Record> = [("first", 104), ("third", 103), ("second", 101)]
+        .iter()
+        .map(|(name, run)| {
+            let root = workspace(&temp.0, name);
+            fs::write(root.join("input"), name).unwrap();
+            record_row(&relay, &root, SCRIPT, &[], *run)
+        })
+        .collect();
+    let invalid = {
+        let mut state = relay.state.lock().unwrap();
+        // Between the second and the third, a recording for another path list that cannot be used. The
+        // bytes the last row needs arrive while it is in flight, so what the files were when they were
+        // read for the second row no longer says what they are.
+        let mut row = rows[0].clone();
+        let hash = blake3::hash(b"invalid").to_hex().to_string();
+        row.origin.run_id = "102".into();
+        row.envelope.pathset.id = format!("ps-{hash}");
+        row.envelope.pathset.blob_hash = hash.clone();
+        row.envelope.signature = format!("s-{hash}");
+        row.envelope.proof_hash = hash.clone();
+        state.records.insert(row.envelope.signature.clone(), row);
+        state.blobs.insert(hash.clone(), b"invalid".to_vec());
+        state.blob_reads.clear();
+        state.rewrite_during_blob =
+            Some((hash.clone(), consumer.join("input"), b"second".to_vec()));
+        hash
+    };
+    skipped(&output(&consumer, &relay.path, SCRIPT, &[]));
+    assert_eq!(fs::read(consumer.join("input")).unwrap(), b"second");
+    // The row the first reading ruled out was never read, and the last was read once the files had changed.
+    assert_eq!(
+        relay.state.lock().unwrap().blob_reads,
+        [
+            rows[0].envelope.proof_hash.clone(),
+            invalid,
+            rows[2].envelope.proof_hash.clone(),
+        ]
+    );
+}
+
+#[test]
+fn a_contested_row_that_matches_is_never_read() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let other_root = workspace(&temp.0, "other");
+    fs::write(other_root.join("input"), "other bytes").unwrap();
+    let other = record_row(&relay, &other_root, SCRIPT, &[], 43);
+    let matching = record_row(&relay, &workspace(&temp.0, "matching"), SCRIPT, &[], 42);
+    relay
+        .state
+        .lock()
+        .unwrap()
+        .records
+        .get_mut(&matching.envelope.signature)
+        .unwrap()
+        .contested = true;
+    relay.state.lock().unwrap().blob_reads.clear();
+    let consumer = workspace(&temp.0, "consumer");
+    let result = output(&consumer, &relay.path, SCRIPT, &["--no-record"]);
+    ran_without_skipping(&result);
+    assert_eq!(
+        relay.state.lock().unwrap().blob_reads,
+        std::slice::from_ref(&other.envelope.proof_hash)
+    );
+    assert!(
+        stderr(&result).contains("pass contested by run 42"),
+        "{}",
+        stderr(&result)
+    );
 }
 
 #[test]
@@ -2227,31 +2599,28 @@ fn changed_input_during_blob_fetch_runs_without_stale_restore() {
 fn a_later_recording_uses_the_probe_observed_after_its_download() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
-    let options = ["--probe", "cat probe"];
+    // The probe models external state. Keep it outside the observed workspace so
+    // that the file comparison can't rule out the second row before its download.
+    let probe = temp.0.join("probe");
+    let options = ["--probe", "cat ../probe"];
     let mut ids = Vec::new();
-    for (name, run) in [("first", "102"), ("second", "101")] {
+    for (name, run) in [("first", 102), ("second", 101)] {
         let root = workspace(&temp.0, name);
-        fs::write(root.join("probe"), name).unwrap();
-        recorded(&output(&root, &relay.path, SCRIPT, &options));
-        let mut state = relay.state.lock().unwrap();
-        let row = state
-            .records
-            .values_mut()
-            .find(|r| r.origin == origin())
-            .unwrap();
-        row.origin.run_id = run.into();
-        ids.push(row.envelope.proof_hash.clone());
+        fs::write(&probe, name).unwrap();
+        let row = record_row(&relay, &root, SCRIPT, &options, run);
+        ids.push(row.envelope.proof_hash);
     }
     let consumer = workspace(&temp.0, "consumer");
-    fs::write(consumer.join("probe"), "neither").unwrap();
+    fs::write(&probe, "neither").unwrap();
     {
         let mut state = relay.state.lock().unwrap();
         state.blob_reads.clear();
-        state.rewrite_during_blob =
-            Some((ids[1].clone(), consumer.join("probe"), b"second".to_vec()));
+        state.rewrite_during_blob = Some((ids[1].clone(), probe.clone(), b"second".to_vec()));
     }
-    skipped(&output(&consumer, &relay.path, SCRIPT, &options));
+    let result = output(&consumer, &relay.path, SCRIPT, &options);
     assert_eq!(relay.state.lock().unwrap().blob_reads, ids);
+    assert_eq!(fs::read(probe).unwrap(), b"second");
+    skipped(&result);
 }
 
 #[test]

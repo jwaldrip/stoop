@@ -16,7 +16,15 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.21.18</h2>
+<h2 id="shipped">Released in 0.21.19</h2>
+<ul>
+  <li>The managed planner checks more jobs in parallel within the same request limit. Its log separates eligible commands it reached from those it had to run without a decision.</li>
+  <li>Runners can rule out incompatible passes for the same set of files before downloading them. A possible match still needs a full check.</li>
+  <li>Run reports exclude work GitHub copied from earlier attempts. Hosted history can also show the README badge's dated net saving beside gross command time.</li>
+  <li>The GitHub Action can restore caches across releases with the same recording format. It keeps incompatible releases in separate caches.</li>
+</ul>
+
+<h2 id="release-0-21-18">Released in 0.21.18</h2>
 <ul>
   <li>A command that reads a directory whose name matches a protected file rule can now publish and reuse a shared pass. Before, the pass was refused with a protected-kind error. The runner records the directory's name and permission bits and checks on disk that every level of its path is a real directory, never a link and never a listing of what is beneath it. A pass that names anything beneath such a directory stays local.</li>
 </ul>

@@ -1,5 +1,5 @@
 #![cfg(unix)]
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -39,6 +39,26 @@ case "$endpoint" in
     {"id":207,"run_id":101,"run_attempt":1,"name":"Interrupted","status":"completed","conclusion":"cancelled","runner_id":42,"steps":[]}]}' ;;
   '/repos/example/project/actions/runs/102/attempts/1/jobs?per_page=50&page=1')
     printf '%s' '{"total_count":1,"jobs":[{"id":203,"run_id":102,"run_attempt":1,"name":"Build","conclusion":"success","started_at":"2024-01-01T00:00:00Z","completed_at":"2024-01-01T00:00:03Z"}]}' ;;
+  /repos/example/project/actions/runs/103|/repos/example/project/actions/runs/103/attempts/2)
+    printf '%s' '{"id":103,"run_attempt":2,"repository":{"full_name":"example/project"},"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","path":".github/workflows/check.yml","event":"push","conclusion":"success","run_started_at":"2024-01-01T00:02:00Z","updated_at":"2024-01-01T00:03:00Z"}' ;;
+  '/repos/example/project/actions/runs/103/attempts/2/jobs?per_page=25&page=1')
+    cat "${0%/*}/jobs.json" ;;
+  /repos/example/project/actions/jobs/3*/logs)
+    echo "$endpoint" >> "${0%/*}/fetched"
+    case "$endpoint" in
+      */30[12]/logs)
+        echo 'stoop: ci-plan-v1 {"what_if":false,"entry":{"job":"other","name":"Other","key":"job-other","decision":"skip","would_skip":true,"reason":"proved","log":"https://github.com/example/project/actions/runs/101/job/201","commands":[{"key":"omitted","ms":61}]}}' ;;
+      */31[12]/logs)
+        echo 'stoop: skip cached: unchanged (8ms)'
+        echo 'stoop: ci-time-v3 {"key":"cached","decision":"skip","full_ms":42,"work_ms":0}'
+        echo 'stoop: totals {"commands":1,"skipped":1,"ran":0,"recorded":0,"failed":0,"exited_early":0,"command_ms":0,"saved_ms":34,"lookup_ms":8,"would_skip":0,"would_skip_failed":0,"untraced":0}' ;;
+      */320/logs)
+        echo '/usr/bin/git log -1 --format=%H'
+        echo 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+        echo 'stoop: run retry: no pass'
+        echo 'stoop: ci-time-v3 {"key":"retry","decision":"run","full_ms":17,"work_ms":17}'
+        echo 'stoop: totals {"commands":1,"skipped":0,"ran":0,"recorded":1,"failed":0,"exited_early":0,"command_ms":17,"saved_ms":0,"lookup_ms":0,"would_skip":0,"would_skip_failed":0,"untraced":0}' ;;
+    esac ;;
   /repos/example/project/actions/jobs/20[456]/logs) touch "$PROBE"; exit 1 ;;
   /repos/example/project/actions/jobs/201/logs)
     cat <<'EOF'
@@ -59,7 +79,7 @@ EOF
 EOF
     ;;
   '/repos/example/project/contents/.github/workflows/check.yml?ref=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
-    printf 'name: Checks\non: push\njobs:\n  build:\n    name: Build\n    runs-on: ubuntu-latest\n    steps: []\n  report:\n    name: Report\n    runs-on: ubuntu-latest\n    steps: []\n  other:\n    needs: build\n    runs-on: ubuntu-latest\n    steps: []\n' ;;
+    printf 'name: Checks\non: push\njobs:\n  build:\n    name: Build\n    runs-on: ubuntu-latest\n    steps: []\n  report:\n    name: Report\n    runs-on: ubuntu-latest\n    steps: []\n  other:\n    name: Other\n    needs: build\n    runs-on: ubuntu-latest\n    steps: []\n' ;;
   *) exit 1 ;;
 esac
 "##).unwrap();
@@ -115,6 +135,10 @@ fn collect_two_attempts_with_log_gaps_and_planner_states() {
         assert!(job["warnings"].as_array().unwrap().is_empty());
     }
     assert_eq!(report["runs"][0]["jobs"][5]["coverage"], "unavailable");
+    assert!(report["runs"][0]["jobs"][5]["warnings"]
+        .to_string()
+        .contains("interrupted"));
+    assert_eq!(report["runs"][0]["comparison"]["unmatched"], 2);
     assert_eq!(report["runs"][0]["pending"], 1);
     assert_eq!(report["runs"][0]["conclusion"], "in_progress");
     assert_eq!(report["runs"][0]["github_pr"], 12);
@@ -124,4 +148,116 @@ fn collect_two_attempts_with_log_gaps_and_planner_states() {
     assert!(report["runs"][1]["jobs"][0]["commands"][0]["ms"].is_null());
     assert_eq!(report["runs"][1]["jobs"][0]["commands"][0]["lookup_ms"], 8);
     assert_eq!(report["runs"][1]["jobs"][0]["commands"][0]["prior_ms"], 42);
+}
+
+fn rerun(jobs: &[Value]) -> (Value, String) {
+    let d = fixture();
+    let page = json!({"total_count":jobs.len(), "jobs":jobs});
+    fs::write(d.0.join("jobs.json"), page.to_string()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_stoop"))
+        .args([
+            "report",
+            "ci",
+            "--repo",
+            "example/project",
+            "--run",
+            "103:2",
+            "--format",
+            "json",
+        ])
+        .env("PATH", format!("{}:/usr/bin:/bin", d.0.display()))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    (
+        report["runs"][0].take(),
+        fs::read_to_string(d.0.join("fetched")).unwrap(),
+    )
+}
+
+#[test]
+fn rerun_credits_only_jobs_executed_in_this_attempt() {
+    let job = |id, name| {
+        json!({"id":id,"run_id":103,"run_attempt":2,"name":name,
+            "status":"completed","conclusion":"success",
+            "started_at":"2024-01-01T00:02:00Z","completed_at":"2024-01-01T00:02:10Z"})
+    };
+    let mut jobs = [job(302, "Plan"), job(312, "Build"), job(320, "Retry")];
+    let (missing, _) = rerun(&jobs);
+    assert_eq!(missing["savings"]["planner_ms"], 0);
+    assert_eq!(missing["savings"]["unverified"], 1);
+    assert_eq!(missing["plan"]["entries"], json!([]));
+
+    let mut eligible = jobs.to_vec();
+    let mut other = job(330, "Other");
+    other["conclusion"] = json!("skipped");
+    eligible.push(other);
+    let (full, _) = rerun(&eligible);
+    assert_eq!(full["jobs"].as_array().unwrap().len(), 4);
+    assert_eq!(full["savings"]["planner_ms"], 61);
+    assert_eq!(full["savings"]["post_launch_ms"], 42);
+    assert_eq!(
+        full["comparison"],
+        json!({"matched":3,"unmatched":0,"without_ms":120,"with_ms":17})
+    );
+
+    let mut carried = job(331, "Other");
+    carried["started_at"] = json!("2024-01-01T00:00:00Z");
+    carried["completed_at"] = json!("2024-01-01T00:00:10Z");
+    eligible.push(carried);
+    let (vetoed, _) = rerun(&eligible);
+    assert_eq!(vetoed["copied_jobs"], json!([{"id":331,"name":"Other"}]));
+    assert_eq!(vetoed["savings"]["planner_ms"], 0);
+    assert_eq!(vetoed["savings"]["unverified"], 1);
+    assert_eq!(vetoed["plan"]["entries"], json!([]));
+
+    // A result ending exactly on the boundary, or one missing a clock,
+    // can't prove a fresh invocation even if the attempt number matches.
+    let mut uncertain = jobs.clone();
+    uncertain[0]["started_at"] = json!("2024-01-01T00:01:00Z");
+    uncertain[0]["completed_at"] = json!("2024-01-01T00:02:00Z");
+    uncertain[1]["completed_at"] = Value::Null;
+    let (ambiguous, _) = rerun(&uncertain);
+    assert_eq!(ambiguous["savings"]["unverified"], 1);
+    assert_eq!(ambiguous["savings"]["realized_ms"], 0);
+    assert_eq!(ambiguous["plan"]["entries"], json!([]));
+    assert_eq!(ambiguous["comparison"]["matched"], 1);
+    assert!(ambiguous["jobs"][0]["seconds"].is_null());
+    let build = &ambiguous["jobs"][1];
+    assert_eq!(build["totals"]["skipped"], 1);
+    assert!(build["totals"]["lookup_ms"].is_null());
+    assert!(build["totals"]["saved_ms"].is_null());
+    assert!(build["commands"][0]["lookup_ms"].is_null());
+
+    // Failed-only reruns can carry successful work under new IDs and
+    // advertise the *new* attempt number on every row.
+    for carried in &mut jobs[..2] {
+        carried["started_at"] = json!("2024-01-01T00:00:00Z");
+        carried["completed_at"] = json!("2024-01-01T00:00:10Z");
+    }
+    for attempt in [2, 1] {
+        jobs[0]["id"] = json!(300 + attempt);
+        jobs[1]["id"] = json!(310 + attempt);
+        for carried in &mut jobs[..2] {
+            carried["run_attempt"] = json!(attempt);
+        }
+        let (retry, fetched) = rerun(&jobs);
+        assert_eq!(fetched, "/repos/example/project/actions/jobs/320/logs\n");
+        assert_eq!(retry["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(retry["jobs"][0]["id"], 320);
+        assert_eq!(retry["jobs"][0]["seconds"], 10);
+        assert_eq!(retry["plan"]["jobs"], json!([]));
+        assert_eq!(retry["plan"]["entries"], json!([]));
+        assert_eq!(retry["savings"]["realized_ms"], 0);
+        assert_eq!(
+            retry["comparison"],
+            json!({"matched":1,"unmatched":0,"without_ms":17,"with_ms":17})
+        );
+        assert!(retry["warnings"].to_string().contains("2 jobs"));
+    }
 }

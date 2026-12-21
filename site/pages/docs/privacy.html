@@ -83,7 +83,8 @@
 <ul>
   <li>Numeric repository, owner, installation, workflow and run identifiers, commit SHA, event and ref categories, and PR number when known.</li>
   <li>Timestamps, outcome, counts and durations. The time comparison includes totals for commands with both timings and counts of commands with and without a pair.</li>
-  <li>Estimated cost avoided, rate table version and time with and without a known price. Runner names, labels and groups stay out of the upload. Power and grid inputs stay in your browser.</li>
+  <li>Estimated cost avoided, rate table version and time with and without a known price. Runner names, labels and groups stay out of the upload. The browser estimates energy and emissions using averages.</li>
+  <li>When job metrics are enabled and available, the reporter can include the badge's net saving over 30 UTC dates, the number of CI jobs and the time of the reading. The private badge address stays out of the hosted report.</li>
   <li>Only with <code>publish-commands: 'true'</code>: individual decisions, timings and a truncated, repository-specific hash of each command key. These hashes link repeated commands. Anyone who guesses a key and knows the repository ID can check the guess.</li>
 </ul>
 <p>The payload excludes raw command keys, scripts, file paths, logs and output. Set <code>DO_NOT_TRACK=1</code> on the reporter to block publication. <code>STOOP_REPORT=off</code> controls job metrics separately.</p>

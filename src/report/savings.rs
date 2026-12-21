@@ -148,6 +148,182 @@ fn validate_job_commands(job: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn copied_warning(count: usize) -> String {
+    let noun = if count == 1 { "job" } else { "jobs" };
+    format!("Excluded {count} {noun} copied from earlier attempts, including any planner receipts")
+}
+
+// Recheck the clocks on --input too. Older reports can contain the whole
+// listing, and neither a job ID nor GitHub's attempt label proves execution.
+fn scope_rerun(run: &mut Value, attempt: u64) -> Result<(), String> {
+    use super::github::{predates, utc};
+
+    let start = super::github::attempt_start(&run["started"], &run["completed"]);
+    let end = run["completed"].as_str().and_then(utc);
+    let mut copied = match run
+        .as_object_mut()
+        .ok_or("invalid run")?
+        .remove("copied_jobs")
+    {
+        Some(Value::Array(rows)) => rows,
+        None => Vec::new(),
+        _ => return Err("invalid copied jobs".into()),
+    };
+    let jobs = run["jobs"].as_array_mut().ok_or("invalid jobs")?;
+    let mut uncertain = 0;
+    jobs.retain_mut(|job| {
+        if job["coverage"] == "pending" {
+            return true;
+        }
+        if let Some(id) = job["id"].as_u64() {
+            if predates(start, &job["started"], &job["completed"]) {
+                copied.push(json!({"id":id,"name":job["name"]}));
+                return false;
+            }
+        }
+        let current = job["attempt"] == attempt
+            && start
+                .zip(job["started"].as_str().and_then(utc))
+                .zip(job["completed"].as_str().and_then(utc))
+                .is_some_and(|((boundary, a), b)| {
+                    boundary <= a && a <= b && b > boundary && end.is_none_or(|limit| b <= limit)
+                });
+        if !current {
+            job["attempt"] = Value::Null;
+            if job["coverage"] != "not-run" {
+                uncertain += 1;
+            }
+        }
+        true
+    });
+    if !copied.is_empty() {
+        let mut ids = BTreeMap::new();
+        for row in &copied {
+            let id = row["id"]
+                .as_u64()
+                .filter(|id| *id > 0)
+                .ok_or("invalid copied job")?;
+            let name = row["name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("invalid copied job")?;
+            if ids.insert(id, name).is_some_and(|prior| prior != name) {
+                return Err("conflicting copied jobs".into());
+            }
+        }
+        // Remove a wholly inherited plan. Mixed receipts can't be split
+        // by producer in an old report: the missing IDs fail attribution.
+        if run["plan"]["jobs"].as_array().is_some_and(|producers| {
+            !producers.is_empty()
+                && producers
+                    .iter()
+                    .all(|id| id.as_u64().is_some_and(|id| ids.contains_key(&id)))
+        }) {
+            run["plan"]["state"] = json!("unknown");
+            run["plan"]["jobs"] = json!([]);
+            run["plan"]["entries"] = json!([]);
+        }
+        let warning = json!(copied_warning(ids.len()));
+        let warnings = run["warnings"].as_array_mut().ok_or("invalid warnings")?;
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+        if ids.len() != copied.len() {
+            let mut seen = BTreeSet::new();
+            copied.retain(|row| seen.insert(row["id"].as_u64()));
+        }
+        run["copied_jobs"] = Value::Array(copied);
+    }
+    if uncertain > 0 {
+        let warning = json!(format!(
+            "Jobs with unverified attempt timing: {uncertain}. Their clocks and savings are excluded."
+        ));
+        let warnings = run["warnings"].as_array_mut().ok_or("invalid warnings")?;
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+    Ok(())
+}
+
+fn normalize_commands(job: &mut Value, current: bool) -> Result<(), String> {
+    validate_job_commands(job)?;
+    if !current {
+        // Both renderers read the ledger and the clocks independently.
+        // Keep the listed decisions and counts, not their durations.
+        job["seconds"] = Value::Null;
+        if let Some(totals) = job.get_mut("totals").and_then(Value::as_object_mut) {
+            for key in ["command_ms", "lookup_ms", "saved_ms"] {
+                totals.remove(key);
+            }
+        }
+    }
+    let interrupted = matches!(job["conclusion"].as_str(), Some("cancelled" | "timed_out"));
+    let available = current
+        && !matches!(
+            job["coverage"].as_str(),
+            Some("unavailable" | "not-run" | "pending")
+        );
+    let ledger = job["totals"]["commands"].as_u64().is_some_and(|n| n > 0)
+        && job["totals"]["saved_ms"].is_u64()
+        && job["totals"]["skipped"] != 0;
+    let mut finished = 0;
+    let mut skipped = 0;
+    let mut early = 0;
+    for command in job["commands"].as_array_mut().into_iter().flatten() {
+        // Older reports persisted a bare prior as a pair, even without
+        // evidence the command finished. A v3 clock clears prior_ms.
+        let prior_only = command["decision"] == "skip"
+            && command["prior_ms"].is_u64()
+            && command["prior_ms"] == command["without_ms"];
+        if !available || (prior_only && (!ledger || interrupted)) {
+            let obj = command.as_object_mut().unwrap();
+            obj.remove("without_ms");
+            obj.remove("with_ms");
+            if !current {
+                obj.remove("prior_ms");
+                command["ms"] = Value::Null;
+                command["lookup_ms"] = Value::Null;
+                command["source"] = json!("unknown");
+            }
+            continue;
+        }
+        if command.get("without_ms").is_none() {
+            let pair = match command["decision"].as_str() {
+                Some("run")
+                    if matches!(command["source"].as_str(), Some("measured" | "derived")) =>
+                {
+                    command["ms"]
+                        .as_u64()
+                        .filter(|n| *n <= MAX_COMPARISON_MS)
+                        .map(|n| (n, n))
+                }
+                Some("skip") if ledger && !interrupted => command["prior_ms"]
+                    .as_u64()
+                    .filter(|n| *n <= MAX_COMPARISON_MS)
+                    .map(|n| (n, 0)),
+                _ => None,
+            };
+            if let Some((full, work)) = pair {
+                command["without_ms"] = json!(full);
+                command["with_ms"] = json!(work);
+            }
+        }
+        if command.get("without_ms").is_some() {
+            finished += 1;
+            skipped += usize::from(command["decision"] == "skip");
+            early += usize::from(command["decision"] == "early");
+        }
+    }
+    // A log may end after a command clock but before the final ledger.
+    // Report only the observed counts backing those savings. Leave all
+    // aggregate times unknown and coverage partial.
+    if job["coverage"] == "partial" && job["totals"].is_null() && skipped + early > 0 {
+        job["totals"] = json!({"commands":finished,"skipped":skipped,"exited_early":early});
+    }
+    Ok(())
+}
+
 /// Normalize an old or freshly collected report and recompute every savings figure.
 pub(super) fn normalize(data: &mut Value) -> Result<(), String> {
     let repo = data["repo"]
@@ -156,6 +332,10 @@ pub(super) fn normalize(data: &mut Value) -> Result<(), String> {
         .to_owned();
     let runs = data["runs"].as_array_mut().ok_or("missing runs")?;
     for run in runs {
+        let attempt = run["attempt"].as_u64().unwrap_or(1);
+        if attempt > 1 {
+            scope_rerun(run, attempt)?;
+        }
         let obj = run.as_object_mut().ok_or("invalid run")?;
         obj.entry("observed").or_insert(Value::Null);
         obj.entry("pending").or_insert(json!(0));
@@ -172,40 +352,46 @@ pub(super) fn normalize(data: &mut Value) -> Result<(), String> {
             .ok_or("invalid jobs")?
         {
             normalize_class(job.as_object_mut().ok_or("invalid job")?)?;
-            validate_job_commands(job)?;
-            let unavailable = job["coverage"] == "unavailable";
-            for command in job["commands"].as_array_mut().into_iter().flatten() {
-                if command.get("without_ms").is_some() || unavailable {
-                    continue;
-                }
-                let pair = match command["decision"].as_str() {
-                    Some("run")
-                        if matches!(command["source"].as_str(), Some("measured" | "derived")) =>
-                    {
-                        command["ms"]
-                            .as_u64()
-                            .filter(|n| *n <= MAX_COMPARISON_MS)
-                            .map(|n| (n, n))
-                    }
-                    Some("skip") => command["prior_ms"]
-                        .as_u64()
-                        .filter(|n| *n <= MAX_COMPARISON_MS)
-                        .map(|n| (n, 0)),
-                    _ => None,
-                };
-                if let Some((full, work)) = pair {
-                    command["without_ms"] = json!(full);
-                    command["with_ms"] = json!(work);
-                }
-            }
+            normalize_commands(job, attempt == 1 || job["attempt"] == attempt)?;
         }
         let plan = obj
             .get_mut("plan")
             .and_then(Value::as_object_mut)
             .ok_or("invalid plan")?;
         plan.entry("jobs").or_insert(json!([]));
+        // Reconcile all legs together on every read, including previously
+        // withheld legs: an overlapping key still makes both ambiguous.
+        if attempt > 1
+            && matches!(
+                plan.get("state").and_then(Value::as_str),
+                Some("active" | "shadow")
+            )
+        {
+            if let Some(held) = plan.remove("unverified_entries") {
+                let Value::Array(mut held) = held else {
+                    return Err("invalid planner entries".into());
+                };
+                plan.get_mut("entries")
+                    .and_then(Value::as_array_mut)
+                    .ok_or("invalid planner entries")?
+                    .append(&mut held);
+            }
+        }
+        let source = if plan.contains_key("unverified_entries") {
+            if plan.get("state").and_then(Value::as_str) != Some("unknown")
+                || !plan
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+            {
+                return Err("ambiguous planner entries".into());
+            }
+            "unverified_entries"
+        } else {
+            "entries"
+        };
         let entries = plan
-            .get_mut("entries")
+            .get_mut(source)
             .and_then(Value::as_array_mut)
             .ok_or("invalid planner entries")?;
         for entry in entries {
@@ -219,7 +405,10 @@ pub(super) fn normalize(data: &mut Value) -> Result<(), String> {
             entry.insert("commands".into(), checked);
         }
         assign_reporter(run, &repo);
-        let (result, comparison) = reconcile(run, &repo)?;
+        let (result, comparison, receipts) = reconcile(run, &repo)?;
+        if attempt > 1 {
+            receipts.scope(&mut run["plan"]);
+        }
         run["savings"] = result;
         if let Some(comparison) = comparison {
             run["comparison"] = comparison;
@@ -267,7 +456,9 @@ fn assign_reporter(run: &mut Value, repo: &str) {
     }
 }
 fn started(job: &Value) -> bool {
-    job["coverage"] == "pending" || job["conclusion"].as_str().is_some_and(|s| s != "skipped")
+    job["coverage"] != "not-run"
+        && (job["coverage"] == "pending"
+            || job["conclusion"].as_str().is_some_and(|s| s != "skipped"))
 }
 fn job_has_key(job: &Value, keys: &BTreeSet<&str>) -> bool {
     job["commands"].as_array().is_some_and(|commands| {
@@ -277,7 +468,51 @@ fn job_has_key(job: &Value, keys: &BTreeSet<&str>) -> bool {
         })
     })
 }
-fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>), String> {
+struct Receipts {
+    attributed: bool,
+    eligible: BTreeSet<String>,
+}
+
+impl Receipts {
+    // The renderer counts every listed skip as an omission. Keep the
+    // unverified receipts separately for inspection and offline recounts.
+    fn scope(&self, plan: &mut Value) {
+        let mut held = Vec::new();
+        if let Some(entries) = plan["entries"].as_array_mut() {
+            entries.retain_mut(|entry| {
+                if self.attributed
+                    && (entry["would_skip"] == false && entry["decision"] == "run"
+                        || entry["key"]
+                            .as_str()
+                            .is_some_and(|k| self.eligible.contains(k)))
+                {
+                    return true;
+                }
+                held.push(entry.take());
+                false
+            });
+        }
+        if held.is_empty() {
+            return;
+        }
+        plan["unverified_entries"] = Value::Array(held);
+        let warning = if self.attributed {
+            json!("Some planner decisions lack evidence for the exact leg in this attempt")
+        } else {
+            plan["state"] = json!("unknown");
+            json!("Planner receipts could not be tied to this attempt")
+        };
+        if let Some(warnings) = plan["warnings"].as_array_mut() {
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        } else {
+            plan["warnings"] = json!([warning]);
+        }
+    }
+}
+
+fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>, Receipts), String> {
     let mut comparison = Comparison::default();
     let mut planner_ms = 0u64;
     let mut post = 0u64;
@@ -287,12 +522,15 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>), String> 
     let mut unverified = 0u64;
     let mut conflicts = 0u64;
     let visibility = run["visibility"].as_str();
+    let plan = &run["plan"];
+    let withheld = plan["unverified_entries"].as_array();
+    let entries = withheld.or_else(|| plan["entries"].as_array());
     let mut classes: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     for item in run["jobs"]
         .as_array()
         .into_iter()
         .flatten()
-        .chain(run["plan"]["entries"].as_array().into_iter().flatten())
+        .chain(entries.into_iter().flatten())
     {
         if let Some(class) = item["runner_class"]
             .as_str()
@@ -305,7 +543,10 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>), String> 
     let mut job_ids = BTreeMap::new();
     for job in jobs {
         if let Some(id) = job["id"].as_u64() {
-            *job_ids.entry(id).or_insert(0usize) += 1;
+            job_ids
+                .entry(id)
+                .and_modify(|j| *j = None)
+                .or_insert(Some(job));
         }
     }
     for job in jobs {
@@ -313,7 +554,7 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>), String> 
             unverified += 1;
             continue;
         };
-        if job_ids.get(&id) != Some(&1) {
+        if !matches!(job_ids.get(&id), Some(Some(_))) {
             continue;
         }
         if job["coverage"] == "pending" {
@@ -366,23 +607,38 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>), String> 
             }
         }
     }
-    let plan = &run["plan"];
     let state = plan["state"].as_str().unwrap_or("unknown");
     let receipts = plan["jobs"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let trusted = !receipts.is_empty()
-        && receipts.iter().all(|id| {
-            id.as_u64().is_some_and(|id| {
-                job_ids.get(&id) == Some(&1)
-                    && jobs.iter().any(|j| {
-                        j["id"] == id
-                            && j["conclusion"] == "success"
-                            && j["coverage"] != "pending"
-                            && j["coverage"] != "unavailable"
-                    })
-            })
-        });
+    let mut seen = BTreeSet::new();
+    let rerun = run["attempt"] != 1;
+    let copied: BTreeSet<_> = run["copied_jobs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|job| job["name"].as_str())
+        .collect();
+    let mut eligible = BTreeSet::new();
+    let mut attributed = withheld.is_none() && (!rerun || !receipts.is_empty());
+    let mut trusted = !receipts.is_empty();
+    for receipt in receipts {
+        let Some((id, Some(job))) = receipt.as_u64().and_then(|id| job_ids.get_key_value(&id))
+        else {
+            attributed &= !rerun;
+            trusted = false;
+            break;
+        };
+        if rerun {
+            attributed &=
+                seen.insert(id) && job["attempt"].is_u64() && job["attempt"] == run["attempt"];
+        }
+        trusted &= job["conclusion"] == "success"
+            && matches!(
+                job["coverage"].as_str(),
+                Some("complete" | "partial" | "untracked")
+            );
+    }
     let mut groups: BTreeMap<(String, String, String), Vec<&Value>> = BTreeMap::new();
-    for entry in plan["entries"].as_array().into_iter().flatten() {
+    for entry in entries.into_iter().flatten() {
         if let (Some(job), Some(name), Some(key)) = (
             entry["job"].as_str(),
             entry["name"].as_str(),
@@ -431,6 +687,10 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>), String> 
         if first["decision"] == "run" && first["would_skip"] == false {
             continue;
         }
+        if !attributed {
+            unverified += 1;
+            continue;
+        }
         if !trusted || !matches!(state, "active" | "shadow") || first["would_skip"] != true {
             conflicts += 1;
             continue;
@@ -446,12 +706,6 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>), String> 
         }
         if state == "shadow" && first["decision"] != "run" {
             conflicts += 1;
-            continue;
-        }
-        // A later attempt can contain only failed jobs. Its missing jobs may have
-        // run in an earlier attempt, so absence is not proof of a fresh omission.
-        if state == "active" && run["attempt"].as_u64() != Some(1) {
-            unverified += 1;
             continue;
         }
         let link = first["log"]
@@ -496,7 +750,26 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>), String> 
                 conflicts += 1;
                 continue;
             }
+            // A failed-only rerun may schedule a different matrix child.
+            // Neither a fresh planner nor a sibling establishes eligibility.
+            if rerun
+                && (copied.contains(name.as_str())
+                    || named.len() != 1
+                    || named[0]["attempt"] != run["attempt"]
+                    || named[0]["coverage"] != "not-run"
+                    || named[0]["conclusion"] != "skipped"
+                    || named[0]["family"] != *family
+                    || !named[0]["id"]
+                        .as_u64()
+                        .is_some_and(|id| matches!(job_ids.get(&id), Some(Some(_)))))
+            {
+                unverified += 1;
+                continue;
+            }
             if named.len() > 1
+                || named
+                    .iter()
+                    .any(|j| j["coverage"] == "not-run" && j["conclusion"] == "cancelled")
                 || jobs.iter().any(|j| {
                     started(j)
                         && (j["family"] == *family || j["family"].is_null())
@@ -506,6 +779,9 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>), String> 
             {
                 unverified += 1;
                 continue;
+            }
+            if rerun {
+                eligible.insert(leg_key.clone());
             }
             if let Some(commands) = commands {
                 for c in commands {
@@ -545,7 +821,11 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>), String> 
             } else {
                 vec![]
             };
-            if matched.len() != 1 || matched[0]["coverage"] != "complete" {
+            if matched.len() != 1
+                || matched[0]["coverage"] != "complete"
+                || (rerun
+                    && (matched[0]["attempt"] != run["attempt"] || copied.contains(name.as_str())))
+            {
                 unverified += 1;
                 continue;
             }
@@ -566,6 +846,9 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>), String> 
             }) {
                 unverified += 1;
                 continue;
+            }
+            if rerun {
+                eligible.insert(leg_key.clone());
             }
             for c in commands {
                 let a = actual.iter().find(|a| a["key"] == c["key"]).unwrap();
@@ -603,7 +886,14 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>), String> 
     let cost = json!({"rates":super::price::RATES,"usd_micros":usd_micros,"priced_ms":priced_ms,"unpriced_ms":realized.saturating_sub(priced_ms),"projected_usd_micros":projected_usd_micros,"projected_priced_ms":projected_priced_ms,"projected_unpriced_ms":projected.saturating_sub(projected_priced_ms),"classes":rows});
     let result = json!({"realized_ms":realized,"planner_ms":planner_ms,"post_launch_ms":post,"projected_ms":projected,"overlap_commands":overlap,"unknown":unknown,"unverified":unverified,"conflicts":conflicts,"cost":cost});
     let comparison = (comparison.matched + comparison.unmatched > 0).then(|| comparison.value());
-    Ok((result, comparison))
+    Ok((
+        result,
+        comparison,
+        Receipts {
+            attributed,
+            eligible,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -880,6 +1170,221 @@ mod tests {
         assert_eq!(s["planner_ms"], 0);
         assert_eq!(s["unverified"], 1);
     }
+    fn rerun() -> Value {
+        let mut data = report();
+        let run = &mut data["runs"][0];
+        run["attempt"] = json!(2);
+        run["started"] = json!("2024-01-01T00:01:00Z");
+        run["completed"] = json!("2024-01-01T00:02:00Z");
+        let planner = &mut run["jobs"][0];
+        planner["attempt"] = json!(2);
+        planner["started"] = json!("2024-01-01T00:01:02Z");
+        planner["completed"] = json!("2024-01-01T00:01:04Z");
+        data
+    }
+
+    fn eligible_rerun() -> Value {
+        let mut data = rerun();
+        data["runs"][0]["jobs"].as_array_mut().unwrap().push(json!({
+            "id":11,"attempt":2,"name":"Test A","family":"test","conclusion":"skipped",
+            "coverage":"not-run","commands":[],"started":"2024-01-01T00:01:30Z",
+            "completed":"2024-01-01T00:01:30Z"
+        }));
+        data
+    }
+
+    #[test]
+    fn rerun_requires_this_leg_not_a_sibling_or_a_carried_result() {
+        assert_eq!(calc(&mut report())["planner_ms"], 50);
+        assert_eq!(calc(&mut rerun())["unverified"], 1);
+        assert_eq!(calc(&mut eligible_rerun())["planner_ms"], 50);
+        for (field, value) in [
+            ("attempt", Value::Null),
+            ("family", json!("different")),
+            ("name", json!("Test B")),
+            ("conclusion", json!("cancelled")),
+            ("started", Value::Null),
+            ("completed", Value::Null),
+        ] {
+            let mut data = eligible_rerun();
+            data["runs"][0]["jobs"][1][field] = value;
+            assert_eq!(calc(&mut data)["unverified"], 1, "{data}");
+            assert_eq!(data["runs"][0]["savings"]["planner_ms"], 0);
+        }
+        for clock in ["2024-01-01T00:00:30Z", "2024-01-01T00:01:00Z"] {
+            let mut data = eligible_rerun();
+            data["runs"][0]["jobs"][1]["started"] = json!(clock);
+            data["runs"][0]["jobs"][1]["completed"] = json!(clock);
+            assert_eq!(calc(&mut data)["unverified"], 1);
+        }
+        let mut data = eligible_rerun();
+        let mut copy = data["runs"][0]["jobs"][1].clone();
+        copy["id"] = json!(12);
+        copy["started"] = json!("2024-01-01T00:00:03Z");
+        copy["completed"] = json!("2024-01-01T00:00:50Z");
+        data["runs"][0]["jobs"].as_array_mut().unwrap().push(copy);
+        assert_eq!(calc(&mut data)["unverified"], 1);
+        let once = data.clone();
+        assert_eq!(calc(&mut data)["planner_ms"], 0);
+        assert_eq!(data, once);
+        assert_eq!(
+            data["runs"][0]["copied_jobs"],
+            json!([{"id":12,"name":"Test A"}])
+        );
+    }
+
+    #[test]
+    fn mixed_rerun_keeps_only_verified_omissions_visible_on_replay() {
+        let mut data = eligible_rerun();
+        let mut sibling = leg();
+        sibling["name"] = json!("Test B");
+        sibling["key"] = json!("job-b");
+        sibling["commands"] = json!([{"key":"other","ms":77}]);
+        data["runs"][0]["plan"]["entries"] = json!([sibling, leg()]);
+        let s = calc(&mut data);
+        assert_eq!(s["planner_ms"], 50);
+        assert_eq!(s["unverified"], 1);
+        let plan = &data["runs"][0]["plan"];
+        assert_eq!(plan["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(plan["entries"][0]["name"], "Test A");
+        assert_eq!(plan["unverified_entries"][0]["name"], "Test B");
+        let once = data.clone();
+        normalize(&mut data).unwrap();
+        assert_eq!(data, once);
+    }
+
+    #[test]
+    fn rerun_does_not_project_shadow_receipts_against_uncertain_jobs() {
+        let mut data = eligible_rerun();
+        let run = &mut data["runs"][0];
+        run["plan"]["state"] = json!("shadow");
+        run["plan"]["entries"][0]["decision"] = json!("run");
+        let job = &mut run["jobs"][1];
+        job["conclusion"] = json!("success");
+        job["coverage"] = json!("complete");
+        job["commands"] =
+            json!([{"key":"cmd-a","decision":"run"},{"key":"cmd-b","decision":"run"}]);
+        assert_eq!(calc(&mut data)["projected_ms"], 50);
+        data["runs"][0]["jobs"][1]["attempt"] = Value::Null;
+        let s = calc(&mut data);
+        assert_eq!(s["projected_ms"], 0);
+        assert_eq!(s["unverified"], 1);
+    }
+
+    #[test]
+    fn uncertain_rerun_keeps_counts_but_excludes_all_clocks_on_replay() {
+        let mut data = eligible_rerun();
+        data["runs"][0]["jobs"].as_array_mut().unwrap().push(json!({
+            "id":12,"attempt":2,"name":"Earlier","family":"other","conclusion":"success",
+            "coverage":"complete","started":"2024-01-01T00:00:30Z","completed":"2024-01-01T00:01:00Z",
+            "seconds":30,"totals":{"commands":1,"skipped":1,"saved_ms":18,"lookup_ms":2,"command_ms":20},
+            "commands":[{"key":"x","decision":"skip","source":"measured","ms":20,"lookup_ms":2,"prior_ms":20,"without_ms":20,"with_ms":0}]
+        }));
+        let s = calc(&mut data);
+        assert_eq!(s["post_launch_ms"], 0);
+        let job = &data["runs"][0]["jobs"][2];
+        assert!(job["seconds"].is_null());
+        assert_eq!(job["totals"], json!({"commands":1,"skipped":1}));
+        let c = &job["commands"][0];
+        assert_eq!(c["decision"], "skip");
+        for key in ["ms", "lookup_ms", "prior_ms", "without_ms", "with_ms"] {
+            assert!(c[key].is_null(), "{c}");
+        }
+        let once = data.clone();
+        normalize(&mut data).unwrap();
+        assert_eq!(data, once);
+    }
+
+    #[test]
+    fn rerun_needs_one_attributed_planner_and_an_external_log() {
+        assert_eq!(calc(&mut eligible_rerun())["planner_ms"], 50);
+        for (field, value) in [
+            ("attempt", Value::Null),
+            ("attempt", json!(1)),
+            ("attempt", json!("2")),
+            ("started", Value::Null),
+            ("started", json!("2024-01-01T00:00:58Z")),
+            ("started", json!("2024-01-01T00:01:06Z")),
+            ("completed", Value::Null),
+            ("completed", json!("2024-02-30T00:01:05Z")),
+            ("completed", json!("2024-01-01T00:02:01Z")),
+        ] {
+            let mut data = eligible_rerun();
+            data["runs"][0]["jobs"][0][field] = value;
+            let s = calc(&mut data);
+            assert_eq!(s["planner_ms"], 0, "{data}");
+            assert_eq!(s["unverified"], 1, "{data}");
+        }
+        for ids in [json!([]), json!([10, 10]), json!([11]), json!([10, "10"])] {
+            let mut data = rerun();
+            data["runs"][0]["plan"]["jobs"] = ids;
+            assert_eq!(calc(&mut data)["unverified"], 1);
+        }
+        let mut data = rerun();
+        data["runs"][0]["started"] = Value::Null;
+        for _ in 0..2 {
+            assert_eq!(calc(&mut data)["unverified"], 1);
+            assert_eq!(data["runs"][0]["plan"]["state"], "unknown");
+            assert_eq!(data["runs"][0]["plan"]["entries"], json!([]));
+            assert_eq!(
+                data["runs"][0]["plan"]["unverified_entries"][0]["key"],
+                "job-a"
+            );
+        }
+        let mut data = rerun();
+        let duplicate = data["runs"][0]["jobs"][0].clone();
+        data["runs"][0]["jobs"]
+            .as_array_mut()
+            .unwrap()
+            .push(duplicate);
+        assert_eq!(calc(&mut data)["unverified"], 1);
+        let mut data = eligible_rerun();
+        data["runs"][0]["plan"]["entries"][0]["log"] =
+            json!("https://github.com/example/project/actions/runs/2/job/8");
+        assert_eq!(calc(&mut data)["unverified"], 1);
+    }
+
+    #[test]
+    fn stored_earlier_attempt_work_and_receipts_are_excluded_once() {
+        let mut data = rerun();
+        let job = &mut data["runs"][0]["jobs"][0];
+        job["started"] = json!("2024-01-01T00:00:00Z");
+        job["completed"] = json!("2024-01-01T00:00:59Z");
+        job["commands"] = json!([{"key":"old","decision":"skip","without_ms":10,"with_ms":0}]);
+        for _ in 0..2 {
+            assert_eq!(calc(&mut data)["realized_ms"], 0);
+            let run = &data["runs"][0];
+            assert!(run.get("comparison").is_none());
+            assert_eq!(run["jobs"], json!([]));
+            assert_eq!(run["plan"]["jobs"], json!([]));
+            assert_eq!(run["plan"]["entries"], json!([]));
+            assert_eq!(run["warnings"].as_array().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn cancelled_run_keeps_finished_work_and_ignores_jobs_without_a_runner() {
+        let mut data = report();
+        let run = &mut data["runs"][0];
+        run["conclusion"] = json!("cancelled");
+        run["jobs"].as_array_mut().unwrap().extend([
+            json!({"id":11,"name":"done","conclusion":"success","coverage":"complete",
+                "commands":[{"key":"timed","decision":"early","without_ms":10,"with_ms":4}],
+                "totals":{"commands":1,"exited_early":1}}),
+            json!({"id":12,"name":"queued","conclusion":"cancelled","coverage":"not-run","commands":[]}),
+            json!({"id":13,"name":"stopped","conclusion":"cancelled","coverage":"partial",
+                "commands":[{"key":"stopped","decision":"skip","prior_ms":90,"without_ms":90,"with_ms":0}]}),
+            json!({"id":14,"name":"late","conclusion":"timed_out","coverage":"partial","commands":[]}),
+        ]);
+        let s = calc(&mut data);
+        assert_eq!(s["post_launch_ms"], 6);
+        assert_eq!(s["unknown"], 2);
+        assert_eq!(data["runs"][0]["comparison"]["unmatched"], 2);
+        assert!(data["runs"][0]["jobs"][3]["commands"][0]
+            .get("with_ms")
+            .is_none());
+    }
+
     #[test]
     fn collisions_and_invalid_command_shapes_are_rejected() {
         let mut r = report();

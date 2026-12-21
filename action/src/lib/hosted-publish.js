@@ -1,6 +1,9 @@
 import {createHash} from 'node:crypto';
 
 const ENDPOINT = 'https://reports.stoop.build/v1/runs';
+const CLAIM_ORIGIN = 'https://metrics.stoop.build';
+const MAX_RECORD_BYTES = 256 * 1024;
+const badgeKeys = ['as_of', 'jobs', 'net_saved_ms'];
 const MAX_TIME = 4_320_000_000_000;
 const MAX_COUNT = 1_000_000;
 const events = new Set(['push', 'pull_request', 'pull_request_target', 'merge_group', 'schedule', 'workflow_dispatch']);
@@ -186,14 +189,80 @@ export function hostedRecord({document, metadata, repoId, mode, includeCommands,
   const comparison = comparisonOf(report);
   if (comparison) record.comparison = comparison;
   if (record.v !== 2 && (record.comparison || hasPairs)) throw new Error('comparison requires hosted v2 cost');
-  if (Buffer.byteLength(JSON.stringify(record)) > 256 * 1024) throw new Error('hosted record too large');
+  if (Buffer.byteLength(JSON.stringify(record)) > MAX_RECORD_BYTES) throw new Error('hosted record too large');
   return record;
 }
 
-export async function publishHosted({env, coreApi, execute, fetcher = fetch, token, repo, source, document, mode, includeCommands}) {
+function validBearer(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 8192 && !/[^\x21-\x7e]/.test(value);
+}
+
+async function limitedText(response, remaining) {
+  if (response.status !== 200) {
+    response.body?.cancel().catch(() => {});
+    return;
+  }
+  const decoder = new TextDecoder('utf-8', {fatal: true});
+  let text = '';
+  for await (const chunk of response.body) {
+    remaining -= chunk.byteLength;
+    if (remaining < 0) return;
+    text += decoder.decode(chunk, {stream: true});
+  }
+  return text + decoder.decode();
+}
+
+function parseSnapshot(text) {
+  // The four allowed keys are the only strings. Count separators before JSON.parse
+  // can hide duplicate keys, and compare numbers with their unrounded wire tokens.
+  if (!text || text.match(/:/g)?.length !== 4) return;
+  const body = JSON.parse(text, (_, value, context) =>
+    typeof value === 'number' && String(value) !== context.source ? null : value);
+  if (!body || Object.keys(body).length !== 1 || !Object.hasOwn(body, 'badge_snapshot')) return;
+  const snapshot = body.badge_snapshot;
+  if (!snapshot || Object.keys(snapshot).length !== badgeKeys.length ||
+      !badgeKeys.every((key) => Object.hasOwn(snapshot, key) && Number.isSafeInteger(snapshot[key]))) return;
+  const {as_of, jobs, net_saved_ms} = snapshot;
+  const now = Math.floor(Date.now() / 1000);
+  if (jobs < 1 || as_of < 1 || as_of > 253402300799 || as_of < now - 300 || as_of > now + 60) return;
+  return {as_of, jobs, net_saved_ms};
+}
+
+async function badgeSnapshot(coreApi, fetcher, request) {
+  if (!validBearer(request?.token) || typeof request.url !== 'string' || /[\s\\#]/.test(request.url)) return;
+  const controller = new AbortController();
+  const {signal} = controller;
+  const timer = setTimeout(() => controller.abort(), 3000);
+  try {
+    // The toolkit cannot cancel a mint. Use the same GitHub endpoint with a
+    // single deadline for the optional token, claim and both response bodies.
+    const url = new URL(request.url);
+    if (url.protocol !== 'https:' || url.username || url.password || url.port || url.searchParams.has('audience') ||
+        !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+actions\.githubusercontent\.com$/.test(url.hostname)) return;
+    const separator = request.url.includes('?') ? '&' : '?';
+    const endpoint = `${request.url}${separator}audience=${encodeURIComponent(CLAIM_ORIGIN)}`;
+    const mint = await fetcher(endpoint, {method: 'GET', redirect: 'error', signal,
+      headers: {accept: 'application/json', authorization: `Bearer ${request.token}`}});
+    const tokenText = await limitedText(mint, 16 * 1024);
+    if (!tokenText || signal.aborted) return;
+    const oidc = JSON.parse(tokenText)?.value;
+    if (!validBearer(oidc)) return;
+    coreApi.setSecret(oidc);
+    const response = await fetcher(`${CLAIM_ORIGIN}/v1/claim`, {method: 'POST', redirect: 'error', signal,
+      headers: {'X-Stoop-Badge-Snapshot': '1', authorization: `Bearer ${oidc}`}});
+    return parseSnapshot(await limitedText(response, 1024));
+  } catch {
+    // The optional response (including a legacy badge handle) stays out of logs.
+    return;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function publishHosted({env, coreApi, execute, fetcher = fetch, oidcRequest, token, repo, source, document, mode, includeCommands}) {
   if (mode === 'off' || env.DO_NOT_TRACK) return false;
   if (!['public', 'private'].includes(mode) || env.GITHUB_EVENT_NAME !== 'workflow_run' || !source.event ||
-      source.event.repository?.full_name !== repo) throw new Error('untrusted publishing context');
+      source.event.repository?.full_name !== repo || document?.repo !== repo) throw new Error('untrusted publishing context');
   const child = {...env, GH_TOKEN: token};
   const api = async (endpoint, paginate = false) => {
     const result = await execute('gh', paginate ? ['api', '--paginate', '--slurp', endpoint] : ['api', endpoint],
@@ -205,8 +274,12 @@ export async function publishHosted({env, coreApi, execute, fetcher = fetch, tok
       repository.full_name !== repo || source.event.repository?.id !== repository.id ||
       !Number.isSafeInteger(source.event.workflow_run.head_repository?.id) || source.event.workflow_run.head_repository.id < 1 ||
       String(source.event.workflow_run.id) !== source.id || String(source.event.workflow_run.run_attempt) !== source.attempt ||
-      typeof repository.default_branch !== 'string' ||
+      typeof repository.default_branch !== 'string' || !repository.default_branch ||
       env.GITHUB_WORKFLOW_REF !== `${repo}/.github/workflows/stoop-report.yml@refs/heads/${repository.default_branch}`) throw new Error('untrusted reporting workflow');
+  const visibilityMatches = (repository.visibility !== undefined || repository.private !== undefined) &&
+    (repository.visibility === undefined || repository.visibility === mode) &&
+    (repository.private === undefined || repository.private === (mode === 'private'));
+  if (mode === 'public' && !visibilityMatches) throw new Error('live repository visibility mismatch');
   const metadata = await api(`repos/${repo}/actions/runs/${source.id}/attempts/${source.attempt}`);
   if (String(metadata.id) !== source.id || String(metadata.run_attempt) !== source.attempt ||
       metadata.repository?.id !== repository.id || metadata.head_repository?.id !== source.event.workflow_run.head_repository.id ||
@@ -216,8 +289,24 @@ export async function publishHosted({env, coreApi, execute, fetcher = fetch, tok
   const pushRefKind = await resolvePushRef(metadata, repo, api);
   const record = hostedRecord({document, metadata, repoId: repository.id, mode, includeCommands, pushRefKind});
   const oidc = await coreApi.getIDToken(ENDPOINT);
-  const response = await fetcher(ENDPOINT, {method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30000),
-    headers: {'content-type': 'application/json', authorization: `Bearer ${oidc}`}, body: JSON.stringify(record)});
+  if (!oidc) throw new Error('hosted publication failed');
+  // Job metrics can be disabled independently of hosted history.
+  let withSnapshot;
+  if (record.v === 2 && visibilityMatches && (env.STOOP_REPORT === undefined || /^(1|true|yes|on|end)$/i.test(env.STOOP_REPORT.trim()))) {
+    const snapshot = await badgeSnapshot(coreApi, fetcher, oidcRequest);
+    if (snapshot) {
+      const body = JSON.stringify({...record, badge_snapshot: snapshot});
+      if (Buffer.byteLength(body) <= MAX_RECORD_BYTES) withSnapshot = body;
+    }
+  }
+  const send = (body) => fetcher(ENDPOINT, {method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30000),
+    headers: {'content-type': 'application/json', authorization: `Bearer ${oidc}`}, body});
+  let response = await send(withSnapshot ?? JSON.stringify(record));
+  // Older servers reject unknown fields before storing the report.
+  if (withSnapshot && response.status === 400) {
+    response.body?.cancel().catch(() => {});
+    response = await send(JSON.stringify(record));
+  }
   if (response.status !== 204) throw new Error('hosted publication failed');
   return true;
 }
