@@ -108,6 +108,7 @@ def plan(root, *, existing=False, **overrides):
     if root == "runtime":
         variables.update({"reports_accepted": {"value": False}, "developer_reports_accepted": {"value": False},
                           "reports_provisioned": {"value": False}, "reports_owners": {"value": ""},
+                          "reports_repositories": {"value": ""},
                           "reports_publish_accepted": {"value": False}, "reports_views_accepted": {"value": False},
                           "reads_accepted": {"value": False}, "badge_reads_accepted": {"value": False}, "auth_routes_accepted": {"value": False},
                           "claim_route_accepted": {"value": False}, "report_denied": {"value": ""}})
@@ -744,13 +745,14 @@ class PassesPlanGuardTest(unittest.TestCase):
 
 
 class HostedReportsPlanGuardTest(unittest.TestCase):
-    def candidate(self, owners="1,2", *, publish=False, views=False, actions=None):
+    def candidate(self, owners="1,2", *, repositories="", publish=False, views=False, actions=None):
         candidate = plan("runtime", existing=True)
         image = f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics@sha256:{DIGEST}"
         values = {
             "reports_provisioned": True, "reports_publish_accepted": publish,
             "reports_views_accepted": views, "reports_github_app_id": "123",
             "reports_github_client_id": "Iv1.example", "reports_owners": owners,
+            "reports_repositories": repositories,
             "commit_sha": "a" * 40, "image": image,
         }
         candidate["variables"].update({key: {"value": value} for key, value in values.items()})
@@ -761,6 +763,8 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
             "PUBLISH_ACCEPTED": str(publish).lower(), "VIEWS_ACCEPTED": str(views).lower(),
             "GITHUB_APP_ID": "123", "GITHUB_CLIENT_ID": "Iv1.example", "REPORTS_OWNERS": owners,
         }
+        if repositories:
+            env_values["REPORTS_REPOSITORIES"] = repositories
         env = [{"name": name, "value": value} for name, value in env_values.items()]
         for name, secret in (("APP_KEY", "stoop-reports-app-key"),
                              ("OAUTH_SECRET", "stoop-reports-oauth-secret"),
@@ -803,7 +807,8 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
         self.assertEqual(stdout.count("reports_active="), 1)
         self.assertEqual(lines[-2], f"reports_active={str(active).lower()}")
         self.assertTrue(lines[-1].startswith("actions: "))
-        for excluded in (PROJECT, "Iv1.example", "1,2", "stoop-reports-app-key", "REPORTS_OWNERS"):
+        for excluded in (PROJECT, "Iv1.example", "1,2", "43/9", "stoop-reports-app-key",
+                         "REPORTS_OWNERS", "REPORTS_REPOSITORIES"):
             self.assertNotIn(excluded, stdout)
 
     def test_reports_summary_only_on_accepted_runtime_plans(self):
@@ -841,6 +846,46 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
             self.assertIn("reports switches require provisioned resources", result.stderr)
             self.assertEqual(result.stdout, "")
 
+    def test_repository_allowlist_boundaries(self):
+        for value in ("", "43/9", "9999999999999999/9999999999999999",
+                      ",".join(f"43/{i}" for i in range(1, 101))):
+            with self.subTest(value=value):
+                result = check("runtime", self.candidate(repositories=value, publish=True, views=True,
+                                                         actions=["update"]))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_summary(result.stdout, True)
+                self.assertEqual(result.stderr, "")
+
+    def test_invalid_repository_allowlist_is_rejected(self):
+        for value in (None, 0, "43", "43/", "/9", "43/9/1", "43/9,", " 43/9", "+43/9", "43/9\n",
+                      "043/9", "43/09", "10000000000000000/9", "43/10000000000000000",
+                      "43/9,44/9", "43/9,2/10", ",".join(f"43/{i}" for i in range(1, 102))):
+            with self.subTest(value=value):
+                result = check("runtime", self.candidate(repositories=value))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stderr, "plan rejected: invalid reports repository allowlist\n")
+                self.assertEqual(result.stdout, "")
+
+    def test_repository_allowlist_requires_provisioning(self):
+        candidate = plan("runtime")
+        candidate["variables"]["reports_repositories"]["value"] = "43/9"
+        result = check("runtime", candidate)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("reports allowlist requires provisioned resources", result.stderr)
+        self.assertNotIn("43/9", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_repository_env_presence_must_match_the_allowlist(self):
+        for configured, deployed in (("43/9", ""), ("", "43/9")):
+            with self.subTest(configured=configured):
+                candidate = self.candidate(repositories=deployed)
+                candidate["variables"]["reports_repositories"]["value"] = configured
+                result = check("runtime", candidate)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("environment names must match", result.stderr)
+                self.assertNotIn("43/9", result.stderr)
+                self.assertEqual(result.stdout, "")
+
     def test_creation_and_replacement_require_both_switches_off(self):
         for actions in (["create"], ["create", "delete"], ["delete", "create"]):
             for switch in ("publish", "views"):
@@ -852,12 +897,16 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
 
     def test_denies_environment_and_isolation_drift(self):
         for name, value in (("FIRESTORE_DATABASE", "(default)"), ("PUBLISH_ACCEPTED", "true"),
-                            ("REPORTS_OWNERS", "1,3"), ("PUBLIC_ORIGIN", "https://metrics.stoop.build")):
+                            ("REPORTS_OWNERS", "1,3"), ("REPORTS_REPOSITORIES", "43/10"),
+                            ("PUBLIC_ORIGIN", "https://metrics.stoop.build")):
             with self.subTest(name=name):
-                candidate = self.candidate()
+                candidate = self.candidate(repositories="43/9")
                 env = candidate["resource_changes"][-3]["change"]["after"]["template"][0]["containers"][0]["env"]
                 next(item for item in env if item["name"] == name)["value"] = value
-                self.assertNotEqual(check("runtime", candidate).returncode, 0)
+                result = check("runtime", candidate)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("43/9", result.stdout + result.stderr)
+                self.assertNotIn("43/10", result.stdout + result.stderr)
         for field, value in (("secret", "stoop-metrics-pkey"), ("version", "latest")):
             with self.subTest(field=field):
                 candidate = self.candidate()

@@ -119,9 +119,15 @@ The trust check requires the keyless `stoop-metrics-reports-run@PROJECT_ID.iam.g
 
 The deployment passes the owner list through `TF_VAR_reports_owners` to `REPORTS_OWNERS`. Leave it empty before provisioning. Once provisioned, supply a valid list even while both switches are off. Each admitted owner's selected repositories can publish from a signed `workflow_run` in `.github/workflows/stoop-report.yml` on the default branch. Each repository chooses `publish: public` or `publish: private`. Public history requires a public repository. Private history requires GitHub sign-in and current Actions access on every request.
 
+To admit individual private repositories without admitting their whole owner, use the optional masked Actions secret `METRICS_REPORTS_REPOSITORIES`. It supplements the required owner list. An owner can appear in only one list. Use up to 100 comma-separated `OWNER_ID/REPOSITORY_ID` pairs (`repository_owner_id` and `repository_id`), with no spaces or empty entries. Each ID has 1 to 16 decimal digits and no leading zero. Repository IDs must be distinct.
+
+Each update replaces the entire secret. Use the complete reviewed list from your private record. Pipe it to `gh secret set METRICS_REPORTS_REPOSITORIES --repo jwaldrip/stoop` on standard input, keeping the list out of arguments, Git, shell history and logs. Deploy through CI. Preview and apply clear both lists when unprovisioned. When provisioned, Terraform passes `TF_VAR_reports_repositories` to `REPORTS_REPOSITORIES` only if the list has entries.
+
+A pair requires the same App installation and default-branch reporter. The repository must be private and use `publish: private`. Both publication and reads check the owner, repository, visibility and mode. A transfer or a change to public or internal visibility invalidates the pair. Readers still need GitHub sign-in and current Actions access on every request.
+
 A repeat upload replaces that run attempt. An identity, installation, visibility or mode change starts a separate history on publication. Withdrawal invalidates the current history and removes its name lookup. Inaccessible records can remain at rest until Firestore TTL deletes them. Reads enforce the 90-day limit independently.
 
-To stop new uploads remove `publish` from the reporter. To withdraw access uninstall the App. To exclude an owner, remove its ID from the secret and deploy through CI with a valid remaining list. To contain a service-wide issue or stop the last owner, disable both acceptance switches while keeping the service provisioned. Removing provisioning would request deletion.
+To stop new uploads, remove `publish` from the reporter. To withdraw access, uninstall the App. To exclude one paired repository, remove its pair. To exclude an owner, remove its ID from the owner list or all its pairs from the repository list. Delete the optional secret when its last pair is removed. Deploy through CI with a valid remaining owner list. To contain a service-wide issue or stop the last listed owner, disable both acceptance switches while keeping the service provisioned. Removing provisioning would request deletion.
 
 ## Trust and deployment gates
 

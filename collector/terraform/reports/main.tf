@@ -16,6 +16,12 @@ variable "owners" {
   type      = string
   sensitive = true
 }
+variable "repositories" {
+  description = "GitHub owner ID/repository ID pairs admitted for private reports."
+  type        = string
+  sensitive   = true
+  default     = ""
+}
 
 resource "google_cloud_run_v2_service" "reports" {
   project              = var.project_id
@@ -61,6 +67,13 @@ resource "google_cloud_run_v2_service" "reports" {
       env {
         name  = "REPORTS_OWNERS"
         value = var.owners
+      }
+      dynamic "env" {
+        for_each = nonsensitive(var.repositories != "") ? ["REPORTS_REPOSITORIES"] : []
+        content {
+          name  = env.value
+          value = var.repositories
+        }
       }
       dynamic "env" {
         for_each = {

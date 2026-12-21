@@ -329,11 +329,22 @@ def check_hosted_reports_run(after, change, project, switches, plan):
     require(isinstance(app_id, str) and re.fullmatch(r"[1-9][0-9]*", app_id)
             and isinstance(client_id, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", client_id),
             "reports GitHub App identifiers must be configured")
+    github_id = r"[1-9][0-9]{0,15}"
     owners = variable(plan, "reports_owners")
     ids = owners.split(",") if isinstance(owners, str) else []
     require(1 <= len(ids) <= 100 and len(set(ids)) == len(ids)
-            and all(re.fullmatch(r"[1-9][0-9]{0,15}", owner) for owner in ids),
+            and all(re.fullmatch(github_id, owner) for owner in ids),
             "invalid reports owner allowlist")
+    repositories = variable(plan, "reports_repositories")
+    require(isinstance(repositories, str), "invalid reports repository allowlist")
+    pairs = repositories.split(",") if repositories else []
+    require(len(pairs) <= 100, "invalid reports repository allowlist")
+    seen = set()
+    for pair in pairs:
+        match = re.fullmatch(rf"({github_id})/({github_id})", pair)
+        require(match and match[1] not in ids and match[2] not in seen,
+                "invalid reports repository allowlist")
+        seen.add(match[2])
     expected = {
         "GOOGLE_CLOUD_PROJECT": project,
         "FIRESTORE_DATABASE": "reports",
@@ -345,6 +356,8 @@ def check_hosted_reports_run(after, change, project, switches, plan):
         "GITHUB_CLIENT_ID": client_id,
         "REPORTS_OWNERS": owners,
     }
+    if repositories:
+        expected["REPORTS_REPOSITORIES"] = repositories
     secrets = {
         "APP_KEY": "stoop-reports-app-key",
         "OAUTH_SECRET": "stoop-reports-oauth-secret",
@@ -684,7 +697,8 @@ def check_plan(root, plan):
             require(metrics_container.get("image") == reports_container.get("image"),
                     "reports and metrics must use the same reviewed image")
         else:
-            require(variable(plan, "reports_owners") == "", "reports allowlist requires provisioned resources")
+            require(variable(plan, "reports_owners") == "" and variable(plan, "reports_repositories") == "",
+                    "reports allowlist requires provisioned resources")
     if root == "runtime" and (switches["reports_accepted"] or switches["reads_accepted"]):
         require(("google_cloud_run_v2_service", "stoop-metrics") in singletons,
                 "enabling reports or totals requires an existing Cloud Run service in the plan")
