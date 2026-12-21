@@ -702,6 +702,32 @@ fn runner_labels(runner: &str) -> Option<Vec<String>> {
 }
 
 fn runner_platform(labels: &[String], declared: &BTreeMap<String, String>) -> Option<String> {
+    // Namespace supplies a feature assignment alongside the pool, not a
+    // second platform. The pool still needs an explicit declaration. Keep
+    // both labels in the job key and in the dynamic matrix receipt.
+    if let [a, b] = labels {
+        let (pool, feature) = if a.starts_with("namespace-features:") {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        if let Some(setting) = feature.strip_prefix("namespace-features:") {
+            let (key, value) = setting.split_once('=')?;
+            let token = |s: &str| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            };
+            if !pool.starts_with("nscloud-")
+                || !pool.ends_with("-with-features")
+                || !token(key)
+                || !token(value)
+            {
+                return None;
+            }
+            return declared.get(pool).cloned();
+        }
+    }
     let mut platform: Option<&str> = None;
     for label in labels {
         let p = match label.as_str() {
@@ -1952,6 +1978,27 @@ jobs:
                 .reason
                 .is_some()
         );
+        let pool = "nscloud-ubuntu-24.04-amd64-4x8-with-features";
+        let feature = "namespace-features:container.host-pid-namespace=true";
+        let mapped = BTreeMap::from([(pool.to_owned(), "linux/x86_64".to_owned())]);
+        let mut matrix = values["include"][0].clone();
+        matrix["leg"]["runner"] = json!([pool, feature]);
+        let mut changed = matrix.clone();
+        changed["leg"]["runner"][1] =
+            json!("namespace-features:container.host-pid-namespace=false");
+        changed["leg"]["name"] = json!("changed");
+        let pairs = BTreeMap::from([("unit".to_owned(), json!({"include":[matrix, changed]}))]);
+        let jobs =
+            planning_inventory(&workflow, "planner", &pairs, None, &mapped, &neutral).unwrap();
+        let legs = &jobs.iter().find(|job| job.id == "unit").unwrap().legs;
+        assert_eq!(legs.len(), 2);
+        for leg in legs {
+            assert!(leg.unresolved.is_none(), "{:?}", leg.unresolved);
+            assert_eq!(leg.platform.as_deref(), Some("linux/x86_64"));
+            assert_eq!(leg.declared_runner_class, Some("namespace-linux-amd64-4x8"));
+        }
+        assert_ne!(legs[0].key, legs[1].key);
+        assert_ne!(legs[0].digest, legs[1].digest);
         let option_values = json!({"include":[
             {"leg":{"name":"options","runner":"pool-x","timeout":20,"shell":"ci-sandbox stoop sh --ignore .cache-file --max-age 2h {0}","setup":false,"run":"cargo test"}}
         ]});
@@ -2363,6 +2410,37 @@ jobs:
         job["if"] = json!(gate);
         job["strategy"] = json!({"matrix":"${{ fromJSON(needs.plan.outputs.matrix-unit) }}"});
         assert!(!gated(&job, "plan", "unit"));
+    }
+
+    #[test]
+    fn feature_metadata_cannot_declare_a_runner_or_hide_an_unknown_label() {
+        let pool = "nscloud-ubuntu-24.04-amd64-4x8-with-features";
+        let feature = "namespace-features:container.host-pid-namespace=true";
+        let mut mappings = BTreeMap::new();
+        let pair = [feature.to_owned(), pool.to_owned()];
+        assert!(runner_platform(&pair, &mappings).is_none());
+        for label in [pool, "pool-x", "nscloud-ubuntu-24.04-amd64-4x8"] {
+            add_runner(&mut mappings, &format!("{label}=linux/x86_64")).unwrap();
+        }
+        assert_eq!(
+            runner_platform(&pair, &mappings).as_deref(),
+            Some("linux/x86_64")
+        );
+        for labels in [
+            vec![feature],
+            vec!["ubuntu-latest", feature],
+            vec!["pool-x", feature],
+            vec!["nscloud-ubuntu-24.04-amd64-4x8", feature],
+            vec![pool, "namespace-features:"],
+            vec![pool, "namespace-features:x="],
+            vec![pool, "namespace-features:=true"],
+            vec![pool, "namespace-features:x=y=z"],
+            vec![pool, "namespace-features:x=bad value"],
+            vec![pool, feature, "other"],
+        ] {
+            let labels = labels.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            assert!(runner_platform(&labels, &mappings).is_none(), "{labels:?}");
+        }
     }
 
     #[test]
