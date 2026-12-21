@@ -53,6 +53,8 @@ case "$endpoint" in
         echo 'stoop: ci-time-v3 {"key":"cached","decision":"skip","full_ms":42,"work_ms":0}'
         echo 'stoop: totals {"commands":1,"skipped":1,"ran":0,"recorded":0,"failed":0,"exited_early":0,"command_ms":0,"saved_ms":34,"lookup_ms":8,"would_skip":0,"would_skip_failed":0,"untraced":0}' ;;
       */320/logs)
+        echo '/usr/bin/git log -1 --format=%H'
+        echo 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
         echo 'stoop: run retry: no pass'
         echo 'stoop: ci-time-v3 {"key":"retry","decision":"run","full_ms":17,"work_ms":17}'
         echo 'stoop: totals {"commands":1,"skipped":0,"ran":0,"recorded":1,"failed":0,"exited_early":0,"command_ms":17,"saved_ms":0,"lookup_ms":0,"would_skip":0,"would_skip_failed":0,"untraced":0}' ;;
@@ -77,7 +79,7 @@ EOF
 EOF
     ;;
   '/repos/example/project/contents/.github/workflows/check.yml?ref=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
-    printf 'name: Checks\non: push\njobs:\n  build:\n    name: Build\n    runs-on: ubuntu-latest\n    steps: []\n  report:\n    name: Report\n    runs-on: ubuntu-latest\n    steps: []\n  other:\n    needs: build\n    runs-on: ubuntu-latest\n    steps: []\n' ;;
+    printf 'name: Checks\non: push\njobs:\n  build:\n    name: Build\n    runs-on: ubuntu-latest\n    steps: []\n  report:\n    name: Report\n    runs-on: ubuntu-latest\n    steps: []\n  other:\n    name: Other\n    needs: build\n    runs-on: ubuntu-latest\n    steps: []\n' ;;
   *) exit 1 ;;
 esac
 "##).unwrap();
@@ -186,14 +188,33 @@ fn rerun_credits_only_jobs_executed_in_this_attempt() {
             "started_at":"2024-01-01T00:02:00Z","completed_at":"2024-01-01T00:02:10Z"})
     };
     let mut jobs = [job(302, "Plan"), job(312, "Build"), job(320, "Retry")];
-    let (full, _) = rerun(&jobs);
-    assert_eq!(full["jobs"].as_array().unwrap().len(), 3);
+    let (missing, _) = rerun(&jobs);
+    assert_eq!(missing["savings"]["planner_ms"], 0);
+    assert_eq!(missing["savings"]["unverified"], 1);
+    assert_eq!(missing["plan"]["entries"], json!([]));
+
+    let mut eligible = jobs.to_vec();
+    let mut other = job(330, "Other");
+    other["conclusion"] = json!("skipped");
+    eligible.push(other);
+    let (full, _) = rerun(&eligible);
+    assert_eq!(full["jobs"].as_array().unwrap().len(), 4);
     assert_eq!(full["savings"]["planner_ms"], 61);
     assert_eq!(full["savings"]["post_launch_ms"], 42);
     assert_eq!(
         full["comparison"],
         json!({"matched":3,"unmatched":0,"without_ms":120,"with_ms":17})
     );
+
+    let mut carried = job(331, "Other");
+    carried["started_at"] = json!("2024-01-01T00:00:00Z");
+    carried["completed_at"] = json!("2024-01-01T00:00:10Z");
+    eligible.push(carried);
+    let (vetoed, _) = rerun(&eligible);
+    assert_eq!(vetoed["copied_jobs"], json!([{"id":331,"name":"Other"}]));
+    assert_eq!(vetoed["savings"]["planner_ms"], 0);
+    assert_eq!(vetoed["savings"]["unverified"], 1);
+    assert_eq!(vetoed["plan"]["entries"], json!([]));
 
     // A result ending exactly on the boundary, or one missing a clock,
     // can't prove a fresh invocation even if the attempt number matches.
@@ -206,6 +227,12 @@ fn rerun_credits_only_jobs_executed_in_this_attempt() {
     assert_eq!(ambiguous["savings"]["realized_ms"], 0);
     assert_eq!(ambiguous["plan"]["entries"], json!([]));
     assert_eq!(ambiguous["comparison"]["matched"], 1);
+    assert!(ambiguous["jobs"][0]["seconds"].is_null());
+    let build = &ambiguous["jobs"][1];
+    assert_eq!(build["totals"]["skipped"], 1);
+    assert!(build["totals"]["lookup_ms"].is_null());
+    assert!(build["totals"]["saved_ms"].is_null());
+    assert!(build["commands"][0]["lookup_ms"].is_null());
 
     // Failed-only reruns can carry successful work under new IDs and
     // advertise the *new* attempt number on every row.
