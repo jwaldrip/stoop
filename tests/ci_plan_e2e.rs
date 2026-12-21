@@ -34,6 +34,7 @@ struct ManagedFixture {
     pr_checkout: Option<Value>,
     batches: Vec<Vec<String>>,
     candidate_reads: usize,
+    blob_reads: usize,
     proof_read: bool,
     uses: Vec<Value>,
 }
@@ -43,6 +44,7 @@ impl ManagedFixture {
         self.scenario = scenario.to_owned();
         self.proof_read = false;
         self.candidate_reads = 0;
+        self.blob_reads = 0;
         self.batches.clear();
         self.uses.clear();
     }
@@ -349,6 +351,9 @@ fn managed_relay(
             let op = request["op"].as_str().unwrap();
             if op == "candidates" {
                 state.candidate_reads += 1;
+            }
+            if op == "blob_get" {
+                state.blob_reads += 1;
             }
             let response = match op {
                 "candidates" if state.scenario == "service-denied" => {
@@ -1712,7 +1717,11 @@ fn missing_logs_incomplete_indexes_and_local_refusals_never_remove_a_leg() {
 fn dynamic_fixture(mode: &str) {
     let dir =
         Scratch(std::env::temp_dir().join(format!("stoop-dyn-{mode}-{}", std::process::id())));
-    let budget = if mode == "slow" { "8" } else { "180" };
+    let budget = match mode {
+        "slow" => "8",
+        "refused" => "4",
+        _ => "180",
+    };
     let root = dir.0.join("checkout");
     let store = dir.0.join("store");
     fs::create_dir_all(root.join(".github/workflows")).unwrap();
@@ -1937,6 +1946,7 @@ case "$6" in
   */actions/jobs/*/logs)
     [ "$7" = --allow-escape-sequences ] || exit 2
     id=${6%/logs}; name=log${id##*/}
+    if [ "$name" = log20 ] && [ -f "$HOME/stall" ]; then exec sleep 9; fi
     if [ -f "$HOME/slow" ]; then sleep 0.5; fi
     if [ ! -f "$HOME/$name" ]; then printf '{"status":"404"}\n'; exit 1; fi;;
   */actions/runs/11/attempts/1/jobs\?*) if [ -f "$HOME/jobs11" ]; then name=jobs11; else name=jobs; fi;;
@@ -2123,6 +2133,48 @@ exec cat "$HOME/$name"
                 for row in report["jobs"][0]["legs"].as_array().unwrap() {
                     assert_eq!(row["reason"], "GitHub job log: not found");
                 }
+                assert_eq!(managed_state.lock().unwrap().blob_reads, 0);
+                // All three candidate rows name one hash. Even on transport
+                // failure only one required transfer may run, and none ran
+                // speculatively before obtaining these receipts.
+                let keys = managed_state.lock().unwrap().batches[0].clone();
+                for (i, key) in keys.iter().enumerate() {
+                    let digest = report["jobs"][0]["legs"][i]["digest"].as_str().unwrap();
+                    fs::write(
+                        dir.0.join(format!("log{}", 20 + i)),
+                        format!("2026-01-01T00:00:00.001Z stoop: ci-pass-v2 test {old} {key} p-{} {digest}\n", "0".repeat(32)),
+                    ).unwrap();
+                }
+                drop(observed);
+                managed_state.lock().unwrap().begin_plan(scenario);
+                let (failed, _) = plan(&legs, false, Some(&managed_socket));
+                assert_eq!(managed_state.lock().unwrap().blob_reads, 1);
+                fs::write(dir.0.join("stall"), "").unwrap();
+                managed_state.lock().unwrap().begin_plan(scenario);
+                let (delayed, _) = plan(&legs, false, Some(&managed_socket));
+                fs::remove_file(dir.0.join("stall")).unwrap();
+                assert_eq!(delayed["jobs"][0]["legs"][0]["reason"], "budget exhausted");
+                for i in [1, 2] {
+                    assert_eq!(
+                        delayed["jobs"][0]["legs"][i]["reason"],
+                        "recorded proof unavailable"
+                    );
+                }
+                assert_eq!(managed_state.lock().unwrap().blob_reads, 1);
+                let reach = last_reach.borrow();
+                let reach = reach.as_ref().unwrap();
+                assert_eq!(reach["github"]["logs_unused"], 0);
+                assert_eq!(reach["legs"]["unreached"]["wall"], 1);
+                assert_eq!(reach["legs"]["refused_proof"], 2);
+                for (i, row) in failed["jobs"][0]["legs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                {
+                    assert_eq!(row["reason"], "recorded proof unavailable");
+                    fs::remove_file(dir.0.join(format!("log{}", 20 + i))).unwrap();
+                }
             }
             assert!(managed_state.lock().unwrap().uses.is_empty());
         }
@@ -2195,6 +2247,75 @@ exec cat "$HOME/$name"
         assert_eq!(reach["commands"]["reached"], 1);
         assert_eq!(reach["github"]["used"], history + 1);
         assert_eq!(reach["github"]["used"], reach["github"]["cap"]);
+
+        // A's newer log releases its reservation for the older log. B
+        // now fits both remaining reads; C must not displace it.
+        write_history("jobs11", 11, 30, 2);
+        fs::write(
+            dir.0.join("log31"),
+            "2026-01-01T00:00:00.001Z unrelated step\n",
+        )
+        .unwrap();
+        let allowance = |extra| {
+            fs::write(
+                dir.0.join("rate"),
+                json!({"resources":{"core":{
+                    "limit":5000,"remaining":2500 + history + extra
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        allowance(3_u64);
+        let (report, requests, reach) = refused();
+        assert_eq!(requests, [21, 30, 31]);
+        assert_eq!(
+            report["jobs"][0]["legs"][0]["reason"],
+            "later-outcome-unknown"
+        );
+        assert_eq!(
+            report["jobs"][0]["legs"][1]["reason"],
+            "GitHub job log: not found"
+        );
+        assert_eq!(reach["github"]["used"], history + 3);
+
+        // B's history starts on a remote checkout. A already qualified
+        // on the local checkout and must get its read before B compares.
+        let mut remote: Value =
+            serde_json::from_slice(&fs::read(dir.0.join("jobs11")).unwrap()).unwrap();
+        remote["jobs"].as_array_mut().unwrap().remove(0);
+        remote["total_count"] = json!(1);
+        fs::write(dir.0.join("jobs11"), remote.to_string()).unwrap();
+        newer["head_sha"] = json!("f".repeat(40));
+        fs::write(dir.0.join("run11"), newer.to_string()).unwrap();
+        fs::write(
+            dir.0.join("runs"),
+            json!({"total_count":2,"workflow_runs":[newer,run]}).to_string(),
+        )
+        .unwrap();
+        allowance(2_u64);
+        let (_, requests, reach) = refused();
+        assert_eq!(requests, [20]);
+        let order = fs::read_to_string(&calls).unwrap();
+        assert!(
+            order.find("/actions/jobs/20/logs").unwrap() < order.find("/git/commits/").unwrap(),
+            "{order}"
+        );
+        assert_eq!(reach["github"]["sources"], 1);
+        assert_eq!(reach["github"]["used"], history + 2);
+
+        // An empty terminal index disqualifies the same remote job
+        // without spending any of the GitHub allowance on its checkout.
+        managed_state.lock().unwrap().begin_plan("batch");
+        let (report, _) = plan(&legs, false, Some(&managed_socket));
+        assert_eq!(
+            report["jobs"][0]["legs"][1]["reason"],
+            "no candidate: no usable hosted pass"
+        );
+        assert_eq!(
+            last_reach.borrow().as_ref().unwrap()["github"]["sources"],
+            0
+        );
     }
     if mode == "slow" {
         write_jobs(legs.len());
@@ -2240,6 +2361,31 @@ exec cat "$HOME/$name"
                 );
                 assert_eq!(state.uses.iter().filter(|item| *item == notice).count(), 1);
             }
+        }
+
+        // Stall the first read to the discovery deadline. The other three
+        // workers have exact timely receipts. They still need a fresh veto
+        // in the remaining quarter, and no second wave may start.
+        fs::write(dir.0.join("stall"), "").unwrap();
+        managed_state.lock().unwrap().begin_plan("batch");
+        let (report, remaining) = plan(&legs, false, Some(&managed_socket));
+        assert_eq!(report["jobs"][0]["legs"][0]["reason"], "budget exhausted");
+        assert_eq!(
+            remaining.unwrap()["include"].as_array().unwrap().len(),
+            legs.len() - 3
+        );
+        let reach = last_reach.borrow();
+        let reach = reach.as_ref().unwrap();
+        assert_eq!(reach["github"]["logs"], 4);
+        assert_eq!(reach["github"]["logs_unused"], 0);
+        assert_eq!(reach["revalidation"]["kept"], 3);
+        assert_eq!(report["pass_lookup"]["revalidation_keys"], 3);
+        let state = managed_state.lock().unwrap();
+        assert_eq!(state.blob_reads, 3);
+        assert_eq!(state.uses.len(), 3);
+        for (i, notice) in expected_uses.iter().enumerate().skip(1).take(3) {
+            assert_eq!(report["jobs"][0]["legs"][i]["decision"], "skip");
+            assert!(state.uses.contains(notice));
         }
     }
     if mode != "recorded" {
