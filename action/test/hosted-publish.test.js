@@ -8,6 +8,7 @@ const sha = 'a'.repeat(40);
 const claimOrigin = 'https://metrics.stoop.build';
 const claimURL = `${claimOrigin}/v1/claim`;
 const reportsURL = 'https://reports.stoop.build/v1/runs';
+const tokenURL = 'https://pipelines.actions.githubusercontent.com/token?api-version=2&context=test%20value';
 const validCost = {rates: 'stoop-rates/1', usd_micros: 60, priced_ms: 20, unpriced_ms: 5,
   projected_usd_micros: 20, projected_priced_ms: 10, projected_unpriced_ms: 2};
 const snapshot = {as_of: 1_800_000_000, jobs: 17, net_saved_ms: -250};
@@ -23,28 +24,36 @@ function example() {
         {key: 'compile/test', decision: 'skip', ms: null, lookup_ms: 3, prior_ms: 15}]}]}]};
   return {metadata, document};
 }
-function context({v2 = false, claim, publish} = {}) {
+function context({v2 = false, live = {visibility: 'private'}, mint, claim, publish} = {}) {
   const {metadata, document} = example();
   if (v2) document.runs[0].savings.cost = {...validCost};
   const event = {repository: {id: 77, full_name: 'owner/repo'}, workflow_run: {id: 123, run_attempt: 2, workflow_id: 44, head_sha: sha,
     repository: {id: 77, full_name: 'owner/repo'}, head_repository: {id: 77, full_name: 'owner/repo'}}};
   const env = {GITHUB_EVENT_NAME: 'workflow_run', GITHUB_REPOSITORY_ID: '77', GITHUB_WORKFLOW_REF: 'owner/repo/.github/workflows/stoop-report.yml@refs/heads/main'};
-  const seen = {calls: [], requests: [], audience: []};
+  const seen = {calls: [], requests: [], audience: [], mints: [], masked: []};
   const execute = async (cmd, args, options) => {
     seen.calls.push({cmd, args, env: options.env});
-    const response = args[1] === 'repos/owner/repo' ? {id: 77, full_name: 'owner/repo', default_branch: 'main'} : metadata;
+    const response = args[1] === 'repos/owner/repo' ? {id: 77, full_name: 'owner/repo', default_branch: 'main', ...live} : metadata;
     return {stdout: JSON.stringify(response)};
   };
-  const coreApi = {async getIDToken(audience) {
-    seen.audience.push(audience);
-    return audience === claimOrigin ? 'claim-token' : 'oidc-token';
-  }};
+  const coreApi = {
+    async getIDToken(audience) { seen.audience.push(audience); return 'oidc-token'; },
+    setSecret(value) { seen.masked.push(value); },
+  };
   const fetcher = async (url, options) => {
+    if (options.method === 'GET') {
+      seen.mints.push({url, ...options});
+      return mint ? mint(options) : Response.json({value: 'claim-token'});
+    }
     seen.requests.push({url, ...options});
-    if (url === claimURL) return claim ? claim() : Response.json({badge_snapshot: snapshot});
+    if (url === claimURL) {
+      seen.claimMasked = seen.masked.includes('claim-token');
+      return claim ? claim(options) : Response.json({badge_snapshot: snapshot});
+    }
     return publish ? publish() : {status: 204};
   };
-  const args = {env, coreApi, execute, fetcher, token: 'github-token', repo: 'owner/repo', source: {id: '123', attempt: '2', event}, document, mode: 'private', includeCommands: false};
+  const oidcRequest = {url: tokenURL, token: 'request-token'};
+  const args = {env, coreApi, execute, fetcher, oidcRequest, token: 'github-token', repo: 'owner/repo', source: {id: '123', attempt: '2', event}, document, mode: 'private', includeCommands: false};
   return {args, seen, metadata, document};
 }
 
@@ -219,6 +228,7 @@ test('v1 publication uses only the fixed reports endpoint and authenticates exac
   assert.deepEqual(seen.calls.map((c) => c.args), [['api', 'repos/owner/repo'], ['api', 'repos/owner/repo/actions/runs/123/attempts/2']]);
   assert.ok(seen.calls.every((c) => c.env.GH_TOKEN === 'github-token' && !c.args.join(' ').includes('github-token')));
   assert.deepEqual(seen.audience, [reportsURL]);
+  assert.deepEqual(seen.mints, []);
   assert.deepEqual(seen.requests.map((r) => r.url), [reportsURL]);
   assert.equal(seen.requests[0].headers.authorization, 'Bearer oidc-token');
   assert.doesNotMatch(seen.requests[0].body, /DO-NOT-UPLOAD|sensitive|PRIVATE-REASON|compile\/build|github-token|oidc-token/);
@@ -227,16 +237,24 @@ test('v1 publication uses only the fixed reports endpoint and authenticates exac
 
 test('v2 relays fresh signed net savings separately from the original run using distinct audiences', async (t) => {
   t.mock.method(Date, 'now', () => snapshot.as_of * 1000);
-  for (const [mode, offset, net] of [['private', -300, -250], ['public', 60, 0], ['private', 0, Number.MAX_SAFE_INTEGER]]) {
+  for (const [mode, offset, net] of [['private', -300, -250], ['public', 60, 0],
+    ['private', 0, Number.MAX_SAFE_INTEGER], ['private', 0, Number.MIN_SAFE_INTEGER]]) {
     const value = {...snapshot, as_of: snapshot.as_of + offset, net_saved_ms: net, jobs: Number.MAX_SAFE_INTEGER};
-    const {args, seen, document} = context({v2: true, claim: () => Response.json({badge_snapshot: value})});
+    const live = mode === 'public' ? {private: false} : {visibility: 'private', private: true};
+    const {args, seen, document} = context({v2: true, live, claim: () => Response.json({badge_snapshot: value})});
     args.mode = mode;
     args.env.STOOP_REPORT_URL = 'https://untrusted.invalid';
     document.runs[0].badge_snapshot = {jobs: 0, net_saved_ms: 'untrusted'};
     assert.equal(await publishHosted(args), true);
-    assert.deepEqual(seen.audience, [reportsURL, claimOrigin]);
+    assert.deepEqual(seen.audience, [reportsURL]);
+    assert.deepEqual(seen.mints.map((r) => r.url), [`${tokenURL}&audience=${encodeURIComponent(claimOrigin)}`]);
+    const [mint] = seen.mints;
+    assert.equal(mint.redirect, 'error');
+    assert.deepEqual(mint.headers, {accept: 'application/json', authorization: 'Bearer request-token'});
+    assert.equal(seen.claimMasked, true);
     assert.deepEqual(seen.requests.map((r) => r.url), [claimURL, reportsURL]);
     const [read, write] = seen.requests;
+    assert.equal(read.signal, mint.signal);
     assert.equal(read.method, 'POST');
     assert.equal(read.redirect, 'error');
     assert.ok(read.signal instanceof AbortSignal);
@@ -244,11 +262,46 @@ test('v2 relays fresh signed net savings separately from the original run using 
     assert.equal(read.body, undefined);
     assert.equal(write.redirect, 'error');
     assert.equal(write.headers.authorization, 'Bearer oidc-token');
-    assert.doesNotMatch(write.body, /untrusted|github-token|claim-token|oidc-token|owner\/repo/);
+    assert.doesNotMatch(write.body, /untrusted|github-token|claim-token|request-token|oidc-token|owner\/repo/);
     const record = JSON.parse(write.body);
     assert.equal(record.v, 2);
     assert.deepEqual(record.badge_snapshot, value);
     assert.deepEqual(record.savings, example().document.runs[0].savings);
+  }
+});
+
+test('public publication requires live public visibility before either token is requested', async () => {
+  for (const live of [{private: true}, {visibility: 'private'}, {visibility: 'internal'},
+    {visibility: 'public', private: true}, {visibility: 'private', private: false}, {}]) {
+    const {args, seen} = context({v2: true, live});
+    args.mode = 'public';
+    args.document.runs[0].visibility = 'public';
+    await assert.rejects(publishHosted(args), /visibility/);
+    assert.deepEqual([seen.audience, seen.mints, seen.requests], [[], [], []]);
+  }
+  for (const live of [{visibility: 'public'}, {}]) {
+    const {args, seen} = context({v2: true, live});
+    assert.equal(await publishHosted(args), true);
+    assert.deepEqual(seen.mints, []);
+    assert.deepEqual(seen.requests.map((r) => r.url), [reportsURL]);
+  }
+});
+
+test('rejects duplicate fields, oversized bodies and numeric tokens that round to valid integers', async (t) => {
+  t.mock.method(Date, 'now', () => snapshot.as_of * 1000);
+  const valid = JSON.stringify({badge_snapshot: snapshot});
+  for (const text of [
+    ...['3.0', '3e0', '1e-400', '-0', '9007199254740992', '3.00000000000000001'].map((n) => valid.replace('-250', n)),
+    valid.replace('"jobs":17', '"jobs":17.0000000000000001'),
+    valid.replace('"jobs":17', '"jobs":9,"jobs":17'),
+    valid.replace('"jobs":17', '"\\u006aobs":9,"jobs":17'),
+    `{"badge_snapshot":null,${valid.slice(1)}`,
+    valid.padEnd(1025),
+  ]) {
+    const {args, seen} = context({v2: true, claim: () => new Response(text)});
+    assert.equal(await publishHosted(args), true);
+    assert.deepEqual(seen.requests.map((r) => r.url), [claimURL, reportsURL]);
+    assert.equal(Object.hasOwn(JSON.parse(seen.requests[1].body), 'badge_snapshot'), false, text);
   }
 });
 
@@ -277,47 +330,69 @@ test('missing, legacy, malformed and stale claims leave the exact hosted report 
   }
 });
 
-test('a missing or late claim token cannot block publication or send a late request', async (t) => {
-  t.mock.timers.enable({apis: ['setTimeout']});
-  for (const delayed of [false, true]) {
+test('missing credentials and unsafe or pre-scoped token endpoints never receive a claim request', async () => {
+  for (const url of [undefined, '', 'not a URL', 'http://pipelines.actions.githubusercontent.com/token',
+    'https://actions.githubusercontent.com/token', 'https://evil.example/token',
+    'https://pipelines.actions.githubusercontent.com.evil.example/token', 'https://user@pipelines.actions.githubusercontent.com/token',
+    'https://a..actions.githubusercontent.com/token', 'https://-bad.actions.githubusercontent.com/token',
+    'https://pipelines.actions.githubusercontent.com:8443/token', `${tokenURL}#fragment`, `${tokenURL}&audience=other`, tokenURL]) {
     const {args, seen} = context({v2: true});
-    const token = Promise.withResolvers();
-    args.coreApi.getIDToken = async (audience) => {
-      if (audience === reportsURL) return 'oidc-token';
-      if (!delayed) throw new Error('private failure');
-      queueMicrotask(() => t.mock.timers.tick(5000));
-      return token.promise;
-    };
+    args.oidcRequest = url === undefined ? undefined : {url, token: url === tokenURL ? '' : 'request-token'};
     assert.equal(await publishHosted(args), true);
-    token.resolve('late-token');
-    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(seen.audience, [reportsURL]);
+    assert.deepEqual(seen.mints, []);
+    assert.deepEqual(seen.requests.map((r) => r.url), [reportsURL]);
+  }
+});
+
+test('a failed optional mint never retries or prevents a plain report', async () => {
+  for (const mint of [
+    () => { throw new Error('private failure'); },
+    () => new Response('not-json'),
+    ...[null, {}, {value: ''}, {value: 3}, {value: 'invalid value'}].map((body) => () => Response.json(body)),
+    ...[302, 400, 401, 403, 429, 503].map((status) => () => new Response(null, {status})),
+  ]) {
+    const {args, seen} = context({v2: true, mint});
+    assert.equal(await publishHosted(args), true);
+    assert.equal(seen.mints.length, 1);
+    assert.deepEqual(seen.masked, []);
     assert.deepEqual(seen.requests.map((r) => r.url), [reportsURL]);
     assert.equal(Object.hasOwn(JSON.parse(seen.requests[0].body), 'badge_snapshot'), false);
   }
 });
 
-test('a stalled claim is aborted without delaying the report past the deadline', async (t) => {
+test('the same deadline aborts a stalled mint or claim before sending the plain report', async (t) => {
   t.mock.timers.enable({apis: ['setTimeout']});
-  const {args, seen} = context({v2: true, claim: () => {
-    queueMicrotask(() => t.mock.timers.tick(5000));
-    return new Promise(() => {});
-  }});
-  assert.equal(await publishHosted(args), true);
-  assert.deepEqual(seen.requests.map((r) => r.url), [claimURL, reportsURL]);
-  assert.equal(seen.requests[0].signal.aborted, true);
-  assert.equal(Object.hasOwn(JSON.parse(seen.requests[1].body), 'badge_snapshot'), false);
+  for (const stage of ['mint', 'claim']) {
+    let cancelled = false;
+    const stall = ({signal}) => new Promise((_, reject) => {
+      signal.addEventListener('abort', () => { cancelled = true; reject(signal.reason); }, {once: true});
+      queueMicrotask(() => t.mock.timers.tick(3000));
+    });
+    const {args, seen} = context({v2: true, [stage]: stall});
+    assert.equal(await publishHosted(args), true);
+    assert.equal(cancelled, true);
+    assert.equal(seen.mints.length, 1);
+    assert.equal(seen.mints[0].signal.aborted, true);
+    assert.deepEqual(seen.requests.map((r) => r.url), stage === 'mint' ? [reportsURL] : [claimURL, reportsURL]);
+    assert.equal(Object.hasOwn(JSON.parse(seen.requests.at(-1).body), 'badge_snapshot'), false);
+  }
 });
 
 test('only an explicit 400 on a snapshot retries once with the original v2 body', async (t) => {
   t.mock.method(Date, 'now', () => snapshot.as_of * 1000);
   for (const retry of [204, 400]) {
     let attempts = 0;
-    const {args, seen} = context({v2: true, publish: () => ({status: ++attempts === 1 ? 400 : retry})});
+    const {args, seen} = context({v2: true, publish: () => {
+      if (++attempts > 1) return {status: retry};
+      return new Response(new ReadableStream({start(controller) { controller.error(new Error('error after headers')); }}), {status: 400});
+    }});
     args.includeCommands = true;
     if (retry === 204) assert.equal(await publishHosted(args), true);
     else await assert.rejects(publishHosted(args), /hosted publication failed/);
     assert.deepEqual(seen.requests.map((r) => r.url), [claimURL, reportsURL, reportsURL]);
-    assert.deepEqual(seen.audience, [reportsURL, claimOrigin]);
+    assert.deepEqual(seen.audience, [reportsURL]);
+    assert.equal(seen.mints.length, 1);
     const [, first, second] = seen.requests;
     const {badge_snapshot, ...original} = JSON.parse(first.body);
     assert.deepEqual(badge_snapshot, snapshot);
@@ -346,6 +421,7 @@ test('job metrics opt-outs skip the claim but preserve opted-in hosted history',
     args.env.STOOP_REPORT = setting;
     assert.equal(await publishHosted(args), true);
     assert.deepEqual(seen.audience, [reportsURL]);
+    assert.deepEqual(seen.mints, []);
     assert.deepEqual(seen.requests.map((r) => r.url), [reportsURL]);
     assert.equal(Object.hasOwn(JSON.parse(seen.requests[0].body), 'badge_snapshot'), false);
   }
@@ -434,6 +510,7 @@ test('off and DO_NOT_TRACK never call GitHub, OIDC, or the hosted service', asyn
     assert.equal(await publishHosted({...args, ...changes}), false);
     assert.equal(seen.calls.length, 0);
     assert.equal(seen.audience.length, 0);
+    assert.deepEqual(seen.mints, []);
     assert.equal(seen.requests.length, 0);
   }
 });
@@ -458,6 +535,7 @@ test('refuses untrusted events, workflows, repositories, attempts and sha before
     await assert.rejects(publishHosted(c.args));
     assert.equal(c.seen.requests.length, 0);
     assert.equal(c.seen.audience.length, 0);
+    assert.deepEqual(c.seen.mints, []);
   }
 });
 

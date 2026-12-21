@@ -180,9 +180,13 @@ test('hosted reporting uses the same accepted destination across transport confi
     await writeFile(eventFile, JSON.stringify({repository: {id: 77, full_name: 'owner/repo'}, workflow_run: source}));
     const report = fixture();
     report.runs[0].sha = sha;
+    report.runs[0].savings.cost = {rates: 'stoop-rates/1', usd_micros: 0, priced_ms: 0, unpriced_ms: 30,
+      projected_usd_micros: 0, projected_priced_ms: 0, projected_unpriced_ms: 40};
+    const tokenURL = 'https://pipelines.actions.githubusercontent.com/token?api-version=2';
+    const snapshot = {as_of: Math.floor(Date.now() / 1000), jobs: 41, net_saved_ms: -90};
     const metadata = {...source, event: 'pull_request', pull_requests: [], run_started_at: '2026-01-01T00:00:00Z',
       updated_at: '2026-01-01T00:01:00Z', conclusion: 'success', status: 'completed'};
-    const ghResponses = {'repos/owner/repo': {id: 77, full_name: 'owner/repo', default_branch: 'main'},
+    const ghResponses = {'repos/owner/repo': {id: 77, full_name: 'owner/repo', default_branch: 'main', private: true},
       'repos/owner/repo/actions/runs/123/attempts/2': metadata};
     const variants = [
       {},
@@ -195,15 +199,25 @@ test('hosted reporting uses the same accepted destination across transport confi
       const {state, run} = harness({report, ghResponses,
         inputs: {publish: 'private'},
         env: {...transport, GITHUB_EVENT_NAME: 'workflow_run', GITHUB_EVENT_PATH: eventFile,
+          ACTIONS_ID_TOKEN_REQUEST_URL: tokenURL, ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'request-token',
           GITHUB_REPOSITORY_ID: '77', GITHUB_WORKFLOW_REF: 'owner/repo/.github/workflows/stoop-report.yml@refs/heads/main'},
-        fetcher: async (url, options) => { requests.push({url, ...options}); return {status: 204}; }});
+        fetcher: async (url, options) => {
+          requests.push({url, ...options});
+          if (url.startsWith(tokenURL)) return Response.json({value: 'claim-token'});
+          if (url.endsWith('/v1/claim')) return Response.json({badge_snapshot: snapshot});
+          return {status: 204};
+        }});
       await run();
-      assert.equal(requests.length, 1);
-      assert.equal(requests[0].url, 'https://reports.stoop.build/v1/runs');
-      assert.equal(state.audience, requests[0].url);
-      assert.equal(requests[0].method, 'POST');
-      assert.equal(requests[0].headers.authorization, 'Bearer fixture-oidc');
-      assert.doesNotMatch(requests[0].body, /pass\.example|unavailable\.example|private-input|STOOP_PASS|ACTIONS_CACHE_MODE/);
+      assert.deepEqual(requests.map((r) => r.url), [`${tokenURL}&audience=https%3A%2F%2Fmetrics.stoop.build`,
+        'https://metrics.stoop.build/v1/claim', 'https://reports.stoop.build/v1/runs']);
+      const write = requests[2];
+      assert.equal(state.audience, write.url);
+      assert.equal(write.method, 'POST');
+      assert.equal(write.headers.authorization, 'Bearer fixture-oidc');
+      assert.deepEqual(JSON.parse(write.body).badge_snapshot, snapshot);
+      assert.doesNotMatch(write.body, /pass\.example|unavailable\.example|private-input|STOOP_PASS|ACTIONS_CACHE_MODE|request-token|claim-token/);
+      assert.doesNotMatch(JSON.stringify([state.installArgs, state.calls, state.uploads, state.outputs, state.summary, state.warnings]),
+        /ACTIONS_ID_TOKEN_REQUEST|request-token|claim-token|badge_snapshot|pipelines\.actions/);
       assert.match(state.summary, /\[Hosted history\]\(https:\/\/reports\.stoop\.build\/owner\/repo\)/);
       assert.match(state.summary, /\[Hosted run\]\(https:\/\/reports\.stoop\.build\/owner\/repo\/runs\/123\/attempts\/2\)/);
     }
