@@ -1249,18 +1249,26 @@ pub(crate) fn entry_ids(
 /// protected name is an observation this reading does not decide.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn protected_entry_ids(root: &Path, path: &str, abs: &Path) -> EntryIds {
-    let settled = match fs::symlink_metadata(abs) {
-        Ok(metadata) => metadata.is_file() || metadata.is_dir(),
-        Err(error) => matches!(
-            error.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-        ),
-    };
-    if !settled {
-        return EntryIds::Unknown;
+    match fs::symlink_metadata(abs) {
+        Ok(metadata) if metadata.is_dir() => match protected_dir_now(root, path) {
+            Some(id) if protected_dir_mode(&id).is_some() => EntryIds::Ids(vec![id]),
+            _ => EntryIds::Unknown,
+        },
+        Ok(metadata) if metadata.is_file() => {
+            let file = identify(abs, true, false).and_then(|raw| protected_identity(path, &raw));
+            // A file at a formerly witnessed directory also gives the walk's missing ID.
+            EntryIds::Ids(acceptable([file, protected_dir_now(root, path)]))
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            EntryIds::Ids(vec!["n".to_owned()])
+        }
+        _ => EntryIds::Unknown,
     }
-    let file = identify(abs, true, false).and_then(|raw| protected_identity(path, &raw));
-    EntryIds::Ids(acceptable([file, protected_dir_now(root, path)]))
 }
 
 /// What `pathset_content` accepts of these answers: an id that exists and is not `u`, once each, in order.

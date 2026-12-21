@@ -603,15 +603,18 @@ fn shared_log_fetch_rechecks_input_and_contest() {
         }
         let result = command(&consumer, &relay.path, SCRIPT, &[])
             .env_remove("STOOP_NO_OUTPUTS")
+            .env("GITHUB_ACTIONS", "true")
             .output()
             .unwrap();
-        assert!(result.status.success(), "{}", stderr(&result));
-        assert_eq!(result.stdout, b"ran");
-        assert!(
-            !stderr(&result).contains("stoop: skip"),
-            "{}",
-            stderr(&result)
-        );
+        ran_without_skipping(&result);
+        let log = stderr(&result);
+        let scans: Vec<serde_json::Value> = log
+            .lines()
+            .filter_map(|line| line.strip_prefix("stoop: pass-lookup-v1 "))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(!scans.is_empty(), "{log}");
+        assert!(scans.iter().all(|s| s["outcome"] != "hit"), "{log}");
         let state = relay.state.lock().unwrap();
         assert!(state.uses.is_empty());
         if contest {
@@ -1425,10 +1428,21 @@ fn slow_discovery_after_admission_runs_and_publishes_the_new_result() {
     recorded(&output(&producer, &relay.path, SCRIPT, &[]));
     relay.state.lock().unwrap().stall_discovery_blob = true;
     let result = command(&consumer, &relay.path, SCRIPT, &[])
+        .env("GITHUB_ACTIONS", "true")
         .env("STOOP_LOOKUP_TIMEOUT", "1s")
         .output()
         .unwrap();
     recorded(&result);
+    let log = stderr(&result);
+    let scan: serde_json::Value = serde_json::from_str(
+        log.lines()
+            .find_map(|line| line.strip_prefix("stoop: pass-lookup-v1 "))
+            .expect("deadline scan"),
+    )
+    .unwrap();
+    assert_eq!(scan["rows"], 1, "{log}");
+    assert_eq!(scan["proof_downloads"], 1, "{log}");
+    assert_ne!(scan["outcome"], "hit", "{log}");
     assert!(
         stderr(&result).contains("relay deadline elapsed"),
         "{}",

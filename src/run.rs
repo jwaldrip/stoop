@@ -4810,15 +4810,18 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
                 .ok(),
             None => receive.recv().ok(),
         };
+        #[cfg(unix)]
+        let mut scan_report = ScanReport {
+            control: &control,
+            quiet: cx.o.quiet,
+            deadline,
+            hit: false,
+        };
         let Some(mut result) = result.filter(|_| deadline.is_none_or(|end| Instant::now() < end))
         else {
             control.abandon();
-            #[cfg(unix)]
-            report_pass_lookup(cx, &control, None);
             return None;
         };
-        #[cfg(unix)]
-        report_pass_lookup(cx, &control, Some(&result));
         vetoed.extend(result.contested_signatures.clone());
         // Ask only after a local miss. Never trust the courier's answer as a
         // skip: reread the imported file and run the entire comparison again.
@@ -5049,6 +5052,10 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
                 let proof = &result.lookup.proofs[index];
                 // Retain the exact blob we verified, not the local proof digest.
                 let source = result.shared_origins.remove(&proof.digest());
+                #[cfg(unix)]
+                {
+                    scan_report.hit = source.is_some();
+                }
                 (runtime.report.origin, runtime.matched_shared_hash) = source
                     .map(|source| (source.origin, source.proof_hash))
                     .unzip();
@@ -5059,10 +5066,27 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
     }
 }
 
-/// The one line a lookup prints when it consulted the shared index in GitHub Actions: how many rows it
-/// listed, how many it read and what became of the rest. Counts and milliseconds, never a key or a name.
+/// Report each scan on exit, including retries after a rejected log or output transfer.
+/// A worker's provisional match is not a hit until the caller accepts it.
 #[cfg(unix)]
-fn report_pass_lookup(cx: &RunCx<'_>, control: &LookupControl, result: Option<&LookupResult>) {
+struct ScanReport<'a> {
+    control: &'a LookupControl,
+    quiet: bool,
+    deadline: Option<Instant>,
+    hit: bool,
+}
+
+#[cfg(unix)]
+impl Drop for ScanReport<'_> {
+    fn drop(&mut self) {
+        if !self.quiet && env_switch("GITHUB_ACTIONS", true) {
+            report_pass_lookup(self);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn report_pass_lookup(report: &ScanReport<'_>) {
     #[derive(serde::Serialize)]
     struct Line {
         rows: u64,
@@ -5076,25 +5100,20 @@ fn report_pass_lookup(cx: &RunCx<'_>, control: &LookupControl, result: Option<&L
         proof_downloads: u64,
         listing_ms: u64,
         scan_ms: u64,
+        incomplete: bool,
         outcome: &'static str,
     }
-    if cx.o.quiet || !env_switch("GITHUB_ACTIONS", true) {
-        return;
-    }
-    let counts = control.scan_counts();
+    let counts = report.control.scan_counts();
     if !counts.listed {
         return;
     }
-    let hit = result.is_some_and(|result| {
-        result.lookup.hit_idx.is_some_and(|index| {
-            result
-                .shared_origins
-                .contains_key(&result.lookup.proofs[index].digest())
-        })
-    });
-    let outcome = if hit {
+    let incomplete = report.control.abandoned.load(Ordering::SeqCst);
+    let outcome = if report.hit {
         "hit"
-    } else if result.is_none() || counts.end == ScanEnd::Budget {
+    } else if incomplete
+        || counts.end == ScanEnd::Budget
+        || report.deadline.is_some_and(|end| Instant::now() >= end)
+    {
         "budget"
     } else if counts.end == ScanEnd::Failed {
         "error"
@@ -5113,6 +5132,7 @@ fn report_pass_lookup(cx: &RunCx<'_>, control: &LookupControl, result: Option<&L
         proof_downloads: counts.proof_downloads,
         listing_ms: counts.listing_ms,
         scan_ms: counts.scan_ms,
+        incomplete,
         outcome,
     };
     eprintln!(
@@ -5639,7 +5659,11 @@ impl SharedCandidates {
                 remaining: &mut self.remaining,
             };
             self.counts.proof_downloads += 1;
+            control.record_scan(self.counts);
             client.get_blob(&pass.proof_hash, &mut blob, deadline)?;
+            // The next view must see an index or ignore rule changed during this transfer.
+            self.observations = crate::input::Observations::new();
+            self.ignore = None;
             self.rejection
                 .get_or_insert(("other", "unusable shared recording"));
             let Some(recording) = Proof::from_shared(&blob.bytes) else {
@@ -6410,7 +6434,9 @@ fn lookup_worker(
                             hosted_snapshot = Some(peer::race::snapshot(&rows));
                         }
                         let existing = proofs.iter().map(|p| p.signature(key)).collect();
-                        shared = Some(SharedCandidates::new(rows, &existing, &mut vetoes));
+                        let cursor = SharedCandidates::new(rows, &existing, &mut vetoes);
+                        control.record_scan(cursor.counts);
+                        shared = Some(cursor);
                         proofs.retain(|p| !vetoes.contains_key(&p.signature(key)));
                     }
                     match &mut shared {
@@ -12855,6 +12881,41 @@ mod discovery_scan_tests {
         // was made again, and let the third through.
         assert_eq!(scan.counts.views_exact, 2);
         assert_eq!(scan.counts.prefiltered, 0);
+    }
+
+    #[test]
+    fn a_download_can_change_which_files_git_tracks_without_changing_their_bytes() {
+        let checkout = Checkout::new();
+        checkout.git();
+        checkout.write("a", "unchanged");
+        assert!(Command::new("git")
+            .current_dir(&checkout.root)
+            .args(["add", "--", "a"])
+            .status()
+            .unwrap()
+            .success());
+        let seed = Row::served(&recording(&[("a", &held("old"))]), 40);
+        let other = Row::served(&recording(&[("b", &held("other"))]), 20);
+        let untracked = Row::served(&recording(&[("a", "a")]), 10);
+        let rows = [
+            seed.clone(),
+            Row::dead(&seed, 31, 30),
+            other.clone(),
+            untracked.clone(),
+        ];
+        let index = checkout.root.join(".git/index");
+        let hash = other.hash();
+        let relay = Relay::serve(&checkout.dir, &rows, move |read| {
+            if read == hash {
+                std::fs::remove_file(&index).unwrap();
+            }
+        });
+        let (mut scan, _) = relay.scan();
+        assert_eq!(
+            next(&mut scan, &relay, &checkout.root).unwrap(),
+            Some(untracked.content())
+        );
+        assert_eq!(relay.reads(), [seed.hash(), other.hash(), untracked.hash()]);
     }
 
     #[test]

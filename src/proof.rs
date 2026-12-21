@@ -3513,13 +3513,13 @@ mod tests {
         for path in ["untracked.txt", "bare", "link", "lib/local.txt"] {
             assert_eq!(size(path, &plain, &mut obs), 2, "{path}");
         }
-        // Everything else has one id, or none.
+        // A file replacing a witnessed directory has both a file ID and the walk's missing ID.
+        assert_eq!(size(".npmrc", "n", &mut obs), 2);
         for path in ["tracked.txt", "tool.sh", "absent.txt", "lib/a.txt"] {
             assert_eq!(size(path, &plain, &mut obs), 1, "{path}");
         }
         assert_eq!(size("lib", &listing, &mut obs), 1);
         assert_eq!(size("clean.txt", "fp", &mut obs), 1);
-        assert_eq!(size(".npmrc", "n", &mut obs), 1);
         assert_eq!(size(".env.private", "n", &mut obs), 1);
         for (path, kind) in [
             ("fifo", &plain),
@@ -3551,21 +3551,31 @@ mod tests {
             };
             entry_ids(&fixture.root, &entry, &ignore, &mut obs)
         };
-        // A directory witnessed by its name has an id of its own kind.
-        match ids("credentials-fixture") {
-            EntryIds::Ids(ids) => {
-                assert_eq!(ids.len(), 1);
-                assert!(ids[0].starts_with("pd"), "{ids:?}");
-            }
-            EntryIds::Unknown => panic!("a protected directory was left undecided"),
+        // A change of permissions alone must invalidate the old candidate.
+        use std::os::unix::fs::PermissionsExt;
+        for mode in [0o755, 0o700] {
+            fs::set_permissions(
+                fixture.root.join("credentials-fixture"),
+                fs::Permissions::from_mode(mode),
+            )
+            .unwrap();
+            let EntryIds::Ids(found) = ids("credentials-fixture") else {
+                panic!("a protected directory was left undecided");
+            };
+            assert_eq!(found, [crate::input::protected_dir_id(mode)]);
         }
-        // A file and an absent name keep the ids they have always had.
+        // A protected file's own ID and the missing-directory ID are both possible.
         assert!(
-            matches!(ids(".npmrc"), EntryIds::Ids(ids) if ids.len() == 1 && ids[0].starts_with("pf:"))
+            matches!(ids(".npmrc"), EntryIds::Ids(ids) if ids.len() == 2 && ids[0] == "n" && ids[1].starts_with("pf:"))
         );
         assert!(matches!(ids(".env.private"), EntryIds::Ids(ids) if ids == ["n"]));
         // A link at a protected name is not decided here.
         assert!(matches!(ids(".env.linked"), EntryIds::Unknown));
+        symlink(".", fixture.root.join("alias")).unwrap();
+        assert!(matches!(
+            ids("alias/credentials-fixture"),
+            EntryIds::Unknown
+        ));
         let mut recording = fixture.recording(".env.linked", "n");
         assert!(matches!(
             view_of(

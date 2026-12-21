@@ -117,7 +117,8 @@ steps:
   <li><code>proof_downloads</code>: recordings downloaded.</li>
   <li><code>listing_ms</code>: milliseconds spent listing the passes.</li>
   <li><code>scan_ms</code>: milliseconds spent choosing and checking passes, downloads included.</li>
-  <li><code>outcome</code>: <code>hit</code>, <code>miss</code>, <code>budget</code> when the discovery budget ran out or the lookup was abandoned, or <code>error</code> when the service failed a request.</li>
+  <li><code>incomplete</code>: the caller stopped waiting for the worker. The counts cover only the progress it reported before the cutoff.</li>
+  <li><code>outcome</code>: <code>hit</code> after the lookup accepts the shared pass, including any required log and output checks, <code>miss</code>, <code>budget</code> when time ran out, or <code>error</code> when the service failed a request.</li>
 </ul>
 <p>A lookup whose match is the first pass of its path list builds no view. A lookup that ends on <code>budget</code> with a high <code>proof_downloads</code> and a low <code>prefiltered</code> spent its time on downloads that reading the files did not avoid.</p>
 
