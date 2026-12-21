@@ -68,11 +68,18 @@ type Agg struct {
 	Counters     schema.Counters
 	Timed        Timed
 }
-type Day struct {
-	Date string
-	CI   Agg
-	Dev  schema.Counters
-}
+
+// Sums is what a badge needs of a project's jobs: how many a Filter selects
+// and the milliseconds they saved and spent. Each field equals the matching
+// field of Aggregate for the same Filter.
+type (
+	Sums struct{ Jobs, SavedMS, OverheadMS int64 }
+	Day  struct {
+		Date string
+		CI   Agg
+		Dev  schema.Counters
+	}
+)
 
 type Checkpoint struct {
 	Through           string
@@ -101,6 +108,9 @@ type Store interface {
 	Update(context.Context, func(Tx) error) error
 	Count(context.Context, Filter) (int64, error)
 	Aggregate(context.Context, Filter) (Agg, error)
+	// Sums reads only what a badge shows. It refuses a Filter with an empty
+	// PKey with ErrBadDoc: an empty PKey selects every project's jobs.
+	Sums(context.Context, Filter) (Sums, error)
 	HasProject(context.Context, string) (bool, error)
 	ProjectsSince(context.Context, string) (int64, error)
 	Checkpoint(context.Context) (Checkpoint, bool, error)

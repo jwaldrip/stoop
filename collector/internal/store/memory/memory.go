@@ -239,6 +239,26 @@ func (s *Store) Aggregate(ctx context.Context, f store.Filter) (store.Agg, error
 	return out, nil
 }
 
+func (s *Store) Sums(ctx context.Context, f store.Filter) (store.Sums, error) {
+	if f.PKey == "" || !valid(f) {
+		return store.Sums{}, store.ErrBadDoc
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ctx.Err() != nil {
+		return store.Sums{}, store.ErrUnavailable
+	}
+	var out store.Sums
+	for _, j := range s.jobs {
+		if match(j, f) {
+			out.Jobs++
+			out.SavedMS += j.Counters.SavedMS
+			out.OverheadMS += j.Counters.OverheadMS
+		}
+	}
+	return out, nil
+}
+
 func (s *Store) HasProject(ctx context.Context, id string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
