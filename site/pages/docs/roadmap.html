@@ -20,6 +20,7 @@
 <ul>
   <li>The managed planner checks the newest usable recording for each job before spending time on older ones. It reads required pages of the same GitHub job list in parallel.</li>
   <li>If the service limits the search, the planner can still recheck earlier matches before omitting those jobs. Any job it cannot verify still runs.</li>
+  <li>For a large input list with both untracked names and protected files, runners try the likely match first. They still verify the recording before skipping.</li>
 </ul>
 
 <h2 id="release-0-21-19">Released in 0.21.19</h2>

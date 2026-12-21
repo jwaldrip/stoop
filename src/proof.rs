@@ -545,8 +545,8 @@ pub(crate) const MAX_VIEW_VARIANTS: usize = 256;
 pub(crate) enum PathsetView {
     /// Every content the path list can have on this disk now, whatever kinds its recording held.
     Exact(std::collections::BTreeSet<String>),
-    /// Too many entries are ambiguous to list every content. This is the one a recording that held each of
-    /// them as absent (`a`) has, which is how the recorder holds a name Git does not track.
+    /// Too many combinations to list. Try Git absence for untracked names
+    /// and the observed file for protected names before other combinations.
     Primary(String),
     /// The Git index could not be read, so nothing is ruled out.
     Unknown,
@@ -617,19 +617,27 @@ pub(crate) fn pathset_view(
         .try_fold(1usize, |all, ids| all.checked_mul(ids.len()))
         .filter(|all| *all <= MAX_VIEW_VARIANTS);
     if variants.is_none() {
-        // Every ambiguous entry is a name Git does not track: its two ids are `a` and what is there.
-        let primary = choices
+        // A protected file can also answer `n` for a previously observed
+        // directory. Prefer its file identity, not the missing directory.
+        // This only orders downloads: every other combination stays eligible.
+        let primary = names
             .iter()
-            .map(|ids| match ids.as_slice() {
-                [only] => Some(only.as_str()),
-                _ => ids.iter().find(|id| *id == "a").map(String::as_str),
+            .copied()
+            .zip(&choices)
+            .map(|(path, ids)| {
+                let id = match ids.as_slice() {
+                    [only] => only,
+                    _ => ids
+                        .iter()
+                        .find(|id| *id == "a" || id.starts_with("pf:") || id.starts_with("px:"))?,
+                };
+                Some((path, id.as_str()))
             })
             .collect::<Option<Vec<_>>>();
-        let Some(primary) = primary else {
-            return Some(PathsetView::Unknown);
-        };
-        let ids: Vec<(&str, &str)> = names.iter().copied().zip(primary).collect();
-        return Some(PathsetView::Primary(content_id(&ids)));
+        return Some(match primary {
+            Some(ids) => PathsetView::Primary(content_id(&ids)),
+            None => PathsetView::Unknown,
+        });
     }
     let mut contents = std::collections::BTreeSet::new();
     let mut chosen = vec![0usize; choices.len()];
