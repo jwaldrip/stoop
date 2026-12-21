@@ -1056,7 +1056,7 @@ test("the first answer draws the whole report, and the page asks for nothing", a
   // Labels arrive as text, never markup.
   assert.ok(paged(SORTED).includes(ALL[120]), "the run with hostile names is listed");
   assert.equal(await run(cdp, () => window.__pwned), undefined);
-  assert.equal(await run(cdp, () => document.querySelectorAll("img").length), 1);
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("img")].map((i) => i.parentElement.className)), ["plate", "perch"], "the page's own two pictures, and none from a label");
   assert.ok(await run(cdp, (h) => [...document.querySelectorAll("#rows .lab")].some((e) => e.textContent.includes(h)), HOSTILE));
   assert.equal(await run(cdp, () => document.getElementById("signout").hidden), true, "a public page offers no sign-out");
   await shot(cdp, "history-desktop");
@@ -2422,6 +2422,92 @@ test("energy and carbon need no input: measured Saved at two averages, apart fro
   await shotOf(cdp, "worth-close-desktop", "#worth");
 });
 
+// The page opens on the falcon in the fog and ends on its branch, once it has gone: the same photograph, turned round
+// and closer. It is there to be looked at and for nothing else, so it may cost no words, no figures and no height.
+const isShown = (cdp) => run(cdp, () => (document.getElementById("perch")?.getClientRects().length ?? 0) > 0);
+// What lies over the picture: the figures anywhere on it, and any words on the branch itself, which runs from 33.5 to
+// 53 hundredths of the way across the photograph and from 28 to 55 down it, in from the edge of the page.
+const overPicture = (cdp) => run(cdp, () => {
+  const img = document.querySelector("#perch img");
+  const box = img.getBoundingClientRect();
+  const down = parseFloat(getComputedStyle(img).objectPosition.split(" ")[1]);
+  const branch = { left: box.right - 0.195 * img.naturalWidth, right: box.right, top: box.top + down + 0.28 * img.naturalHeight, bottom: box.top + down + 0.55 * img.naturalHeight };
+  const meets = (r, b) => r.width > 0 && r.height > 0 && r.right > b.left && r.left < b.right && r.bottom > b.top && r.top < b.bottom;
+  const figures = [...document.querySelectorAll("main :is(.num, .res, .amt, .big, td, .plot, .stack, .meter, .mini)")].filter((n) => !n.closest(".strip") && meets(n.getBoundingClientRect(), box)).map((n) => n.textContent.slice(0, 30));
+  const words = [];
+  const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while (walk.nextNode()) {
+    const at = walk.currentNode.parentElement;
+    if (!walk.currentNode.textContent.trim() || at.closest(".strip, .notes dl, script, style, .vh, .skip")) continue;
+    const r = document.createRange();
+    r.selectNodeContents(walk.currentNode);
+    if ([...r.getClientRects()].some((q) => meets(q, branch))) words.push(walk.currentNode.textContent.trim().slice(0, 30));
+  }
+  return { figures, words };
+});
+test("the page ends on its opening photograph, sent once, behind no figure and with no height of its own", async () => {
+  assert.equal(pages.history.html.split("data:image/webp").length, 2, "the photograph is in the page once");
+  const { cdp, live, problems, logged, requests } = await openLive("history");
+  await clean(cdp, problems, logged, requests);
+  const p = await run(cdp, () => {
+    const img = document.querySelector("#perch img");
+    const r = img.getBoundingClientRect();
+    const [x, y] = getComputedStyle(img).objectPosition.split(" ").map(parseFloat);
+    return {
+      same: img.src === document.querySelector(".band .plate img").src && img.currentSrc === img.src, quiet: [img.alt, img.parentElement.getAttribute("aria-hidden")],
+      top: r.top + scrollY, bottom: r.bottom + scrollY, right: r.right, area: r.width * r.height, spare: [-x, -y, img.naturalWidth + x - r.width, img.naturalHeight + y - r.height],
+      page: document.documentElement.scrollHeight, screen: [document.documentElement.clientWidth, document.documentElement.scrollWidth],
+    };
+  });
+  assert.equal(p.same, true, "the head's own photograph");
+  assert.deepEqual(p.quiet, ["", "true"], "nothing for a screen reader to read out");
+  // Below the first screen, inside the page, and enough of it to be seen: a twentieth of all the page below that
+  // screen. Its box is the part in view, with the photograph reaching every edge of it and none hidden past one.
+  assert.ok(p.top >= DESKTOP.height && Math.round(p.bottom) <= p.page && p.right <= p.screen[0] && p.screen[1] === p.screen[0], JSON.stringify(p));
+  assert.ok(p.area / (DESKTOP.width * (p.page - DESKTOP.height)) >= 0.05, `${p.area} of ${DESKTOP.width * (p.page - DESKTOP.height)}`);
+  assert.ok(p.spare.every((v) => v >= 0), `the photograph falls short of its box: ${p.spare}`);
+  await shotOf(cdp, "closing-worth", "#worth");
+  await run(cdp, () => window.scrollTo(0, document.documentElement.scrollHeight));
+  // The notes take the whole width when they are opened, so the picture gives way, and comes back when they close.
+  await press(cdp, "#how summary");
+  assert.equal(await isShown(cdp), false, "with the notes open");
+  await press(cdp, "#how summary");
+  assert.equal(await isShown(cdp), true);
+  // With no run in view there is nothing for it to stand beside. It is the same picture when the runs come back.
+  await setField(cdp, "#f-query", "no-such-branch");
+  assert.equal(await isShown(cdp), false, "with no run in view");
+  await press(cdp, "#f-clear");
+  await answered(cdp);
+  assert.deepEqual([await isShown(cdp), await run(cdp, () => document.querySelectorAll("#perch img").length)], [true, 1]);
+  await cdp.send("Emulation.setEmulatedMedia", { media: "print" });
+  assert.equal(await isShown(cdp), false, "on paper");
+  await clean(cdp, problems, logged, requests, live.allowed);
+  // Long reports and short ones, where it stands: no figure on it, no words on the branch, in wide faces too, and the
+  // page is exactly as tall as it is without it.
+  for (const name of ["history", "whereMixed", "noneMeasured", "emptyComparison", "tiny"]) for (const [width, wide] of [[1280, false], [1280, true], [1440, false], [1920, false]]) {
+    const at = await open(pages[name], HISTORY, { width, height: 900, mobile: false });
+    if (wide) await wideFaces(at.cdp);
+    const label = `${name} at ${width}${wide ? " in wide faces" : ""}`;
+    assert.equal(await isShown(at.cdp), true, label);
+    assert.deepEqual(await overPicture(at.cdp), { figures: [], words: [] }, label);
+    const heights = await run(at.cdp, () => {
+      const tall = () => document.documentElement.scrollHeight;
+      const withIt = tall();
+      document.getElementById("perch").remove();
+      return [withIt, tall()];
+    });
+    assert.equal(heights[0], heights[1], `${label}: the picture makes the page taller`);
+  }
+  // Nowhere else: on a screen where the words need the room, on one attempt's own page, and where there are no runs.
+  for (const [name, view] of [["history", { width: 1279, height: 900, mobile: false }], ["history", MOBILE], ["single", DESKTOP], ["empty", DESKTOP]]) {
+    const at = await open(pages[name], ADDRESS[name] ?? HISTORY, view);
+    assert.equal(await isShown(at.cdp), false, `${name} at ${view.width}`);
+  }
+  const dark = await open(pages.history, HISTORY, DESKTOP, { dark: true });
+  await run(dark.cdp, () => window.scrollTo(0, document.documentElement.scrollHeight));
+  await shot(dark.cdp, "closing-dark");
+});
+
 test("a run page is that attempt's own page, one step from every run", async () => {
   const { cdp, problems, logged, requests } = await open(pages.single, ADDRESS.single);
   await clean(cdp, problems, logged, requests);
@@ -2520,6 +2606,7 @@ test("a private page signs out with its real origin and leaves nothing on screen
   assert.equal(await run(cdp, () => document.querySelector("#main a").getAttribute("href")), `/auth/login?return=${encodeURIComponent(PATH)}`);
   assert.equal(await run(cdp, () => document.getElementById("sections")), null, "the strip goes with the report");
   assert.equal(await run(cdp, () => document.getElementById("stoop-data")), null, "the report's data leaves the page too");
+  assert.equal(await run(cdp, () => document.querySelectorAll("img").length), 0, "and so do its pictures");
   assert.deepEqual(posts.map((p) => p.method), ["POST", "POST"]);
   const origin = Object.entries(posts[0].headers).find(([k]) => k.toLowerCase() === "origin")?.[1];
   assert.ok(origin === undefined || origin === ORIGIN, `sign-out carried Origin ${origin}`);
@@ -2860,6 +2947,108 @@ for (const [name, view, dark, wide] of [
     await shotOf(cdp, `runs-close-${name}`, "#ledger");
   });
 }
+
+// Between a phone and a full page. The run list has more columns than such a screen has room for, and how many fit
+// depends on the runs and on the faces, so nothing here names the width where it changes: it is a table exactly where a
+// table fits, and everywhere else each run is set on two lines under the same headings.
+const resize = async (cdp, width) => {
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+  // The list is fitted in the frame after the one that has the new width.
+  await settle(cdp);
+  await settle(cdp);
+};
+const listOf = (cdp) => run(cdp, () => {
+  const runs = document.getElementById("runs");
+  const vw = document.documentElement.clientWidth;
+  const shown = (row) => [...row.cells].filter((c) => !c.hidden).map((c) => {
+    const words = [];
+    const walk = document.createTreeWalker(c, NodeFilter.SHOW_TEXT);
+    while (walk.nextNode()) {
+      const at = walk.currentNode.parentElement;
+      if (!walk.currentNode.textContent.trim() || at.closest(".vh, .m-label")) continue;
+      const r = document.createRange();
+      r.selectNodeContents(walk.currentNode);
+      words.push(...[...r.getClientRects()].filter((b) => b.width > 1).map((b) => ({ said: `${c.className.split(" ")[0]} "${walk.currentNode.textContent.trim().slice(0, 20)}"`, left: b.left, right: b.right, top: b.top, bottom: b.bottom })));
+    }
+    return { key: c.className.split(" ")[0], box: c.getBoundingClientRect(), words };
+  });
+  const head = shown(runs.tHead.rows[0]);
+  const rows = [head, ...[...runs.querySelectorAll("#rows > tr.run")].map(shown)];
+  const faults = new Set();
+  for (const cells of rows) for (const c of cells) {
+    const over = head.find((h) => h.key === c.key).box;
+    if (Math.abs(over.left - c.box.left) > 1 || Math.abs(over.right - c.box.right) > 1) faults.add(`${c.key} is not under its heading`);
+    for (const w of c.words) {
+      if (w.left < -0.5 || w.right > vw + 0.5) faults.add(`${w.said} is off the screen`);
+      if (w.left < c.box.left - 1 || w.right > c.box.right + 1) faults.add(`${w.said} leaves its column`);
+      for (const d of cells) if (d !== c) for (const x of d.words) {
+        if (w.left < x.right - 0.5 && x.left < w.right - 0.5 && w.top < x.bottom - 0.5 && x.top < w.bottom - 0.5) faults.add(`${w.said} meets ${x.said}`);
+      }
+    }
+  }
+  const lines = getComputedStyle(runs.querySelector("#rows > tr.run")).display === "grid";
+  // What the table would take, measured the way the page measures it and put back at once.
+  const was = runs.className;
+  runs.classList.remove("tiers");
+  const fits = runs.getBoundingClientRect().right <= vw + 0.5;
+  runs.className = was;
+  return { lines, fits, headings: head.length, faults: [...faults].slice(0, 6) };
+});
+test("between a phone and a full page every part of a run stays on the screen under its heading, and nothing runs off the side", async () => {
+  const widths = [1280, 1260, 1024, 900, 820, 768, 761, 760];
+  // Every column there can be, in the page's faces and in wider ones; long names; and runs with a note under each figure.
+  // The first goes down through the widths and back up, as a reader drags a window, so each is reached from either side.
+  for (const [name, wide, steps] of [["history", false, [...widths, ...widths.toReversed()]], ["history", true, widths], ["longNames", true, widths], ["untimed", false, widths]]) {
+    const { cdp, problems, logged, requests } = await open(pages[name], HISTORY, { width: 1280, height: 900, mobile: false });
+    if (wide) await wideFaces(cdp);
+    for (const width of steps) {
+      await resize(cdp, width);
+      const label = `${name} at ${width}${wide ? " in wide faces" : ""}`;
+      const o = await overflow(cdp);
+      assert.ok(o.page <= o.vw, `${label}: the page scrolls sideways: ${o.page} > ${o.vw}; past the edge: ${o.out.join("; ")}`);
+      assert.deepEqual(o.out, [], `${label}: elements leave the screen`);
+      if (width <= 760) {
+        // The phone's own statement, whose headings are only for a screen reader.
+        assert.deepEqual(await run(cdp, () => [getComputedStyle(document.querySelector("#rows > tr.run")).display, getComputedStyle(document.querySelector("#runs thead")).position]), ["grid", "absolute"], label);
+        continue;
+      }
+      const list = await listOf(cdp);
+      assert.deepEqual(list.faults, [], label);
+      assert.equal(list.headings, name === "history" ? 9 : 8, `${label}: every column keeps its heading`);
+      assert.equal(list.lines, !list.fits, `${label}: a table ${list.fits ? "fits" : "does not fit"}, and the list is ${list.lines ? "on two lines" : "a table"}`);
+      if (width <= 900) assert.equal(list.lines, true, `${label}: no table of a run fits here`);
+    }
+    await clean(cdp, problems, logged, requests);
+  }
+  // A full page keeps its table, whatever the faces.
+  for (const wide of [false, true]) {
+    const { cdp } = await open(pages.history, HISTORY, DESKTOP);
+    if (wide) await wideFaces(cdp);
+    assert.equal((await listOf(cdp)).lines, false, "a table on a full page");
+  }
+  // The headings still put the list in order, the pages still turn, and a run still opens, across the whole width.
+  const { cdp, live, problems, logged, requests } = await openLive("history", { view: { width: 900, height: 900, mobile: false } });
+  await press(cdp, "#runs .sort[data-sort='saved']");
+  await answered(cdp);
+  assert.deepEqual(live.asked(), ["page=1&sort=saved"]);
+  assert.equal(await run(cdp, () => document.querySelector("#runs th.c-saved").getAttribute("aria-sort")), "descending");
+  await go(cdp, "next");
+  assert.deepEqual(live.asked(), ["page=1&sort=saved", "page=2&sort=saved"]);
+  await setField(cdp, "#f-query", String(ALL[100].run.id));
+  await press(cdp, `#rows tr.run[data-key="${keyOf(ALL[100])}"] .toggle`);
+  const opened = await run(cdp, () => {
+    const box = document.getElementById("ledger-list").getBoundingClientRect();
+    const panel = document.querySelector("#rows tr.detail > td").getBoundingClientRect();
+    return [Math.round(panel.left - box.left), Math.round(panel.right - box.right), document.querySelectorAll("#rows tr.detail .cmd-table").length];
+  });
+  assert.deepEqual(opened, [0, 0, 1], "the opened run has the whole width of the list");
+  const after = await listOf(cdp);
+  assert.deepEqual([after.lines, after.faults], [true, []]);
+  const o = await overflow(cdp);
+  assert.deepEqual([o.page, o.out], [o.vw, []], "an opened run pushes nothing off the screen");
+  await clean(cdp, problems, logged, requests, live.allowed);
+  await shotOf(cdp, "runs-close-tablet", "#ledger");
+});
 
 // ---------- the README badge, as a CI report read it
 // The badge's value in the page's words: the same steps and the same numbers, with the page's spacing and digit

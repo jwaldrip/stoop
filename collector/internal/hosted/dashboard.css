@@ -26,6 +26,7 @@
   --gap: #7d8d9c;
   --none: #d4dce3;
   --photo: none;
+  --perch: contrast(1.25) brightness(0.93);
   --display: "Bodoni Moda", "Bodoni 72", "Didot", "Bodoni MT", serif;
   --text: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
@@ -56,6 +57,7 @@
     --gap: #8a9bab;
     --none: #24303a;
     --photo: brightness(0.62) saturate(0.85) hue-rotate(-6deg);
+    --perch: contrast(1.25) brightness(0.4) saturate(0.85) hue-rotate(-6deg);
   }
 }
 
@@ -398,11 +400,11 @@ main[data-asking] :is(.page-chart, .table-wrap, .empty), main[data-asking="all"]
 .scroll th:first-child, .scroll td:first-child { text-align: left; }
 .scroll thead th { position: sticky; top: 0; background: var(--sky); font-weight: 600; }
 
-/* Energy and carbon: the two averages, beside what they come to. */
-.worth-grid { display: grid; grid-template-columns: minmax(0, 22rem) minmax(0, 1fr); gap: 1.5rem 3rem; }
-.assume { margin: 0; color: var(--soft); }
+/* Energy and carbon: what they come to, beside the two averages behind it. */
+.worth-grid { display: grid; grid-template-columns: minmax(0, 44.25rem) minmax(0, 22rem); justify-content: space-between; gap: 1.5rem 3rem; }
+.assume { order: 1; margin: 0; }
 .sums { margin: 0; border-top: 1px solid var(--line); }
-.sums > div { display: grid; grid-template-columns: minmax(7rem, 11.5rem) minmax(0, 1fr); gap: 0.2rem 1.2rem; padding: 0.8rem 0; border-bottom: 1px solid var(--line); }
+.sums > div { display: grid; grid-template-columns: minmax(7rem, 9.25rem) minmax(0, 1fr); gap: 0.2rem 1.2rem; padding: 0.8rem 0; border-bottom: 1px solid var(--line); }
 .sums dt { font-weight: 600; }
 .sums dd { margin: 0; }
 .sums .res { font: 500 1.25rem/1.25 var(--mono); font-variant-numeric: tabular-nums; }
@@ -447,6 +449,16 @@ main[data-asking] :is(.page-chart, .table-wrap, .empty), main[data-asking="all"]
 #runs .c-cost { min-width: 6rem; }
 #runs .c-gaps { min-width: 10rem; }
 #runs .c-source { min-width: 12rem; }
+/* Where each part of a run stands when a narrower screen sets it on lines of its own. A table takes no notice. */
+#runs .c-when { grid-area: when; }
+#runs .c-run { grid-area: run; }
+#runs .c-source { grid-area: source; }
+#runs .c-result { grid-area: result; }
+#runs .c-cmp { grid-area: cmp; }
+#runs .c-cost { grid-area: cost; }
+#runs .c-saved { grid-area: saved; }
+#runs .c-shadow { grid-area: shadow; }
+#runs .c-gaps { grid-area: gaps; }
 .sort { background: none; border: 0; padding: 0; font: inherit; color: inherit; display: inline-flex; align-items: center; gap: 0.3rem; min-height: 1.8rem; }
 .sort::after { content: ""; width: 0; height: 0; border: 4px solid transparent; opacity: 0.35; border-top-color: currentColor; margin-top: 4px; }
 th[aria-sort="descending"] .sort::after { opacity: 1; }
@@ -539,15 +551,54 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
 .fatal { margin: 2rem var(--pad); padding: 1rem 1.2rem; border-left: 3px solid var(--fail); background: var(--sheet); }
 .fatal.notice { display: block; border-left-color: var(--deep); border-bottom: 0; box-shadow: none; }
 
-.foot { display: flex; flex-wrap: wrap; align-items: center; gap: 0.8rem 1.4rem; margin-top: 3.5rem; padding: 1.6rem var(--pad) 2.4rem; border-top: 1px solid var(--line); color: var(--soft); font-size: 0.875rem; }
+.foot { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 0.8rem 1.4rem; margin-top: 3.5rem; padding: 1.6rem var(--pad) 2.4rem; border-top: 1px solid var(--line); color: var(--soft); font-size: 0.875rem; }
 .foot .lockup { height: 1.35rem; }
 .foot p { margin: 0; }
+
+/* The end of the page: the falcon's branch once it has gone, coming in from the edge out of the same fog. It stands in
+   the room beside the last figures and never behind one, takes no height of its own, and gives way to the notes when
+   they are opened across the page. On a narrower screen the words have that room, so there is no picture. */
+.perch { display: none; }
+@media (min-width: 1280px) {
+  .notes:not([open]) { max-width: min(44.25rem, 100% - 25rem); }
+  .perch {
+    --in: linear-gradient(90deg, transparent 0, rgb(0 0 0 / 0.16) 10%, rgb(0 0 0 / 0.5) 20%, rgb(0 0 0 / 0.84) 30%, #000 40%);
+    --down: linear-gradient(180deg, transparent 0, rgb(0 0 0 / 0.16) 6.5%, rgb(0 0 0 / 0.5) 13%, rgb(0 0 0 / 0.84) 19.5%, #000 26%);
+    display: block; position: absolute; z-index: -1; right: 0; bottom: 0; width: min(46.7vw, 42rem); height: 48rem; margin: 0; pointer-events: none;
+    -webkit-mask-image: var(--in), var(--down); -webkit-mask-composite: source-in; mask-image: var(--in), var(--down); mask-composite: intersect;
+  }
+  .perch img { display: block; width: 100%; height: 100%; object-fit: none; object-position: -40.2rem -3.75rem; transform: scaleX(-1); filter: var(--perch); }
+  body:has(.notes[open]) .perch { display: none; }
+}
+
+/* The run list where its columns do not fit the screen, which the page measures: the headings stay, with their sorting,
+   and each run is set on two lines under them, with its evidence below its result and its bar below the Saved it draws.
+   The columns share the width there is, whatever they hold, so every figure is in sight and none of them pushes the
+   page out to the side. */
+@media (min-width: 761px) {
+  #runs.tiers, #runs.tiers > thead, #runs.tiers > tbody, #runs.tiers > thead > tr > th, #runs.tiers > tbody > tr > td, #runs.tiers > tbody > tr.detail { display: block; }
+  #runs.tiers > thead > tr, #runs.tiers > tbody > tr.run {
+    display: grid; grid-template-columns: 10.25rem minmax(0, 1.6fr) minmax(0, 1fr) minmax(0, 0.85fr) minmax(0, 1fr); gap: 0.15rem 0.9rem; align-items: baseline;
+    grid-template-areas: "when source result cost saved" "run source gaps . cmp"; grid-template-rows: auto 1fr; padding: 0.6rem 0 0.7rem; border-bottom: 1px solid var(--line);
+  }
+  #runs.tiers.with-shadow > thead > tr, #runs.tiers.with-shadow > tbody > tr.run { grid-template-areas: "when source result cost saved" "run source gaps shadow cmp"; }
+  #runs.tiers > thead > tr { padding: 0.35rem 0; border-bottom-color: var(--rule); }
+  #runs.tiers > thead > tr > th, #runs.tiers > tbody > tr.run > td { min-width: 0; padding: 0; border: 0; background: none; box-shadow: none; white-space: normal; }
+  #runs.tiers > tbody > tr.run:hover, #runs.tiers > tbody > tr.run.open { background: var(--sheet); }
+  #runs.tiers > tbody > tr.run.open { box-shadow: inset 3px 0 0 var(--cere); }
+  /* The run's number stands under its date, past the arrow that opens it. */
+  #runs.tiers > * > tr > .c-run { padding-left: 1.55rem; }
+  #runs.tiers > tbody > tr > .c-cmp { align-self: start; }
+  #runs.tiers .c-cost .na, #runs.tiers .c-saved .na, #runs.tiers .res-mark, #runs.tiers .gapnote { white-space: normal; }
+  #runs.tiers .duo { min-width: 0; }
+}
 
 @media (max-width: 1000px) {
   .charts { grid-template-columns: minmax(0, 1fr); }
   .where-grid { grid-template-columns: minmax(0, 1fr); }
   .pricing-grid { grid-template-columns: minmax(0, 1fr); }
   .worth-grid { grid-template-columns: minmax(0, 1fr); }
+  .assume { order: 0; color: var(--soft); }
 }
 
 /* Narrow screens: the head stacks, the strip scrolls sideways on one line, and each run is set as
@@ -628,19 +679,14 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
     padding: 0.7rem 0; border-bottom: 1px solid var(--line);
   }
   #runs.with-shadow tr.run { grid-template-areas: "when saved" "cmp cmp" "source cost" "run result" "shadow gaps"; }
-  #runs .c-cmp { grid-area: cmp; min-width: 0; padding: 0.15rem 0 0.35rem; }
+  #runs .c-cmp { min-width: 0; padding: 0.15rem 0 0.35rem; }
   .duo { padding-top: 0; }
   #runs tr.run td { display: block; padding: 0.1rem 0; border: 0; background: none; }
   #runs tr.run.open { background: var(--sheet); box-shadow: inset 3px 0 0 var(--cere); padding-left: 0.6rem; }
   #runs tr.run.open td:first-child { box-shadow: none; }
-  #runs .c-when { grid-area: when; }
-  #runs .c-run { grid-area: run; }
-  #runs .c-source { grid-area: source; }
-  #runs .c-result { grid-area: result; text-align: right; }
-  #runs .c-cost { grid-area: cost; }
-  #runs .c-saved { grid-area: saved; }
-  #runs .c-shadow { grid-area: shadow; font-size: 0.875rem; }
-  #runs .c-gaps { grid-area: gaps; text-align: right; }
+  #runs .c-result { text-align: right; }
+  #runs .c-shadow { font-size: 0.875rem; }
+  #runs .c-gaps { text-align: right; }
   .m-label { display: inline; color: var(--soft); }
   .toggle { min-height: 2.75rem; padding-left: 0; }
   .gapnote { white-space: normal; }
@@ -658,7 +704,7 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
 /* On paper: the figures and the runs, without the controls that only work on screen. */
 @media print {
   :root { --sky: #fff; --sheet: #fff; --pale: #fff; }
-  .skip, .strip, #signout, .filters, .worth, .pager, .sort::after, .data, .toggle svg { display: none !important; }
+  .skip, .strip, #signout, .filters, .worth, .perch, .pager, .sort::after, .data, .toggle svg { display: none !important; }
   .band { border-bottom-color: #000; }
   .method { break-before: page; }
   tr.run, .split-table tr { break-inside: avoid; }

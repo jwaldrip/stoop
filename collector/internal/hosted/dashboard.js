@@ -1581,6 +1581,7 @@
   function renderWorth(t) {
     const section = byId("worth");
     section.hidden = Boolean(single) || view.summary.kept === 0;
+    renderPerch(!section.hidden && t.runs > 0);
     if (section.hidden) return;
     const sums = byId("sums");
     if (!t.runs) {
@@ -1611,6 +1612,18 @@
         `The same averages applied to ${hoursOf(t.projected)} h of historical shadow estimate. Not included above.`, { cls: "aside" }));
     }
     sums.replaceChildren(...lines);
+  }
+
+  // ---------- the end of the page ----------
+  // The page opens on the falcon in the fog and ends on its perch, once it has gone: the same photograph, turned round
+  // and closer. The photograph comes once, with the head, and is shown here from there. sizes is how wide the whole of
+  // it is drawn, so the picture's own box is the part in view, with none of it hidden past an edge.
+  function renderPerch(shown) {
+    const perch = byId("perch");
+    perch.hidden = !shown;
+    if (!shown || perch.firstChild) return;
+    const { src } = document.querySelector(".band .plate img");
+    perch.append(el("img", { sizes: "120rem", srcset: `${src} 800w`, src, alt: "", width: 800, height: 533 }));
   }
 
   // ---------- the runs this page lists, drawn ----------
@@ -1975,6 +1988,19 @@
   }
 
   // ---------- the run list: one page of it, as the service ordered it ----------
+  // The list is a table while its columns fit the screen. Where they do not, it keeps their headings and sets each run
+  // on two lines under them, so no figure is out of sight to the side. What fits depends on the runs, and on the
+  // reader's faces and text size, so it is measured here and not guessed from the width of the screen.
+  function fitRuns() {
+    const runs = byId("runs");
+    const box = byId("ledger-list");
+    // As a table the list is shorter. Its box keeps its height while it is measured, since a browser may pull a reader
+    // near the end of a page back up as soon as the page is shorter.
+    box.style.minHeight = `${box.offsetHeight}px`;
+    runs.classList.remove("tiers");
+    runs.classList.toggle("tiers", runs.getBoundingClientRect().right > document.documentElement.clientWidth + 0.5);
+    box.style.minHeight = "";
+  }
   function renderLedger() {
     const section = byId("ledger");
     section.hidden = Boolean(single) || view.summary.kept === 0;
@@ -1988,6 +2014,8 @@
       if (keyOf(r) === open) frag.append(detailFor(r));
     }
     byId("rows").replaceChildren(frag);
+    byId("ledger-list").hidden = rows.length === 0;
+    if (rows.length) fitRuns();
     for (const th of document.querySelectorAll("#runs th")) {
       const button = th.querySelector(".sort");
       if (!button) continue;
@@ -1995,7 +2023,6 @@
     }
     // Nothing listed: no attempt matches, or an older link pointed past the oldest one still kept.
     const past = rows.length === 0 && view.summary.all.runs > 0;
-    byId("ledger-list").hidden = rows.length === 0;
     const empty = byId("empty");
     empty.hidden = rows.length > 0;
     empty.replaceChildren(...(rows.length ? [] : past ? [
@@ -2208,10 +2235,12 @@
         watch.disconnect();
         spy.disconnect();
         fit.disconnect();
+        list.disconnect();
         view = null;
         // The address can hold a search, so it goes with the report.
         history.replaceState(null, "", location.pathname);
         byId("stoop-data")?.remove();
+        byId("perch").remove();
         byId("main").replaceChildren(el("p", { class: "fatal notice", role: "status" }, "You are signed out, and this page no longer holds the report. ",
           el("a", { href: `/auth/login?return=${encodeURIComponent(location.pathname)}`, text: "Sign in again" })));
         out.hidden = true;
@@ -2239,6 +2268,13 @@
     if (changed.includes("plot-runs")) renderRuns();
   });
 
+  // The run list is fitted again when the room for it, or what it needs, is another size. The room is the screen's, not
+  // the list's own box, which keeps its width while the margins beside it shrink. Fitting can change both sizes itself,
+  // so it waits for the next frame, and settles there: fitted twice, it comes out the same.
+  const list = new ResizeObserver(() => requestAnimationFrame(() => {
+    if (!gone && !byId("ledger-list").closest("[hidden]")) fitRuns();
+  }));
+
   // The first answer came with the page, so nothing is asked for unless the address names a choice of its own.
   const start = readHash();
   renderHeading();
@@ -2246,6 +2282,7 @@
   showState();
   measureCharts();
   for (const id of Object.keys(widths)) watch.observe(byId(id));
+  for (const id of ["main", "runs"]) list.observe(byId(id));
   history.replaceState(entry(single ? null : start.want ?? drawn(), !single && start.want === null && placed()), "");
   window.addEventListener("popstate", arrive);
   window.addEventListener("hashchange", arrive);
