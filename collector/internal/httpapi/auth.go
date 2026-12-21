@@ -71,14 +71,25 @@ func (h *Handler) authenticated(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	if !h.Limits.Auth() {
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if !h.Limits.Auth(ctx) {
+		if ctx.Err() != nil {
+			h.Logs.Inc(logx.Unavailable)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		h.Logs.Inc(logx.Limited)
 		w.WriteHeader(http.StatusTooManyRequests)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-	subject, err := verifier.Verify(ctx, token)
+	subject, err := func() (oidc.Identity, error) {
+		verified := false
+		defer func() { h.Limits.FinishAuth(verified) }()
+		id, err := verifier.Verify(ctx, token)
+		verified = err == nil
+		return id, err
+	}()
 	if errors.Is(err, oidc.ErrInvalid) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
@@ -88,7 +99,6 @@ func (h *Handler) authenticated(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	h.Limits.RefundAuth()
 	if !isDelete {
 		if _, err := identity.RepositoryProject(subject.Repository); err != nil {
 			w.WriteHeader(http.StatusUnauthorized)

@@ -1,6 +1,7 @@
 package limits
 
 import (
+	"context"
 	"sync"
 	"time"
 )
@@ -14,6 +15,8 @@ type Limiter struct {
 	mu                           sync.Mutex
 	auth, delete, badges, totals bucket
 	now                          func() time.Time
+	pending                      int
+	changed                      chan struct{}
 }
 
 func New(now func() time.Time) *Limiter {
@@ -33,6 +36,10 @@ func New(now func() time.Time) *Limiter {
 func (l *Limiter) take(b *bucket) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.takeLocked(b)
+}
+
+func (l *Limiter) takeLocked(b *bucket) bool {
 	now := l.now()
 	elapsed := now.Sub(b.last).Seconds()
 	if elapsed > 0 {
@@ -49,13 +56,44 @@ func (l *Limiter) take(b *bucket) bool {
 	return true
 }
 
-// Auth reserves capacity before verification. Only a verified token earns it back.
-func (l *Limiter) Auth() bool { return l.take(&l.auth) }
-
-func (l *Limiter) RefundAuth() {
+// Reserve before verification, but do not count another in-flight check as
+// a failed login. If all remaining capacity is reserved, wait for a verdict.
+func (l *Limiter) Auth(ctx context.Context) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.auth.tokens = min(l.auth.tokens+1, l.auth.limit)
+	for ctx.Err() == nil {
+		if l.takeLocked(&l.auth) {
+			l.pending++
+			return true
+		}
+		if l.pending == 0 {
+			return false
+		}
+		if l.changed == nil {
+			l.changed = make(chan struct{})
+		}
+		changed := l.changed
+		l.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		}
+		l.mu.Lock()
+	}
+	return false
+}
+
+func (l *Limiter) FinishAuth(verified bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.pending--
+	if verified {
+		l.auth.tokens = min(l.auth.tokens+1, l.auth.limit)
+	}
+	if l.changed != nil && (verified || l.pending == 0) {
+		close(l.changed)
+		l.changed = nil
+	}
 }
 func (l *Limiter) Delete() bool { return l.take(&l.delete) }
 func (l *Limiter) Badge() bool  { return l.take(&l.badges) }

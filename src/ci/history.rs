@@ -877,6 +877,7 @@ fn recent_with(
     let mut seen_runs = HashSet::new();
     let mut previous_time = u64::MAX;
     let mut source_runs = 0usize;
+    let mut control_runs = 0usize;
     let mut idle_runs = 0usize;
     let mut finished = false;
     'pages: for page in 1..=MAX_RUN_PAGES {
@@ -949,6 +950,16 @@ fn recent_with(
                 && queue_sha.as_ref() == Some(&commit);
             if exact_queue {
                 queue_sha = None;
+            }
+            // An optional older run must fit through its final identity read.
+            // Keep at least half the cap for checking sources and their logs.
+            if control_runs > 0 && source_runs + control_runs >= MAX_SOURCE_RUNS && !extended {
+                let pages = MAX_JOBS.div_ceil(jobs_per_page(attempt)) as u64;
+                let reads = pages + 1 + u64::from(scope.budget.retries_left.get());
+                if scope.budget.remaining() < reads + scope.budget.cap.div_ceil(2) {
+                    finished = true;
+                    break 'pages;
+                }
             }
             let mut cancelled = conclusion == "cancelled";
             let mut ids = HashSet::new();
@@ -1117,6 +1128,9 @@ fn recent_with(
             let idle = all_idle
                 || (planned_idle && scope.budget.history.get() < scope.budget.cap.div_ceil(2));
             if idle && fetched > 0 && idle_runs < MAX_SOURCE_RUNS {
+                if !all_idle {
+                    control_runs += 1;
+                }
                 idle_runs += 1;
                 continue;
             }
@@ -2998,12 +3012,29 @@ mod tests {
     }
 
     #[test]
+    fn control_runs_cannot_spend_the_last_usable_log_request() {
+        let mut f = setup_prefix(8);
+        run_list(&mut f)["workflow_runs"]
+            .as_array_mut()
+            .unwrap()
+            .rotate_right(1);
+        let eligible = BTreeSet::from(["test (linux)"]);
+        let budget = Budget::with_cap(true, 21);
+        let rows = run_scoped(&f, 100_000, &budget, Some(&eligible)).unwrap();
+        assert!(rows[0].success && rows[0].run_id == 10);
+        assert_eq!(budget.remaining(), 1);
+        assert!(budget.charge(&budget.logs).is_ok());
+    }
+
+    #[test]
     fn scoped_idle_slots_use_the_post_identity_history_budget_and_stop_at_sixteen() {
         let eligible = BTreeSet::from(["test (linux)"]);
-        // Four initial reads and two per run put the eighth decision at 20 GETs.
+        // The 16th run is a rerun. After 34 requests it needs room for
+        // 20 pages, a final identity read and three possible retries.
         for (count, cap, reaches_source, reads) in [
-            (15, 40, false, 34),
-            (15, 41, true, 36),
+            (15, 40, false, 20),
+            (15, 115, false, 34),
+            (15, 116, true, 36),
             (16, 400, false, 36),
         ] {
             let budget = Budget::with_cap(true, cap);

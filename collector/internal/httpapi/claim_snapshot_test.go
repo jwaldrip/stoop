@@ -163,7 +163,10 @@ func TestClaimSnapshotRefusalsHaveNoBody(t *testing.T) {
 		{"no reader", 503, func(h *Handler) { h.Reads = nil }},
 		{"auth limit", 429, func(h *Handler) {
 			for range 30 {
-				h.Limits.Auth()
+				if !h.Limits.Auth(t.Context()) {
+					t.Fatal("auth capacity exhausted before test")
+				}
+				h.Limits.FinishAuth(false)
 			}
 		}},
 		{"lookup failure", 503, func(h *Handler) { h.Reads = totals.New(failedBadgeLookupStore{h.Store}, nil, nil) }},
