@@ -7,14 +7,18 @@
 // Every page comes from dashboard.go through TestDashboardRenderFixtures, offline. The page's own
 // script runs unchanged except for three narrow rewrites, each asserted by count: it reads the
 // preview's route instead of location.pathname, and asks the preview for data.json and the sign-out
-// answer instead of the network. Moving between the history and a run attempt's page rewrites the
-// whole document with the presenter's markup for that page, so nothing of the last page lingers.
+// answer instead of the network. Its questions are answered by report-backend.mjs, the service the
+// browser tests put behind the page, carried into the preview as source: the filters, searches, order
+// and pages work here because that answers them, and the page itself still has no code that could.
+// Moving between the report and a run attempt's page rewrites the whole document with the presenter's
+// markup for that page, so nothing of the last page lingers.
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { reportBackend } from "./report-backend.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const HOSTED = join(ROOT, "collector", "internal", "hosted");
@@ -47,19 +51,22 @@ const CI_JOBS = [[42, 75, 190], [65, 310, 95], [120, 260, 380, 55], [35, 48], [1
 const RELEASE_JOBS = [[180, 95], [260, 140, 60], [320], [75, 45]];
 // The runner each job uses, by place: a mix of GitHub-hosted, Namespace and one self-hosted job, which
 // stays unpriced. Classes and per-minute rates in millionths of a dollar copy src/report/price.rs
-// (rate sheet stoop-rates/1); private is the rate for a private repository, public for a public one.
+// (rate sheet stoop-rates/2); private is the rate for a private repository, public for a public one.
+// The first sheet had no rate for the largest Namespace size, so older records leave it unpriced.
 const RATES = {
   "github-linux-x64": { private: 6000, public: 0 },
   "github-macos": { private: 62000, public: 0 },
   "namespace-linux-amd64-2x4": { private: 2000, public: 2000 },
   "namespace-linux-amd64-4x8": { private: 4000, public: 4000 },
+  "namespace-linux-amd64-8x16": { private: 8000, public: 8000, since: 2 },
 };
-const CI_RUNNERS = ["github-linux-x64", "namespace-linux-amd64-2x4", "namespace-linux-amd64-4x8", "github-linux-x64", "namespace-linux-amd64-4x8",
+const CI_RUNNERS = ["github-linux-x64", "namespace-linux-amd64-2x4", "namespace-linux-amd64-4x8", "github-linux-x64", "namespace-linux-amd64-8x16",
   "github-linux-x64", null, "namespace-linux-amd64-2x4", "github-linux-x64"];
 const RELEASE_RUNNERS = ["github-macos", "github-macos", "github-macos", "github-linux-x64"];
-// The newest records carry a price; older ones were published before prices and count as unpriced.
-// The newest records carry Full and Stooped and a price; the oldest are version 1, with the older net
-// figure and no price, and the page leaves them out of its totals.
+// Runs are numbered from the newest. The newest name their runner sizes and what became of their jobs;
+// the ones before them carry Full, Ran and a price and neither of those; and the oldest are version 1,
+// with an older figure and no price, which the page leaves out of its totals.
+const SIZED_FROM = 130;
 const PRICED_FROM = 170;
 const BRANCHES = ["feature/eyrie-sync", "fix/flaky-upload-test", "docs/runbook-links", "deps/bump-serde", "feature/cache-warmup", "fix/queue-timeout",
   "feature/ledger-export", "chore/lint-rules", "feature/offline-mode", "fix/date-parsing", "perf/shard-tests", "feature/webhook-retries"];
@@ -79,7 +86,7 @@ function measure(kind, jobs, conclusion) {
   const skipRate = k.skip[0] + rnd() * (k.skip[1] - k.skip[0]);
   const t = { tracked: 0, partial: 0, unavailable: 0, untracked: 0, not_run: 0, pending: 0, commands: 0, skipped: 0, ran: 0, exited_early: 0, failed: 0, command_ms: 0, lookup_ms: 0, runner_ms: 0 };
   const counts = { projected_ms: 0, overlap_commands: 0, unknown: 0, unverified: chance(0.05) ? 1 : 0, conflicts: chance(0.015) ? 1 : 0 };
-  // Two readings of the same commands. Full and Stooped: each command's full work against the work that
+  // Two readings of the same commands. Full and Ran: each command's full work against the work that
   // ran, so Saved is exactly their difference. Older records instead carry the earlier net figure, which
   // took the skip's own time off and added job overhead for jobs not launched.
   const s = { planner_ms: 0, post_launch_ms: 0 };
@@ -92,6 +99,20 @@ function measure(kind, jobs, conclusion) {
   const byClass = new Map();
   const credit = (j, ms) => byClass.set(runners[j], (byClass.get(runners[j]) ?? 0) + ms);
   const cmp = { without_ms: 0, with_ms: 0, matched: 0, unmatched: 0 };
+  // What became of each job, counted once: only a successful job with a complete record is judged by its
+  // commands, and the first job with a command that ran is the one that failed, when the run did.
+  const outcomes = { full: 0, stooped: 0, mixed: 0, not_launched: 0, other: 0 };
+  let broken = conclusion === "failure";
+  const judge = (decisions) => {
+    const n = (d) => decisions.filter((x) => x === d).length;
+    if (broken && n("run")) {
+      broken = false;
+      return "other";
+    }
+    if (n("skip") === decisions.length) return "stooped";
+    if (n("run") === decisions.length) return "full";
+    return n("skip") + n("early") ? "mixed" : "other";
+  };
   const pair = (cmd, full, work) => {
     cmd.without_ms = full;
     cmd.with_ms = work;
@@ -103,11 +124,12 @@ function measure(kind, jobs, conclusion) {
   jobs.forEach((job, j) => {
     if (j >= jobs.length - leaveOut) {
       t.not_run += 1;
+      outcomes.not_launched += 1;
       if (chance(0.06)) {
         counts.unknown += 1;
         cmp.unmatched += job.length;
       } else {
-        // A job left out runs nothing: its commands are Full at their recorded durations, Stooped at 0.
+        // A job left out runs nothing: its commands are Full at their recorded durations, and 0 of them Ran.
         const full = job.reduce((a, sec) => a + sec * 1000, 0);
         s.planner_ms += full;
         legacy.planner_ms += full + between(30000, 90000);
@@ -119,11 +141,13 @@ function measure(kind, jobs, conclusion) {
     }
     if (j === jobs.length - 1 && jobs === CI_JOBS) {
       t.untracked += 1;
+      outcomes.other += 1;
       t.runner_ms += between(40000, 70000);
       return;
     }
     const state = chance(0.06) ? "partial" : chance(0.02) ? "unavailable" : "tracked";
     t[state] += 1;
+    const decided = [];
     let jobMs = between(35000, 80000);
     job.forEach((sec, c) => {
       const prior = Math.round(sec * 1000 * (0.75 + rnd() * 0.5));
@@ -131,6 +155,7 @@ function measure(kind, jobs, conclusion) {
       const roll = rnd();
       const decision = roll < 0.015 ? "unknown" : roll < skipRate ? "skip" : chance(0.05) ? "early" : "run";
       const cmd = { cmd: hex(`${jobs === CI_JOBS ? "ci" : "release"} ${j}/${c}`, 32), decision, ms: null, lookup_ms: lookup, prior_ms: null };
+      decided.push(decision);
       t.commands += 1;
       t.lookup_ms += lookup;
       if (decision === "run") {
@@ -159,7 +184,7 @@ function measure(kind, jobs, conclusion) {
           counts.unknown += 1;
           cmp.unmatched += 1;
         } else {
-          // A skip did none of the work: its recorded duration is Full, and Stooped is 0.
+          // A skip did none of the work: its recorded duration is Full, and none of it Ran.
           cmd.prior_ms = prior;
           s.post_launch_ms += prior;
           legacy.post_launch_ms += Math.max(0, prior - lookup);
@@ -170,35 +195,37 @@ function measure(kind, jobs, conclusion) {
       jobMs += lookup;
       commands.push(cmd);
     });
+    outcomes[state === "tracked" ? judge(decided) : "other"] += 1;
     t.runner_ms += jobMs;
     wall = Math.max(wall, jobMs);
   });
   if (conclusion === "failure") t.failed = Math.min(1, t.ran);
   t.jobs = t.tracked + t.partial + t.unavailable + t.untracked + t.not_run + t.pending;
   const savings = { realized_ms: s.planner_ms + s.post_launch_ms, ...s, ...counts };
-  if (savings.realized_ms !== cmp.without_ms - cmp.with_ms) throw new Error("illustrative Saved does not equal Full minus Stooped");
+  if (savings.realized_ms !== cmp.without_ms - cmp.with_ms) throw new Error("illustrative Saved does not equal Full minus Ran");
   const older = { realized_ms: legacy.planner_ms + legacy.post_launch_ms, ...legacy, ...counts };
-  return { totals: t, savings, older, commands, byClass, comparison: cmp, wall: Math.max(wall, 60000) };
+  return { totals: t, savings, older, commands, byClass, outcomes, comparison: cmp, wall: Math.max(wall, 60000) };
 }
 
-// The cost the reporter would publish for a run in a repository of this visibility: each class's saved
-// time at its rate, floored to whole millionths of a dollar per class, then added up.
-function costFor(byClass, realized, visibility) {
-  let usd = 0;
-  let priced = 0;
-  for (const [cls, ms] of byClass) {
-    if (cls === null) continue;
-    usd += Math.floor((ms * RATES[cls][visibility]) / 60000);
-    priced += ms;
-  }
-  return { rates: "stoop-rates/1", usd_micros: usd, priced_ms: priced, unpriced_ms: realized - priced, projected_usd_micros: 0, projected_priced_ms: 0, projected_unpriced_ms: 0 };
+// The cost the reporter would publish for a run in a repository of this visibility, on one of its rate
+// sheets: each class's saved time at its rate, floored to whole millionths of a dollar per class, then
+// added up.
+function costFor(byClass, realized, visibility, sheet) {
+  const classes = [...byClass].filter(([cls, ms]) => cls !== null && ms > 0 && (RATES[cls].since ?? 1) <= sheet).map(([cls, ms]) => {
+    const rate = RATES[cls][visibility];
+    return { class: cls, usd_micros_per_minute: rate, realized_ms: ms, usd_micros: Math.floor((ms * rate) / 60000) };
+  }).sort((a, b) => (a.class < b.class ? -1 : 1));
+  const usd = classes.reduce((a, c) => a + c.usd_micros, 0);
+  const priced = classes.reduce((a, c) => a + c.realized_ms, 0);
+  return { classes, cost: { rates: `stoop-rates/${sheet}`, usd_micros: usd, priced_ms: priced, unpriced_ms: realized - priced, projected_usd_micros: 0, projected_priced_ms: 0, projected_unpriced_ms: 0 } };
 }
 const CLASSES = new Map();
+const OUTCOMES = new Map();
 const COMPARISONS = new Map();
 const OLDER = new Map();
 
+const END = Date.UTC(2026, 11, 15, 21) / 1000;
 function history() {
-  const END = Date.UTC(2026, 11, 15, 21) / 1000;
   const START = END - 64 * 86400;
   const events = [];
   const working = (at) => ![0, 6].includes(new Date(at * 1000).getUTCDay());
@@ -255,6 +282,7 @@ function history() {
       totals: m.totals, savings: m.savings, commands: m.commands, truncated: false, branch: e.branch, workflow,
     };
     CLASSES.set(row, m.byClass);
+    OUTCOMES.set(row, m.outcomes);
     COMPARISONS.set(row, m.comparison);
     OLDER.set(row, m.older);
     rows.push(row);
@@ -267,15 +295,15 @@ const ROWS = history();
 const keyOf = (r) => `${r.run.id}/${r.run.attempt}`;
 // Each view prices the same runs for its own visibility: GitHub-hosted time is free in public.
 const unpaired = (commands) => commands.map(({ without_ms, with_ms, ...c }) => c);
-const as = (mode) => ROWS.map((r, i) => (i < PRICED_FROM
-  ? { ...r, v: 2, mode, cost: costFor(CLASSES.get(r), r.savings.realized_ms, mode), comparison: { ...COMPARISONS.get(r) } }
-  : { ...r, mode, savings: OLDER.get(r), commands: unpaired(r.commands) }));
-const page = (mode, rows, next) => ({ schema: "stoop.hosted.history/1", repo: REPO, mode, rows, next });
-const pages = {};
-for (const mode of ["public", "private"]) {
-  const rows = as(mode);
-  pages[mode] = { "": page(mode, rows.slice(0, 100), "older-1"), "older-1": page(mode, rows.slice(100), null) };
-}
+const as = (mode) => ROWS.map((r, i) => {
+  if (i >= PRICED_FROM) return { ...r, mode, savings: OLDER.get(r), commands: unpaired(r.commands) };
+  const sized = i < SIZED_FROM;
+  const { classes, cost } = costFor(CLASSES.get(r), r.savings.realized_ms, mode, sized ? 2 : 1);
+  return { ...r, v: 2, mode, cost, comparison: { ...COMPARISONS.get(r) }, ...(sized ? { breakdown: { jobs: OUTCOMES.get(r), ...(classes.length ? { classes } : {}) } } : {}) };
+});
+// The service's clock, a little after the newest run.
+const NOW = END + 1800;
+const kept = { public: as("public"), private: as("private") };
 
 function goRender(fixtures) {
   const dir = mkdtempSync(join(tmpdir(), "stoop-report-preview-"));
@@ -293,8 +321,9 @@ function goRender(fixtures) {
 }
 const fixtures = {};
 for (const mode of ["public", "private"]) {
-  fixtures[`${mode}-history`] = pages[mode][""];
-  for (const r of as(mode)) fixtures[`${mode}-run-${r.run.id}-${r.run.attempt}`] = page(mode, [r], null);
+  const service = reportBackend({ repo: REPO, mode, rows: kept[mode], now: NOW });
+  fixtures[`${mode}-history`] = service.view();
+  for (const r of kept[mode]) fixtures[`${mode}-run-${r.run.id}-${r.run.attempt}`] = service.attempt(keyOf(r));
 }
 const rendered = goRender(fixtures);
 
@@ -434,8 +463,9 @@ for (const mode of ["public", "private"]) {
 if (parts.public.mid !== parts.private.mid || parts.public.end !== parts.private.end) throw new Error("the shells' tails differ between modes");
 
 // ---------- the preview host: route, data.json, sign-out, links, and the run pages ----------
-function host(D) {
+function host(D, reportBackend) {
   const st = { view: "public", page: "history" };
+  const services = Object.fromEntries(Object.entries(D.kept).map(([mode, rows]) => [mode, reportBackend({ repo: D.repo, mode, rows, now: D.now })]));
   const RUN = /^#run-([0-9]+)-([0-9]+)$/;
   const SECTION = /^#[a-z][a-z-]{0,31}(?:\?|$)/;
   const byId = (id) => document.getElementById(id);
@@ -453,7 +483,7 @@ function host(D) {
   };
 
   window.__stoopPreviewPath = () => (st.page === "history" ? D.base : `${D.base}/runs/${st.page.replace("/", "/attempts/")}`);
-  window.__stoopPreviewFetch = (url) => {
+  window.__stoopPreviewFetch = (url, init = {}) => {
     const u = String(url);
     if (u === "/auth/logout") {
       st.view = "signedout";
@@ -464,12 +494,9 @@ function host(D) {
       return Promise.resolve(new Response(null, { status: 200 }));
     }
     const data = `${D.base}/data.json`;
-    if (u === data || u.startsWith(`${data}?before=`)) {
-      const cursor = u === data ? "" : decodeURIComponent(u.slice(data.length + 8));
-      const found = D.pages[modeOf()][cursor];
-      return Promise.resolve(found
-        ? new Response(JSON.stringify(found), { status: 200, headers: { "content-type": "application/json" } })
-        : new Response("", { status: 400 }));
+    if (u.startsWith(`${data}?`)) {
+      const { status, body } = services[modeOf()].answer(u.slice(data.length), init.headers?.["x-stoop-search"] ?? null);
+      return Promise.resolve(new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } }));
     }
     return Promise.reject(new TypeError("This preview has no network."));
   };
@@ -510,12 +537,7 @@ function host(D) {
   }
   function rowFor(href) {
     const m = /\/runs\/([0-9]+)\/attempts\/([0-9]+)\/data\.json$/.exec(href);
-    if (!m) return null;
-    for (const p of Object.values(D.pages[modeOf()])) {
-      const r = p.rows.find((x) => `${x.run.id}/${x.run.attempt}` === `${m[1]}/${m[2]}`);
-      if (r) return r;
-    }
-    return null;
+    return m ? services[modeOf()].attempt(`${m[1]}/${m[2]}`) : null;
   }
   function onClick(e) {
     const view = e.target.closest("[data-pv-view]");
@@ -550,7 +572,7 @@ function host(D) {
     if (run) return go(`#run-${run[1]}-${run[2]}`);
     if (href === D.base || href.startsWith(`${D.base}#`)) return go(href.slice(D.base.length) || "#top");
     if (href.endsWith("/data.json")) {
-      const data = href === `${D.base}/data.json` ? D.pages[modeOf()][""] : rowFor(href);
+      const data = href === `${D.base}/data.json` ? services[modeOf()].answer("").body : rowFor(href);
       return sheet(a.textContent.trim(),
         node("p", { text: "Files cannot be downloaded from this preview. This is the JSON a live report gives for this link, at" }),
         node("code", { text: `https://reports.stoop.build${href}` }), node("pre", { text: JSON.stringify(data, null, 2) }));
@@ -584,12 +606,13 @@ function host(D) {
   if (RUN.test(location.hash)) setTimeout(onHash, 0);
 }
 
-const DATA = { base: BASE, repo: REPO, parts, islands, pages, dash, notes: NOTES };
+const DATA = { base: BASE, repo: REPO, parts, islands, kept, now: NOW, dash, notes: NOTES };
 const literal = (s) => ascii(s.replace(/</g, "\\u003c"));
 const first = parts.public;
 const html = first.pre + islands.public.history + first.mid +
-  `<script>(${host})(${literal(JSON.stringify(DATA))});</script><script>${dash}</script><script>window.__stoopPreview.after();</script>` + first.end;
-for (const banned of [/http-equiv="Content-Security-Policy"/i, / src="(?!data:)/, /url\((?!["']?data:)/, /<script [^>]*src=/, /\bfetch\(/]) {
+  `<script>(${host})(${literal(JSON.stringify(DATA))}, ${ascii(String(reportBackend))});</script><script>${dash}</script><script>window.__stoopPreview.after();</script>` + first.end;
+// A chart's hatching is named inside its own document, as url(#...), and loads nothing.
+for (const banned of [/http-equiv="Content-Security-Policy"/i, / src="(?!data:)/, /url\((?!["']?data:|#)/, /<script [^>]*src=/, /\bfetch\(/]) {
   if (banned.test(html)) throw new Error(`the preview holds ${banned}`);
 }
 for (const [, body] of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
