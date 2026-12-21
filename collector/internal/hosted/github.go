@@ -149,9 +149,6 @@ func (g *githubClient) callResponse(ctx context.Context, method, endpoint, token
 		if err != nil || n < 0 {
 			return errDenied
 		}
-		if n <= 10 {
-			return errGitHubQuota
-		}
 	}
 	return read(res)
 }
