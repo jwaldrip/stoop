@@ -196,13 +196,18 @@ button { cursor: pointer; }
 .window { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.1rem; font-size: 0.875rem; color: var(--soft); }
 .window p { margin: 0; }
 .window .num { color: var(--ink); font-weight: 600; }
+/* The README badge as a CI report read it: a measurement of its own, set under its own rule, never added to the
+   figures above it and never filtered with them. */
+.reading { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.1rem; margin-top: 0.2rem; padding-top: 0.4rem; border-top: 1px solid var(--line); font-size: 0.875rem; color: var(--soft); }
+.reading p { margin: 0; }
+.reading .num { color: var(--ink); font-weight: 600; }
 /* The same statement over every block of totals. */
 .covers { margin: -0.4rem 0 1.2rem; color: var(--soft); font-size: 0.875rem; max-width: 52em; }
 .covers:empty { display: none; }
 .covers b { color: var(--ink); font-weight: 600; }
 /* A long workflow name or branch search in the filters stays inside its line, as it does in the strip, and
    the band that holds the headline (which clips) never cuts it off. */
-.scope, .covers, .window { overflow-wrap: anywhere; }
+.scope, .covers, .window, .reading { overflow-wrap: anywhere; }
 .statement .covers { margin: 0 0 0.8rem; }
 .section-note + .covers { margin-top: -1.1rem; }
 

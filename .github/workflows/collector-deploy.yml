@@ -12,6 +12,8 @@ on:
         required: false
       METRICS_REPORTS_OWNERS:
         required: false
+      METRICS_REPORTS_REPOSITORIES:
+        required: false
     outputs:
       deployed:
         description: Whether this revision was deployed rather than superseded
@@ -320,6 +322,7 @@ jobs:
         env:
           TF_VAR_report_denied: ${{ secrets.METRICS_REPORT_DENIED }}
           TF_VAR_reports_owners: ${{ secrets.METRICS_REPORTS_OWNERS }}
+          TF_VAR_reports_repositories: ${{ secrets.METRICS_REPORTS_REPOSITORIES }}
         # stoop: unwrapped -- reads remote state and cloud resources without a state lock
         run: collector/scripts/plan-readonly.sh runtime
 
@@ -502,6 +505,7 @@ jobs:
           PREVIEW_REPORTS_ACTIVE: ${{ needs.plan_runtime.outputs.reports_active }}
           TF_VAR_report_denied: ${{ secrets.METRICS_REPORT_DENIED }}
           TF_VAR_reports_owners: ${{ secrets.METRICS_REPORTS_OWNERS }}
+          TF_VAR_reports_repositories: ${{ secrets.METRICS_REPORTS_REPOSITORIES }}
         # stoop: unwrapped -- applies the checked runtime plan to cloud resources
         run: |
           set -euo pipefail

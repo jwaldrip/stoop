@@ -84,18 +84,8 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request) {
 		result, err = h.Reads.Badge(ctx, id, h.BadgeReadsAccepted, h.Limits.Badge)
 		body = result.SVG
 	}
-	if errors.Is(err, totals.ErrDisabled) {
-		w.WriteHeader(http.StatusGone)
-		return
-	}
-	if errors.Is(err, totals.ErrRate) {
-		h.Logs.Inc(logx.Limited)
-		w.WriteHeader(http.StatusTooManyRequests)
-		return
-	}
 	if err != nil {
-		h.Logs.Inc(logx.Unavailable)
-		w.WriteHeader(http.StatusServiceUnavailable)
+		h.readError(w, err)
 		return
 	}
 	if ext == "svg" {
@@ -107,4 +97,17 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
+}
+
+func (h *Handler) readError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, totals.ErrDisabled):
+		w.WriteHeader(http.StatusGone)
+	case errors.Is(err, totals.ErrRate):
+		h.Logs.Inc(logx.Limited)
+		w.WriteHeader(http.StatusTooManyRequests)
+	default:
+		h.Logs.Inc(logx.Unavailable)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
 }

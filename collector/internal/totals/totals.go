@@ -80,9 +80,18 @@ type Response struct {
 	Since  SinceWindow `json:"since_launch"`
 }
 
-// Badge is a rendered badge. Only the image is served: /b/<handle>.json is
-// retired and answers 410 before any read.
-type Badge struct{ SVG []byte }
+// Badge caches the public image and its authenticated snapshot together.
+// A zero snapshot means there is no reportable aggregate.
+type Badge struct {
+	SVG      []byte
+	Snapshot BadgeSnapshot
+}
+
+type BadgeSnapshot struct {
+	AsOf       int64 `json:"as_of"`
+	Jobs       int64 `json:"jobs"`
+	NetSavedMS int64 `json:"net_saved_ms"`
+}
 
 type accumulator struct {
 	sums             [8]big.Int
@@ -340,7 +349,7 @@ func (s *Service) countTotals(ctx context.Context, now time.Time) ([]byte, error
 
 const maxBadgeEntries = 4096
 
-func emptyBadge() (Badge, error) { return renderBadge(store.Sums{}) }
+func emptyBadge() (Badge, error) { return renderBadge(store.Sums{}, 0) }
 
 func (s *Service) Badge(ctx context.Context, id string, readsAccepted bool, allow func() bool) (Badge, error) {
 	if !readsAccepted {
@@ -410,7 +419,6 @@ func (s *Service) Badge(ctx context.Context, id string, readsAccepted bool, allo
 func (s *Service) driveBadge(id string, entry *badgeEntry, f *flight[Badge]) {
 	ctx, cancel := context.WithTimeout(context.Background(), countTimeout)
 	defer cancel()
-	now := s.now().UTC()
 	var value Badge
 	err := s.withGate(ctx, func() error {
 		exists, err := s.store.HasProject(ctx, id)
@@ -420,7 +428,7 @@ func (s *Service) driveBadge(id string, entry *badgeEntry, f *flight[Badge]) {
 		if !exists {
 			value, err = emptyBadge()
 		} else {
-			value, err = s.computeBadge(ctx, id, now)
+			value, err = s.computeBadge(ctx, id)
 		}
 		return err
 	})
@@ -435,21 +443,25 @@ func (s *Service) driveBadge(id string, entry *badgeEntry, f *flight[Badge]) {
 
 // computeBadge reads the badge's three numbers for one project in a single
 // store call: its CI jobs over the last 30 UTC days.
-func (s *Service) computeBadge(ctx context.Context, id string, now time.Time) (Badge, error) {
+func (s *Service) computeBadge(ctx context.Context, id string) (Badge, error) {
+	// Sample after the gate and project lookup. The same instant dates the
+	// aggregate and selects its last UTC day, even across midnight.
+	now := s.now().UTC()
 	sums, err := s.store.Sums(ctx, store.Filter{PKey: id, Source: store.CI, Days: days(midnight(now), 30)})
 	if err != nil {
 		return Badge{}, err
 	}
-	return renderBadge(sums)
+	return renderBadge(sums, now.Unix())
 }
 
 // renderBadge shows the net saved time of a project's CI jobs once any have
 // reported, and "no reports yet" before that. Like accumulator.metrics, it takes
 // the net from the unclamped sums and clamps it afterwards.
-func renderBadge(v store.Sums) (Badge, error) {
+func renderBadge(v store.Sums, asOf int64) (Badge, error) {
 	if v.Jobs < 0 || v.SavedMS < 0 || v.OverheadMS < 0 {
 		return Badge{}, store.ErrBadDoc
 	}
+	var snapshot BadgeSnapshot
 	var net *int64
 	if v.Jobs > 0 {
 		var saved, overhead, diff big.Int
@@ -457,12 +469,16 @@ func renderBadge(v store.Sums) (Badge, error) {
 		overhead.SetInt64(v.OverheadMS)
 		value := clamp(diff.Sub(&saved, &overhead))
 		net = &value
+		// The wire count must be exact and the Unix date must fit through year 9999.
+		if v.Jobs <= maxSafe && asOf > 0 && asOf <= 253_402_300_799 {
+			snapshot = BadgeSnapshot{AsOf: asOf, Jobs: v.Jobs, NetSavedMS: value}
+		}
 	}
 	svg, err := badge.SVG("ci", net)
 	if err != nil {
 		return Badge{}, store.ErrBadDoc
 	}
-	return Badge{SVG: svg}, nil
+	return Badge{SVG: svg, Snapshot: snapshot}, nil
 }
 
 func dayAfter(value string) (string, error) {

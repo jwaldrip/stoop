@@ -149,6 +149,28 @@ variable "reports_owners" {
   }
 }
 
+variable "reports_repositories" {
+  description = "Optional comma-separated GitHub owner ID/repository ID pairs for private reports."
+  type        = string
+  sensitive   = true
+  default     = ""
+  validation {
+    condition = var.reports_repositories == "" || (
+      var.reports_provisioned &&
+      length(split(",", var.reports_repositories)) <= 100 &&
+      alltrue([
+        for pair in split(",", var.reports_repositories) :
+        can(regex("^[1-9][0-9]{0,15}/[1-9][0-9]{0,15}$", pair)) &&
+        !contains(split(",", var.reports_owners), split("/", pair)[0])
+      ]) &&
+      length(distinct([
+        for pair in split(",", var.reports_repositories) : try(split("/", pair)[1], pair)
+      ])) == length(split(",", var.reports_repositories))
+    )
+    error_message = "Leave the list empty unless reports are provisioned. Supply at most 100 owner ID/repository ID pairs with distinct repositories, no owner in reports_owners and positive IDs of at most 16 digits without leading zeros."
+  }
+}
+
 variable "passes_provisioned" {
   description = "The owner has provisioned and verified the passes bucket and runtime identity."
   type        = bool

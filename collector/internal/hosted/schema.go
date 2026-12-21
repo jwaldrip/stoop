@@ -12,15 +12,24 @@ import (
 
 // RunRecord is the closed, sanitized hosted-run wire format.
 type RunRecord struct {
-	V          int64       `json:"v" firestore:"v"`
-	Mode       string      `json:"mode" firestore:"mode"`
-	Run        Run         `json:"run" firestore:"run"`
-	Totals     Totals      `json:"totals" firestore:"totals"`
-	Savings    Savings     `json:"savings" firestore:"savings"`
-	Commands   []Command   `json:"commands" firestore:"commands"`
-	Truncated  bool        `json:"truncated" firestore:"truncated"`
-	Cost       *Cost       `json:"cost,omitempty" firestore:"cost,omitempty"`
-	Comparison *Comparison `json:"comparison,omitempty" firestore:"comparison,omitempty"`
+	V             int64          `json:"v" firestore:"v"`
+	Mode          string         `json:"mode" firestore:"mode"`
+	Run           Run            `json:"run" firestore:"run"`
+	Totals        Totals         `json:"totals" firestore:"totals"`
+	Savings       Savings        `json:"savings" firestore:"savings"`
+	Commands      []Command      `json:"commands" firestore:"commands"`
+	Truncated     bool           `json:"truncated" firestore:"truncated"`
+	Cost          *Cost          `json:"cost,omitempty" firestore:"cost,omitempty"`
+	Comparison    *Comparison    `json:"comparison,omitempty" firestore:"comparison,omitempty"`
+	BadgeSnapshot *BadgeSnapshot `json:"badge_snapshot,omitempty" firestore:"badge_snapshot,omitempty"`
+}
+
+// BadgeSnapshot records the repository badge observed by the publisher.
+// Its 30 UTC days of jobs overlap other snapshots and must not be summed.
+type BadgeSnapshot struct {
+	AsOf       int64 `json:"as_of" firestore:"as_of"`
+	Jobs       int64 `json:"jobs" firestore:"jobs"`
+	NetSavedMS int64 `json:"net_saved_ms" firestore:"net_saved_ms"`
 }
 
 // runRecordV1 keeps the original wire shape closed to new fields.
@@ -104,6 +113,7 @@ const (
 	maxSafeInteger  int64 = 9007199254740991
 	maxCount        int64 = 1000000
 	maxMilliseconds int64 = 4320000000000
+	maxBadgeAsOf    int64 = 253402300799 // Last Unix second of year 9999.
 )
 
 var (
@@ -333,6 +343,12 @@ func DecodeRun(raw []byte) (RunRecord, error) {
 			(c.Matched == 0 && (c.WithoutMS != 0 || c.WithMS != 0)) ||
 			c.WithMS > c.WithoutMS || c.WithoutMS-c.WithMS != s.RealizedMS {
 			return RunRecord{}, fmt.Errorf("invalid comparison")
+		}
+	}
+	if b := rec.BadgeSnapshot; b != nil {
+		if b.AsOf < 1 || b.AsOf > maxBadgeAsOf || b.Jobs < 1 || b.Jobs > maxSafeInteger ||
+			b.NetSavedMS < -maxSafeInteger || b.NetSavedMS > maxSafeInteger {
+			return RunRecord{}, fmt.Errorf("invalid badge snapshot")
 		}
 	}
 	if len(rec.Commands) > 1024 || (rec.Truncated && len(rec.Commands) != 1024) {
