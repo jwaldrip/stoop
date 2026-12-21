@@ -40,6 +40,7 @@ func emulatorAddress(t *testing.T) string {
 	}
 	return host
 }
+
 func wireClient(t *testing.T, opts ...grpc.DialOption) *firestore.Client {
 	t.Helper()
 	host := emulatorAddress(t)
@@ -56,6 +57,7 @@ func wireClient(t *testing.T, opts ...grpc.DialOption) *firestore.Client {
 	t.Cleanup(func() { client.Close() })
 	return client
 }
+
 func TestFoldRetriesAndAmbiguousCommit(t *testing.T) {
 	for _, mode := range []string{"abort", "ambiguous"} {
 		t.Run(mode, func(t *testing.T) {
@@ -105,6 +107,7 @@ func TestFoldRetriesAndAmbiguousCommit(t *testing.T) {
 type transactionIDs struct {
 	mu     sync.Mutex
 	values [][]byte
+	before func(context.Context, int) error
 }
 type observingStream struct {
 	grpc.ClientStream
@@ -122,10 +125,17 @@ func (s observingStream) SendMsg(message interface{}) error {
 	if id != nil {
 		s.ids.mu.Lock()
 		s.ids.values = append(s.ids.values, append([]byte(nil), id...))
+		n := len(s.ids.values)
 		s.ids.mu.Unlock()
+		if s.ids.before != nil {
+			if err := s.ids.before(s.Context(), n); err != nil {
+				return err
+			}
+		}
 	}
 	return s.ClientStream.SendMsg(message)
 }
+
 func TestAggregateUsesOneSnapshot(t *testing.T) {
 	var ids transactionIDs
 	interceptor := func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
@@ -154,6 +164,93 @@ func TestAggregateUsesOneSnapshot(t *testing.T) {
 		if len(id) == 0 || !bytes.Equal(id, ids.values[0]) {
 			t.Fatal("queries used different transactions")
 		}
+	}
+}
+
+func TestGlobalAggregateReadsOverlap(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fail=%v", fail), func(t *testing.T) {
+			// A serial scan cannot pass this barrier. Use the transaction deadline
+			// instead of making assertions about emulator speed.
+			ready := make(chan struct{})
+			ids := transactionIDs{before: func(ctx context.Context, n int) error {
+				if n == 7 {
+					close(ready)
+				}
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-ready:
+					if fail && n == 1 {
+						return status.Error(codes.FailedPrecondition, "index unavailable")
+					}
+					return nil
+				}
+			}}
+			client := wireClient(t, grpc.WithStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+				stream, err := streamer(ctx, desc, cc, method, opts...)
+				if err != nil {
+					return nil, err
+				}
+				return observingStream{ClientStream: stream, ids: &ids}, nil
+			}))
+			db := NewForEmulator(client)
+			now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+			counters := schema.Counters{Checks: 1, Skipped: 1, SavedMS: 10, LargestSavedMS: 10, OverheadMS: 2}
+			timed := store.Timed{Jobs: 1, Checks: 1, SavedMS: 10, OverheadMS: 2, BaselineMS: 20}
+			job := store.Job{ID: "timed", PKey: "p", Source: store.CI, Day: "2026-12-02", Established: true, Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: counters, Timed: &timed}
+			if err := db.Update(context.Background(), func(tx store.Tx) error { return tx.PutJob(job) }); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			got, err := db.Aggregate(ctx, store.Filter{Source: store.CI, Days: []string{job.Day}})
+			ids.mu.Lock()
+			defer ids.mu.Unlock()
+			if len(ids.values) != 7 {
+				t.Fatalf("got %d simultaneous reads, want five aggregates and two maxima: %v", len(ids.values), err)
+			}
+			for _, id := range ids.values {
+				if len(id) == 0 || !bytes.Equal(id, ids.values[0]) {
+					t.Fatal("global reads used different transactions")
+				}
+			}
+			if fail {
+				if !errors.Is(err, store.ErrIndexMissing) || got != (store.Agg{}) {
+					t.Fatalf("missing index returned %+v, %v", got, err)
+				}
+				return
+			}
+			want := store.Agg{Jobs: 1, JobsSkipping: 1, Counters: counters, Timed: timed}
+			if err != nil || got != want {
+				t.Fatalf("global totals: got %+v, %v; want %+v", got, err, want)
+			}
+		})
+	}
+}
+
+func TestFailedScanStopsAndJoinsOtherReads(t *testing.T) {
+	ctx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+	defer stop()
+	started := make(chan struct{})
+	var joined atomic.Bool
+	err := readTogether(ctx, func(context.Context) error {
+		<-started
+		return store.ErrIndexMissing
+	}, func(scan context.Context) error {
+		close(started)
+		<-scan.Done()
+		joined.Store(errors.Is(context.Cause(scan), store.ErrIndexMissing))
+		return scan.Err()
+	})
+	if !errors.Is(err, store.ErrIndexMissing) || !joined.Load() || ctx.Err() != nil {
+		t.Fatalf("scan error=%v joined=%v transaction=%v", err, joined.Load(), ctx.Err())
+	}
+}
+
+func TestReadTogetherContainsWorkerPanic(t *testing.T) {
+	if err := readTogether(context.Background(), func(context.Context) error { panic("read failed") }); !errors.Is(err, store.ErrUnavailable) {
+		t.Fatalf("panic returned %v", err)
 	}
 }
 
