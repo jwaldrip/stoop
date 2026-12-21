@@ -168,7 +168,13 @@ fn get_json(endpoint: &str) -> Result<Value, String> {
 }
 
 // Keep pagination and validation independent of the transport for fixture tests.
-fn jobs_with<F>(run: u64, attempt: u64, base: &str, mut fetch: F) -> Result<Vec<Value>, String>
+fn jobs_with<F>(
+    run: u64,
+    attempt: u64,
+    started: Option<u64>,
+    base: &str,
+    mut fetch: F,
+) -> Result<(Vec<Value>, usize), String>
 where
     F: FnMut(&str) -> Result<Value, String>,
 {
@@ -196,29 +202,56 @@ where
         }
         for job in list {
             let jid = id(job, "id").ok_or("Invalid job identity")?;
+            // A failed-only rerun can give an earlier result a new job ID
+            // and the current run_attempt. Its execution clocks stay put.
+            let copied = attempt > 1
+                && !pending(job)
+                && predates(started, &job["started_at"], &job["completed_at"]);
             if !ids.insert(jid)
                 || id(job, "run_id") != Some(run)
-                || job
-                    .get("run_attempt")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|a| a != attempt)
+                || job.get("run_attempt").is_some_and(|a| {
+                    a.as_u64()
+                        .is_none_or(|n| n != attempt && !(copied && n > 0 && n < attempt))
+                })
                 || field(job, "name").is_none()
             {
                 return Err("Invalid job identity".into());
             }
-            all.push(job.clone());
+            if !copied {
+                all.push(job.clone());
+            }
         }
-        if all.len() == n {
-            return Ok(all);
+        // The listing includes the copies, even though the report doesn't.
+        if ids.len() == n {
+            let excluded = n - all.len();
+            return Ok((all, excluded));
         }
-        if all.len() > n || list.is_empty() {
+        if ids.len() > n || list.is_empty() {
             return Err("Incomplete job listing".into());
         }
     }
     Err("Job listing exceeds limit".into())
 }
 
-fn utc(s: &str) -> Option<u64> {
+pub(super) fn attempt_start(start: &Value, end: &Value) -> Option<u64> {
+    let start = utc(start.as_str()?)?;
+    if !end.is_null() && utc(end.as_str()?)? < start {
+        return None;
+    }
+    Some(start)
+}
+
+pub(super) fn predates(attempt_start: Option<u64>, start: &Value, end: &Value) -> bool {
+    attempt_start.is_some_and(|boundary| {
+        start
+            .as_str()
+            .and_then(utc)
+            .zip(end.as_str().and_then(utc))
+            .is_some_and(|(a, b)| a <= b && b < boundary)
+    })
+}
+
+pub(super) fn utc(s: &str) -> Option<u64> {
     let b = s.as_bytes();
     if b.len() != 20
         || b[4] != b'-'
@@ -1034,18 +1067,16 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
             }
         } else if decision == "skip" {
             if let Some(values) = saved.get(k) {
-                if values.len() != 1 {
-                    c["prior_ms"] = Value::Null;
-                }
+                // As with v3, distinguish an exact clock from a bare prior.
+                c["prior_ms"] = Value::Null;
                 values
                     .first()
                     .filter(|_| values.len() == 1)
                     .map(|v| (v.0, 0))
             } else {
-                c["prior_ms"]
-                    .as_u64()
-                    .filter(|n| *n <= MAX_COMPARISON_MS)
-                    .map(|n| (n, 0))
+                // A prior duration alone doesn't say the skip finished.
+                // Normalize legacy skips only with the job's final ledger.
+                None
             }
         } else {
             None
@@ -1470,6 +1501,10 @@ fn build_job(
             .and_then(|(a, b)| b.checked_sub(a))
     };
     let data = e.totals.as_ref().and_then(totals);
+    let interrupted = !pending(job) && !not_run(job) && matches!(status, "cancelled" | "timed_out");
+    if interrupted {
+        warnings.push("Job interrupted; only finished commands have measured work");
+    }
     let coverage = if pending(job) {
         "pending"
     } else if not_run(job) {
@@ -1507,7 +1542,7 @@ fn build_job(
             warnings.push("Command evidence is incomplete");
             "partial"
         }
-    } else if !e.commands.is_empty() || e.timing_without_totals {
+    } else if interrupted || !e.commands.is_empty() || e.timing_without_totals {
         warnings.push("Totals unavailable");
         "partial"
     } else {
@@ -1578,7 +1613,8 @@ fn one(repo: &str, run: (u64, Option<u64>)) -> Result<Value, String> {
                 .and_then(Value::as_bool)
                 .map(|v| if v { "private" } else { "public" })
         });
-    let jobs = jobs_with(run.0, attempt, &base, get_json)?;
+    let started = attempt_start(&meta["run_started_at"], &meta["updated_at"]);
+    let (jobs, copied) = jobs_with(run.0, attempt, started, &base, get_json)?;
     let next = AtomicUsize::new(0);
     let evidence = Mutex::new(
         (0..jobs.len())
@@ -1620,7 +1656,12 @@ fn one(repo: &str, run: (u64, Option<u64>)) -> Result<Value, String> {
     let mut plan_malformed = false;
     let mut modes = BTreeSet::new();
     let mut warnings = Vec::new();
-    let mut incomplete = wf.is_none();
+    let mut incomplete = wf.is_none() || copied > 0;
+    let excluded;
+    if copied > 0 {
+        excluded = super::savings::copied_warning(copied);
+        warnings.push(excluded.as_str());
+    }
     if wf.is_none() {
         warnings.push("Workflow at the observed checkout is unavailable");
     }
@@ -1634,6 +1675,9 @@ fn one(repo: &str, run: (u64, Option<u64>)) -> Result<Value, String> {
             incomplete = true;
         }
         let (mut row, e) = build_job(j, log, checkout.as_deref(), wf.as_ref().map(|x| &x.0));
+        if attempt > 1 && started.is_some() && id(j, "run_attempt") == Some(attempt) {
+            row["attempt"] = json!(attempt);
+        }
         let runner_class = observed_runner_class(j);
         row["runner_class"] = json!(runner_class);
         if e.malformed {
@@ -1699,7 +1743,7 @@ fn one(repo: &str, run: (u64, Option<u64>)) -> Result<Value, String> {
             if d["decision"] == "skip"
                 && rendered
                     .iter()
-                    .any(|j| j["name"] == d["name"] && j["conclusion"] != "skipped")
+                    .any(|j| j["name"] == d["name"] && j["coverage"] != "not-run")
             {
                 warnings.push("Planner omission conflicts with a started job");
                 break;
@@ -1766,18 +1810,19 @@ mod tests {
             json!({"total_count": count, "jobs": jobs})
         };
         let mut start = 1;
-        let all = jobs_with(8, 1, "/repos/a/b", |_| {
+        let (all, copied) = jobs_with(8, 1, None, "/repos/a/b", |_| {
             let data = page(start, start + 49, 10_000);
             start += 50;
             Ok(data)
         })
         .unwrap();
+        assert_eq!(copied, 0);
         assert_eq!(all.len(), 10_000);
         assert_eq!(all.last().unwrap()["id"], 10_000);
         for (end, count) in [(50, 101), (51, 51), (1, 10_001)] {
-            assert!(jobs_with(8, 1, "/repos/a/b", |_| Ok(page(1, end, count))).is_err());
+            assert!(jobs_with(8, 1, None, "/repos/a/b", |_| Ok(page(1, end, count))).is_err());
         }
-        assert!(jobs_with(8, 1, "/repos/a/b", |_| Ok(
+        assert!(jobs_with(8, 1, None, "/repos/a/b", |_| Ok(
             json!({"total_count":1,"jobs":[]})
         ))
         .is_err());
@@ -2100,6 +2145,72 @@ mod tests {
             build_job(&raw, None, None, None).0["coverage"],
             "unavailable"
         );
+    }
+
+    #[test]
+    fn interrupted_jobs_keep_finished_command_clocks_but_not_an_unfinished_skip() {
+        let log = concat!(
+            "stoop: run measured: no pass\n",
+            "stoop: ci-time-v3 {\"key\":\"measured\",\"decision\":\"run\",\"full_ms\":18,\"work_ms\":18}\n",
+            "stoop: skip done: unchanged (1ms)\n",
+            "stoop: ci-time-v3 {\"key\":\"done\",\"decision\":\"skip\",\"full_ms\":32,\"work_ms\":0}\n",
+            "stoop: skip interrupted: unchanged (2ms); the recorded run took 99ms\n",
+        );
+        for status in ["cancelled", "timed_out"] {
+            let raw = json!({"id":1,"name":"Test","status":"completed","conclusion":status,"runner_id":77});
+            let (job, _) = build_job(
+                &raw,
+                Some(parse_log(log.as_bytes(), "example/project")),
+                None,
+                None,
+            );
+            let mut data = json!({"repo":"example/project","runs":[{
+                "id":8, "attempt":1, "conclusion": "cancelled",
+                "jobs":[job], "plan":{"state":"unknown","entries":[]}
+            }]});
+            for _ in 0..2 {
+                crate::report::savings::normalize(&mut data).unwrap();
+                let run = &data["runs"][0];
+                let job = &run["jobs"][0];
+                assert_eq!(job["coverage"], "partial");
+                assert!(job["warnings"].to_string().contains("interrupted"));
+                assert_eq!(job["totals"]["skipped"], 1);
+                assert!(job["totals"]["command_ms"].is_null());
+                let row = job["commands"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["key"] == "interrupted")
+                    .unwrap();
+                assert!(row.get("without_ms").is_none());
+                assert!(row["ms"].is_null());
+                assert_eq!(run["savings"]["unknown"], 1);
+                assert_eq!(run["savings"]["post_launch_ms"], 32);
+                assert_eq!(
+                    run["comparison"],
+                    json!({
+                        "matched":2,"unmatched":1,"without_ms":50,"with_ms":18
+                    })
+                );
+            }
+            let (empty, _) = build_job(&raw, Some(Evidence::default()), None, None);
+            assert_eq!(empty["coverage"], "partial");
+            assert!(empty["totals"].is_null());
+        }
+    }
+
+    #[test]
+    fn missing_totals_do_not_promote_a_prior_into_a_completed_skip() {
+        let run =
+            report_for_log("stoop: skip cached: unchanged (4ms); the recorded run took 81ms\n");
+        let job = &run["jobs"][0];
+        assert_eq!(job["coverage"], "partial");
+        assert!(job["totals"].is_null());
+        assert_eq!(job["commands"][0]["prior_ms"], 81);
+        assert!(job["commands"][0].get("without_ms").is_none());
+        assert_eq!(run["savings"]["post_launch_ms"], 0);
+        assert_eq!(run["comparison"]["unmatched"], 1);
+        assert!(!job["warnings"].to_string().contains("interrupted"));
     }
 
     #[test]
