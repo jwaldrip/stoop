@@ -174,11 +174,12 @@ fn jobs_with<F>(
     started: Option<u64>,
     base: &str,
     mut fetch: F,
-) -> Result<(Vec<Value>, usize), String>
+) -> Result<(Vec<Value>, Vec<Value>), String>
 where
     F: FnMut(&str) -> Result<Value, String>,
 {
     let mut all = Vec::new();
+    let mut inherited = Vec::new();
     let mut ids = BTreeSet::new();
     let mut expected = None;
     for page in 1..=MAX_PAGES {
@@ -217,14 +218,15 @@ where
             {
                 return Err("Invalid job identity".into());
             }
-            if !copied {
+            if copied {
+                inherited.push(json!({"id":jid, "name":job["name"]}));
+            } else {
                 all.push(job.clone());
             }
         }
         // The listing includes the copies, even though the report doesn't.
         if ids.len() == n {
-            let excluded = n - all.len();
-            return Ok((all, excluded));
+            return Ok((all, inherited));
         }
         if ids.len() > n || list.is_empty() {
             return Err("Incomplete job listing".into());
@@ -1656,12 +1658,7 @@ fn one(repo: &str, run: (u64, Option<u64>)) -> Result<Value, String> {
     let mut plan_malformed = false;
     let mut modes = BTreeSet::new();
     let mut warnings = Vec::new();
-    let mut incomplete = wf.is_none() || copied > 0;
-    let excluded;
-    if copied > 0 {
-        excluded = super::savings::copied_warning(copied);
-        warnings.push(excluded.as_str());
-    }
+    let mut incomplete = wf.is_none() || !copied.is_empty();
     if wf.is_none() {
         warnings.push("Workflow at the observed checkout is unavailable");
     }
@@ -1750,9 +1747,12 @@ fn one(repo: &str, run: (u64, Option<u64>)) -> Result<Value, String> {
             }
         }
     }
-    Ok(
-        json!({"id":run.0,"attempt":attempt,"event":field(&meta,"event").unwrap_or("unknown"),"workflow":field(&meta,"name").unwrap_or("unknown"),"workflow_id":id(&meta,"workflow_id"),"github_pr":github_pr,"ref":field(&meta,"head_branch"),"sha":sha,"checkout":checkout,"conclusion":field(&meta,"conclusion").or_else(|| field(&meta,"status")).unwrap_or("unknown"),"started":stamp(&meta,"run_started_at"),"completed":if field(&meta,"status")==Some("completed") || field(&meta,"conclusion").is_some() {stamp(&meta,"updated_at")} else {None}, "observed":observed_now(),"pending":pending_count,"visibility":visibility,"jobs":rendered,"plan":{"state":state,"jobs":planner_jobs,"entries":decisions,"warnings":[]},"warnings":warnings}),
-    )
+    let mut report = json!({"id":run.0,"attempt":attempt,"event":field(&meta,"event").unwrap_or("unknown"),"workflow":field(&meta,"name").unwrap_or("unknown"),"workflow_id":id(&meta,"workflow_id"),"github_pr":github_pr,"ref":field(&meta,"head_branch"),"sha":sha,"checkout":checkout,"conclusion":field(&meta,"conclusion").or_else(|| field(&meta,"status")).unwrap_or("unknown"),"started":stamp(&meta,"run_started_at"),"completed":if field(&meta,"status")==Some("completed") || field(&meta,"conclusion").is_some() {stamp(&meta,"updated_at")} else {None}, "observed":observed_now(),"pending":pending_count,"visibility":visibility,"jobs":rendered,"plan":{"state":state,"jobs":planner_jobs,"entries":decisions,"warnings":[]},"warnings":warnings});
+    if !copied.is_empty() {
+        // Keep only the local identity veto. Hosted totals iterate jobs.
+        report["copied_jobs"] = Value::Array(copied);
+    }
+    Ok(report)
 }
 
 pub(crate) fn collect(
@@ -1816,7 +1816,7 @@ mod tests {
             Ok(data)
         })
         .unwrap();
-        assert_eq!(copied, 0);
+        assert!(copied.is_empty());
         assert_eq!(all.len(), 10_000);
         assert_eq!(all.last().unwrap()["id"], 10_000);
         for (end, count) in [(50, 101), (51, 51), (1, 10_001)] {
