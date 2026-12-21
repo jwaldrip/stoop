@@ -183,15 +183,14 @@ variable "passes_enabled" {
   default     = false
 }
 
-# Each hosted repository gets 50 GB across ten UTC dates. Both the plan and
-# the serving revision must match the reviewed repository and quota map.
 variable "passes_repositories" {
+  description = "The enabled plan and serving revision must match the approved repositories, both without upload quotas."
   type = map(object({
     quota_bytes = optional(number)
   }))
   default = {
-    "1278135054" = { quota_bytes = 50000000000 }
-    "1461965814" = { quota_bytes = 50000000000 } # jwaldrip/stoop
+    "1278135054" = {}
+    "1461965814" = {} # jwaldrip/stoop
   }
   validation {
     condition = length(var.passes_repositories) > 0 && alltrue([
@@ -201,6 +200,6 @@ variable "passes_repositories" {
         floor(repo.quota_bytes) == repo.quota_bytes
       ))
     ])
-    error_message = "Repositories must have numeric IDs and positive, integral 64-bit byte quotas."
+    error_message = "Repositories must have numeric IDs and positive, integral 64-bit byte quotas when set."
   }
 }

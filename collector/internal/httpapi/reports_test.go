@@ -203,23 +203,39 @@ func TestLogsNeverContainRequestOrPanic(t *testing.T) {
 	}
 }
 
-func TestInstanceLimit(t *testing.T) {
-	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+func TestReportBurstStoresEachVerifiedJobOnce(t *testing.T) {
+	clock := &readClock{time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
 	h := fixture()
-	h.Limits = limits.New(func() time.Time { return now })
+	h.Limits = limits.New(clock.Now)
+	db := &countingAuthStore{Store: memory.New()}
+	key := make([]byte, 32)
+	h.Ingest = ingest.New(db, key, clock)
+	subject := testIdentity()
+	subject.EventName = "workflow_run"
+	subject.WorkflowRef = subject.Repository + "/.github/workflows/stoop-report.yml@" + subject.Ref
+	h.ReportVerifier = reportVerifier{subject: subject}
 	body := sample(schema.GitHubActions)
-	for range 150 {
-		if got := request(h, body, "application/json").Code; got != 204 {
-			t.Fatalf("unexpected status %d", got)
+	const jobs = 301
+	for i := 1; i <= jobs+1; i++ {
+		r := httptest.NewRequest(http.MethodPost, "/v1/reports", bytes.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Authorization", "Bearer aaa.bbb.ccc")
+		// Repeat the last source check to cover a reporter retry.
+		r.Header.Set("X-Stoop-Source-Check-Run-Id", strconv.Itoa(min(i, jobs)))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusNoContent || w.Header().Get("Retry-After") != "" || w.Body.Len() != 0 {
+			t.Fatalf("report %d: status=%d Retry-After=%q body bytes=%d", i, w.Code, w.Header().Get("Retry-After"), w.Body.Len())
 		}
 	}
-	if got := request(h, body, "application/json").Code; got != 429 {
-		t.Fatalf("limit=%d", got)
+	if db.calls != jobs+1 {
+		t.Fatalf("%d storage calls for %d reports, want one transaction each", db.calls, jobs+1)
 	}
-	h.repoLimits["1296269"] = repoWindow{start: time.Now().Add(-time.Minute), count: 150}
-	now = now.Add(time.Minute)
-	if got := request(h, body, "application/json").Code; got != 204 {
-		t.Fatalf("refill=%d", got)
+	project, _ := identity.RepositoryIDProject(subject.RepositoryID)
+	pkey, _ := identity.PKey(key, project)
+	agg, err := db.Aggregate(t.Context(), store.Filter{PKey: pkey, Source: store.CI, Days: []string{"2026-01-01"}})
+	if err != nil || agg.Jobs != jobs || agg.Counters.Checks != jobs {
+		t.Fatalf("jobs=%d checks=%d err=%v, want %d distinct jobs", agg.Jobs, agg.Counters.Checks, err, jobs)
 	}
 }
 
@@ -455,36 +471,7 @@ func TestAdmittedEventsAndDelegatedSourceDedup(t *testing.T) {
 	}
 }
 
-func TestRepositoryLimitDoesNotLimitOtherRepositories(t *testing.T) {
-	h := fixture()
-	valid := sample(schema.GitHubActions)
-	for range 150 {
-		if got := request(h, valid, "application/json").Code; got != 204 {
-			t.Fatalf("first repository=%d", got)
-		}
-	}
-	for range 400 {
-		if w := request(h, valid, "application/json"); w.Code != 429 || w.Header().Get("Retry-After") != "60" {
-			t.Fatalf("repository limit=%d Retry-After=%q", w.Code, w.Header().Get("Retry-After"))
-		}
-	}
-	other := testIdentity()
-	other.RepositoryID = "999"
-	other.EventName = "workflow_run"
-	other.WorkflowRef = "Example/Repo/.github/workflows/stoop-report.yml@refs/heads/main"
-	h.ReportVerifier = reportVerifier{subject: other}
-	r := httptest.NewRequest(http.MethodPost, "/v1/reports", bytes.NewReader(valid))
-	r.Header.Set("Authorization", "Bearer aaa.bbb.ccc")
-	r.Header.Set("Content-Type", "application/json")
-	r.Header.Set("X-Stoop-Source-Check-Run-Id", "123")
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	if got := w.Code; got != 204 {
-		t.Fatalf("second repository=%d", got)
-	}
-}
-
-func TestReportPolicyRejectsBeforeQuotaAndStorage(t *testing.T) {
+func TestReportPolicyRejectsBeforeStorage(t *testing.T) {
 	for _, tc := range []struct {
 		name, deny string
 	}{
@@ -496,13 +483,13 @@ func TestReportPolicyRejectsBeforeQuotaAndStorage(t *testing.T) {
 			db := &countingAuthStore{Store: memory.New()}
 			h.Ingest = ingest.New(db, make([]byte, 32), nil)
 			h.ReportPolicy, _ = ParseDenied(tc.deny)
-			for range 301 {
-				if got := request(h, sample(schema.GitHubActions), "application/json").Code; got != 410 {
-					t.Fatalf("denied identity status=%d", got)
-				}
+			body := sample(schema.GitHubActions)
+			if got := request(h, body, "application/json").Code; got != http.StatusGone || db.calls != 0 {
+				t.Fatalf("denied identity status=%d store calls=%d", got, db.calls)
 			}
-			if len(h.repoLimits) != 0 || len(h.ownerLimits) != 0 || db.calls != 0 {
-				t.Fatal("denied identity spent quota or reached storage")
+			h.ReportPolicy = testPolicy()
+			if got := request(h, body, "application/json").Code; got != http.StatusNoContent || db.calls != 1 {
+				t.Fatalf("admitted identity status=%d store calls=%d", got, db.calls)
 			}
 		})
 	}
@@ -564,54 +551,40 @@ func TestDelegationForbiddenBeforeReadingBody(t *testing.T) {
 			r.Header.Set("X-Stoop-Source-Check-Run-Id", "123")
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, r)
-			if w.Code != 403 || body.reads != 0 || db.calls != 0 || len(h.repoLimits) != 0 || len(h.ownerLimits) != 0 {
+			if w.Code != 403 || body.reads != 0 || db.calls != 0 {
 				t.Fatalf("status=%d body reads=%d store calls=%d", w.Code, body.reads, db.calls)
 			}
 		})
 	}
 }
 
-func TestOwnerLimitDoesNotLimitOtherOwners(t *testing.T) {
+func TestOneOwnerCanReportOverAThousandNewProjects(t *testing.T) {
+	clock := &readClock{time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
+	db := memory.New()
 	h := fixture()
-	valid := sample(schema.GitHubActions)
-	first := testIdentity()
-	for i := range 200 {
-		subject := first
-		if i >= 150 {
-			subject.RepositoryID = "999"
-		}
-		h.ReportVerifier = reportVerifier{subject: subject}
-		if got := request(h, valid, "application/json").Code; got != 204 {
-			t.Fatalf("owner request %d: status=%d", i, got)
-		}
-	}
-	h.ReportVerifier = reportVerifier{subject: oidc.Identity{Repository: first.Repository, RepositoryID: "1000", OwnerID: first.OwnerID, CheckRunID: first.CheckRunID}}
-	if w := request(h, valid, "application/json"); w.Code != 429 || w.Header().Get("Retry-After") != "60" {
-		t.Fatalf("owner limit=%d Retry-After=%q", w.Code, w.Header().Get("Retry-After"))
-	}
-	h.ReportVerifier = reportVerifier{subject: oidc.Identity{Repository: first.Repository, RepositoryID: "1001", OwnerID: "43", CheckRunID: first.CheckRunID}}
-	if got := request(h, valid, "application/json").Code; got != 204 {
-		t.Fatalf("other owner status=%d", got)
-	}
-}
-
-func TestGlobalReportLimitRetryAfter(t *testing.T) {
-	h := fixture()
-	valid := sample(schema.GitHubActions)
-	for i := range 300 {
-		subject := testIdentity()
-		subject.RepositoryID = strconv.Itoa(1000 + i/100)
-		subject.OwnerID = strconv.Itoa(2000 + i/100)
-		h.ReportVerifier = reportVerifier{subject: subject}
-		if got := request(h, valid, "application/json").Code; got != 204 {
-			t.Fatalf("global request %d: status=%d", i, got)
-		}
-	}
+	h.Ingest = ingest.New(db, make([]byte, 32), clock)
+	h.Limits = limits.New(clock.Now)
 	subject := testIdentity()
-	subject.RepositoryID = "2000"
-	subject.OwnerID = "3000"
-	h.ReportVerifier = reportVerifier{subject: subject}
-	if w := request(h, valid, "application/json"); w.Code != 429 || w.Header().Get("Retry-After") != "60" {
-		t.Fatalf("global limit=%d Retry-After=%q", w.Code, w.Header().Get("Retry-After"))
+	var report schema.Report
+	if err := json.Unmarshal(sample(schema.GitHubActions), &report); err != nil {
+		t.Fatal(err)
+	}
+	const projects = 1001
+	for i := 1; i <= projects; i++ {
+		subject.RepositoryID = strconv.Itoa(i)
+		subject.Repository = "Example/Repo" + subject.RepositoryID
+		subject.WorkflowRef = subject.Repository + "/.github/workflows/ci.yml@" + subject.Ref
+		h.ReportVerifier = reportVerifier{subject: subject}
+		report.Project, _ = identity.RepositoryProject(subject.Repository)
+		body, err := json.Marshal(report)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w := request(h, body, "application/json"); w.Code != http.StatusNoContent || w.Header().Get("Retry-After") != "" {
+			t.Fatalf("project %d: status=%d Retry-After=%q", i, w.Code, w.Header().Get("Retry-After"))
+		}
+	}
+	if count, err := db.ProjectsSince(t.Context(), "2026-01-01"); err != nil || count != projects {
+		t.Fatalf("projects=%d err=%v, want %d", count, err, projects)
 	}
 }

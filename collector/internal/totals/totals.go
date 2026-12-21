@@ -352,6 +352,20 @@ const maxBadgeEntries = 4096
 func emptyBadge() (Badge, error) { return renderBadge(store.Sums{}, 0) }
 
 func (s *Service) Badge(ctx context.Context, id string, readsAccepted bool, allow func() bool) (Badge, error) {
+	if allow == nil {
+		return Badge{}, ErrRate
+	}
+	return s.badge(ctx, id, readsAccepted, allow)
+}
+
+// ClaimSnapshot shares the public badge cache. The caller must first verify
+// repository ownership; authenticated refreshes spend no public read tokens.
+func (s *Service) ClaimSnapshot(ctx context.Context, id string, readsAccepted bool) (BadgeSnapshot, error) {
+	result, err := s.badge(ctx, id, readsAccepted, nil)
+	return result.Snapshot, err
+}
+
+func (s *Service) badge(ctx context.Context, id string, readsAccepted bool, allowPublicRefresh func() bool) (Badge, error) {
 	if !readsAccepted {
 		return Badge{}, ErrDisabled
 	}
@@ -376,7 +390,7 @@ func (s *Service) Badge(ctx context.Context, id string, readsAccepted bool, allo
 			return value, err
 		}
 	}
-	if !allow() {
+	if allowPublicRefresh != nil && !allowPublicRefresh() {
 		s.mu.Unlock()
 		return Badge{}, ErrRate
 	}

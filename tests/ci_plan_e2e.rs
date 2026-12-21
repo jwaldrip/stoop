@@ -2016,6 +2016,10 @@ case "$6" in
   */actions/jobs/*/logs)
     [ "$7" = --allow-escape-sequences ] || exit 2
     id=${6%/logs}; name=log${id##*/}
+    if [ "$name" = log141 ] || [ "$name" = log142 ]; then
+      : > "$HOME/$name-started"
+      until [ -f "$HOME/log141-started" ] && [ -f "$HOME/log142-started" ]; do sleep 0.02; done
+    fi
     if [ "$name" = log20 ] && [ -f "$HOME/wait-for-sibling" ]; then
       until [ -f "$HOME/blob-requested" ]; do sleep 0.02; done
       printf '{"status":"404"}\n'; exit 1
@@ -2023,13 +2027,13 @@ case "$6" in
     if [ "$name" = log20 ] && [ -f "$HOME/stall" ]; then exec sleep 9; fi
     if [ -f "$HOME/slow" ]; then sleep 0.5; fi
     if [ ! -f "$HOME/$name" ]; then printf '{"status":"404"}\n'; exit 1; fi;;
-  */actions/runs/12/attempts/1/jobs\?*) name=jobs12;;
+  */actions/runs/1[2-9]/attempts/[12]/jobs\?*) id=${6##*/runs/}; name=jobs${id%%/*};;
   */actions/runs/11/attempts/1/jobs\?*) if [ -f "$HOME/jobs11" ]; then name=jobs11; else name=jobs; fi;;
   */actions/runs/10/attempts/1/jobs\?*) name=jobs;;
   */actions/workflows/5/runs\?*) name=runs;;
   */actions/workflows/5) name=workflow;;
   */actions/runs/99) name=current;;
-  */actions/runs/12) name=run12;;
+  */actions/runs/1[2-9]) name=run${6##*/};;
   */actions/runs/11) if [ -f "$HOME/run11" ]; then name=run11; else name=run; fi;;
   */actions/runs/10) name=run;;
   /repos/example/project) name=repo;;
@@ -2515,6 +2519,115 @@ exec cat "$HOME/$name"
             limited["jobs"][0]["legs"][0]["reason"],
             "hosted pass service unavailable: rate limited"
         );
+
+        let cancelled_prefix = |ids: std::ops::RangeInclusive<usize>,
+                                attempt: usize,
+                                names: &[String]| {
+            let mut runs = Vec::new();
+            for id in ids.rev() {
+                let mut cancelled = run.clone();
+                cancelled["id"] = json!(id);
+                cancelled["run_attempt"] = json!(attempt);
+                cancelled["conclusion"] = json!("cancelled");
+                fs::write(dir.0.join(format!("run{id}")), cancelled.to_string()).unwrap();
+                let jobs: Vec<_> = names.iter().enumerate().map(|(i, name)| json!({
+                    "id":id*10+i, "run_id":id, "run_attempt":attempt, "name":name,
+                    "status":"completed", "conclusion":"failure", "runner_id":42,
+                    "steps":[{"number":3,"name":"Check input","status":"completed","conclusion":"failure"}]
+                })).collect();
+                fs::write(
+                    dir.0.join(format!("jobs{id}")),
+                    json!({"total_count":jobs.len(),"jobs":jobs}).to_string(),
+                )
+                .unwrap();
+                runs.push(cancelled);
+            }
+            runs.push(run.clone());
+            fs::write(
+                dir.0.join("runs"),
+                json!({"total_count":runs.len(),"workflow_runs":runs}).to_string(),
+            )
+            .unwrap();
+        };
+        let controls = ["stoop-plan".to_owned()];
+        let rendered: Vec<_> = legs[..8]
+            .iter()
+            .map(|leg| format!("Part {}", leg["leg"]["id"].as_str().unwrap()))
+            .collect();
+
+        // Eight cancelled workflows started only the planner. The ninth
+        // contains the exact recordings, with no exact-queue extension.
+        cancelled_prefix(12..=19, 1, &controls);
+        let (_, reach) = check(
+            "batch",
+            0..legs.len(),
+            &[&keys[..16], &keys[16..]],
+            &[&direct],
+        );
+        assert_eq!(reach["github"]["logs"], legs.len());
+        let link = "[original job log](https://github.com/example/project/actions/runs/10/job/20)";
+        assert!(fs::read_to_string(&summary).unwrap().contains(link));
+
+        // Even an unrelated cancelled rerun stops the search. A started
+        // rendered matrix name spends a slot even if that job failed.
+        for (ids, attempt, names) in [(19..=19, 2, &controls[..]), (12..=19, 1, &rendered[..1])] {
+            cancelled_prefix(ids, attempt, names);
+            managed_state.lock().unwrap().begin_plan("batch");
+            fs::write(&calls, "").unwrap();
+            let (report, remaining) = plan(&legs, false, Some(&managed_socket));
+            assert_eq!(remaining.unwrap()["include"], json!(legs), "{report}");
+            let requests = fs::read_to_string(&calls).unwrap();
+            assert!(
+                !requests.contains("/actions/runs/10/attempts/"),
+                "{requests}"
+            );
+            assert!(!requests.contains("/logs"), "{requests}");
+        }
+
+        // Eight legs now need three intervening logs before their source.
+        // Jobs 141 and 142 wait for each other in the second wave. The first
+        // two unknowns stop only their own leg. A newer matching failure on
+        // the third leg must still win over its subsequent unknown marker.
+        cancelled_prefix(13..=15, 1, &rendered);
+        for id in 13..=15 {
+            for (i, key) in keys[..8].iter().enumerate() {
+                let line = match (id, i) {
+                    (15, 0) | (14, 1 | 2) => format!("stoop: run {key}: no pass"),
+                    (15, 2) => {
+                        let fail = json!({"key":key,"signature":expected_uses[i]["signature"]});
+                        format!("stoop: ci-fail-v1 {fail}")
+                    }
+                    _ => format!("stoop: skip {key}: inputs unchanged"),
+                };
+                fs::write(
+                    dir.0.join(format!("log{}", id * 10 + i)),
+                    format!("2026-01-01T00:00:00.001Z {line}\n"),
+                )
+                .unwrap();
+            }
+        }
+        let (deep, reach) = check(
+            "batch",
+            3..legs.len(),
+            &[&keys[3..19], &keys[19..]],
+            &[
+                &[150, 151, 152, 153, 154, 155, 156, 157],
+                &[141, 142, 143, 144, 145, 146, 147],
+                &[132, 133, 134, 135, 136, 137],
+                &[22, 23, 24, 25, 26, 27],
+                &direct[8..],
+            ],
+        );
+        for i in [0, 1] {
+            assert_eq!(
+                deep["jobs"][0]["legs"][i]["reason"],
+                "later-outcome-unknown"
+            );
+        }
+        assert_eq!(deep["jobs"][0]["legs"][2]["reason"], "pass-contradicted");
+        assert_eq!(reach["github"]["logs_unused"], 0);
+        assert_eq!(reach["second_pass"], json!({"legs":0,"unreached":0}));
+        assert_eq!(managed_state.lock().unwrap().blob_reads, legs.len() - 2);
 
         // Jobs 20..43 all have exact receipts. Eight have newer producers;
         // job 20 has two. The newest failure for 20 must survive both yields.

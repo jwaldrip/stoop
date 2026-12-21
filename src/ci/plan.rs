@@ -529,26 +529,18 @@ fn managed_lookup<'a>(order: impl IntoIterator<Item = &'a Leg>) -> Lookup<'a> {
 const LOG_WINDOW: usize = 8;
 type Decision = Result<Proven, String>;
 
-struct Observed {
-    outcomes: BTreeMap<String, Vec<LaterOutcome>>,
-    recording: Option<Decision>,
-}
-
-type FirstLog = (u64, Result<Observed, String>);
-
 enum Gate {
     Local,
     Reserved,
     Index,
-    Proof(Option<FirstLog>),
+    Proof,
 }
 
 // Only the proof gate can produce a positive decision. Deferral carries
 // work, never a reason that could accidentally appear in a receipt.
 enum Stop<'a> {
     Index,
-    Logs(Vec<&'a PastJob>),
-    Older,
+    Logs(Vec<&'a PastJob>, Option<usize>),
     Refused(String),
 }
 
@@ -578,7 +570,9 @@ type Queue<'v, 's> = VecDeque<(&'v Visit<'s>, Walk<'s>)>;
 
 struct Admitted<'v, 's> {
     visit: &'v Visit<'s>,
+    // Newest first, ending with the only possible producer on this turn.
     pending: Vec<&'s PastJob>,
+    resume: Option<usize>,
     walk: Walk<'s>,
 }
 
@@ -615,7 +609,7 @@ impl Counts {
                     (None, _) => self.proven += n,
                     (_, Gate::Local) => self.refused_local += n,
                     (_, Gate::Index | Gate::Reserved) => self.refused_index += n,
-                    (_, Gate::Proof(_)) => self.refused_proof += n,
+                    (_, Gate::Proof) => self.refused_proof += n,
                 }
             }
         }
@@ -1323,7 +1317,7 @@ impl<'s> Sources<'s> {
         &mut self,
         id: &str,
         leg: &Leg,
-        mut gate: Gate,
+        gate: Gate,
         walk: &mut Walk<'s>,
     ) -> Result<Proven, Stop<'s>> {
         let mut jobs = self
@@ -1334,9 +1328,8 @@ impl<'s> Sources<'s> {
             .skip(walk.consumed)
             .peekable();
         let mut pending = Vec::new();
-        let reason = &mut walk.reason;
-        while let Some((index, job)) = jobs.next() {
-            let end = if matches!(gate, Gate::Proof(_)) {
+        while let Some((_, job)) = jobs.next() {
+            let end = if matches!(gate, Gate::Proof) {
                 self.final_deadline
             } else {
                 self.deadline
@@ -1352,7 +1345,7 @@ impl<'s> Sources<'s> {
             {
                 return Err("Ambiguous GitHub job names".into());
             }
-            reason.note(Rejection::NoSuccess);
+            walk.reason.note(Rejection::NoSuccess);
             if job.inert {
                 continue;
             }
@@ -1365,105 +1358,52 @@ impl<'s> Sources<'s> {
                 .iter()
                 .any(|name| job.steps.iter().filter(|n| *n == name).count() != 1)
             {
-                reason.note(Rejection::MissingStep);
+                walk.reason.note(Rejection::MissingStep);
                 continue;
             }
             // PRs need the service first. Push and queue commits can still
             // rule out incompatible workflows before a network lookup.
             if job.pr_head.is_some() && !self.has_producer(leg, job, &gate)? {
-                reason.note(Rejection::NoProducer);
+                walk.reason.note(Rejection::NoProducer);
                 continue;
             }
             let source = Self::bound_job(job, &leg.commands, &self.managed_candidates);
             if source.sha.is_empty() {
-                reason.note(Rejection::Unattested);
+                walk.reason.note(Rejection::Unattested);
                 continue;
             }
             if !self.source_matches(id, &source, &gate)? {
-                reason.note(Rejection::ChangedSource {
+                walk.reason.note(Rejection::ChangedSource {
                     setup: self.neutral.contains(id),
                 });
                 continue;
             }
             if job.pr_head.is_none() && !self.has_producer(leg, job, &gate)? {
-                reason.note(Rejection::NoProducer);
+                walk.reason.note(Rejection::NoProducer);
                 continue;
             }
 
             if walk.veto == LaterVeto::Unknown {
                 return Err("later-outcome-unknown".into());
             }
-            let Gate::Proof(prefetched) = &mut gate else {
-                return Err(Stop::Logs(pending));
-            };
-            // Only a possible recording needs logs. Before accepting it, read
-            // every intervening outcome, including failed or changed jobs.
-            for current in pending.drain(..) {
-                if walk.veto == LaterVeto::Unknown {
-                    return Err("later-outcome-unknown".into());
-                }
-                let current = Self::bound_job(current, &leg.commands, &self.managed_candidates);
-                let producer = current.job_id == job.job_id && current.run_id == job.run_id;
-                let Observed {
-                    outcomes,
-                    recording,
-                } = match prefetched.take() {
-                    Some((job_id, observation)) if job_id == current.job_id => observation?,
-                    Some(_) => return Err("GitHub job log: request failed".into()),
-                    None => {
-                        if Instant::now() >= self.deadline {
-                            return Err("budget exhausted".into());
-                        }
-                        let log = self.timing.github.measure(Instant::now, || {
-                            history::job_log(self.repo, current.job_id, self.deadline, self.github)
-                        })?;
-                        self.observe(id, leg, &current, &log, producer, &walk.later)?
-                    }
-                };
-                if let Some(result) = recording {
-                    match result {
-                        Ok(proven) => return Ok(proven),
-                        Err(err)
-                            if matches!(
-                                err.as_str(),
-                                "budget exhausted"
-                                    | "command pass refused"
-                                    | "unreadable proof"
-                                    | "proof relay unavailable"
-                                    | "pass-contradicted"
-                                    | "later-outcome-unknown"
-                            ) =>
-                        {
-                            return Err(err.into())
-                        }
-                        Err(err) => reason.note(Rejection::Recording(err)),
-                    }
-                }
-                // Only older sources are subject to this log. If the source
-                // itself failed, preserve its reason until another is viable.
-                if walk.veto == LaterVeto::Clear {
-                    walk.veto = later_veto(&leg.commands, &outcomes, |key| {
-                        self.managed.is_some()
-                            && self.managed_candidates.get(key).is_some_and(|rows| {
-                                producer_evidence(
-                                    rows,
-                                    &current.run_id.to_string(),
-                                    current.attempt,
-                                    expected_checkout(&current).as_ref(),
-                                )
-                                .next()
-                                .is_none()
-                            })
-                    });
-                }
-                walk.later.push((current, outcomes));
+            if !matches!(gate, Gate::Proof) {
+                return Err(Stop::Logs(pending, jobs.peek().map(|(next, _)| *next)));
             }
-            if self.managed.is_some() && jobs.peek().is_some() {
-                walk.consumed = index + 1;
-                return Err(Stop::Older);
+            // The peer relay checks all sources inline, in the same order.
+            for current in pending.drain(..) {
+                if Instant::now() >= self.deadline {
+                    return Err("budget exhausted".into());
+                }
+                let log = self.timing.github.measure(Instant::now, || {
+                    history::job_log(self.repo, current.job_id, self.deadline, self.github)
+                })?;
+                let producer = current.job_id == job.job_id && current.run_id == job.run_id;
+                if let Some(proven) = self.observe(id, leg, current, &log, producer, walk)? {
+                    return Ok(proven);
+                }
             }
         }
-        Err(reason.ranked().1.into())
+        Err(walk.reason.ranked().1.into())
     }
 
     // Process a log once, in outcome order. An intervening log can veto
@@ -1472,24 +1412,61 @@ impl<'s> Sources<'s> {
         &mut self,
         id: &str,
         leg: &Leg,
-        current: &PastJob,
+        job: &'s PastJob,
         log: &str,
         producer: bool,
-        later: &[LaterJob<'_>],
-    ) -> Result<Observed, String> {
+        walk: &mut Walk<'s>,
+    ) -> Result<Option<Proven>, String> {
         if Instant::now() >= self.final_deadline {
             return Err("budget exhausted".into());
         }
-        let outcomes = later_outcomes(log, current, id, &leg.commands, leg.digest.as_deref())?;
-        let recording = producer.then(|| self.check_recording(id, leg, current, log, later));
-        Ok(Observed {
-            outcomes,
-            recording,
-        })
+        let current = Self::bound_job(job, &leg.commands, &self.managed_candidates);
+        let outcomes = later_outcomes(log, &current, id, &leg.commands, leg.digest.as_deref())?;
+        if producer {
+            match self.check_recording(id, leg, &current, log, &walk.later) {
+                Ok(proven) => return Ok(Some(proven)),
+                Err(err)
+                    if matches!(
+                        err.as_str(),
+                        "budget exhausted"
+                            | "command pass refused"
+                            | "unreadable proof"
+                            | "proof relay unavailable"
+                            | "pass-contradicted"
+                            | "later-outcome-unknown"
+                    ) =>
+                {
+                    return Err(err)
+                }
+                Err(err) => walk.reason.note(Rejection::Recording(err)),
+            }
+        }
+        // Only older sources are subject to this log. If the source itself
+        // failed, preserve its reason until another is viable.
+        if walk.veto == LaterVeto::Clear {
+            walk.veto = later_veto(&leg.commands, &outcomes, |key| {
+                self.managed.is_some()
+                    && self.managed_candidates.get(key).is_some_and(|rows| {
+                        producer_evidence(
+                            rows,
+                            &current.run_id.to_string(),
+                            current.attempt,
+                            expected_checkout(&current).as_ref(),
+                        )
+                        .next()
+                        .is_none()
+                    })
+            });
+        }
+        if !producer && walk.veto == LaterVeto::Unknown {
+            return Err("later-outcome-unknown".into());
+        }
+        walk.later.push((current, outcomes));
+        Ok(None)
     }
 
     fn decide_peer(&mut self, id: &str, leg: &Leg) -> Decision {
-        self.check(id, leg, Gate::Proof(None), &mut Walk::default())
+        self.check(id, leg, Gate::Proof, &mut Walk::default())
             .map_err(|stop| match stop {
                 Stop::Refused(reason) => reason,
                 _ => unreachable!("the peer relay checks all sources inline"),
@@ -1509,54 +1486,73 @@ impl<'s> Sources<'s> {
             return;
         }
         let started = Instant::now();
-        let ids: Vec<_> = window.iter().map(|a| a.pending[0].job_id).collect();
-        let before_calls = self.github.log_calls();
-        let mut verifying = Duration::ZERO;
-        // While other workers wait for GitHub, verify each direct recording
-        // on the caller. Only a complete matching receipt can demand a blob.
-        // No further GitHub reads occur until the wave's throttles are known.
-        let logs = history::job_logs(self.repo, &ids, self.deadline, self.github, |i, log| {
-            let start = Instant::now();
-            let work = &window[i];
-            let visit = work.visit;
-            let first = Self::bound_job(
-                work.pending[0],
-                &visit.leg.commands,
-                &self.managed_candidates,
-            );
-            let result = self.observe(
-                visit.job,
-                visit.leg,
-                &first,
-                &log,
-                work.pending.len() == 1,
-                &work.walk.later,
-            );
-            verifying += start.elapsed();
-            result
-        });
-        let calls = self.github.log_calls() - before_calls;
-        self.timing.log_window(calls, started.elapsed(), verifying);
-        for (i, (work, log)) in window.drain(..).zip(logs).enumerate() {
-            let visit = work.visit;
-            let received = log.is_ok();
-            let observation = log.unwrap_or_else(|err| Err(err.to_owned()));
-            let gate = Gate::Proof(Some((ids[i], observation)));
-            let mut walk = work.walk;
-            let decision = match self.check(visit.job, visit.leg, gate, &mut walk) {
-                Ok(proven) => Ok(proven),
-                Err(Stop::Refused(reason)) => Err(reason),
-                Err(Stop::Older) => {
-                    deferred.push_back((visit, walk));
-                    continue;
-                }
-                _ => unreachable!("the proof gate cannot request admission"),
-            };
-            if received && matches!(&decision, Err(reason) if reason == "budget exhausted") {
-                reach.unused += 1;
+        let mut active: Vec<_> = window.iter_mut().collect();
+        let mut ids = [0; LOG_WINDOW];
+        let mut depth = 0;
+        while !active.is_empty() {
+            // Every survivor has settled exactly `depth` newer logs. Do not
+            // open another wave until all replies (including throttles) land.
+            for (id, work) in ids.iter_mut().zip(&active) {
+                *id = work.pending[depth].job_id;
             }
-            slots[visit.index] =
-                reach.record(visit, Gate::Proof(None), decision, walk.consumed != 0);
+            let wave = Instant::now();
+            let before_calls = self.github.log_calls();
+            let mut verifying = Duration::ZERO;
+            let logs = history::job_logs(
+                self.repo,
+                &ids[..active.len()],
+                self.deadline,
+                self.github,
+                |i, log| {
+                    // Check timely receipts on the caller while siblings wait.
+                    let start = Instant::now();
+                    let work = &mut active[i];
+                    let result = self.observe(
+                        work.visit.job,
+                        work.visit.leg,
+                        work.pending[depth],
+                        &log,
+                        depth + 1 == work.pending.len(),
+                        &mut work.walk,
+                    );
+                    verifying += start.elapsed();
+                    result
+                },
+            );
+            let calls = self.github.log_calls() - before_calls;
+            self.timing.log_window(calls, wave.elapsed(), verifying);
+            let mut logs = logs.into_iter();
+            active.retain(|work| {
+                let visit = work.visit;
+                let log = logs.next().expect("one result per requested log");
+                let received = log.is_ok();
+                let decision = if Instant::now() >= self.final_deadline {
+                    Err("budget exhausted".into())
+                } else {
+                    match log.unwrap_or_else(|err| Err(err.to_owned())) {
+                        Ok(Some(proven)) => Ok(proven),
+                        Ok(None) if depth + 1 < work.pending.len() => return true,
+                        Ok(None) if work.resume.is_some() => return false,
+                        Ok(None) => Err(work.walk.reason.ranked().1.into()),
+                        Err(reason) => Err(reason),
+                    }
+                };
+                if received && matches!(&decision, Err(reason) if reason == "budget exhausted") {
+                    reach.unused += 1;
+                }
+                slots[visit.index] =
+                    reach.record(visit, Gate::Proof, decision, work.walk.consumed != 0);
+                false
+            });
+            depth += 1;
+        }
+        // A short chain can finish before an earlier leg. Give older sources
+        // their next turn in admission order, never in completion order.
+        for mut work in window.drain(..) {
+            if slots[work.visit.index].is_none() {
+                work.walk.consumed = work.resume.expect("older source turn");
+                deferred.push_back((work.visit, work.walk));
+            }
         }
         reach.proof += started.elapsed();
     }
@@ -1589,11 +1585,7 @@ impl<'s> Sources<'s> {
             for _ in 0..deferred.len() {
                 let (visit, mut walk) = deferred.pop_front().unwrap();
                 let older = walk.consumed != 0;
-                let stage = if older {
-                    Gate::Proof(None)
-                } else {
-                    Gate::Index
-                };
+                let stage = if older { Gate::Proof } else { Gate::Index };
                 if let Some(reason) = self.index_refusal(visit.leg) {
                     slots[visit.index] = reach.record(visit, stage, Err(reason.into()), older);
                     continue;
@@ -1656,7 +1648,7 @@ impl<'s> Sources<'s> {
                     Err(Stop::Refused(reason)) => {
                         slots[visit.index] = reach.record(visit, stage, Err(reason), older);
                     }
-                    Err(Stop::Logs(pending)) => {
+                    Err(Stop::Logs(pending, resume)) => {
                         let cost = pending.len() as u64;
                         if !window.is_empty() && reserved + cost > self.github.remaining() {
                             // A later outcome can release the older log's reservation.
@@ -1676,6 +1668,7 @@ impl<'s> Sources<'s> {
                         window.push(Admitted {
                             visit,
                             pending,
+                            resume,
                             walk,
                         });
                     }
@@ -2269,8 +2262,21 @@ fn execute(o: &Options) -> Result<Plan, String> {
             Ok(github) => github,
             Err(reason) => return Ok(no_history(&reason, None)),
         };
+        let eligible = managed.as_ref().map(|_| {
+            eligible_legs(&entries)
+                .map(|(_, leg)| leg.name.as_str())
+                .collect::<BTreeSet<_>>()
+        });
         let history = match timing.github.measure(Instant::now, || {
-            history::recent(&repo, path, current, o.max_age, deadline, &github)
+            history::recent(
+                &repo,
+                path,
+                current,
+                o.max_age,
+                deadline,
+                &github,
+                eligible.as_ref().filter(|names| !names.is_empty()),
+            )
         }) {
             Ok(history) => history,
             Err(reason) => return Ok(no_history(&reason, Some(&github))),

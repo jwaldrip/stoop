@@ -9,7 +9,6 @@ import (
 	"mime"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/jwaldrip/stoop/collector/internal/identity"
@@ -39,15 +38,8 @@ type Handler struct {
 	DeveloperReportsAccepted bool
 	AuthRoutesAccepted       bool
 	ClaimRouteAccepted       bool
-	repoMu                   sync.Mutex
-	repoLimits               map[string]repoWindow
-	ownerLimits              map[string]repoWindow
 }
 
-type repoWindow struct {
-	start time.Time
-	count int
-}
 type ReportPolicy struct {
 	deniedRepos  map[string]struct{}
 	deniedOwners map[string]struct{}
@@ -126,39 +118,6 @@ func (p *ReportPolicy) DeniedHandles(key []byte) ([]string, error) {
 		handles = append(handles, handle)
 	}
 	return handles, nil
-}
-
-func (h *Handler) reportLimit(id string, owner bool) bool {
-	h.repoMu.Lock()
-	defer h.repoMu.Unlock()
-	now := time.Now()
-	limits, max := &h.repoLimits, 150
-	if owner {
-		limits, max = &h.ownerLimits, 200
-	}
-	if *limits == nil {
-		*limits = make(map[string]repoWindow)
-	}
-	window, ok := (*limits)[id]
-	if !ok && len(*limits) >= 10000 {
-		for key, value := range *limits {
-			if now.Sub(value.start) >= time.Minute {
-				delete(*limits, key)
-			}
-		}
-		if len(*limits) >= 10000 {
-			return false
-		}
-	}
-	if !ok || now.Sub(window.start) >= time.Minute {
-		window = repoWindow{start: now}
-	}
-	if window.count >= max {
-		return false
-	}
-	window.count++
-	(*limits)[id] = window
-	return true
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -256,12 +215,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		jobCheckRunID = sourceHeaders[0]
 	}
-	if !h.reportLimit(subject.RepositoryID, false) || !h.reportLimit(subject.OwnerID, true) || !h.Limits.Report() {
-		h.Logs.Inc(logx.Limited)
-		w.Header().Set("Retry-After", "60")
-		w.WriteHeader(http.StatusTooManyRequests)
-		return
-	}
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || media != "application/json" {
 		w.WriteHeader(http.StatusUnsupportedMediaType)
@@ -313,25 +266,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	report.Report = hex.EncodeToString(jobID[:16])
 	ctx, cancel := context.WithTimeout(r.Context(), 1500*time.Millisecond)
 	defer cancel()
-	changed, err := h.Ingest.Accept(ctx, report, project, subject.OwnerID)
-	switch {
-	case errors.Is(err, ingest.ErrCap):
-		h.Logs.Inc(logx.Limited)
-		w.Header().Set("Retry-After", "60")
-		w.WriteHeader(http.StatusTooManyRequests)
-	case err != nil:
+	changed, err := h.Ingest.Accept(ctx, report, project)
+	if err != nil {
 		h.Logs.Inc(logx.Unavailable)
 		w.WriteHeader(http.StatusServiceUnavailable)
-	default:
-		if !changed && report.Source == schema.Developer {
-			h.Logs.Inc(logx.IgnoredDeveloper)
-		} else if !changed {
-			h.Logs.Inc(logx.IgnoredCI)
-		} else if report.Source == schema.Developer {
-			h.Logs.Inc(logx.AcceptedDeveloper)
-		} else {
-			h.Logs.Inc(logx.AcceptedCI)
-		}
-		w.WriteHeader(http.StatusNoContent)
+		return
 	}
+	if !changed && report.Source == schema.Developer {
+		h.Logs.Inc(logx.IgnoredDeveloper)
+	} else if !changed {
+		h.Logs.Inc(logx.IgnoredCI)
+	} else if report.Source == schema.Developer {
+		h.Logs.Inc(logx.AcceptedDeveloper)
+	} else {
+		h.Logs.Inc(logx.AcceptedCI)
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

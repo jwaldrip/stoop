@@ -230,12 +230,12 @@ def check_pass_run(after, change, project, plan):
         require(quota is None or (type(quota) is int and 0 < quota <= 9223372036854775807),
                 "passes repository quota is invalid")
         quotas[repo_id] = quota
-    # Enabling may not expand the preapproved tenants or their byte limits.
-    # Disabled plans remain deployable for containment and quota preparation.
+    # Pin both approved tenants with null allowances when enabled. Leave
+    # disabled plans deployable for containment even if quotas change.
     encoded_quotas = json.dumps(quotas, sort_keys=True, separators=(",", ":"))
     if enabled:
         require(hashlib.sha256(encoded_quotas.encode("utf-8")).hexdigest()
-                == "6314b07335d4ac16e655f547614278e4ece4b237cd003efe42c155b25c6d34b3",
+                == "0f14f8eea95f8d9ed3271586bd9a2785e22f28ad18fe7435f41b80c99ee06d78",
                 "enabled passes require the approved repository allowlist and quotas")
     require(after.get("project") == project and after.get("name") == "stoop-passes"
             and after.get("location") == "us-central1", "unexpected passes service")
@@ -277,7 +277,6 @@ def check_pass_run(after, change, project, plan):
         "PASSES_ACCOUNT": f"stoop-metrics-passes-run@{project}.iam.gserviceaccount.com",
         "PASSES_REPOSITORIES": encoded_quotas,
         "PASSES_IDLE_DAYS": "5",
-        "PASSES_REQUESTS_PER_SECOND": "30",
         "PASSES_ENABLED": str(enabled).lower(),
         "PASSES_SEALED": "true",
     }

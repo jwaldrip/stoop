@@ -11,9 +11,9 @@ type bucket struct {
 	limit  float64
 }
 type Limiter struct {
-	mu                                           sync.Mutex
-	reports, auth, claim, delete, badges, totals bucket
-	now                                          func() time.Time
+	mu                           sync.Mutex
+	auth, delete, badges, totals bucket
+	now                          func() time.Time
 }
 
 func New(now func() time.Time) *Limiter {
@@ -22,15 +22,14 @@ func New(now func() time.Time) *Limiter {
 	}
 	t := now()
 	return &Limiter{
-		now:     now,
-		reports: bucket{300, t, 300},
-		auth:    bucket{30, t, 30},
-		claim:   bucket{30, t, 30},
-		delete:  bucket{30, t, 30},
-		badges:  bucket{300, t, 300},
-		totals:  bucket{300, t, 300},
+		now:    now,
+		auth:   bucket{30, t, 30},
+		delete: bucket{30, t, 30},
+		badges: bucket{300, t, 300},
+		totals: bucket{300, t, 300},
 	}
 }
+
 func (l *Limiter) take(b *bucket) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -49,9 +48,15 @@ func (l *Limiter) take(b *bucket) bool {
 	b.tokens--
 	return true
 }
-func (l *Limiter) Report() bool { return l.take(&l.reports) }
-func (l *Limiter) Auth() bool   { return l.take(&l.auth) }
-func (l *Limiter) Claim() bool  { return l.take(&l.claim) }
+
+// Auth reserves capacity before verification. Only a verified token earns it back.
+func (l *Limiter) Auth() bool { return l.take(&l.auth) }
+
+func (l *Limiter) RefundAuth() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.auth.tokens = min(l.auth.tokens+1, l.auth.limit)
+}
 func (l *Limiter) Delete() bool { return l.take(&l.delete) }
 func (l *Limiter) Badge() bool  { return l.take(&l.badges) }
 func (l *Limiter) Totals() bool { return l.take(&l.totals) }

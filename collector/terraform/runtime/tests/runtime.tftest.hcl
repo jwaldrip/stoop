@@ -171,7 +171,7 @@ run "passes_off_by_default_when_provisioned" {
   }
 }
 
-run "hosted_repository_upload_limits" {
+run "hosted_passes_without_usage_limits" {
   command = plan
   variables {
     passes_provisioned = true
@@ -179,12 +179,16 @@ run "hosted_repository_upload_limits" {
     project_number     = "123456"
   }
   assert {
-    condition     = module.passes[0].repositories_env == jsonencode({ "1278135054" = 50000000000, "1461965814" = 50000000000 })
-    error_message = "Each approved hosted repository must have its own 50 GB upload allowance."
+    condition     = output.passes_origin == "https://stoop-passes-123456.us-central1.run.app" && output.passes_enabled
+    error_message = "The enabled passes service must publish its expected origin."
   }
   assert {
-    condition     = module.passes[0].requests_per_second_env == "30"
-    error_message = "The managed pass service must refill 30 requests per second per repository."
+    condition     = module.passes[0].repositories_env == jsonencode({ "1278135054" = null, "1461965814" = null })
+    error_message = "Only the two approved repositories may share hosted passes, both without byte quotas."
+  }
+  assert {
+    condition     = module.passes[0].requests_per_second_env == null
+    error_message = "The managed pass service must omit the request rate."
   }
   assert {
     condition     = module.passes[0].idle_days_env == "5"
@@ -192,11 +196,11 @@ run "hosted_repository_upload_limits" {
   }
 }
 
-run "passes_on_with_repository_quotas" {
+run "passes_off_with_repository_quotas" {
   command = plan
   variables {
     passes_provisioned = true
-    passes_enabled     = true
+    passes_enabled     = false
     project_number     = "123456"
     passes_repositories = {
       "1278135054" = {}
@@ -204,13 +208,124 @@ run "passes_on_with_repository_quotas" {
     }
   }
   assert {
-    condition     = output.passes_origin == "https://stoop-passes-123456.us-central1.run.app" && output.passes_enabled
-    error_message = "The enabled passes service must publish its expected origin."
+    condition     = !output.passes_enabled && module.passes[0].repositories_env == jsonencode({ "1278135054" = null, "1461965814" = 2147483648 })
+    error_message = "A changed upload allowance must not prevent disabling passes."
+  }
+}
+
+run "self_hosted_passes_explicit_limits" {
+  command = plan
+  module {
+    source = "../passes"
+  }
+  variables {
+    project_number      = "123456"
+    enabled             = true
+    requests_per_second = 20
+    repositories        = { "123" = {}, "456" = { quota_bytes = 2147483648 } }
   }
   assert {
-    condition     = jsondecode(module.passes[0].repositories_env)["1461965814"] == 2147483648
-    error_message = "Repository-specific quotas must reach the passes runtime."
+    condition     = output.requests_per_second_env == "20" && output.repositories_env == jsonencode({ "123" = null, "456" = 2147483648 })
+    error_message = "Self-hosted passes must honor explicit limits without capping other repositories."
   }
+}
+
+run "self_hosted_passes_null_rate" {
+  command = plan
+  module {
+    source = "../passes"
+  }
+  variables {
+    project_number      = "123456"
+    enabled             = true
+    requests_per_second = null
+    repositories        = { "123" = {} }
+  }
+  assert {
+    condition     = !contains([for e in one(one(google_cloud_run_v2_service.passes.template).containers).env : e.name], "PASSES_REQUESTS_PER_SECOND")
+    error_message = "A null rate must omit the environment entry entirely."
+  }
+}
+
+run "reject_zero_pass_rate" {
+  command = plan
+  module {
+    source = "../passes"
+  }
+  variables {
+    project_number      = "123456"
+    enabled             = true
+    requests_per_second = 0
+    repositories        = { "123" = {} }
+  }
+  expect_failures = [var.requests_per_second]
+}
+
+run "reject_excess_pass_rate" {
+  command = plan
+  module {
+    source = "../passes"
+  }
+  variables {
+    project_number      = "123456"
+    enabled             = true
+    requests_per_second = 31
+    repositories        = { "123" = {} }
+  }
+  expect_failures = [var.requests_per_second]
+}
+
+run "reject_fractional_pass_rate" {
+  command = plan
+  module {
+    source = "../passes"
+  }
+  variables {
+    project_number      = "123456"
+    enabled             = true
+    requests_per_second = 1.5
+    repositories        = { "123" = {} }
+  }
+  expect_failures = [var.requests_per_second]
+}
+
+run "reject_zero_self_hosted_allowance" {
+  command = plan
+  module {
+    source = "../passes"
+  }
+  variables {
+    project_number = "123456"
+    enabled        = true
+    repositories   = { "123" = { quota_bytes = 0 } }
+  }
+  expect_failures = [var.repositories]
+}
+
+run "reject_fractional_self_hosted_allowance" {
+  command = plan
+  module {
+    source = "../passes"
+  }
+  variables {
+    project_number = "123456"
+    enabled        = true
+    repositories   = { "123" = { quota_bytes = 1.5 } }
+  }
+  expect_failures = [var.repositories]
+}
+
+run "reject_overflowing_self_hosted_allowance" {
+  command = plan
+  module {
+    source = "../passes"
+  }
+  variables {
+    project_number = "123456"
+    enabled        = true
+    repositories   = { "123" = { quota_bytes = 9223372036854775808 } }
+  }
+  expect_failures = [var.repositories]
 }
 
 run "reject_invalid_repository_id" {

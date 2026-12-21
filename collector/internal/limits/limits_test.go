@@ -13,9 +13,7 @@ func TestIndependentBucketsAndRefill(t *testing.T) {
 		limit int
 		take  func() bool
 	}{
-		{"report", 300, l.Report},
 		{"auth", 30, l.Auth},
-		{"claim", 30, l.Claim},
 		{"delete", 30, l.Delete},
 		{"badge", 300, l.Badge},
 		{"totals", 300, l.Totals},

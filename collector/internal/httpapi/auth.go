@@ -88,6 +88,7 @@ func (h *Handler) authenticated(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
+	h.Limits.RefundAuth()
 	if !isDelete {
 		if _, err := identity.RepositoryProject(subject.Repository); err != nil {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -106,13 +107,7 @@ func (h *Handler) authenticated(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	var allowed bool
-	if isDelete {
-		allowed = h.Limits.Delete()
-	} else {
-		allowed = h.Limits.Claim()
-	}
-	if !allowed {
+	if isDelete && !h.Limits.Delete() {
 		h.Logs.Inc(logx.Limited)
 		w.WriteHeader(http.StatusTooManyRequests)
 		return
@@ -167,18 +162,18 @@ func (h *Handler) claimSnapshot(ctx context.Context, w http.ResponseWriter, id s
 	}
 	ctx, cancel := context.WithTimeout(ctx, totals.MaxWait)
 	defer cancel()
-	result, err := h.Reads.Badge(ctx, id, h.BadgeReadsAccepted, h.Limits.Badge)
+	snapshot, err := h.Reads.ClaimSnapshot(ctx, id, h.BadgeReadsAccepted)
 	if err != nil {
 		h.readError(w, err)
 		return
 	}
-	if result.Snapshot.Jobs == 0 {
+	if snapshot.Jobs == 0 {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	body, _ := json.Marshal(struct {
 		Snapshot totals.BadgeSnapshot `json:"badge_snapshot"`
-	}{result.Snapshot})
+	}{snapshot})
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
 }

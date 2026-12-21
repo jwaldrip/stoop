@@ -33,7 +33,7 @@ func TestCandidateDiscoveryEmulator(t *testing.T) {
 	defer db.Close()
 	now := time.Now().UTC().Truncate(time.Second)
 	index := &Firestore{Client: db}
-	h := &Handler{Enabled: true, Verifier: testVerifier{&now}, Index: index, Blobs: &GCS{}, Allowlist: map[string]int64{"100": RepoQuota, "200": RepoQuota}, Now: func() time.Time { return now }}
+	h := &Handler{Enabled: true, Verifier: testVerifier{&now}, Index: index, Blobs: &GCS{}, Allowlist: map[string]*int64{"100": nil, "200": nil}, Now: func() time.Time { return now }}
 	call := func(repo, token, method, path string, body any) *httptest.ResponseRecorder {
 		t.Helper()
 		data, err := json.Marshal(body)

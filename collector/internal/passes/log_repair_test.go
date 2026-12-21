@@ -91,7 +91,7 @@ func TestLogRepairThroughHandler(t *testing.T) {
 		if object != nil {
 			data[logHash] = object
 		}
-		h := &Handler{Enabled: true, Idle: 5 * day, Verifier: testVerifier{&now}, Index: index, Blobs: &repairBlobs{blobs: data}, Allowlist: map[string]int64{"42": RepoQuota}, Now: func() time.Time { return now }}
+		h := &Handler{Enabled: true, Idle: 5 * day, Verifier: testVerifier{&now}, Index: index, Blobs: &repairBlobs{blobs: data}, Allowlist: map[string]*int64{"42": nil}, Now: func() time.Time { return now }}
 		body, e := json.Marshal(env)
 		if e != nil {
 			t.Fatal(e)

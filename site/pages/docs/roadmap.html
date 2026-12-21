@@ -16,7 +16,13 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.21.20</h2>
+<h2 id="shipped">Released in 0.21.21</h2>
+<ul>
+  <li>The managed planner can look past runs where only setup or control jobs started. It reads logs for independent jobs in parallel and checks each job's newer results before accepting an older recording.</li>
+  <li>Busy repositories can keep publishing metrics and reports throughout the day. The managed pass service no longer meters requests or upload volume. Self-hosted operators can <a href="ci.html#service-limits">set their own quotas</a>.</li>
+</ul>
+
+<h2 id="release-0-21-20">Released in 0.21.20</h2>
 <ul>
   <li>The managed planner checks the newest usable recording for each job before spending time on older ones. It reads required pages of the same GitHub job list in parallel.</li>
   <li>If the service limits the search, the planner can still recheck earlier matches before omitting those jobs. Any job it cannot verify still runs.</li>

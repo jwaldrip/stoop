@@ -84,6 +84,15 @@ func TestBadgeCacheAndRevocation(t *testing.T) {
 	if _, err := s.Badge(ctx, "new", true, func() bool { return false }); !errors.Is(err, ErrRate) {
 		t.Fatalf("rate: %v", err)
 	}
+	if _, err := s.Badge(ctx, "new", true, nil); !errors.Is(err, ErrRate) {
+		t.Fatalf("missing public refresh gate: %v", err)
+	}
+	if _, err := s.ClaimSnapshot(ctx, "known", false); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("disabled cached claim: %v", err)
+	}
+	if snapshot, err := s.ClaimSnapshot(ctx, "denied", true); err != nil || snapshot != (BadgeSnapshot{}) {
+		t.Fatalf("denied claim snapshot=%+v err=%v", snapshot, err)
+	}
 	now = now.Add(time.Minute)
 	backend.fail.Store(true)
 	for range 2 {

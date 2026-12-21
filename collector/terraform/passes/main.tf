@@ -14,13 +14,15 @@ variable "sealed" {
   default = false
 }
 variable "requests_per_second" {
-  description = "Refills per second for each repository's shared pass request bucket."
+  description = "Optional per-repository request rate. Omit it to disable request and use rate limits."
   type        = number
-  default     = 10
-  nullable    = false
+  default     = null
   validation {
-    condition     = var.requests_per_second >= 1 && var.requests_per_second <= 30 && floor(var.requests_per_second) == var.requests_per_second
-    error_message = "The pass request rate must be an integer from 1 through 30."
+    condition = var.requests_per_second == null ? true : (
+      var.requests_per_second >= 1 && var.requests_per_second <= 30 &&
+      floor(var.requests_per_second) == var.requests_per_second
+    )
+    error_message = "The pass request rate must be an integer from 1 through 30 when set."
   }
 }
 variable "idle_days" {
@@ -34,12 +36,22 @@ variable "idle_days" {
   }
 }
 variable "repositories" {
+  description = "Admitted repositories and their optional upload allowances in bytes. A null allowance leaves uploads uncapped."
   type = map(object({
     quota_bytes = optional(number)
   }))
   validation {
     condition     = alltrue([for id in keys(var.repositories) : can(regex("^[1-9][0-9]{0,19}$", id)) || can(regex("^gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}$", id)) || can(regex("^(circleci|buildkite):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", id))])
     error_message = "Repository keys must be valid provider-scoped tenant identifiers."
+  }
+  validation {
+    condition = alltrue([
+      for repo in values(var.repositories) : repo.quota_bytes == null ? true : (
+        repo.quota_bytes > 0 && repo.quota_bytes <= 9223372036854775807 &&
+        floor(repo.quota_bytes) == repo.quota_bytes
+      )
+    ])
+    error_message = "Upload allowances must be positive, integral 64-bit byte counts when set."
   }
 }
 variable "ci_issuers" {
@@ -111,9 +123,12 @@ resource "google_cloud_run_v2_service" "passes" {
         name  = "PASSES_REPOSITORIES"
         value = jsonencode({ for id, repo in var.repositories : id => repo.quota_bytes })
       }
-      env {
-        name  = "PASSES_REQUESTS_PER_SECOND"
-        value = tostring(var.requests_per_second)
+      dynamic "env" {
+        for_each = var.requests_per_second == null ? [] : [var.requests_per_second]
+        content {
+          name  = "PASSES_REQUESTS_PER_SECOND"
+          value = tostring(env.value)
+        }
       }
       env {
         name  = "PASSES_IDLE_DAYS"

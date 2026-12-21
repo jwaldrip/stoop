@@ -140,9 +140,9 @@ func TestSignedProviderTokensThroughPassHandler(t *testing.T) {
 		"buildkite:" + org + ":" + project: "buildkite-proof",
 	}
 	index := &pathIndex{contents: contents}
-	allowlist := map[string]int64{}
+	allowlist := map[string]*int64{}
 	for tenant := range contents {
-		allowlist[tenant] = passes.RepoQuota
+		allowlist[tenant] = nil
 	}
 	h := &passes.Handler{Enabled: true, Verifier: verifier, Index: index, Blobs: blobs{}, Allowlist: allowlist}
 	claims := func(issuer string) map[string]any {
@@ -200,7 +200,7 @@ func TestSignedProviderTokensThroughPassHandler(t *testing.T) {
 	if w := request(token(t, keys[github], gh, "RS256")); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "github-proof") {
 		t.Fatalf("GitHub tenant changed: %d %s", w.Code, w.Body.String())
 	}
-	allowlist["gitlab:gitlab.com:42"] = passes.RepoQuota
+	allowlist["gitlab:gitlab.com:42"] = nil
 
 	githubOnly, err := ciauth.New(ciauth.Config{Audience: audience}, oidc.New(audience))
 	if err != nil {

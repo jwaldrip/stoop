@@ -28,7 +28,7 @@ func checkIdleObjects(t *testing.T, db *firestore.Client, storage *GCS, start ti
 	now := start
 	store := &Firestore{Client: db}
 	blobs := &recordingBlobs{Blobs: storage, retained: map[string]time.Time{}}
-	h := &Handler{Enabled: true, Idle: 5 * day, Verifier: testVerifier{&now}, Index: store, Blobs: blobs, Allowlist: map[string]int64{"110": RepoQuota}, Now: func() time.Time { return now }}
+	h := &Handler{Enabled: true, Idle: 5 * day, Verifier: testVerifier{&now}, Index: store, Blobs: blobs, Allowlist: map[string]*int64{"110": nil}, Now: func() time.Time { return now }}
 	body := struct {
 		Envelope
 		Blobs []string `json:"blobs"`
@@ -101,7 +101,7 @@ func TestIdlePassEmulator(t *testing.T) {
 		objects[idleHash(i)] = nil
 	}
 	blobs := &recordingBlobs{Blobs: &sealedBlobs{objects: map[string]map[string][]byte{"100": objects}}, retained: map[string]time.Time{}}
-	h := &Handler{Enabled: true, Sealed: true, Idle: 5 * day, Verifier: testVerifier{&now}, Index: store, Blobs: blobs, Allowlist: map[string]int64{"100": RepoQuota, "200": RepoQuota}, Now: func() time.Time { return now }}
+	h := &Handler{Enabled: true, Sealed: true, Idle: 5 * day, Verifier: testVerifier{&now}, Index: store, Blobs: blobs, Allowlist: map[string]*int64{"100": nil, "200": nil}, Now: func() time.Time { return now }}
 	post := func(path string, body any, code int) { idleRequest(t, h, "100", "POST", path, body, code) }
 	put := func(body map[string]any) {
 		t.Helper()

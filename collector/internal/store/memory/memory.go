@@ -179,24 +179,6 @@ func (s *Store) FirstDay(ctx context.Context, source store.Source, from, to stri
 	return first, first != "", nil
 }
 
-func (s *Store) Count(ctx context.Context, f store.Filter) (int64, error) {
-	if !valid(f) {
-		return 0, store.ErrBadDoc
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if ctx.Err() != nil {
-		return 0, store.ErrUnavailable
-	}
-	var n int64
-	for _, j := range s.jobs {
-		if match(j, f) {
-			n++
-		}
-	}
-	return n, nil
-}
-
 func add(a *schema.Counters, b schema.Counters) {
 	a.Checks += b.Checks
 	a.Skipped += b.Skipped

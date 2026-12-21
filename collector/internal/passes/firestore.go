@@ -17,7 +17,7 @@ import (
 type (
 	Firestore struct {
 		Client            *firestore.Client
-		RequestsPerSecond int
+		RequestsPerSecond int // Zero disables both request and use buckets.
 	}
 	storedPathset struct {
 		Pathset  Pathset   `firestore:"pathset"`
@@ -74,12 +74,15 @@ func (s *Firestore) reserveRate(ctx context.Context, repo string, now time.Time,
 // A future Last with zero tokens reserves all refills through Last. Older
 // revisions already treat this state as empty and cannot spend those slots.
 func (s *Firestore) take(ctx context.Context, repo, bucketID string, now time.Time, units int, limit time.Duration, claim func() bool) (time.Time, bool, error) {
+	rate := s.RequestsPerSecond
+	if rate == 0 {
+		return now, true, nil
+	}
+	if bucketID == "use_rate" {
+		rate = 10
+	}
 	const burst = 60
 	cost := float64(units)
-	rate := 10
-	if bucketID == "rate" && s.RequestsPerSecond != 0 {
-		rate = s.RequestsPerSecond
-	}
 	// Keep fractional nanoseconds until scheduling. Truncating the
 	// interval for rates such as 30/s would grant the next token early.
 	interval := float64(time.Second) / float64(rate)
@@ -591,8 +594,8 @@ func reservationCharge(size int64) int64 {
 	return size
 }
 
-func (s *Firestore) Reserve(ctx context.Context, repo, hash string, size, limit int64, now time.Time) (UploadReservation, error) {
-	if size < 0 || size > MaxBlobSize || limit <= 0 {
+func (s *Firestore) Reserve(ctx context.Context, repo, hash string, size int64, limit *int64, now time.Time) (UploadReservation, error) {
+	if size < 0 || size > MaxBlobSize || (limit != nil && *limit <= 0) {
 		return UploadReservation{}, ErrInvalid
 	}
 	var random [16]byte
@@ -605,9 +608,7 @@ func (s *Firestore) Reserve(ctx context.Context, repo, hash string, size, limit 
 	}
 	var result UploadReservation
 	base := s.repo(repo)
-	quotaRef := base.Collection("quota").Doc("uploads")
 	reservationRef := base.Collection("reservations").Doc(hash)
-	day := now.Unix() / 86400
 	err := s.Client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		reserved, err := tx.Get(reservationRef)
 		if err != nil && !notFound(err) {
@@ -626,46 +627,54 @@ func (s *Firestore) Reserve(ctx context.Context, repo, hash string, size, limit 
 				return nil
 			}
 		}
-		doc, err := tx.Get(quotaRef)
-		if err != nil && !notFound(err) {
-			return err
-		}
-		q := quota{Days: map[string]int64{}}
-		if err == nil {
-			if err := doc.DataTo(&q); err != nil {
+		if limit != nil {
+			if err := chargeUpload(tx, base, size, *limit, now); err != nil {
 				return err
 			}
-			if q.Days == nil {
-				q.Days = map[string]int64{}
-			}
-		}
-		var total int64
-		for key, value := range q.Days {
-			d, parseErr := strconv.ParseInt(key, 10, 64)
-			if parseErr != nil || d > day || value < 0 {
-				return ErrInvalid
-			}
-			if d < day-9 {
-				delete(q.Days, key)
-			} else {
-				if total > 1<<63-1-value {
-					return ErrInvalid
-				}
-				total += value
-			}
-		}
-		charge := reservationCharge(size)
-		if total > limit-charge {
-			return ErrQuota
-		}
-		q.Days[strconv.FormatInt(day, 10)] += charge
-		if err := tx.Set(quotaRef, q); err != nil {
-			return err
 		}
 		result = created
 		return tx.Set(reservationRef, created)
 	})
 	return result, err
+}
+
+func chargeUpload(tx *firestore.Transaction, repo *firestore.DocumentRef, size, limit int64, now time.Time) error {
+	ref := repo.Collection("quota").Doc("uploads")
+	doc, err := tx.Get(ref)
+	if err != nil && !notFound(err) {
+		return err
+	}
+	var q quota
+	if err == nil {
+		if err := doc.DataTo(&q); err != nil {
+			return err
+		}
+	}
+	if q.Days == nil {
+		q.Days = map[string]int64{}
+	}
+	day := now.Unix() / 86400
+	var total int64
+	for key, value := range q.Days {
+		d, parseErr := strconv.ParseInt(key, 10, 64)
+		if parseErr != nil || d > day || value < 0 {
+			return ErrInvalid
+		}
+		if d < day-9 {
+			delete(q.Days, key)
+		} else {
+			if total > 1<<63-1-value {
+				return ErrInvalid
+			}
+			total += value
+		}
+	}
+	charge := reservationCharge(size)
+	if total > limit-charge {
+		return ErrQuota
+	}
+	q.Days[strconv.FormatInt(day, 10)] += charge
+	return tx.Set(ref, q)
 }
 
 func (s *Firestore) Reservation(ctx context.Context, repo, hash string, now time.Time) (UploadReservation, error) {

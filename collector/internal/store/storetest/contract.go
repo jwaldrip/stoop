@@ -157,10 +157,6 @@ func Run(t *testing.T, s store.Store) {
 		}
 	}
 	f := store.Filter{PKey: "project", Source: store.CI, Days: []string{"2026-12-02"}}
-	count, err := s.Count(ctx, f)
-	if err != nil || count != 32 {
-		t.Fatalf("count=%d err=%v", count, err)
-	}
 	agg, err := s.Aggregate(ctx, f)
 	if err != nil || agg.Jobs != 32 || agg.Counters.Checks != 32 {
 		t.Fatalf("aggregate=%+v err=%v", agg, err)
@@ -304,10 +300,6 @@ func Run(t *testing.T, s store.Store) {
 		{store.Filter{PKey: "first", Source: store.CI, Days: dates}, 3},
 		{store.Filter{PKey: "other", Source: store.CI, Days: dates}, 0},
 	} {
-		count, err := s.Count(ctx, tc.filter)
-		if err != nil || count != tc.want {
-			t.Fatalf("count for %+v = %d, %v; want %d", tc.filter, count, err, tc.want)
-		}
 		aggregate, err := s.Aggregate(ctx, tc.filter)
 		if err != nil || aggregate.Jobs != tc.want || aggregate.JobsSkipping != tc.want || aggregate.Counters.Checks != tc.want {
 			t.Fatalf("aggregate for %+v = %+v, %v; want %d skipping jobs and checks", tc.filter, aggregate, err, tc.want)

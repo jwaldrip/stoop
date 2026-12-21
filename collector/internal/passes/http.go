@@ -33,7 +33,7 @@ type Handler struct {
 	Verifier   Verifier
 	Index      Index
 	Blobs      Blobs
-	Allowlist  map[string]int64
+	Allowlist  map[string]*int64 // A present tenant with a nil limit has no byte quota.
 	Now        func() time.Time
 	pause      func(context.Context, time.Duration) error
 	mu         sync.Mutex
@@ -88,7 +88,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusNotFound, "tenant")
 		return
 	}
-	if quota <= 0 {
+	if quota != nil && *quota <= 0 {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
@@ -599,7 +599,7 @@ func (h *Handler) verifyProof(ctx context.Context, repo string, env *Envelope) e
 	return nil
 }
 
-func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Request, repo string, quota int64, origin Origin, now time.Time) {
+func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Request, repo string, quota *int64, origin Origin, now time.Time) {
 	method := http.MethodPost
 	if r.URL.Path == "/v1/passes" {
 		method = http.MethodPut

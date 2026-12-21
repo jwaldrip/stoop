@@ -773,6 +773,20 @@ impl<F: FnMut(&str) -> Result<Value, String>> Pages for F {
     }
 }
 
+struct HistoryScope<'a> {
+    budget: &'a Budget,
+    eligible: Option<&'a BTreeSet<&'a str>>,
+}
+
+impl Budget {
+    fn history_scope<'a>(&'a self, eligible: Option<&'a BTreeSet<&'a str>>) -> HistoryScope<'a> {
+        HistoryScope {
+            budget: self,
+            eligible: eligible.filter(|names| self.managed && !names.is_empty()),
+        }
+    }
+}
+
 struct GitHubPages<'a> {
     budget: &'a Budget,
     deadline: Instant,
@@ -800,6 +814,7 @@ pub(crate) fn recent(
     max_age: u64,
     deadline: Instant,
     budget: &Budget,
+    eligible: Option<&std::collections::BTreeSet<&str>>,
 ) -> Result<Vec<PastJob>, String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -811,7 +826,7 @@ pub(crate) fn recent(
         current_run,
         max_age,
         now,
-        budget.managed,
+        budget.history_scope(eligible),
         GitHubPages { budget, deadline },
     )
 }
@@ -822,9 +837,10 @@ fn recent_with(
     current_run: u64,
     max_age: u64,
     now: u64,
-    managed: bool,
+    scope: HistoryScope<'_>,
     mut fetch: impl Pages,
 ) -> Result<Vec<PastJob>, String> {
+    let managed = scope.budget.managed;
     if !valid_repo(repo) || !valid_workflow(workflow) || current_run == 0 {
         return Err("Invalid GitHub history request".into());
     }
@@ -939,6 +955,13 @@ fn recent_with(
             let mut fetched = 0usize;
             let mut expected: Option<usize> = None;
             let mut all_idle = true;
+            let mut planned_idle = true;
+            let mut observe = |name: &str, idle: bool| {
+                all_idle &= idle;
+                if !idle && planned_idle {
+                    planned_idle = scope.eligible.is_some_and(|names| !names.contains(name));
+                }
+            };
             let width = jobs_per_page(attempt);
             let job_path = |page| {
                 format!(
@@ -996,9 +1019,10 @@ fn recent_with(
                     // Skipped matrices can share an unevaluated name. Their IDs still
                     // count for pagination, but none can supply execution evidence.
                     if status == "completed" && job_conclusion == "skipped" {
-                        all_idle &= job
+                        let idle = job
                             .get("steps")
                             .is_none_or(|steps| steps.as_array().is_some_and(Vec::is_empty));
+                        observe(name, idle);
                         continue;
                     }
                     let steps = job
@@ -1033,7 +1057,7 @@ fn recent_with(
                         && steps_success
                         && !step_names.is_empty();
                     let inert = attempt == 1 && super::cancelled_before_assignment(job);
-                    all_idle &= inert;
+                    observe(name, inert);
                     out.push(PastJob {
                         run_id: id,
                         attempt,
@@ -1087,9 +1111,12 @@ fn recent_with(
                 cancelled_rerun = true;
                 continue;
             }
-            // Give back a slot only after checking every page and the final
-            // identity. Even one started job counts, regardless of its name.
-            if all_idle && fetched > 0 && idle_runs < MAX_SOURCE_RUNS {
+            // Charge every page and the final identity before deciding. Only
+            // discount unrelated work while history has used less than half
+            // the cap. Keep every row for the planner's later veto checks.
+            let idle = all_idle
+                || (planned_idle && scope.budget.history.get() < scope.budget.cap.div_ceil(2));
+            if idle && fetched > 0 && idle_runs < MAX_SOURCE_RUNS {
                 idle_runs += 1;
                 continue;
             }
@@ -1680,10 +1707,22 @@ mod tests {
         age: u64,
         managed: bool,
     ) -> Result<Vec<PastJob>, String> {
-        recent_with(REPO, WORKFLOW, 99, age, NOW, managed, |path: &str| {
-            f.get(path)
-                .cloned()
-                .ok_or_else(|| "fixture missing".to_owned())
+        run_scoped(f, age, &Budget::with_cap(managed, 400), None)
+    }
+
+    fn run_scoped(
+        f: &HashMap<String, Value>,
+        age: u64,
+        budget: &Budget,
+        eligible: Option<&BTreeSet<&str>>,
+    ) -> Result<Vec<PastJob>, String> {
+        let scope = budget.history_scope(eligible);
+        recent_with(REPO, WORKFLOW, 99, age, NOW, scope, |path: &str| {
+            budget.request(|| {
+                f.get(path)
+                    .cloned()
+                    .ok_or_else(|| "fixture missing".to_owned())
+            })
         })
     }
 
@@ -2029,7 +2068,8 @@ mod tests {
         .unwrap();
         let calls = Cell::new(0);
         let f = pr_fixture();
-        let result = recent_with(REPO, WORKFLOW, 99, 100_000, NOW, true, |endpoint: &str| {
+        let scope = budget.history_scope(None);
+        let result = recent_with(REPO, WORKFLOW, 99, 100_000, NOW, scope, |endpoint: &str| {
             budget.request(|| {
                 calls.set(calls.get() + 1);
                 f.get(endpoint)
@@ -2335,7 +2375,9 @@ mod tests {
                 calls: &mut calls,
                 omit_last: false,
             };
-            let rows = recent_with(REPO, WORKFLOW, 99, 100_000, NOW, managed, reader).unwrap();
+            let budget = Budget::with_cap(managed, 400);
+            let scope = budget.history_scope(None);
+            let rows = recent_with(REPO, WORKFLOW, 99, 100_000, NOW, scope, reader).unwrap();
             let mut expected = vec![vec![page_path(1)]];
             expected.extend(tail);
             expected.push(vec![format!("/repos/{REPO}/actions/runs/10")]);
@@ -2362,7 +2404,9 @@ mod tests {
                 calls: &mut calls,
                 omit_last: bad_page.is_none(),
             };
-            let error = recent_with(REPO, WORKFLOW, 99, 100_000, NOW, true, reader).unwrap_err();
+            let budget = Budget::with_cap(true, 400);
+            let scope = budget.history_scope(None);
+            let error = recent_with(REPO, WORKFLOW, 99, 100_000, NOW, scope, reader).unwrap_err();
             if bad_page.is_some() {
                 assert_eq!(error, "Inconsistent GitHub job");
             } else {
@@ -2783,6 +2827,12 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].name, "other");
             assert!(rows[0].success);
+            let eligible = BTreeSet::from(["test (linux)"]);
+            let budget = Budget::with_cap(true, 400);
+            let scoped = run_scoped(&omitted, 100_000, &budget, Some(&eligible)).unwrap();
+            assert_eq!(scoped.len(), 1);
+            assert_eq!((scoped[0].run_id, scoped[0].attempt), (11, attempt));
+            assert!(scoped[0].success);
 
             let mut missing_steps = f.clone();
             missing_steps.get_mut(&path).unwrap()["jobs"][0]
@@ -2843,10 +2893,9 @@ mod tests {
         assert_eq!(result[0].run_id, 10);
     }
 
-    #[test]
-    fn a_started_job_in_a_cancelled_run_counts_even_when_its_name_differs() {
-        let mut f = cancelled_prefix(8, 1);
-        for id in 11..19 {
+    fn setup_prefix(count: u64) -> HashMap<String, Value> {
+        let mut f = cancelled_prefix(count, 1);
+        for id in 11..11 + count {
             let path =
                 format!("/repos/{REPO}/actions/runs/{id}/attempts/1/jobs?per_page=50&page=1");
             let page = f.get_mut(&path).unwrap();
@@ -2857,11 +2906,114 @@ mod tests {
                 "steps":[{"number":1,"name":"checkout","status":"completed","conclusion":"success"}]
             }));
         }
+        f
+    }
+
+    #[test]
+    fn a_started_job_in_a_cancelled_run_counts_even_when_its_name_differs() {
+        let f = setup_prefix(8);
         let result = run_managed(&f, 100_000, true).unwrap();
         assert_eq!(result.len(), 16);
         assert_eq!(result.iter().filter(|job| job.inert).count(), 8);
         assert_eq!(result.iter().filter(|job| job.name == "setup").count(), 8);
         assert!(result.iter().all(|job| job.run_id != 10));
+    }
+
+    #[test]
+    fn only_managed_plans_with_named_legs_can_discount_started_setup_jobs() {
+        let f = setup_prefix(8);
+        let eligible = BTreeSet::from(["test (linux)"]);
+        let budget = Budget::with_cap(true, 400);
+        let rows = run_scoped(&f, 100_000, &budget, Some(&eligible)).unwrap();
+        assert_eq!(rows.len(), 17);
+        for pair in rows[..16].chunks_exact(2) {
+            assert!(pair[0].inert);
+            assert_eq!(pair[1].name, "setup");
+            assert!(!pair[1].inert && !pair[1].success);
+        }
+        assert_eq!((rows[16].run_id, rows[16].success), (10, true));
+
+        for (managed, names) in [
+            (false, eligible),
+            (true, BTreeSet::new()),
+            (true, BTreeSet::from(["test (linux)", "setup"])),
+        ] {
+            let budget = Budget::with_cap(managed, 400);
+            let rows = run_scoped(&f, 100_000, &budget, Some(&names)).unwrap();
+            assert_eq!(rows.len(), 16);
+            assert!(rows.iter().all(|job| job.run_id != 10));
+        }
+    }
+
+    #[test]
+    fn a_started_planned_leg_on_a_later_page_spends_the_slot() {
+        let mut f = setup_prefix(8);
+        for id in 11..19 {
+            let path =
+                format!("/repos/{REPO}/actions/runs/{id}/attempts/1/jobs?per_page=50&page=1");
+            f.get_mut(&path).unwrap()["total_count"] = json!(3);
+            let mut started = unstarted_job();
+            started["id"] = json!(300 + id);
+            started["run_id"] = json!(id);
+            started["name"] = json!("test (mac)");
+            started["runner_id"] = json!(42);
+            f.insert(
+                path.replace("page=1", "page=2"),
+                json!({"total_count":3,"jobs":[started]}),
+            );
+        }
+        let eligible = BTreeSet::from(["test (linux)", "test (mac)"]);
+        let budget = Budget::with_cap(true, 400);
+        let rows = run_scoped(&f, 100_000, &budget, Some(&eligible)).unwrap();
+        assert_eq!(rows.len(), 24);
+        assert!(rows.iter().all(|row| row.run_id != 10));
+        for run in rows.chunks_exact(3) {
+            assert_eq!(run[2].name, "test (mac)");
+            assert!(!run[2].inert && !run[2].success);
+        }
+    }
+
+    #[test]
+    fn only_skipped_planned_legs_without_steps_are_idle() {
+        for (steps, reaches_source) in [
+            (json!([]), true),
+            (Value::Null, false),
+            (json!({}), false),
+            (json!([{"number":1}]), false),
+        ] {
+            let mut f = setup_prefix(8);
+            for id in 11..19 {
+                let path =
+                    format!("/repos/{REPO}/actions/runs/{id}/attempts/1/jobs?per_page=50&page=1");
+                let skipped = &mut f.get_mut(&path).unwrap()["jobs"][0];
+                skipped["conclusion"] = json!("skipped");
+                skipped["steps"] = steps.clone();
+            }
+            let eligible = BTreeSet::from(["test (linux)"]);
+            let budget = Budget::with_cap(true, 400);
+            let rows = run_scoped(&f, 100_000, &budget, Some(&eligible)).unwrap();
+            assert_eq!(rows.iter().any(|r| r.run_id == 10), reaches_source);
+            assert!(rows.iter().all(|r| r.name == "setup" || r.run_id == 10));
+        }
+    }
+
+    #[test]
+    fn scoped_idle_slots_use_the_post_identity_history_budget_and_stop_at_sixteen() {
+        let eligible = BTreeSet::from(["test (linux)"]);
+        // Four initial reads and two per run put the eighth decision at 20 GETs.
+        for (count, cap, reaches_source, reads) in [
+            (15, 40, false, 34),
+            (15, 41, true, 36),
+            (16, 400, false, 36),
+        ] {
+            let budget = Budget::with_cap(true, cap);
+            let rows = run_scoped(&setup_prefix(count), 100_000, &budget, Some(&eligible)).unwrap();
+            assert_eq!(rows.iter().any(|r| r.run_id == 10), reaches_source);
+            assert_eq!(budget.history.get(), reads);
+        }
+        let budget = Budget::with_cap(true, 40);
+        let rows = run_scoped(&cancelled_prefix(15, 1), 100_000, &budget, Some(&eligible)).unwrap();
+        assert!(rows.iter().any(|r| r.run_id == 10 && r.success));
     }
 
     #[test]

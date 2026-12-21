@@ -7,7 +7,6 @@ import (
 
 	"github.com/jwaldrip/stoop/collector/internal/ciauth"
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
-	"github.com/jwaldrip/stoop/collector/internal/passes"
 )
 
 func TestRepositoryQuotas(t *testing.T) {
@@ -15,11 +14,15 @@ func TestRepositoryQuotas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := parseRepositories(`{"1278135054":null,"1461965814":2147483648}`, verifier)
-	if err != nil || got["1278135054"] != passes.RepoQuota || got["1461965814"] != 2147483648 {
+	got, err := parseRepositories(`{"42":null,"43":2147483648}`, verifier)
+	if q, ok := got["42"]; err != nil || !ok || q != nil || got["43"] == nil || *got["43"] != 2147483648 {
 		t.Fatalf("quotas=%v err=%v", got, err)
 	}
-	for _, raw := range []string{`{}`, `{"0":null}`, `{"01":null}`, `{"123":0}`, `{"123":-1}`, `{"123":1.5}`, `{"123":9223372036854775808}`, `{"123":null,"123":null}`, `{"123":null} trailing`, `[]`} {
+	for _, raw := range []string{
+		`{}`, `{"0":null}`, `{"01":null}`, `{"123":0}`, `{"123":-1}`, `{"123":1.5}`,
+		`{"123":1.0}`, `{"123":1e2}`, `{"123":"1"}`, `{"123":false}`, `{"123":{}}`,
+		`{"123":9223372036854775808}`, `{"123":null,"123":null}`, `{"123":null} trailing`, `[]`,
+	} {
 		if _, err := parseRepositories(raw, verifier); err == nil {
 			t.Errorf("accepted %s", raw)
 		}
@@ -39,27 +42,29 @@ func TestReadConfigLoadsRepositoryAllowances(t *testing.T) {
 		"GOOGLE_CLOUD_PROJECT": "test-project", "FIRESTORE_DATABASE": "(default)",
 		"PASSES_BUCKET": "test-passes", "PASSES_ORIGIN": "https://passes.invalid",
 		"PASSES_ACCOUNT": "run@example.invalid", "PASSES_ENABLED": "true", "PORT": "8080",
-		"PASSES_REPOSITORIES": `{"1278135054":null,"1461965814":2147483648}`,
+		"PASSES_REPOSITORIES": `{"42":null,"43":2147483648}`,
 	} {
 		t.Setenv(name, value)
 	}
 	t.Setenv("PASSES_SEALED", "true")
 	cfg, err := readConfig()
-	if err != nil || !cfg.enabled || !cfg.sealed || cfg.repositories["1278135054"] != passes.RepoQuota || cfg.repositories["1461965814"] != 2147483648 {
+	if q, ok := cfg.repositories["42"]; err != nil || !cfg.enabled || !cfg.sealed || !ok || q != nil || cfg.repositories["43"] == nil || *cfg.repositories["43"] != 2147483648 {
 		t.Fatalf("config=%+v err=%v", cfg, err)
 	}
-	if cfg.requestsPerSecond != 10 {
-		t.Fatalf("self-hosted rate: %d", cfg.requestsPerSecond)
+	if cfg.requestsPerSecond != 0 {
+		t.Fatalf("unexpected request limit: %d", cfg.requestsPerSecond)
 	}
-	for _, rate := range []string{"", "-1", "0", "31", "30.1", "NaN"} {
+	for _, rate := range []string{"", "-1", "0", "31", "1.0", "30.1", `"1"`, "x", "NaN"} {
 		t.Setenv("PASSES_REQUESTS_PER_SECOND", rate)
 		if _, err := readConfig(); err == nil {
 			t.Errorf("accepted invalid request rate %q", rate)
 		}
 	}
-	t.Setenv("PASSES_REQUESTS_PER_SECOND", "30")
-	if managed, err := readConfig(); err != nil || managed.requestsPerSecond != 30 {
-		t.Fatalf("managed rate: %d, err: %v", managed.requestsPerSecond, err)
+	for raw, want := range map[string]int{"1": 1, "30": 30} {
+		t.Setenv("PASSES_REQUESTS_PER_SECOND", raw)
+		if configured, err := readConfig(); err != nil || configured.requestsPerSecond != want {
+			t.Fatalf("rate %s: %d, err: %v", raw, configured.requestsPerSecond, err)
+		}
 	}
 	if cfg.idle != 7*24*time.Hour {
 		t.Fatalf("default idle window: %v", cfg.idle)
@@ -82,7 +87,7 @@ func TestReadConfigLoadsRepositoryAllowances(t *testing.T) {
 	if cfg, err := readConfig(); err != nil || cfg.sealed {
 		t.Fatalf("plain mode rejected: %v", err)
 	}
-	t.Setenv("PASSES_REPOSITORIES", `{"1278135054":0}`)
+	t.Setenv("PASSES_REPOSITORIES", `{"42":0}`)
 	if _, err := readConfig(); err == nil {
 		t.Fatal("accepted a nonpositive quota")
 	}

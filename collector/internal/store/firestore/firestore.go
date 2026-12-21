@@ -433,38 +433,6 @@ func agg(ctx context.Context, q firestore.Query, names []string) (map[string]int
 	return m, class(err)
 }
 
-func (s *Store) Count(ctx context.Context, f store.Filter) (int64, error) {
-	if len(f.Days) > 30 {
-		return 0, store.ErrBadDoc
-	}
-	if len(f.Days) > 15 {
-		left, right := f, f
-		left.Days, right.Days = f.Days[:15], f.Days[15:]
-		a, err := s.Count(ctx, left)
-		if err != nil {
-			return 0, err
-		}
-		b, err := s.Count(ctx, right)
-		if err != nil {
-			return 0, err
-		}
-		return addCount(a, b)
-	}
-	q, err := s.query(f)
-	if err != nil {
-		return 0, err
-	}
-	m, err := agg(ctx, q, nil)
-	if err != nil {
-		return 0, err
-	}
-	n, ok := intField(m, "jobs")
-	if !ok {
-		return 0, store.ErrBadDoc
-	}
-	return n, nil
-}
-
 func maximum(ctx context.Context, tx *firestore.Transaction, q firestore.Query, name string) (int64, error) {
 	docs, err := tx.Documents(q.OrderBy(name, firestore.Desc).Limit(1)).GetAll()
 	if err != nil {
