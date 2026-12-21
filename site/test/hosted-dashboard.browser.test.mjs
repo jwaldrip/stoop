@@ -331,6 +331,56 @@ const EDGE = {
   onTheEdge: edge(7300000005, FIRST * 86400, 55000),
 };
 const EDGES = [EDGE.tomorrow, EDGE.today, EDGE.first, EDGE.before].sort(newest);
+// Attempts of every kind that can start inside the window. The line for the window counts only an attempt with
+// a command that has both timings, and says how many it left out, so each kind is here:
+// - a run the reporter could pair, with a Saved of its own (edge above);
+// - a run whose comparison holds only commands without both timings, as the reporter emits when none has a pair
+//   (src/report/savings.rs: matched 0, unmatched N): the attempt's own page says "Not measured";
+// - a run whose commands all ran, so Full and Stooped are the same: a measured zero, which is not unmeasured;
+// - a version 1 record and a version 2 record that carries no comparison: no timings at all.
+const inWindow = (day, secs = 3600) => (FIRST + day) * 86400 + secs;
+const unpairedRun = (id, start) => record({
+  id, start, ref: "branch", event: "push", workflowId: 101, branch: "main", workflow: "CI",
+  totals: { tracked: 1, commands: 3, lookup_ms: 90, runner_ms: 600000 }, savings: { unknown: 3 }, price: { share: 1, rate: 2000 },
+  commands: [0, 1, 2].map((n) => ({ cmd: digest(9100 + n), decision: "unknown", ms: null, lookup_ms: null, prior_ms: null })),
+});
+const zeroRun = (id, start) => record({
+  id, start, ref: "branch", event: "push", workflowId: 101, branch: "main", workflow: "CI",
+  totals: { tracked: 1, commands: 1, ran: 1, command_ms: 5000, lookup_ms: 40, runner_ms: 600000 }, price: { share: 1, rate: 2000 },
+  commands: [{ cmd: digest(9200), decision: "run", ms: 5000, lookup_ms: 40, prior_ms: null }],
+});
+const olderRun = (id, start) => record({
+  id, start, ref: "branch", event: "push", workflowId: 101, branch: "main", workflow: "CI",
+  totals: { tracked: 1, commands: 2, skipped: 1, ran: 1, command_ms: 4000, lookup_ms: 50, runner_ms: 300000 }, savings: { post_launch_ms: 77000 },
+});
+const bareRun = (id, start) => record({
+  id, start, ref: "branch", event: "push", workflowId: 101, branch: "main", workflow: "CI",
+  totals: { tracked: 1, commands: 2, ran: 2, command_ms: 4000, lookup_ms: 50, runner_ms: 300000 }, price: { share: 1, rate: 2000 }, compare: false,
+});
+const MIX = {
+  paired: [edge(7400000001, inWindow(5), 22000), edge(7400000002, inWindow(20), 33000)],
+  unpaired: [unpairedRun(7400000003, inWindow(10)), unpairedRun(7400000004, inWindow(11, 7200))],
+  older: olderRun(7400000005, inWindow(12)),
+  bare: bareRun(7400000006, inWindow(14)),
+  zero: zeroRun(7400000007, inWindow(7)),
+  before: edge(7400000008, FIRST * 86400 - 3600, 44000),
+  tomorrow: edge(7400000009, (TODAY + 1) * 86400 + 60, 11000),
+};
+const windowPage = (...rows) => page(rows.flat().sort(newest), null);
+// A workflow name and a branch search of 80 characters with no place to break them.
+const LONG = `LongNameWithoutBreaks${"x".repeat(59)}`;
+const longRun = (id, start, saved, workflowId, workflow, branch) => record({
+  id, start, ref: "branch", event: "push", workflowId, branch, workflow,
+  totals: { tracked: 1, commands: 4, skipped: 2, ran: 2, command_ms: 20000, lookup_ms: 100, runner_ms: 600000 },
+  savings: { post_launch_ms: saved }, price: { share: 1, rate: 2000 },
+});
+// Two pages whose breakdown changes order: the first puts CI ahead of Release, the second adds so much to Release
+// that it leads, so the line for CI moves from the first place to the second while the pages load.
+const FLIP = [
+  [longRun(7600000001, inWindow(25), 20000, 101, "CI", "main"), longRun(7600000002, inWindow(24), 10000, 202, "Release", "main")],
+  [longRun(7600000003, inWindow(10), 60000, 202, "Release", "main"), longRun(7600000004, inWindow(9), 5000, 202, "Release", "main")],
+];
+const flipPage = (i) => page(FLIP[i].slice().sort(newest), i === 0 ? "f1" : null);
 const FIXTURES = {
   history: page(PAGE1, NEXT),
   current: page(CURRENT, null),
@@ -346,14 +396,34 @@ const FIXTURES = {
   paged: chainPage(0),
   privatePaged: page(PRIVATE_CHAIN[0], "p1", { mode: "private" }),
   endless: endlessPage(0),
-  // Everything the report keeps is loaded.
+  // The oldest page was reached.
   windowAll: page(EDGES, null),
-  // More is left, but one attempt started before the window, and the report lists newest first.
+  // More is left, but one attempt started before the window, and the report lists newest first: held attempts
+  // that reach past the window do not make it shown, since the pages are read one at a time.
   windowOlder: page(EDGES, "w1"),
   // More is left, and the oldest attempt held started inside the window.
   windowRecent: page(EDGES.filter((r) => r !== EDGE.before), "w1"),
   // More is left, and the oldest attempt held started on the window's first second.
   windowEdge: page([EDGE.today, EDGE.onTheEdge].sort(newest), "w1"),
+  // Two attempts with a measurement, three without, one before the window and one after it.
+  windowMixed: windowPage(MIX.paired, MIX.unpaired, MIX.older, MIX.before, MIX.tomorrow),
+  // Two with a measurement, one whose comparison holds nothing paired, and a version 2 record that carries no
+  // comparison at all.
+  windowBare: windowPage(MIX.paired, MIX.unpaired[0], MIX.bare, MIX.before),
+  // No attempt in the window has a command with both timings: three kinds of attempt, none of them measured.
+  windowUnmeasured: windowPage(MIX.unpaired, MIX.older, MIX.bare, MIX.before),
+  // A measured zero.
+  windowZero: windowPage(MIX.zero, MIX.before),
+  // A measured zero beside one attempt without timings.
+  windowZeroMixed: windowPage(MIX.zero, MIX.unpaired[0], MIX.before),
+  // One attempt only, without timings.
+  windowOneUnmeasured: windowPage(MIX.unpaired[0]),
+  // Attempts only before the window.
+  windowOnlyBefore: windowPage(MIX.before),
+  // The breakdown changes order as the second page arrives.
+  flip: flipPage(0),
+  // Long names in the filters.
+  longNames: windowPage(longRun(7500000001, inWindow(4), 12000, 505, LONG, LONG), longRun(7500000002, inWindow(9), 15000, 505, LONG, LONG), longRun(7500000003, inWindow(6), 9000, 101, "CI", "main")),
 };
 const keyOf = (r) => `${r.run.id}/${r.run.attempt}`;
 // Saved counts only measured records, version 2 with Full and Stooped; older records are left out.
@@ -558,7 +628,23 @@ const scopeOf = (cdp) => run(cdp, () => document.getElementById("scope").textCon
 const coversOf = (cdp) => run(cdp, () => [...document.querySelectorAll(".covers")].map((p) => [p.parentElement.id, p.textContent]));
 const coverageOf = (cdp) => run(cdp, () => document.getElementById("coverage").textContent);
 const buttonsOf = (cdp) => run(cdp, () => [...document.querySelectorAll("#coverage button")].map((b) => b.textContent));
-const complete = (cdp) => until(cdp, () => /Coverage: complete/.test(document.getElementById("scope").textContent));
+// What the page says once the last page is in: how far back it loaded, and that it cannot promise more. The
+// history cursor reads each page on its own, so an attempt published while the pages load can be in none of them.
+const OLDEST = "Coverage: loaded to the oldest page; attempts published since this page opened may not be included.";
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const oldestReached = (cdp) => until(cdp, () => /Coverage: loaded to the oldest page/.test(document.getElementById("scope").textContent));
+// The controls' own line under the overview, once everything is loaded.
+const BACK_TO_OLDEST = "All pages are loaded, back to the oldest (reports keep 90 days). Attempts published since this page opened may not be included.";
+// Text that leaves its box (a headline cut off by the band, a statement past the screen), measured as the
+// text's own extent against its element and the viewport, for the elements that name the filters.
+const spill = (cdp, selector) => run(cdp, (s) => [...document.querySelectorAll(s)].filter((el) => el.getClientRects().length).map((el) => {
+  const box = el.getBoundingClientRect();
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  const text = range.getBoundingClientRect();
+  return { what: el.id || `${el.tagName.toLowerCase()}.${el.className}`, textRight: Math.round(text.right), boxRight: Math.round(box.right), screen: document.documentElement.clientWidth, over: el.scrollWidth - el.clientWidth };
+}).filter((m) => m.textRight > m.boxRight + 0.5 || m.textRight > m.screen + 0.5 || m.over > 1), selector);
+const windowLines = (cdp) => run(cdp, () => [...document.querySelectorAll("#window p")].map((p) => p.textContent));
 // Everything a reader can read: the page's text, and its titles, labels and alternative text.
 const wordsOf = (cdp) => run(cdp, () => {
   const out = [document.title];
@@ -850,7 +936,7 @@ test("older pages load by themselves through data.json, and each attempt counts 
   assert.ok(realized(everything) !== realized(PAGE1));
   assert.deepEqual([s.Energy[0], s.Carbon[0]], [kwhText(kwhOf(realized(everything))), co2Text(kwhOf(realized(everything)) * GRID_G)]);
   assert.equal(await run(cdp, () => document.querySelector("#coverage button")), null, "no more pages to load");
-  assert.match(await coverageOf(cdp), /124 run attempts loaded, newest first\. That is every attempt the report keeps/);
+  assert.equal(await coverageOf(cdp), `124 run attempts loaded, newest first. ${BACK_TO_OLDEST} Newest page as JSON`);
   assert.equal(asked.length, 1);
   assert.equal(asked[0].method, "GET");
   // The older rows' missing workflow names fall back to the name the newer rows carry.
@@ -859,7 +945,7 @@ test("older pages load by themselves through data.json, and each attempt counts 
   await clean(cdp, problems, logged, requests, [`${HISTORY}/data.json`]);
 });
 
-test("every older page loads on its own, one request at a time, and the headline says complete with the exact count", async () => {
+test("every older page loads on its own, one request at a time, and the headline says how far back it loaded, with the exact count", async () => {
   const asked = [];
   const answer = (request) => {
     const i = chainIndex(request.url);
@@ -879,34 +965,39 @@ test("every older page loads on its own, one request at a time, and the headline
   assert.doesNotMatch(await wordsOf(cdp), NET);
   await shot(cdp, "history-loading");
   await run(cdp, () => window.__release());
-  await complete(cdp);
+  await oldestReached(cdp);
   await quiet();
   assert.deepEqual(asked, [1, 2, 3, 4, 5, 6], "each older page once, in order");
   assert.deepEqual(await flightOf(cdp), { now: 0, most: 1, asked: [1, 2, 3, 4, 5, 6].map((i) => `${PATH}/data.json?before=p${i}`) }, "never two requests at once");
-  assert.match(await scopeOf(cdp), /^124 run attempts started from .+ to .+ 2026 \(UTC\)\. No filters: all branches and workflows\. Coverage: complete, every attempt the report keeps\. Gross: Stoop's own checking, restoring and replay time is not taken off\./);
+  assert.match(await scopeOf(cdp), new RegExp(`^124 run attempts started from .+ to .+ 2026 \\(UTC\\)\\. No filters: all branches and workflows\\. ${escapeRe(OLDEST)} Gross: Stoop's own checking, restoring and replay time is not taken off\\.`));
   // Every block of totals carries the same statement of what it covers, and the headline says it first.
   const covers = await coversOf(cdp);
   assert.deepEqual(covers.map(([block]) => block), ["statement", "where", "trend", "worth"]);
   assert.ok(covers.every(([, words]) => words === covers[0][1]), JSON.stringify(covers));
-  assert.match(covers[0][1], /^124 run attempts started from .+ to .+ 2026 \(UTC\)\. No filters: all branches and workflows\. Coverage: complete, every attempt the report keeps\.$/);
+  assert.match(covers[0][1], new RegExp(`^124 run attempts started from .+ to .+ 2026 \\(UTC\\)\\. No filters: all branches and workflows\\. ${escapeRe(OLDEST)}$`));
   assert.ok((await scopeOf(cdp)).startsWith(covers[0][1]));
-  assert.equal(await exactOf(cdp, "#saved"), realized(ALL), "the headline totals every attempt the report keeps");
+  // Nothing says complete, and nothing says every attempt: only how far back it loaded, and what that cannot promise.
+  assert.doesNotMatch(await wordsOf(cdp), /every attempt the report keeps|Coverage: complete|complete, every/i);
+  assert.equal(await exactOf(cdp, "#saved"), realized(ALL), "the headline totals the attempts loaded to the oldest page");
   assert.equal(await exactOf(cdp, ".tally .total .amt"), realized(ALL));
   assert.deepEqual((await keysShown(cdp)).sort(), ALL.map(keyOf).sort());
   assert.equal(await run(cdp, () => document.querySelectorAll("#coverage button").length), 0, "nothing is left to load");
-  assert.match(await coverageOf(cdp), /^124 run attempts loaded, newest first\. That is every attempt the report keeps/);
-  // The whole window is held now, so the last 30 UTC days show: the attempts that started on those dates.
+  assert.equal(await coverageOf(cdp), `124 run attempts loaded, newest first. ${BACK_TO_OLDEST} Newest page as JSON`);
+  // The oldest page was reached, so the last 30 UTC days show: the attempts that started on those dates, counted
+  // only where a command has both timings, with how many that is and how many were left out.
   const inside = ALL.filter((r) => Math.floor(r.run.started_at / 86400) >= FIRST && Math.floor(r.run.started_at / 86400) <= TODAY);
-  assert.ok(inside.length > 0 && inside.length < ALL.length, "the fixtures start both before and inside the window");
-  assert.equal(await msOf(cdp, "#window-saved"), realized(inside));
+  const paired = inside.filter((r) => r.comparison && r.comparison.matched > 0);
+  assert.ok(paired.length > 0 && paired.length < inside.length && inside.length < ALL.length, "the fixtures start before the window, and inside it with and without timings");
+  assert.equal(await msOf(cdp, "#window-saved"), realized(paired));
   const figure = await run(cdp, () => document.getElementById("window-saved").textContent);
-  assert.equal(await run(cdp, () => document.querySelector("#window p").textContent), `Last 30 UTC days, from 21 Nov to 20 Dec 2026: ${figure} saved, gross, across ${inside.length} run attempts.`);
+  const left = inside.length - paired.length;
+  assert.equal((await windowLines(cdp))[0], `Last 30 UTC days, from 21 Nov to 20 Dec 2026: ${figure} saved, gross, from ${paired.length} of ${inside.length} run attempts; ${left} ${left === 1 ? "has" : "have"} no command with both timings and ${left === 1 ? "is" : "are"} left out. No filters: all branches and workflows.`);
   assert.doesNotMatch(await wordsOf(cdp), NET);
   await clean(cdp, problems, logged, requests, [`${HISTORY}/data.json`]);
-  await shot(cdp, "history-complete");
+  await shot(cdp, "history-oldest-page");
 });
 
-test("the headline names the filters it covers, and says whether everything is loaded", async () => {
+test("the headline names the filters it covers, and says how far back the pages are loaded", async () => {
   const { cdp, problems, logged, requests } = await open(pages.history);
   assert.match(await scopeOf(cdp), /^84 run attempts started from .+ \(UTC\)\. No filters: all branches and workflows\. Coverage: partial: older attempts not loaded\. Gross: /);
   await setField(cdp, "#f-source", "pull_request");
@@ -990,7 +1081,7 @@ test("a refused cursor stops the loading at once, and Reload takes the newest pa
   // Reload starts again from the newest page, and older pages follow from it.
   state.refuse = false;
   await press(cdp, "#coverage button");
-  await complete(cdp);
+  await oldestReached(cdp);
   await quiet();
   assert.deepEqual(asked, [1, 2, 3, 0, 1, 2, 3, 4, 5, 6]);
   const fresh = [NEWER, ...CHAIN[0].slice(0, 19), ...CHAIN.slice(1).flat()];
@@ -1027,7 +1118,7 @@ test("a 429 stops the loading where it is, and the button asks again from there"
   // Asking again goes on from the same page, to the end.
   state.limited = false;
   await press(cdp, "#coverage button");
-  await complete(cdp);
+  await oldestReached(cdp);
   await quiet();
   assert.deepEqual(asked, [1, 2, 3, 3, 4, 5, 6]);
   assert.equal(await exactOf(cdp, "#saved"), realized(ALL));
@@ -1086,44 +1177,138 @@ test("loading on its own stops after 25 older pages, says so, and the button goe
   await clean(cdp, problems, logged, requests, [`${HISTORY}/data.json`]);
 });
 
-test("the last 30 UTC days show only when the whole window is held, on the README badge's own 30 dates", async () => {
-  const lines = (cdp) => run(cdp, () => [...document.querySelectorAll("#window p")].map((p) => p.textContent));
-  const WINDOW = "Last 30 UTC days, from 21 Nov to 20 Dec 2026: ";
-  const BADGE = "The README badge is a different measurement: saved time after Stoop's own overhead is taken off, from Stoop Metrics, over CI jobs only.";
+const WINDOW = "Last 30 UTC days, from 21 Nov to 20 Dec 2026: ";
+const NO_FILTERS = "No filters: all branches and workflows.";
+const BADGE = "The README badge is a different measurement: saved time after Stoop's own overhead is taken off, from Stoop Metrics, over CI jobs only.";
+
+test("the last 30 UTC days show only once the oldest page was reached, on the README badge's own 30 dates", async () => {
   // The window is the 30 dates that end today, and an attempt belongs to the day it started: a day and a
   // minute before the first date is outside it, and so is tomorrow.
   assert.equal(FIRST * 86400, Date.parse("2026-11-21T00:00:00Z") / 1000);
   assert.equal(realized([EDGE.today, EDGE.first]), 55000);
-  for (const name of ["windowAll", "windowOlder"]) {
-    const { cdp, problems, logged, requests } = await open(pages[name]);
-    assert.equal(await run(cdp, () => document.getElementById("window").hidden), false, name);
-    assert.deepEqual(await lines(cdp), [`${WINDOW}55 s saved, gross, across 2 run attempts.`, BADGE], name);
-    assert.equal(await msOf(cdp, "#window-saved"), 55000, name);
-    assert.equal(await exactOf(cdp, "#window-saved"), 55000, name);
-    assert.match(await scopeOf(cdp), name === "windowAll" ? /Coverage: complete, every attempt the report keeps\./ : /Coverage: partial: older attempts not loaded\./);
-    assert.doesNotMatch(await wordsOf(cdp), NET);
-    await clean(cdp, problems, logged, requests);
-  }
-  // Held attempts that cannot show nothing older is missing: the oldest started inside the window, or on its
-  // first second, where an unloaded attempt could share it.
-  for (const name of ["windowRecent", "windowEdge"]) {
+  const reached = await open(pages.windowAll);
+  assert.equal(await run(reached.cdp, () => document.getElementById("window").hidden), false);
+  assert.deepEqual(await windowLines(reached.cdp), [`${WINDOW}55 s saved, gross, from 2 run attempts. ${NO_FILTERS}`, BADGE]);
+  assert.equal(await msOf(reached.cdp, "#window-saved"), 55000);
+  assert.equal(await exactOf(reached.cdp, "#window-saved"), 55000);
+  assert.match(await scopeOf(reached.cdp), new RegExp(escapeRe(OLDEST)));
+  assert.doesNotMatch(await wordsOf(reached.cdp), NET);
+  await clean(reached.cdp, reached.problems, reached.logged, reached.requests);
+  // Before it was reached the page cannot say which of those dates it holds, however far back it has read:
+  // an attempt that started before the window is held, and it still does not show.
+  assert.ok(FIXTURES.windowOlder.rows.some((r) => r.run.started_at < FIRST * 86400));
+  for (const name of ["windowOlder", "windowRecent", "windowEdge", "history"]) {
     const { cdp } = await open(pages[name]);
     assert.equal(await run(cdp, () => document.getElementById("window").hidden), true, name);
-    assert.deepEqual(await lines(cdp), [], name);
+    assert.deepEqual(await windowLines(cdp), [], name);
+    assert.match(await scopeOf(cdp), /Coverage: partial: older attempts not loaded\./, name);
   }
-  // It follows the filters: the same attempts with a filter that keeps them, then one that keeps none.
-  const { cdp } = await open(pages.windowAll);
-  await setField(cdp, "#f-source", "branch");
-  assert.deepEqual(await lines(cdp), [`${WINDOW}55 s saved, gross, across 2 run attempts.`, BADGE]);
-  await setField(cdp, "#f-source", "merge_queue");
-  assert.deepEqual(await lines(cdp), [`${WINDOW}no run attempt matches the filters.`, BADGE]);
-  assert.match(await scopeOf(cdp), /Filters: Merge queue\./);
-  // The first page of the big history reaches back only as far as it does; a run's own page has none.
-  const first = await open(pages.history);
-  const oldest = Math.min(...PAGE1.map((r) => r.run.started_at));
-  assert.equal(await run(first.cdp, () => document.getElementById("window").hidden), !(oldest < FIRST * 86400));
+  // A run's own page has none.
   const single = await open(pages.single, `${HISTORY}/runs/${SINGLE.run.id}/attempts/1`);
   assert.equal(await run(single.cdp, () => document.getElementById("window").hidden), true);
+});
+
+test("the 30 day line follows the filters, and names them", async () => {
+  const { cdp } = await open(pages.windowAll);
+  await setField(cdp, "#f-source", "branch");
+  assert.deepEqual(await windowLines(cdp), [`${WINDOW}55 s saved, gross, from 2 run attempts. Filters: Branches.`, BADGE]);
+  await setField(cdp, "#f-source", "merge_queue");
+  assert.deepEqual(await windowLines(cdp), [`${WINDOW}no run attempt matches the filters. Filters: Merge queue.`, BADGE]);
+  assert.match(await scopeOf(cdp), /Filters: Merge queue\./);
+  await setField(cdp, "#f-source", "all");
+  await setField(cdp, "#f-query", "mai");
+  assert.deepEqual(await windowLines(cdp), [`${WINDOW}55 s saved, gross, from 2 run attempts. Filters: “mai”.`, BADGE]);
+  await setField(cdp, "#f-query", "");
+  assert.deepEqual(await windowLines(cdp), [`${WINDOW}55 s saved, gross, from 2 run attempts. ${NO_FILTERS}`, BADGE]);
+  // With no attempt in the window at all, it says so, not that none was measured.
+  const none = await open(pages.windowOnlyBefore);
+  assert.deepEqual(await windowLines(none.cdp), [`${WINDOW}no run attempts started. ${NO_FILTERS}`, BADGE]);
+});
+
+test("the 30 day line counts only attempts with a command that has both timings, and says how many it left out", async () => {
+  // Two attempts with a measurement, two whose comparison holds only commands without both timings, and one
+  // with only its older figure: the sum is the two, and the line says so. One attempt before the window and
+  // one after it are not in it at all.
+  const mixed = await open(pages.windowMixed);
+  assert.equal(realized(MIX.paired), 55000);
+  assert.ok(MIX.unpaired.every((r) => r.comparison.matched === 0 && r.comparison.unmatched === 3), "these comparisons hold nothing paired");
+  assert.equal(MIX.older.comparison, undefined);
+  assert.deepEqual(await windowLines(mixed.cdp), [`${WINDOW}55 s saved, gross, from 2 of 5 run attempts; 3 have no command with both timings and are left out. ${NO_FILTERS}`, BADGE]);
+  assert.equal(await msOf(mixed.cdp, "#window-saved"), 55000);
+  // The same line with the filters on, still counting the same two and the same three.
+  await setField(mixed.cdp, "#f-source", "branch");
+  assert.deepEqual(await windowLines(mixed.cdp), [`${WINDOW}55 s saved, gross, from 2 of 5 run attempts; 3 have no command with both timings and are left out. Filters: Branches.`, BADGE]);
+  assert.doesNotMatch(await wordsOf(mixed.cdp), NET);
+  await shot(mixed.cdp, "history-window-mixed");
+  // A version 2 record with no comparison at all is one of the attempts without timings too.
+  const bare = await open(pages.windowBare);
+  assert.deepEqual(await windowLines(bare.cdp), [`${WINDOW}55 s saved, gross, from 2 of 4 run attempts; 2 have no command with both timings and are left out. ${NO_FILTERS}`, BADGE]);
+  assert.equal(await msOf(bare.cdp, "#window-saved"), 55000);
+});
+
+test("a 30 day window with no paired command is not measured, and a measured zero is still zero", async () => {
+  // Every attempt here lacks a command with both timings, in three different ways, and the line does not
+  // say 0 s: the attempt's own details already say "Not measured" for the same data.
+  const unmeasured = await open(pages.windowUnmeasured);
+  assert.ok(FIXTURES.windowUnmeasured.rows.filter((r) => r.run.started_at >= FIRST * 86400).every((r) => !r.comparison || r.comparison.matched === 0));
+  assert.deepEqual(await windowLines(unmeasured.cdp), [`${WINDOW}not measured, as no command in the 4 run attempts has both timings. ${NO_FILTERS}`, BADGE]);
+  assert.equal(await run(unmeasured.cdp, () => document.getElementById("window-saved")), null, "no figure to read");
+  assert.doesNotMatch((await windowLines(unmeasured.cdp))[0], /saved|\b0 s\b/);
+  await press(unmeasured.cdp, `#rows tr.run[data-key="${keyOf(MIX.unpaired[0])}"] .toggle`);
+  assert.match(await run(unmeasured.cdp, () => document.querySelector("tr.detail .cmp-facts").textContent), /Not measured: no command in this attempt has both timings\./);
+  assert.doesNotMatch(await wordsOf(unmeasured.cdp), NET);
+  await shot(unmeasured.cdp, "history-window-unmeasured");
+  const one = await open(pages.windowOneUnmeasured);
+  assert.deepEqual(await windowLines(one.cdp), [`${WINDOW}not measured, as no command in the 1 run attempt has both timings. ${NO_FILTERS}`, BADGE]);
+  // Every command ran, so Full and Stooped are the same and Saved is a measured 0.
+  assert.deepEqual([MIX.zero.comparison.matched, MIX.zero.comparison.without_ms === MIX.zero.comparison.with_ms, MIX.zero.savings.realized_ms], [1, true, 0]);
+  const zero = await open(pages.windowZero);
+  assert.deepEqual(await windowLines(zero.cdp), [`${WINDOW}0 s saved, gross, from 1 run attempt. ${NO_FILTERS}`, BADGE]);
+  assert.equal(await msOf(zero.cdp, "#window-saved"), 0);
+  assert.equal(await exactOf(zero.cdp, "#window-saved"), 0);
+  // A measured zero beside an attempt without timings: the zero counts, the other is left out.
+  const both = await open(pages.windowZeroMixed);
+  assert.deepEqual(await windowLines(both.cdp), [`${WINDOW}0 s saved, gross, from 1 of 2 run attempts; 1 has no command with both timings and is left out. ${NO_FILTERS}`, BADGE]);
+});
+
+test("a long workflow name or branch search stays inside the headline, the statements and the 30 day line on a narrow screen", async () => {
+  assert.equal(LONG.length, 80);
+  const { cdp, problems, logged, requests } = await open(pages.longNames, HISTORY, SMALL);
+  await wideFaces(cdp);
+  const inScope = "#scope, .covers, #window p, #filtered p";
+  const fits = async (label) => {
+    assert.deepEqual(await spill(cdp, inScope), [], `${label}: text leaves its box`);
+    const o = await overflow(cdp);
+    assert.ok(o.page <= o.vw, `${label}: the page scrolls sideways: ${o.page} > ${o.vw}; past the edge: ${o.out.join("; ")}`);
+    assert.deepEqual(o.out, [], `${label}: elements leave the screen`);
+    assert.equal(await run(cdp, () => document.getElementById("top").scrollWidth <= document.getElementById("top").clientWidth), true, `${label}: the headline band is cutting something off`);
+  };
+  await fits("no filters");
+  assert.equal(await run(cdp, () => getComputedStyle(document.getElementById("scope")).overflowWrap), "anywhere");
+  // The workflow's 80 character name, in the headline, in the statement over each block of totals, in the strip
+  // and in the 30 day line.
+  await setField(cdp, "#f-workflow", "505");
+  assert.match(await scopeOf(cdp), new RegExp(`Filters: workflow ${LONG}\\.`));
+  assert.deepEqual((await coversOf(cdp)).filter(([, words]) => !words.includes(`Filters: workflow ${LONG}.`)), []);
+  assert.match((await windowLines(cdp))[0], new RegExp(`27 s saved, gross, from 2 run attempts\\. Filters: workflow ${LONG}\\.$`));
+  assert.equal(await run(cdp, (v) => document.querySelector("#filtered p").textContent.includes(v), LONG), true);
+  await fits("a workflow name of 80 characters");
+  await shot(cdp, "history-long-workflow");
+  // And a search for the branch, also 80 characters: both together.
+  await setField(cdp, "#f-query", LONG);
+  assert.match(await scopeOf(cdp), new RegExp(`Filters: workflow ${LONG}, “${LONG}”\\.`));
+  assert.match((await windowLines(cdp))[0], new RegExp(`Filters: workflow ${LONG}, “${LONG}”\\.$`));
+  await fits("a workflow name and a search of 80 characters each");
+  // With nothing matching, the same statements still hold the values, and still fit.
+  await setField(cdp, "#f-query", `${LONG}-and-more`);
+  assert.match(await scopeOf(cdp), /^No loaded run attempt matches the filters\. 3 run attempts are loaded\. Filters: workflow /);
+  await fits("a search that matches nothing");
+  // Past 80 characters the page cuts the value short, and what it shows wraps as well.
+  await setField(cdp, "#f-query", "q".repeat(120));
+  assert.match(await scopeOf(cdp), new RegExp(`“${"q".repeat(79)}…”`));
+  await fits("a search of 120 characters");
+  await shotOf(cdp, "headline-long-filters-small", "#top");
+  await clean(cdp, problems, logged, requests);
 });
 
 test("nothing on any page says net", async () => {
@@ -1153,16 +1338,110 @@ test("signing out while older pages are loading leaves nothing to draw on, and n
   assert.deepEqual((await flightOf(cdp)).asked, [`${PATH}/data.json?before=p1`], "nothing more was asked for once signed out");
 });
 
-test("a page of older runs arriving does not take focus from a row's control", async () => {
+// Where keyboard focus is, and whether it is the very control that had it before: the page redraws a block by
+// drawing new nodes, so the same control is a new node with the same kind, address, class and place.
+const focusNow = (cdp) => run(cdp, () => {
+  const at = document.activeElement;
+  return {
+    tag: at.localName, href: at.getAttribute("href"), cls: at.getAttribute("class"), home: at.closest("[id]")?.id ?? null,
+    sameNode: at === window.__was, oldNodeStillDrawn: window.__was?.isConnected ?? null,
+  };
+});
+
+test("a page of older runs arriving keeps keyboard focus on the control a reader is on, in a row, in its details or elsewhere in the report", async () => {
   const answer = (request) => (chainIndex(request.url) >= 1 ? json(chainPage(chainIndex(request.url))) : null);
-  const { cdp, problems } = await open(pages.paged, HISTORY, DESKTOP, { answer, hold: true });
-  const key = keyOf(CHAIN[0][3]);
-  await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .toggle`).focus(), key);
+  const row = CHAIN[0].find((r) => r.run.ref_kind === "pull_request" && r.run.pr_number !== null);
+  const tr = `#run-${keyOf(row).replace("/", "-")}`;
+  const controls = [
+    // [what it is, where it is, whether the run's details must be opened first]
+    ["the row's toggle", `${tr} .toggle`, false],
+    ["the run's page link", `${tr} .c-run > a`, false],
+    ["the run's GitHub link", `${tr} .c-run .sub a`, false],
+    ["the pull request link in the row", `${tr} .c-source a.ext`, false],
+    ["Run on GitHub, in the opened details", `${tr}-detail .links a[href*="/actions/runs/"]`, true],
+    ["the commit link, in the opened details", `${tr}-detail .links a[href*="/commit/"]`, true],
+    ["the attempt as JSON, in the opened details", `${tr}-detail .links a[download]`, true],
+    ["a link in the headline's attention list", "#attention-list a", false],
+    ["a line in the breakdown", "#by-source a.drill", false],
+    ["the JSON link under the overview", "#coverage a[download]", false],
+  ];
+  for (const [name, selector, details] of controls) {
+    const { cdp, problems } = await open(pages.paged, HISTORY, DESKTOP, { answer, hold: true });
+    if (details) await press(cdp, `${tr} .toggle`);
+    // The older page is held, so the reader has time to get to the control. Take focus there, and keep a hold
+    // of the node, to tell afterwards that what has focus is a new one.
+    const was = await run(cdp, (s) => {
+      const el = document.querySelector(s);
+      if (!el) throw new Error(`nothing matches ${s}`);
+      el.focus();
+      window.__was = el;
+      return { tag: el.localName, href: el.getAttribute("href"), cls: el.getAttribute("class"), home: el.closest("[id]").id };
+    }, selector);
+    assert.equal((await focusNow(cdp)).sameNode, true, `${name}: it took focus`);
+    await run(cdp, () => window.__release());
+    await oldestReached(cdp);
+    const now = await focusNow(cdp);
+    assert.equal(now.sameNode, false, `${name}: the redraw drew a new control`);
+    assert.equal(now.oldNodeStillDrawn, false, `${name}: and the one that had focus is gone`);
+    assert.deepEqual([now.tag, now.href, now.cls, now.home], [was.tag, was.href, was.cls, was.home], `${name}: focus is on the same control`);
+    assert.deepEqual(problems, [], name);
+  }
+});
+
+test("focus follows the control, not its place, when a redraw changes the order of a block", async () => {
+  const answer = (request) => (request.url === `${HISTORY}/data.json?before=f1` ? json(flipPage(1)) : null);
+  const { cdp, problems } = await open(pages.flip, HISTORY, DESKTOP, { answer, hold: true });
+  const order = () => run(cdp, () => [...document.querySelectorAll("#by-workflow a.drill")].map((a) => a.getAttribute("href")));
+  assert.deepEqual(await order(), ["#ledger?workflow=101", "#ledger?workflow=202"]);
+  await run(cdp, () => {
+    const a = document.querySelector('#by-workflow a.drill[href="#ledger?workflow=101"]');
+    a.focus();
+    window.__was = a;
+  });
   await run(cdp, () => window.__release());
-  await complete(cdp);
-  assert.equal(await run(cdp, () => document.activeElement?.closest("tr")?.dataset.key ?? null), key);
-  assert.equal(await run(cdp, () => document.activeElement?.classList.contains("toggle")), true);
+  await oldestReached(cdp);
+  assert.deepEqual(await order(), ["#ledger?workflow=202", "#ledger?workflow=101"], "the lines changed places");
+  const now = await focusNow(cdp);
+  assert.equal(now.sameNode, false, "the redraw drew a new control");
+  assert.deepEqual([now.tag, now.href, now.home], ["a", "#ledger?workflow=101", "by-workflow"], "focus stayed with the control it was on, now second in its block");
   assert.deepEqual(problems, []);
+});
+
+test("a control that is no longer drawn is not swapped for another, and a reader typing elsewhere keeps their place", async () => {
+  // A refused cursor, then Reload: the newer read of the first page drops the last row of the old one, and a
+  // link in that row had focus. Nothing else may take it, and nothing may throw.
+  const state = { refuse: true };
+  const answer = (request) => {
+    if (request.url === `${HISTORY}/data.json`) return json(FRESH_CHAIN);
+    const i = chainIndex(request.url);
+    if (i < 1) return null;
+    return i === 3 && state.refuse ? plain(400, "Bad Request") : json(chainPage(i));
+  };
+  const gone = CHAIN[0][19];
+  assert.ok(!FRESH_CHAIN.rows.some((r) => keyOf(r) === keyOf(gone)) && !CHAIN.slice(1).flat().some((r) => keyOf(r) === keyOf(gone)));
+  const reload = await open(pages.paged, HISTORY, DESKTOP, { answer });
+  await until(reload.cdp, () => /can no longer continue from where this page left off/.test(document.getElementById("coverage").textContent));
+  state.refuse = false;
+  await run(reload.cdp, (k) => document.querySelector(`#run-${k.replace("/", "-")} .c-run > a`).focus(), keyOf(gone));
+  // A click event sent to the button, so that focus stays where the reader put it.
+  await run(reload.cdp, () => document.querySelector("#coverage button").click());
+  await oldestReached(reload.cdp);
+  assert.ok(!(await keysShown(reload.cdp)).includes(keyOf(gone)), "the row is gone");
+  assert.equal(await run(reload.cdp, () => document.activeElement === document.body), true, "focus did not move to another control");
+  assert.deepEqual(reload.problems, []);
+  // A reader typing in the filter keeps the field, the text and the caret while pages arrive.
+  const typing = await open(pages.paged, HISTORY, DESKTOP, { answer: (request) => (chainIndex(request.url) >= 1 ? json(chainPage(chainIndex(request.url))) : null), hold: true });
+  await run(typing.cdp, () => {
+    const q = document.getElementById("f-query");
+    q.focus();
+    q.value = "feature";
+    q.dispatchEvent(new Event("input", { bubbles: true }));
+    q.setSelectionRange(2, 5);
+  });
+  await run(typing.cdp, () => window.__release());
+  await oldestReached(typing.cdp);
+  assert.deepEqual(await run(typing.cdp, () => [document.activeElement.id, document.activeElement.value, document.activeElement.selectionStart, document.activeElement.selectionEnd]), ["f-query", "feature", 2, 5]);
+  assert.deepEqual(typing.problems, []);
 });
 
 test("a run opens with its links, jobs, evidence and command timing", async () => {
@@ -1575,7 +1854,7 @@ for (const [name, view, dark, wide] of [
       const px = (el) => parseFloat(getComputedStyle(el).fontSize);
       const small = [...document.querySelectorAll("main *, header *")].filter((el) => el.childElementCount === 0 && el.textContent.trim() && el.getClientRects().length && !el.closest("svg, .vh, thead, .skip")).map((el) => [px(el), el.className, el.textContent.slice(0, 20)]).filter(([size]) => size < 12);
       const controls = [...document.querySelectorAll("button, select, input:not([type=checkbox])")].filter((el) => el.getClientRects().length && !el.closest("thead"));
-      const clipped = [...document.querySelectorAll("h1, .big, .amt, .res, .toggle, .lede, .scope, .why")].filter((el) => el.getClientRects().length && el.scrollWidth > el.clientWidth + 1).map((el) => el.className || el.tagName);
+      const clipped = [...document.querySelectorAll("h1, .big, .amt, .res, .toggle, .lede, .scope, .covers, .window p, .why")].filter((el) => el.getClientRects().length && el.scrollWidth > el.clientWidth + 1).map((el) => el.className || el.tagName);
       return {
         body: px(document.body), small, clipped,
         short: controls.map((el) => [el.id || el.className, Math.round(el.getBoundingClientRect().height)]).filter(([, hgt]) => hgt < 40),

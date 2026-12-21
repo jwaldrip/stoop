@@ -190,16 +190,19 @@ button { cursor: pointer; }
 .attn { display: grid; gap: 0.1rem; margin: 0.4rem 0 0; padding: 0; list-style: none; font-size: 0.875rem; line-height: 1.35; }
 .attn a { font-weight: 500; }
 .scope { margin: 0; font-size: 0.875rem; color: var(--soft); max-width: 60em; }
-/* What the figures above cover, then the last 30 UTC days when the whole window is held. */
-.scoped { display: grid; gap: 0.35rem; max-width: 60em; }
+/* What the figures above cover, then the last 30 UTC days once the oldest page was reached. */
+.scoped { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.35rem; max-width: 60em; }
 .scoped b { color: var(--ink); font-weight: 600; }
-.window { display: grid; gap: 0.1rem; font-size: 0.875rem; color: var(--soft); }
+.window { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.1rem; font-size: 0.875rem; color: var(--soft); }
 .window p { margin: 0; }
 .window .num { color: var(--ink); font-weight: 600; }
 /* The same statement over every block of totals. */
 .covers { margin: -0.4rem 0 1.2rem; color: var(--soft); font-size: 0.875rem; max-width: 52em; }
 .covers:empty { display: none; }
 .covers b { color: var(--ink); font-weight: 600; }
+/* A long workflow name or branch search in the filters stays inside its line, as it does in the strip, and
+   the band that holds the headline (which clips) never cuts it off. */
+.scope, .covers, .window { overflow-wrap: anywhere; }
 .statement .covers { margin: 0 0 0.8rem; }
 .section-note + .covers { margin-top: -1.1rem; }
 

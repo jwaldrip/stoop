@@ -334,6 +334,11 @@
     if (filter.unpriced) what.push("with time not priced");
     return what;
   }
+  // "Filters: Pull requests, workflow CI." or "No filters: all branches and workflows."
+  function filterStatement() {
+    const words = filterWords();
+    return [el("b", { text: words.length ? "Filters:" : "No filters:" }), ` ${words.length ? `${words.join(", ")}.` : "all branches and workflows."}`];
+  }
 
   function sum(rows) {
     const t = {
@@ -583,19 +588,20 @@
     if (t.left) parts.push(`${plural(t.left, single ? "older record" : "older run")} left out`);
     return parts.join("; ");
   }
-  // The rows the totals cover: how many attempts, when they started, the filters held, and whether this
-  // page holds every attempt the report keeps.
+  // The rows the totals cover: how many attempts, when they started, the filters held, and how far back the
+  // pages were loaded. Reaching the oldest page is not a promise of every attempt: each page is read on its
+  // own, after the last sort key of the one before, so an attempt published while the pages load, or after
+  // this page opened, may be in none of them. The totals add up the attempts loaded and say no more.
   function rowsCovered(rows, t) {
     const all = store.size;
-    const words = filterWords();
     let lead;
     if (!rows.length) lead = `No loaded run attempt matches the filters. ${plural(all, "run attempt")} ${all === 1 ? "is" : "are"} loaded.`;
-    else if (words.length) lead = `${count(rows.length)} of ${plural(all, "loaded run attempt")} match the filters, started ${span(t.first, t.last)} (UTC).`;
+    else if (filtering()) lead = `${count(rows.length)} of ${plural(all, "loaded run attempt")} match the filters, started ${span(t.first, t.last)} (UTC).`;
     else lead = `${plural(rows.length, "run attempt")} started ${span(t.first, t.last)} (UTC).`;
     return [
       lead,
-      [el("b", { text: words.length ? "Filters:" : "No filters:" }), ` ${words.length ? `${words.join(", ")}.` : "all branches and workflows."}`],
-      [el("b", { text: "Coverage:" }), ` ${next === null ? "complete, every attempt the report keeps." : "partial: older attempts not loaded."}`],
+      filterStatement(),
+      [el("b", { text: "Coverage:" }), ` ${next === null ? "loaded to the oldest page; attempts published since this page opened may not be included." : "partial: older attempts not loaded."}`],
     ];
   }
   // The same statement above every block of totals, so none is read without it.
@@ -605,30 +611,37 @@
       if (!single && store.size > 0) kids(host, spaced(rowsCovered(rows, t)));
     }
   }
-  // The last 30 UTC dates, the dates the README badge counts, applied to the day each attempt started. It
-  // is drawn only when the page can show it holds every attempt of those dates: it holds all the report
-  // keeps, or one that started before the window, since the report lists attempts newest first.
+  // The last 30 UTC dates, the dates the README badge counts, applied to the day each attempt started. It is
+  // drawn only once the oldest page was reached: before that the page holds some of those dates and cannot
+  // say which. Even then it adds up only the attempts loaded. Only an attempt with a command that has both
+  // timings adds to the figure, and the line says how many did and how many were left out, under which filters.
+  // A window where none did is not measured: it never reads 0. A measured zero (every paired command ran) does.
   function renderWindow(rows) {
     const box = byId("window");
-    const today = dayOf(Math.floor(Date.now() / 1000));
-    const from = today - (WINDOW_DAYS - 1);
-    const whole = store.size > 0 && (next === null || [...store.values()].some((r) => r.run.started_at < from * DAY));
-    box.hidden = Boolean(single) || !whole;
+    box.hidden = Boolean(single) || store.size === 0 || next !== null;
     if (box.hidden) {
       box.replaceChildren();
       return;
     }
+    const today = dayOf(Math.floor(Date.now() / 1000));
+    const startDay = today - (WINDOW_DAYS - 1);
     const inside = rows.filter((r) => {
       const d = dayOf(r.run.started_at);
-      return d >= from && d <= today;
+      return d >= startDay && d <= today;
     });
-    const t = sum(inside);
+    const paired = inside.filter((r) => (cmpOf(r)?.matched ?? 0) > 0);
+    const left = inside.length - paired.length;
     let what;
     if (!inside.length) what = filtering() ? "no run attempt matches the filters." : "no run attempts started.";
-    else if (!t.measured) what = `not measured, across ${plural(inside.length, "run attempt")}.`;
-    else what = [el("span", { id: "window-saved", class: "num", title: exact(t.realized), data: { ms: t.realized }, text: dur(t.realized) }), ` saved, gross, across ${plural(inside.length, "run attempt")}.`];
+    else if (!paired.length) what = `not measured, as no command in the ${plural(inside.length, "run attempt")} has both timings.`;
+    else {
+      const saved = sum(paired).realized;
+      const basis = left ? `${count(paired.length)} of ${plural(inside.length, "run attempt")}` : plural(paired.length, "run attempt");
+      const out = left ? `; ${left === 1 ? "1 has" : `${count(left)} have`} no command with both timings and ${left === 1 ? "is" : "are"} left out` : "";
+      what = [el("span", { id: "window-saved", class: "num", title: exact(saved), data: { ms: saved }, text: dur(saved) }), ` saved, gross, from ${basis}${out}.`];
+    }
     box.replaceChildren(
-      el("p", null, el("b", { text: `Last ${WINDOW_DAYS} UTC days` }), `, ${span(from * DAY, today * DAY)}: `, what),
+      el("p", null, el("b", { text: `Last ${WINDOW_DAYS} UTC days` }), `, ${span(startDay * DAY, today * DAY)}: `, what, " ", filterStatement()),
       el("p", { id: "badge-note", text: "The README badge is a different measurement: saved time after Stoop's own overhead is taken off, from Stoop Metrics, over CI jobs only." }));
   }
   function renderBand(t, rows) {
@@ -812,7 +825,7 @@
       parts.push(problem);
       if (base) parts.push(button(loading ? "Loading the newest runs…" : "Reload from the newest runs", reloadAndLoad));
     } else if (next === null) {
-      parts.push("That is every attempt the report keeps (90 days).");
+      parts.push("All pages are loaded, back to the oldest (reports keep 90 days). Attempts published since this page opened may not be included.");
       parts.push(problem);
     } else {
       parts.push("Older attempts are not loaded yet, and no total includes them.");
@@ -827,8 +840,10 @@
     return parts.filter(Boolean);
   }
   function renderCoverage() {
-    byId("coverage").replaceChildren(...spaced(loadControls()));
-    byId("more").replaceChildren(...spaced(loadControls()));
+    keepFocus(() => {
+      byId("coverage").replaceChildren(...spaced(loadControls()));
+      byId("more").replaceChildren(...spaced(loadControls()));
+    });
   }
 
   // One page of history from the service. Returns the page, or "refused" for a 400, or null with
@@ -1547,10 +1562,7 @@
       frag.append(rowFor(r, max, names));
       if (keyOf(r) === open) frag.append(detailFor(r));
     }
-    // A page of older runs can arrive while a row's control has focus: keep it there.
-    const heldKey = document.activeElement?.closest?.("#rows .toggle")?.dataset.key ?? null;
     byId("rows").replaceChildren(frag);
-    if (heldKey !== null) byId("rows").querySelector(`.toggle[data-key="${heldKey}"]`)?.focus({ preventScroll: true });
     for (const th of document.querySelectorAll("#runs th")) {
       const button = th.querySelector(".sort");
       if (!button) continue;
@@ -1577,8 +1589,36 @@
     row.querySelector(".toggle")?.focus({ preventScroll: true });
   }
 
+  // ---------- keyboard focus across a redraw ----------
+  // A page of older runs redraws the report behind a reader who may be on one of its links or buttons, and the
+  // nodes drawn again are new ones. The control that had focus is found again inside the nearest block that
+  // keeps its id (a row, a run's details, a breakdown, the strip): by its kind, its address and its class, and
+  // its place among the controls that look the same. A control that is no longer drawn leaves focus where the
+  // browser puts it, and one that is not redrawn is never touched.
+  const lookOf = (node) => `${node.localName}|${node.getAttribute("href") ?? ""}|${node.getAttribute("class") ?? ""}`;
+  const alike = (home, node) => [...home.querySelectorAll(node.localName)].filter((x) => lookOf(x) === lookOf(node));
+  let redrawing = false;
+  function keepFocus(draw) {
+    if (redrawing) return draw();
+    const at = document.activeElement;
+    const home = at && !at.id && byId("main")?.contains(at) ? at.parentElement.closest("[id]") : null;
+    const held = home ? { at, home: home.id, nth: alike(home, at).indexOf(at) } : null;
+    redrawing = true;
+    try {
+      draw();
+    } finally {
+      redrawing = false;
+    }
+    if (!held || held.at.isConnected) return;
+    const now = byId(held.home);
+    if (now) alike(now, held.at)[held.nth]?.focus({ preventScroll: true });
+  }
+
   // ---------- everything ----------
   function renderAll() {
+    keepFocus(drawAll);
+  }
+  function drawAll() {
     const rows = [...store.values()].filter(matches);
     const t = sum(rows);
     current = { rows, t };
