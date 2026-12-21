@@ -439,6 +439,12 @@ jobs:
         with:
           name: stoop-e1-${{ github.run_attempt }}
           path: target/release
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - name: Install cache fixture dependencies
+        working-directory: action
+        run: npm ci
       - name: Restore the record job store
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -456,6 +462,10 @@ jobs:
           trap 'node action/fixtures/e1-log.mjs "$RUNNER_TEMP/e1-verify.log" "$RUNNER_TEMP/e1-tamper.log"' ERR
           chmod +x target/release/stoop
           store="$RUNNER_TEMP/stoop/store"
+          # Exercise the branch binary on this run's attestation, never a replayed result.
+          E1_BINARY="$PWD/target/release/stoop" E1_STORE="$store" \
+            node --test --test-name-pattern='^verified releases reuse' action/test/cache-backend.test.js | tee "$RUNNER_TEMP/e1-generation.log"
+          grep -Fq 'check role, store verified from stoop.g' "$RUNNER_TEMP/e1-generation.log"
           target/release/stoop store verify --store "$store" --scope "$E1_SCOPE" > "$RUNNER_TEMP/e1-verify.log" 2>&1
           grep -Fq 'stoop: store verified:' "$RUNNER_TEMP/e1-verify.log"
           proof=$(find "$store/proofs" -type f -name '*.json' -print -quit)

@@ -19611,8 +19611,20 @@ function warning(message, properties = {}) {
 // src/prune.js
 var import_promises = require("node:fs/promises");
 var import_node_path = __toESM(require("node:path"), 1);
+
+// src/lib/release.js
+function releaseGeneration(manifest) {
+  if (!Object.hasOwn(manifest, "cacheGeneration")) return void 0;
+  const generation = manifest.cacheGeneration;
+  if (typeof generation !== "string" || !/^g[0-9a-f]{16}$/.test(generation)) {
+    throw new Error("invalid release cache generation");
+  }
+  return generation;
+}
+
+// src/prune.js
 var SEMVER = /^(\d+)\.(\d+)\.(\d+)$/;
-var NATIVE_KEY = /^stoop-(\d+\.\d+\.\d+)-(Linux|macOS|Windows)-(X86|X64|ARM|ARM64)-([A-Za-z0-9_-]{1,128})\.(\d+)-(\d+)$(?![\s\S])/;
+var NATIVE_KEY = /^(?<prefix>stoop(?:-(?<version>\d+\.\d+\.\d+)|\.(?<generation>g[0-9a-f]{16}))-(?:Linux|macOS|Windows)-(?:X86|X64|ARM|ARM64)-[A-Za-z0-9_-]{1,128}\.)\d+-\d+$(?![\s\S])/;
 var LEGACY_KEY = /^stoop-v(\d+\.\d+\.\d+)-[A-Za-z0-9_-]+-\d+-\d+$(?![\s\S])/;
 function versionParts(version) {
   const match = typeof version === "string" && SEMVER.exec(version);
@@ -19637,16 +19649,15 @@ function planPrune(entries, { version, defaultBranch, keep = 2, keepRefs = 1, st
   const mainRef = `refs/heads/${defaultBranch}`;
   for (const entry of entries) {
     if (!entry || !Number.isSafeInteger(entry.id) || entry.id <= 0 || typeof entry.key !== "string") continue;
-    const native = NATIVE_KEY.exec(entry.key);
-    const legacy = native ? null : LEGACY_KEY.exec(entry.key);
-    const parts = versionParts(native?.[1] ?? legacy?.[1]);
-    if (!parts || typeof entry.ref !== "string" || !entry.ref.startsWith("refs/")) continue;
-    if (compareVersions(parts, current) < 0 || entry.ref !== mainRef && staleRefs.has(entry.ref)) {
+    const native = NATIVE_KEY.exec(entry.key)?.groups;
+    const parts = versionParts(native ? native.version : LEGACY_KEY.exec(entry.key)?.[1]);
+    if (!parts && !native?.generation || typeof entry.ref !== "string" || !entry.ref.startsWith("refs/")) continue;
+    if (parts && compareVersions(parts, current) < 0 || entry.ref !== mainRef && staleRefs.has(entry.ref)) {
       remove.set(entry.id, entry.ref);
       continue;
     }
     if (!native) continue;
-    const groupKey = JSON.stringify([...native.slice(1, 5), entry.ref]);
+    const groupKey = JSON.stringify([native.prefix, entry.ref]);
     if (!groups.has(groupKey)) groups.set(groupKey, { ref: entry.ref, entries: [] });
     groups.get(groupKey).entries.push({ id: entry.id, created: Date.parse(entry.created_at) });
   }
@@ -19757,6 +19768,7 @@ async function main() {
   const dryRun = getInput("dry-run") || "false";
   if (dryRun !== "true" && dryRun !== "false") throw new Error("dry-run must be true or false");
   const manifest = JSON.parse(await (0, import_promises.readFile)(import_node_path.default.resolve(__dirname, "../../action/release.json"), "utf8"));
+  releaseGeneration(manifest);
   await pruneCaches({
     api: process.env.GITHUB_API_URL || "https://api.github.com",
     repository: process.env.GITHUB_REPOSITORY,

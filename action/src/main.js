@@ -516,7 +516,7 @@ export async function setup(options) {
       const label = installed.version ? ` ${installed.version}` : '';
       warn(coreApi, `stoop${label} not installed: ${installed.reason}; commands run without stoop`);
     }
-    const keys = cacheKeys(installed.version ?? 'unreleased', env, scope);
+    const keys = cacheKeys(installed.version ?? 'unreleased', env, scope, installed.cacheGeneration);
     state = {...common, ...installed, ...keys};
     if (!validScope(keys.scope) && resolved.mode !== 'off') {
       await clearStore(store);

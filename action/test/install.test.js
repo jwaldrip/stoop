@@ -18,6 +18,7 @@ const POSIX_ONLY = windows && 'the release fixture is a POSIX script; Windows in
 const script = (version) => `#!/bin/sh\nprintf 'stoop ${version}\\n'\n`;
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const manifestFor = (bytes, digest = sha256(bytes)) => ({v: 1, version: '0.4.0', assets: {[TARGET]: digest}});
+const generation = 'g0123456789abcdef';
 let root;
 let server;
 let baseUrl;
@@ -71,6 +72,23 @@ test('installs the pinned release from a loopback fixture', {skip: POSIX_ONLY}, 
   assert.equal(result.shim, false);
   assert.equal(result.version, '0.4.0');
   assert.match(await readFile(result.file, 'utf8'), /stoop 0\.4\.0/);
+  assert.equal(Object.hasOwn(result, 'cacheGeneration'), false);
+  const stamped = await installFrom(bytes, {...manifestFor(bytes), cacheGeneration: generation});
+  assert.equal(stamped.shim, false);
+  assert.equal(stamped.cacheGeneration, generation);
+});
+
+test('a malformed cache generation rejects the manifest before download', async () => {
+  const bytes = tarArchive([{name: 'stoop', data: script('0.4.0')}]);
+  const before = requests.length;
+  for (const cacheGeneration of [null, undefined, 0, [generation], '', generation.slice(1),
+    generation.slice(0, -1), `${generation}0`, `${generation}\n`, generation.toUpperCase(), 'g0123456789abcdeG']) {
+    const result = await installFrom(bytes, {...manifestFor(bytes), cacheGeneration});
+    assert.equal(result.shim, true);
+    assert.equal(result.reason, 'invalid release cache generation');
+    assert.equal(Object.hasOwn(result, 'cacheGeneration'), false);
+  }
+  assert.equal(requests.length, before);
 });
 
 test('the release path gives tar and the downloaded binary no runner credentials', {skip: POSIX_ONLY}, async () => {
@@ -173,9 +191,10 @@ test('release redirects are followed to the archive within one attempt deadline'
 
 test('a digest mismatch installs the shim', async () => {
   const bytes = tarArchive([{name: 'stoop', data: script('0.4.0')}]);
-  const result = await installFrom(bytes, manifestFor(bytes, '0'.repeat(64)));
+  const result = await installFrom(bytes, {...manifestFor(bytes, '0'.repeat(64)), cacheGeneration: generation});
   assert.equal(result.shim, true);
   assert.equal(result.reason, 'release digest mismatch');
+  assert.equal(Object.hasOwn(result, 'cacheGeneration'), false);
 });
 
 test('a symlinked stoop installs the shim', {skip: POSIX_ONLY}, async () => {
@@ -187,9 +206,10 @@ test('a symlinked stoop installs the shim', {skip: POSIX_ONLY}, async () => {
 
 test('a wrong --version installs the shim', {skip: POSIX_ONLY}, async () => {
   const bytes = tarArchive([{name: 'stoop', data: script('9.9.9')}]);
-  const result = await installFrom(bytes, manifestFor(bytes));
+  const result = await installFrom(bytes, {...manifestFor(bytes), cacheGeneration: generation});
   assert.equal(result.shim, true);
   assert.equal(result.reason, 'release version mismatch');
+  assert.equal(Object.hasOwn(result, 'cacheGeneration'), false);
 });
 
 test('a null release version installs the shim and asks for a pin', async () => {
@@ -286,9 +306,11 @@ test('supplied binary removes stale shell launchers without deleting the supplie
   for (const name of ['stoop.exe', 'stoop.com', 'stoop.bat', 'stoop.cmd', 'stoop.ps1']) {
     await writeFile(path.join(binDir, name), 'stale');
   }
-  const result = await install({env: {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, actionDir, binDir, binary, mode: 'on'});
+  const manifest = {...manifestFor(tarArchive([{name: 'stoop', data: script('0.4.0')}])), cacheGeneration: generation};
+  const result = await install({env: {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, actionDir, binDir, binary, mode: 'on', manifest});
   assert.equal(result.shim, false);
   assert.equal(result.file, binary);
+  assert.equal(Object.hasOwn(result, 'cacheGeneration'), false);
   assert.match(await readFile(binary, 'utf8'), /0\.4\.0/);
   for (const name of ['stoop.exe', 'stoop.com', 'stoop.bat', 'stoop.cmd', 'stoop.ps1']) {
     await assert.rejects(access(path.join(binDir, name)), {code: 'ENOENT'}, `${name} survived binary installation`);
