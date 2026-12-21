@@ -106031,8 +106031,9 @@ function echo(output) {
 function validScope(scope) {
   return typeof scope === "string" && scope.length >= 1 && scope.length <= 128 && !/[^A-Za-z0-9_-]/.test(scope);
 }
-function cacheKeys(version4, env, scope) {
-  const prefix2 = `stoop-${version4}-${env.RUNNER_OS}-${env.RUNNER_ARCH}-${scope}.`;
+function cacheKeys(version4, env, scope, generation) {
+  const identity = generation === void 0 ? `stoop-${version4}` : `stoop.${generation}`;
+  const prefix2 = `${identity}-${env.RUNNER_OS}-${env.RUNNER_ARCH}-${scope}.`;
   return { scope, prefix: prefix2, key: `${prefix2}${env.GITHUB_RUN_ID}-${env.GITHUB_RUN_ATTEMPT}` };
 }
 function matchesCacheKey(prefix2, key) {
@@ -106054,6 +106055,14 @@ var targets = {
 function targetFor(os10, arch2) {
   return targets[os10]?.[arch2];
 }
+function releaseGeneration(manifest) {
+  if (!Object.hasOwn(manifest, "cacheGeneration")) return void 0;
+  const generation = manifest.cacheGeneration;
+  if (typeof generation !== "string" || !/^g[0-9a-f]{16}$/.test(generation)) {
+    throw new Error("invalid release cache generation");
+  }
+  return generation;
+}
 function validateRelease(manifest, target) {
   if (!manifest || typeof manifest !== "object" || manifest.v !== 1) throw new Error("invalid release manifest");
   if (manifest.version === null) throw new Error("pin a release");
@@ -106063,7 +106072,7 @@ function validateRelease(manifest, target) {
   if (!target) throw new Error("unsupported runner");
   const digest = manifest.assets?.[target];
   if (typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest)) throw new Error("missing release digest");
-  return { version: manifest.version, digest };
+  return { version: manifest.version, digest, cacheGeneration: releaseGeneration(manifest) };
 }
 
 // src/lib/install.js
@@ -106287,7 +106296,9 @@ async function installRelease({ env, binDir, release, assetTarget, target, testB
     await (0, import_promises2.rm)(file, { force: true });
     await (0, import_promises2.copyFile)(extracted, file);
     await (0, import_promises2.chmod)(file, 365);
-    return { shim: false, file, version: release.version, target, custom: false };
+    const installed = { shim: false, file, version: release.version, target, custom: false };
+    if (release.cacheGeneration !== void 0) installed.cacheGeneration = release.cacheGeneration;
+    return installed;
   } finally {
     await (0, import_promises2.rm)(work, { recursive: true, force: true });
   }
@@ -115439,7 +115450,7 @@ async function setup(options) {
       const label = installed.version ? ` ${installed.version}` : "";
       warn(coreApi, `stoop${label} not installed: ${installed.reason}; commands run without stoop`);
     }
-    const keys = cacheKeys(installed.version ?? "unreleased", env, scope);
+    const keys = cacheKeys(installed.version ?? "unreleased", env, scope, installed.cacheGeneration);
     state3 = { ...common, ...installed, ...keys };
     if (!validScope(keys.scope) && resolved.mode !== "off") {
       await clearStore(store);

@@ -8,6 +8,15 @@ export function targetFor(os, arch) {
   return targets[os]?.[arch];
 }
 
+export function releaseGeneration(manifest) {
+  if (!Object.hasOwn(manifest, 'cacheGeneration')) return undefined;
+  const generation = manifest.cacheGeneration;
+  if (typeof generation !== 'string' || !/^g[0-9a-f]{16}$/.test(generation)) {
+    throw new Error('invalid release cache generation');
+  }
+  return generation;
+}
+
 /** @param {unknown} manifest @param {string | undefined} target */
 export function validateRelease(manifest, target) {
   if (!manifest || typeof manifest !== 'object' || manifest.v !== 1) throw new Error('invalid release manifest');
@@ -18,5 +27,5 @@ export function validateRelease(manifest, target) {
   if (!target) throw new Error('unsupported runner');
   const digest = manifest.assets?.[target];
   if (typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest)) throw new Error('missing release digest');
-  return {version: manifest.version, digest};
+  return {version: manifest.version, digest, cacheGeneration: releaseGeneration(manifest)};
 }

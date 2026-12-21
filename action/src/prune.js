@@ -1,9 +1,10 @@
 import * as core from '@actions/core';
 import {readFile} from 'node:fs/promises';
 import path from 'node:path';
+import {releaseGeneration} from './lib/release.js';
 
 const SEMVER = /^(\d+)\.(\d+)\.(\d+)$/;
-const NATIVE_KEY = /^stoop-(\d+\.\d+\.\d+)-(Linux|macOS|Windows)-(X86|X64|ARM|ARM64)-([A-Za-z0-9_-]{1,128})\.(\d+)-(\d+)$(?![\s\S])/;
+const NATIVE_KEY = /^(?<prefix>stoop(?:-(?<version>\d+\.\d+\.\d+)|\.(?<generation>g[0-9a-f]{16}))-(?:Linux|macOS|Windows)-(?:X86|X64|ARM|ARM64)-[A-Za-z0-9_-]{1,128}\.)\d+-\d+$(?![\s\S])/;
 const LEGACY_KEY = /^stoop-v(\d+\.\d+\.\d+)-[A-Za-z0-9_-]+-\d+-\d+$(?![\s\S])/;
 
 function versionParts(version) {
@@ -32,16 +33,16 @@ export function planPrune(entries, {version, defaultBranch, keep = 2, keepRefs =
   const mainRef = `refs/heads/${defaultBranch}`;
   for (const entry of entries) {
     if (!entry || !Number.isSafeInteger(entry.id) || entry.id <= 0 || typeof entry.key !== 'string') continue;
-    const native = NATIVE_KEY.exec(entry.key);
-    const legacy = native ? null : LEGACY_KEY.exec(entry.key);
-    const parts = versionParts(native?.[1] ?? legacy?.[1]);
-    if (!parts || typeof entry.ref !== 'string' || !entry.ref.startsWith('refs/')) continue;
-    if (compareVersions(parts, current) < 0 || (entry.ref !== mainRef && staleRefs.has(entry.ref))) {
+    const native = NATIVE_KEY.exec(entry.key)?.groups;
+    const parts = versionParts(native ? native.version : LEGACY_KEY.exec(entry.key)?.[1]);
+    if ((!parts && !native?.generation) || typeof entry.ref !== 'string' || !entry.ref.startsWith('refs/')) continue;
+    // Generations have no ordering. Only versioned keys can be obsolete by release number.
+    if ((parts && compareVersions(parts, current) < 0) || (entry.ref !== mainRef && staleRefs.has(entry.ref))) {
       remove.set(entry.id, entry.ref);
       continue;
     }
     if (!native) continue;
-    const groupKey = JSON.stringify([...native.slice(1, 5), entry.ref]);
+    const groupKey = JSON.stringify([native.prefix, entry.ref]);
     if (!groups.has(groupKey)) groups.set(groupKey, {ref: entry.ref, entries: []});
     groups.get(groupKey).entries.push({id: entry.id, created: Date.parse(entry.created_at)});
   }
@@ -162,6 +163,7 @@ async function main() {
   const dryRun = core.getInput('dry-run') || 'false';
   if (dryRun !== 'true' && dryRun !== 'false') throw new Error('dry-run must be true or false');
   const manifest = JSON.parse(await readFile(path.resolve(__dirname, '../../action/release.json'), 'utf8'));
+  releaseGeneration(manifest);
   await pruneCaches({api: process.env.GITHUB_API_URL || 'https://api.github.com', repository: process.env.GITHUB_REPOSITORY,
     token: core.getInput('token'), version: manifest.version, keep: count('keep', '2'),
     keepRefs: count('keep-refs', '1'), dryRun: dryRun === 'true'});
