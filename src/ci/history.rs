@@ -36,6 +36,7 @@ const MAX_JOBS: usize = 500;
 const MAX_JOB_PAGES: usize = MAX_JOBS.div_ceil(JOBS_PER_PAGE);
 const MAX_SOURCE_RUNS: usize = 8;
 const MAX_JOB_RETRIES: u8 = 3;
+const MAX_LOGS_IN_FLIGHT: usize = 4;
 const BUDGET_EXHAUSTED: &str = "GitHub request budget exhausted";
 
 /// Shared across all history, source-tree and log requests in one plan.
@@ -43,6 +44,11 @@ pub(crate) struct Budget {
     managed: bool,
     remaining: Cell<u64>,
     retries_left: Cell<u8>,
+    cap: u64,
+    history: Cell<u64>,
+    sources: Cell<u64>,
+    logs: Cell<u64>,
+    log_retries: Cell<u64>,
 }
 
 impl Budget {
@@ -58,11 +64,7 @@ impl Budget {
         F: FnOnce() -> Result<Value, String>,
     {
         if !managed {
-            return Ok(Self {
-                managed,
-                remaining: Cell::new(0),
-                retries_left: Cell::new(MAX_JOB_RETRIES),
-            });
+            return Ok(Self::with_cap(false, 0));
         }
         let response = fetch().map_err(|err| {
             if err.contains("rate limited") {
@@ -86,10 +88,40 @@ impl Budget {
             .filter(|n| *n <= limit)
             .ok_or("Invalid GitHub rate limit")?;
         let reserve = limit / 2 + limit % 2;
-        Ok(Self {
+        Ok(Self::with_cap(
+            true,
+            remaining.saturating_sub(reserve).min(400),
+        ))
+    }
+
+    fn with_cap(managed: bool, cap: u64) -> Self {
+        Self {
             managed,
-            remaining: Cell::new(remaining.saturating_sub(reserve).min(400)),
+            remaining: Cell::new(cap),
             retries_left: Cell::new(MAX_JOB_RETRIES),
+            cap,
+            history: Cell::new(0),
+            sources: Cell::new(0),
+            logs: Cell::new(0),
+            log_retries: Cell::new(0),
+        }
+    }
+
+    pub(super) fn remaining(&self) -> u64 {
+        self.remaining.get()
+    }
+
+    pub(super) fn log_calls(&self) -> u64 {
+        self.logs.get()
+    }
+
+    pub(super) fn usage(&self, unused: usize) -> Value {
+        let used =
+            self.history.get() + self.sources.get() + self.logs.get() + self.log_retries.get();
+        serde_json::json!({
+            "cap": self.cap, "used": used, "history": self.history.get(),
+            "sources": self.sources.get(), "logs": self.logs.get(),
+            "log_retries": self.log_retries.get(), "logs_unused": unused,
         })
     }
 
@@ -97,14 +129,28 @@ impl Budget {
         self.managed && self.remaining.get() == 0
     }
 
-    fn request<T>(&self, fetch: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    fn charge(&self, counter: &Cell<u64>) -> Result<(), &'static str> {
         if self.managed {
             let left = self.remaining.get();
             if left == 0 {
-                return Err(BUDGET_EXHAUSTED.into());
+                return Err(BUDGET_EXHAUSTED);
             }
             self.remaining.set(left - 1);
+            counter.set(counter.get() + 1);
         }
+        Ok(())
+    }
+
+    fn request<T>(&self, fetch: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        self.request_as(&self.history, fetch)
+    }
+
+    fn request_as<T>(
+        &self,
+        counter: &Cell<u64>,
+        fetch: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.charge(counter)?;
         let result = fetch();
         if self.managed
             && result
@@ -461,7 +507,7 @@ pub(crate) fn source_matches(
         return false;
     };
     source_matches_with(repo, sha, workflow, setup, &local, |endpoint| {
-        budget.request(|| json(endpoint, deadline, budget.managed))
+        budget.request_as(&budget.sources, || json(endpoint, deadline, budget.managed))
     })
 }
 
@@ -1066,14 +1112,101 @@ fn is_log(bytes: &[u8]) -> bool {
     })
 }
 
+pub(super) type Log = Result<String, &'static str>;
+
+pub(super) fn job_logs(repo: &str, ids: &[u64], deadline: Instant, budget: &Budget) -> Vec<Log> {
+    job_logs_with(repo, ids, deadline, budget, Instant::now, |endpoint| {
+        get(endpoint, deadline, true)
+    })
+}
+
+// Charge and settle whole waves on the caller. No worker owns a budget,
+// and a throttle anywhere in a wave precludes both retries and new work.
+fn job_logs_with(
+    repo: &str,
+    ids: &[u64],
+    deadline: Instant,
+    budget: &Budget,
+    now: impl Fn() -> Instant + Sync,
+    fetch: impl Fn(&str) -> Result<Vec<u8>, String> + Sync,
+) -> Vec<Log> {
+    let mut logs = vec![Err(BUDGET_EXHAUSTED); ids.len()];
+    let mut pending: std::collections::VecDeque<_> = (0..ids.len()).map(|i| (i, false)).collect();
+    while !pending.is_empty() && !budget.exhausted() {
+        if now() >= deadline {
+            for (i, _) in pending {
+                logs[i] = Err("budget exhausted");
+            }
+            break;
+        }
+        std::thread::scope(|scope| {
+            let mut wave = Vec::with_capacity(MAX_LOGS_IN_FLIGHT);
+            while wave.len() < MAX_LOGS_IN_FLIGHT && now() < deadline && !budget.exhausted() {
+                let Some((i, retry)) = pending.pop_front() else {
+                    break;
+                };
+                if retry {
+                    budget.retries_left.set(budget.retries_left.get() - 1);
+                }
+                let counter = if retry {
+                    &budget.log_retries
+                } else {
+                    &budget.logs
+                };
+                budget.charge(counter).expect("checked request budget");
+                let job_id = ids[i];
+                let (now, fetch) = (&now, &fetch);
+                let child = scope.spawn(move || {
+                    if now() >= deadline {
+                        return Err("budget exhausted");
+                    }
+                    job_log_with(repo, job_id, |endpoint| {
+                        fetch(endpoint).map_err(|e| {
+                            if e.contains("rate limited") {
+                                BUDGET_EXHAUSTED.to_owned()
+                            } else {
+                                e
+                            }
+                        })
+                    })
+                });
+                wave.push((i, retry, child));
+            }
+            let mut retries = 0;
+            for (i, retry, child) in wave {
+                let result = child.join().expect("job log worker");
+                if matches!(result, Err(BUDGET_EXHAUSTED)) {
+                    budget.remaining.set(0);
+                }
+                if now() >= deadline {
+                    logs[i] = Err("budget exhausted");
+                    continue;
+                }
+                if matches!(result, Err("GitHub job log: service unavailable"))
+                    && !retry
+                    && retries < budget.retries_left.get()
+                {
+                    pending.insert(retries as usize, (i, true));
+                    retries += 1;
+                }
+                logs[i] = result;
+            }
+        });
+    }
+    logs
+}
+
 pub(crate) fn job_log(
     repo: &str,
     job_id: u64,
     deadline: Instant,
     budget: &Budget,
 ) -> Result<String, &'static str> {
+    if budget.managed {
+        return job_logs(repo, &[job_id], deadline, budget).pop().unwrap();
+    }
     job_log_with(repo, job_id, |endpoint| {
-        budget.history_request(deadline, || get(endpoint, deadline, budget.managed))
+        budget.history_request(deadline, || get(endpoint, deadline, false))
     })
 }
 
@@ -1548,6 +1681,147 @@ mod tests {
             result.iter().map(|j| j.run_id).collect::<Vec<_>>(),
             (100..108).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn log_waves_are_bounded_ordered_and_share_the_history_ceiling() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Barrier,
+        };
+
+        let budget = Budget::with_cap(true, 8);
+        budget.request(|| Ok(())).unwrap();
+        budget.request_as(&budget.sources, || Ok(())).unwrap();
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let barrier = Barrier::new(4);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let logs = job_logs_with(
+            REPO,
+            &[1, 2, 3, 4, 5, 6, 7],
+            deadline,
+            &budget,
+            Instant::now,
+            |endpoint| {
+                let id = endpoint
+                    .split('/')
+                    .nth_back(1)
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+                peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                if id <= 4 {
+                    barrier.wait();
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(format!("2026-01-01T00:00:00.001Z log {id}\n").into_bytes())
+            },
+        );
+        assert_eq!(peak.load(Ordering::SeqCst), 4);
+        for (i, row) in logs[..6].iter().enumerate() {
+            assert_eq!(
+                row.as_ref().unwrap(),
+                &format!("2026-01-01T00:00:00.001Z log {}\n", i + 1)
+            );
+        }
+        assert_eq!(logs[6], Err(BUDGET_EXHAUSTED));
+        assert_eq!(
+            budget.usage(0),
+            json!({"cap":8,"used":8,"history":1,"sources":1,"logs":6,"log_retries":0,"logs_unused":0})
+        );
+
+        let budget = Budget::with_cap(true, 3);
+        let logs = job_logs_with(
+            REPO,
+            &[1, 2, 3, 4, 5],
+            deadline,
+            &budget,
+            Instant::now,
+            |_| Ok(b"truncated".to_vec()),
+        );
+        assert!(logs[..3]
+            .iter()
+            .all(|r| matches!(r, Err("GitHub job log: invalid content"))));
+        assert!(logs[3..].iter().all(|r| matches!(r, Err(BUDGET_EXHAUSTED))));
+        assert_eq!(budget.log_calls(), 3);
+    }
+
+    #[test]
+    fn log_throttle_stops_unstarted_work_and_retries_spend_the_same_cap() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let budget = Budget::with_cap(true, 10);
+        let logs = job_logs_with(
+            REPO,
+            &[1, 2, 3, 4, 5],
+            deadline,
+            &budget,
+            Instant::now,
+            |endpoint| {
+                if endpoint.ends_with("/4/logs") {
+                    Err("GitHub request: rate limited".into())
+                } else {
+                    Err("GitHub job log: service unavailable".into())
+                }
+            },
+        );
+        assert_eq!(logs[0], Err("GitHub job log: service unavailable"));
+        assert!(logs[3..].iter().all(|r| matches!(r, Err(BUDGET_EXHAUSTED))));
+        assert!(budget.exhausted());
+        assert_eq!(budget.usage(0)["used"], 4);
+
+        let budget = Budget::with_cap(true, 8);
+        budget
+            .history_request(deadline, || {
+                Err::<(), _>("GitHub job listing: service unavailable".into())
+            })
+            .unwrap_err();
+        let logs = job_logs_with(REPO, &[1, 2, 3, 4], deadline, &budget, Instant::now, |_| {
+            Err("GitHub job log: service unavailable".into())
+        });
+        assert!(logs
+            .iter()
+            .all(|l| matches!(l, Err("GitHub job log: service unavailable"))));
+        assert_eq!(budget.usage(0)["log_retries"], 2);
+        assert_eq!(budget.usage(0)["used"], 8);
+        assert_eq!(budget.retries_left.get(), 0);
+    }
+
+    #[test]
+    fn no_late_log_can_resolve_a_leg_or_launch_another_wave() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(1);
+        let expired = AtomicBool::new(false);
+        let budget = Budget::with_cap(true, 10);
+        let logs = job_logs_with(
+            REPO,
+            &[1, 2, 3, 4, 5],
+            deadline,
+            &budget,
+            || {
+                if expired.load(Ordering::SeqCst) {
+                    deadline
+                } else {
+                    start
+                }
+            },
+            |_| {
+                expired.store(true, Ordering::SeqCst);
+                Ok(b"2026-01-01T00:00:00.001Z real log\n".to_vec())
+            },
+        );
+        assert!(logs.iter().all(|l| matches!(l, Err("budget exhausted"))));
+        assert!((1..=4).contains(&budget.log_calls()));
+        let logs = job_logs_with(
+            REPO,
+            &[6],
+            deadline,
+            &budget,
+            || deadline,
+            |_| panic!("late read"),
+        );
+        assert_eq!(logs, [Err("budget exhausted")]);
     }
 
     #[test]

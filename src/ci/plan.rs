@@ -414,9 +414,9 @@ impl Tally {
 }
 
 // Where one plan's window went, besides the candidate reads that `Lookup`
-// times itself. The planner reads one thing at a time, so these never overlap.
-// Whatever is left of the window is local work: tree comparisons, receipts,
-// proof checks.
+// times itself. Count each logical log read, but only the wall time spent
+// waiting on them, excluding simultaneous blob downloads. The rest is local
+// work: tree comparisons, receipts and proof checks.
 struct Timing {
     started: Instant,
     // Proof blobs downloaded from the hosted service. A blob that is already in
@@ -434,6 +434,11 @@ impl Timing {
             blob: Tally::default(),
             github: Tally::default(),
         }
+    }
+
+    fn log_window(&mut self, calls: u64, elapsed: Duration, blob_before: Duration) {
+        self.github.calls += calls;
+        self.github.spent += elapsed.saturating_sub(self.blob.spent - blob_before);
     }
 
     // `now` is when the last decision was made. The lookup timed its own
@@ -513,12 +518,145 @@ fn managed_order<'a>(entries: &'a [Entry], history: &[PastJob]) -> Vec<Visit<'a>
     order
 }
 
-fn managed_lookup<'a>(order: &[Visit<'a>]) -> Lookup<'a> {
+fn managed_lookup<'a>(order: impl IntoIterator<Item = &'a Leg>) -> Lookup<'a> {
     Lookup::new(
         order
-            .iter()
-            .flat_map(|v| v.leg.commands.iter().map(String::as_str)),
+            .into_iter()
+            .flat_map(|leg| leg.commands.iter().map(String::as_str)),
     )
+}
+
+const LOG_WINDOW: usize = 8;
+type Decision = Result<Proven, String>;
+
+enum Gate {
+    Local,
+    Index,
+    Proof(Option<(u64, history::Log)>),
+}
+
+// Only the proof gate can produce a positive decision. Deferral carries
+// work, never a reason that could accidentally appear in a receipt.
+enum Stop<'a> {
+    Index,
+    Logs(Vec<&'a PastJob>),
+    Refused(String),
+}
+
+impl From<String> for Stop<'_> {
+    fn from(reason: String) -> Self {
+        Self::Refused(reason)
+    }
+}
+
+impl From<&str> for Stop<'_> {
+    fn from(reason: &str) -> Self {
+        Self::Refused(reason.to_owned())
+    }
+}
+
+struct Admitted<'a> {
+    visit: &'a Visit<'a>,
+    pending: Vec<&'a PastJob>,
+}
+
+#[derive(Default, serde::Serialize)]
+struct Unreached {
+    wall: usize,
+    github_requests: usize,
+    service: usize,
+}
+
+#[derive(Default, serde::Serialize)]
+struct Counts {
+    eligible: usize,
+    reached: usize,
+    refused_local: usize,
+    refused_index: usize,
+    refused_proof: usize,
+    proven: usize,
+    unreached: Unreached,
+}
+
+impl Counts {
+    fn record(&mut self, n: usize, gate: &Gate, decision: &Decision) {
+        self.eligible += n;
+        match decision.as_ref().err().map(String::as_str) {
+            Some("budget exhausted") => self.unreached.wall += n,
+            Some("GitHub request budget exhausted") => self.unreached.github_requests += n,
+            Some(reason) if reason.starts_with(CandidateFailures::UNAVAILABLE) => {
+                self.unreached.service += n
+            }
+            refusal => {
+                self.reached += n;
+                match (refusal, gate) {
+                    (None, _) => self.proven += n,
+                    (_, Gate::Local) => self.refused_local += n,
+                    (_, Gate::Index) => self.refused_index += n,
+                    (_, Gate::Proof(_)) => self.refused_proof += n,
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Reach {
+    legs: Counts,
+    commands: Counts,
+    local: Duration,
+    admission: Duration,
+    proof: Duration,
+    unused: usize,
+}
+
+impl Reach {
+    // A failed history read prevents even local classification. There is
+    // no candidate/timing report on this path. Do not lose the denominator
+    // or invent a GitHub allowance if the rate-limit read itself failed.
+    fn no_history(
+        entries: &[Entry],
+        reason: &str,
+        deadline: Instant,
+        github: Option<&history::Budget>,
+    ) -> Value {
+        let mut legs = 0;
+        let mut commands = 0;
+        for (_, leg) in eligible_legs(entries) {
+            legs += 1;
+            commands += leg.commands.len();
+        }
+        let expired = Instant::now() >= deadline;
+        let counts = |eligible| {
+            let mut row = Counts {
+                eligible,
+                ..Counts::default()
+            };
+            if expired {
+                row.unreached.wall = eligible;
+            } else if reason == "GitHub request budget exhausted" {
+                row.unreached.github_requests = eligible;
+            } else {
+                row.unreached.service = eligible;
+            }
+            row
+        };
+        let mut line = json!({
+            "legs":counts(legs), "commands":counts(commands), "keys":Lookup::default().reach(),
+            "revalidation":{"legs":0,"kept":0,"stopped":0,"vetoed":0,"omitted_commands":0},
+        });
+        if let Some(budget) = github {
+            line["github"] = budget.usage(0);
+        }
+        line
+    }
+
+    fn record(&mut self, visit: &Visit<'_>, gate: Gate, decision: Decision) -> Option<Decision> {
+        self.legs.record(1, &gate, &decision);
+        self.commands
+            .record(visit.leg.commands.len(), &gate, &decision);
+        Some(decision)
+    }
 }
 
 struct Sources<'a> {
@@ -552,13 +690,14 @@ struct CandidateFailures {
 
 impl CandidateFailures {
     const UNAVAILABLE: &'static str = "hosted pass service unavailable";
+    const THROTTLED: &'static str =
+        "hosted pass service unavailable: rate limited earlier in this plan";
 
     fn blocked(&self, key: &str) -> Option<&'static str> {
         if self.refused.contains(key) {
             return Some(Self::UNAVAILABLE);
         }
-        self.throttled
-            .then_some("hosted pass service unavailable: rate limited earlier in this plan")
+        self.throttled.then_some(Self::THROTTLED)
     }
 
     fn reason(error: &crate::pass::CallError) -> &'static str {
@@ -900,7 +1039,28 @@ fn verify_command(
     Ok(())
 }
 
-impl Sources<'_> {
+fn fetch_blob(
+    client: &crate::pass::Client,
+    cache: &mut BTreeMap<String, Option<proof::Proof>>,
+    timing: &mut Tally,
+    hash: &str,
+    deadline: Instant,
+) {
+    if cache.contains_key(hash) || Instant::now() >= deadline {
+        return;
+    }
+    let mut bytes = Vec::new();
+    let fetched = timing.measure(Instant::now, || {
+        client.get_blob(hash, &mut bytes, Some(deadline))
+    });
+    let decoded = fetched
+        .ok()
+        .and_then(|_| proof::Proof::from_shared(&bytes))
+        .and_then(|shared| shared.encoded_argv.is_none().then_some(shared.proof));
+    cache.insert(hash.to_owned(), decoded);
+}
+
+impl<'s> Sources<'s> {
     // A cache hit has no new producer. An intervening job can therefore
     // have receipts for only part of the leg. The selected source still
     // needs an exact producer and a verified proof for every command.
@@ -938,13 +1098,21 @@ impl Sources<'_> {
         )
     }
 
-    fn source_matches(&mut self, id: &str, job: &PastJob) -> bool {
+    fn source_matches(&mut self, id: &str, job: &PastJob, gate: &Gate) -> Result<bool, Stop<'s>> {
         let neutral = self.neutral.contains(id);
         let cache_key = (job.sha.clone(), neutral);
         if let Some(matched) = self.source_matches.get(&cache_key) {
-            return *matched;
+            return Ok(*matched);
         }
-        let matched = self.local_source_matches(id, job).unwrap_or_else(|| {
+        let matched = if let Some(matched) = self.local_source_matches(id, job) {
+            matched
+        } else {
+            if matches!(gate, Gate::Local) {
+                return Err(Stop::Index);
+            }
+            if self.github.exhausted() {
+                return Err("GitHub request budget exhausted".into());
+            }
             let empty = BTreeSet::new();
             self.timing.github.measure(Instant::now, || {
                 history::source_matches(
@@ -961,9 +1129,12 @@ impl Sources<'_> {
                     &self.github,
                 )
             })
-        });
+        };
+        if !matched && !matches!(gate, Gate::Local) && self.github.exhausted() {
+            return Err("GitHub request budget exhausted".into());
+        }
         self.source_matches.insert(cache_key, matched);
-        matched
+        Ok(matched)
     }
 
     fn load_managed_pass(
@@ -991,18 +1162,15 @@ impl Sources<'_> {
         for (candidate, hash) in
             producer_evidence(candidates, &run_id, job.attempt, expected.as_ref())
         {
-            if !self.managed_blobs.contains_key(hash) {
-                let mut bytes = Vec::new();
-                let fetched = self.timing.blob.measure(Instant::now, || {
-                    client.get_blob(hash, &mut bytes, Some(self.deadline))
-                });
-                let decoded = if fetched.is_ok() {
-                    proof::Proof::from_shared(&bytes)
-                        .and_then(|shared| shared.encoded_argv.is_none().then_some(shared.proof))
-                } else {
-                    None
-                };
-                self.managed_blobs.insert(hash.to_owned(), decoded);
+            fetch_blob(
+                client,
+                &mut self.managed_blobs,
+                &mut self.timing.blob,
+                hash,
+                self.deadline,
+            );
+            if Instant::now() >= self.deadline {
+                return Err("budget exhausted".into());
             }
             let Some(p) = self.managed_blobs[hash].as_ref() else {
                 continue;
@@ -1036,56 +1204,48 @@ impl Sources<'_> {
         Err("recorded proof unavailable".into())
     }
 
-    fn ensure_candidates(&mut self, key: &str) -> Result<(), &'static str> {
+    fn index(&mut self, leg: &Leg) -> Result<(), &'static str> {
         let client = self
             .managed
             .as_ref()
             .ok_or(CandidateFailures::UNAVAILABLE)?;
-        loop {
-            if Instant::now() >= self.deadline {
-                return Err("budget exhausted");
-            }
-            if let Some(reason) = self.candidate_failures.blocked(key) {
-                return Err(reason);
-            }
-            if self.managed_candidates.contains_key(key) {
-                return Ok(());
-            }
-            let rows = self.lookup.fetch(
-                client,
-                key,
-                |other| {
-                    self.managed_candidates.contains_key(other)
-                        || self.candidate_failures.blocked(other).is_some()
-                },
-                self.deadline,
-            )?;
-            for (name, result) in rows {
-                match result {
-                    Ok(rows) => {
-                        self.managed_candidates.insert(name, rows);
-                    }
-                    Err(error) => {
-                        let reason = self.candidate_failures.record(&name, &error);
-                        if self.candidate_failures.throttled {
-                            return Err(reason);
-                        }
+        let (rows, status) = self.lookup.complete(
+            client,
+            leg.commands.iter().map(String::as_str),
+            self.deadline,
+        );
+        for (name, result) in rows {
+            match result {
+                Ok(rows) => {
+                    self.managed_candidates.insert(name, rows);
+                }
+                Err(error) => {
+                    let reason = self.candidate_failures.record(&name, &error);
+                    if self.candidate_failures.throttled {
+                        return Err(reason);
                     }
                 }
             }
         }
+        status
     }
 
     // A command with no usable candidate rules out the whole search. A
     // producer mismatch only rules out this particular run.
-    fn has_producer(&mut self, leg: &Leg, job: &PastJob) -> Result<bool, String> {
+    fn has_producer(&self, leg: &Leg, job: &PastJob, gate: &Gate) -> Result<bool, Stop<'s>> {
         if self.managed.is_none() {
             return Ok(true);
         }
+        if matches!(gate, Gate::Local) {
+            return Err(Stop::Index);
+        }
         let run_id = job.run_id.to_string();
         for key in &leg.commands {
-            self.ensure_candidates(key)?;
-            let mut usable = uncontested(&self.managed_candidates[key]).peekable();
+            if let Some(reason) = self.candidate_failures.blocked(key) {
+                return Err(reason.into());
+            }
+            let rows = self.managed_candidates.get(key).ok_or("budget exhausted")?;
+            let mut usable = uncontested(rows).peekable();
             if usable.peek().is_none() {
                 return Err("no candidate: no usable hosted pass".into());
             }
@@ -1096,10 +1256,7 @@ impl Sources<'_> {
         Ok(true)
     }
 
-    fn check(&mut self, id: &str, leg: &Leg) -> Result<Proven, String> {
-        if self.github.exhausted() {
-            return Err("GitHub request budget exhausted".into());
-        }
+    fn check(&mut self, id: &str, leg: &Leg, mut gate: Gate) -> Result<Proven, Stop<'s>> {
         let mut jobs = self
             .history
             .iter()
@@ -1136,7 +1293,7 @@ impl Sources<'_> {
             }
             // PRs need the service first. Push and queue commits can still
             // rule out incompatible workflows before a network lookup.
-            if job.pr_head.is_some() && !self.has_producer(leg, job)? {
+            if job.pr_head.is_some() && !self.has_producer(leg, job, &gate)? {
                 reason.note(Rejection::NoProducer);
                 continue;
             }
@@ -1145,20 +1302,20 @@ impl Sources<'_> {
                 reason.note(Rejection::Unattested);
                 continue;
             }
-            if !self.source_matches(id, &source) {
-                if self.github.exhausted() {
-                    return Err("GitHub request budget exhausted".into());
-                }
+            if !self.source_matches(id, &source, &gate)? {
                 reason.note(Rejection::ChangedSource {
                     setup: self.neutral.contains(id),
                 });
                 continue;
             }
-            if job.pr_head.is_none() && !self.has_producer(leg, job)? {
+            if job.pr_head.is_none() && !self.has_producer(leg, job, &gate)? {
                 reason.note(Rejection::NoProducer);
                 continue;
             }
 
+            let Gate::Proof(prefetched) = &mut gate else {
+                return Err(Stop::Logs(pending));
+            };
             // Only a possible recording needs logs. Before accepting it, read
             // every intervening outcome, including failed or changed jobs.
             for current in pending.drain(..) {
@@ -1168,13 +1325,13 @@ impl Sources<'_> {
                 if Instant::now() >= self.deadline {
                     return Err("budget exhausted".into());
                 }
-                let log = self
-                    .timing
-                    .github
-                    .measure(Instant::now, || {
+                let log = match prefetched.take() {
+                    Some((job_id, log)) if job_id == current.job_id => log?,
+                    Some(_) => return Err("GitHub job log: request failed".into()),
+                    None => self.timing.github.measure(Instant::now, || {
                         history::job_log(self.repo, current.job_id, self.deadline, &self.github)
-                    })
-                    .map_err(str::to_owned)?;
+                    })?,
+                };
                 let current = Self::bound_job(current, &leg.commands, &self.managed_candidates);
                 let outcomes =
                     later_outcomes(&log, &current, id, &leg.commands, leg.digest.as_deref())?;
@@ -1192,7 +1349,7 @@ impl Sources<'_> {
                                     | "later-outcome-unknown"
                             ) =>
                         {
-                            return Err(err)
+                            return Err(err.into())
                         }
                         Err(err) => reason.note(Rejection::Recording(err)),
                     }
@@ -1217,7 +1374,164 @@ impl Sources<'_> {
                 later.push((current, outcomes));
             }
         }
-        Err(reason.ranked().1.to_owned())
+        Err(reason.ranked().1.into())
+    }
+
+    fn decide(&mut self, id: &str, leg: &Leg, log: Option<(u64, history::Log)>) -> Decision {
+        self.check(id, leg, Gate::Proof(log))
+            .map_err(|stop| match stop {
+                Stop::Refused(reason) => reason,
+                _ => unreachable!("the proof gate cannot defer"),
+            })
+    }
+
+    // At most one log per leg is guaranteed useful. Wait for the newest
+    // intervening outcome before spending requests on any older recording.
+    fn prove_window(
+        &mut self,
+        window: &mut Vec<Admitted<'_>>,
+        slots: &mut [Option<Decision>],
+        reach: &mut Reach,
+    ) {
+        if window.is_empty() {
+            return;
+        }
+        let started = Instant::now();
+        let ids: Vec<_> = window.iter().map(|a| a.pending[0].job_id).collect();
+        let before_calls = self.github.log_calls();
+        let before_blobs = self.timing.blob.spent;
+        let repo = self.repo;
+        let deadline = self.deadline;
+        let github = &mut self.github;
+        let client = self.managed.as_ref().expect("managed planner");
+        let logs = std::thread::scope(|scope| {
+            let requested = &ids;
+            let worker = scope.spawn(move || history::job_logs(repo, requested, deadline, github));
+            // Only prefetch for a direct producer. An intervening unknown
+            // must still stop the search before reading the producer's blob.
+            for work in window.iter().filter(|a| a.pending.len() == 1) {
+                let commands = &work.visit.leg.commands;
+                let source = Self::bound_job(work.pending[0], commands, &self.managed_candidates);
+                let expected = expected_checkout(&source);
+                let run = source.run_id.to_string();
+                for key in commands {
+                    if worker.is_finished() || Instant::now() >= deadline {
+                        break;
+                    }
+                    let rows = &self.managed_candidates[key];
+                    if let Some((_, hash)) =
+                        producer_evidence(rows, &run, source.attempt, expected.as_ref()).next()
+                    {
+                        fetch_blob(
+                            client,
+                            &mut self.managed_blobs,
+                            &mut self.timing.blob,
+                            hash,
+                            deadline,
+                        );
+                    }
+                }
+            }
+            worker.join().expect("GitHub log dispatcher")
+        });
+        let calls = self.github.log_calls() - before_calls;
+        self.timing
+            .log_window(calls, started.elapsed(), before_blobs);
+        for (i, (work, log)) in window.drain(..).zip(logs).enumerate() {
+            let visit = work.visit;
+            if i < calls as usize && Instant::now() >= deadline {
+                reach.unused += 1;
+            }
+            let decision = self.decide(visit.job, visit.leg, Some((ids[i], log)));
+            slots[visit.index] = reach.record(visit, Gate::Proof(None), decision);
+        }
+        reach.proof += started.elapsed();
+    }
+
+    fn discover(&mut self, order: &[Visit<'s>]) -> (Vec<Decision>, Reach) {
+        // Classify the whole inventory before allocating scarce requests.
+        // Only legs still in contention contribute keys to the index.
+        let mut reach = Reach::default();
+        let mut slots: Vec<_> = (0..order.len()).map(|_| None).collect();
+        let mut deferred = Vec::new();
+        let local = Instant::now();
+        for visit in order {
+            match self.check(visit.job, visit.leg, Gate::Local) {
+                Err(Stop::Index) => deferred.push(visit),
+                Err(Stop::Refused(reason)) => {
+                    slots[visit.index] = reach.record(visit, Gate::Local, Err(reason));
+                }
+                _ => unreachable!("local classification cannot read candidates"),
+            }
+        }
+        reach.local = local.elapsed();
+        self.lookup = managed_lookup(deferred.iter().map(|v| v.leg));
+        let mut window = Vec::with_capacity(LOG_WINDOW);
+        let mut reserved = 0;
+        let mut stopped = None;
+        for visit in deferred {
+            // Finish admitted work before a fresh batch or a long tail of
+            // continuations can spend the rest of the discovery window.
+            if !window.is_empty()
+                && (window.len() == LOG_WINDOW
+                    || reserved >= self.github.remaining()
+                    || visit.leg.commands.iter().any(|key| {
+                        !self.managed_candidates.contains_key(key)
+                            && self.candidate_failures.blocked(key).is_none()
+                    }))
+            {
+                self.prove_window(&mut window, &mut slots, &mut reach);
+                reserved = 0;
+            }
+            let stop = if let Some(reason) = stopped {
+                Some(reason)
+            } else if Instant::now() >= self.deadline {
+                Some("budget exhausted")
+            } else if self.github.exhausted() {
+                Some("GitHub request budget exhausted")
+            } else if let Err(reason) = self.index(visit.leg) {
+                stopped = Some(if self.candidate_failures.throttled {
+                    CandidateFailures::THROTTLED
+                } else {
+                    reason
+                });
+                Some(reason)
+            } else {
+                None
+            };
+            if let Some(reason) = stop {
+                slots[visit.index] = reach.record(visit, Gate::Index, Err(reason.into()));
+                continue;
+            }
+            let start = Instant::now();
+            let admission = self.check(visit.job, visit.leg, Gate::Index);
+            reach.admission += start.elapsed();
+            match admission {
+                Err(Stop::Refused(reason)) => {
+                    slots[visit.index] = reach.record(visit, Gate::Index, Err(reason));
+                }
+                Err(Stop::Logs(pending)) => {
+                    let cost = pending.len() as u64;
+                    if reserved + cost > self.github.remaining() {
+                        slots[visit.index] = reach.record(
+                            visit,
+                            Gate::Index,
+                            Err("GitHub request budget exhausted".into()),
+                        );
+                        continue;
+                    }
+                    reserved += cost;
+                    window.push(Admitted { visit, pending });
+                }
+                _ => unreachable!("admission cannot read logs"),
+            }
+        }
+        self.prove_window(&mut window, &mut slots, &mut reach);
+        let decisions = slots
+            .into_iter()
+            .map(|slot| slot.expect("classified eligible leg"))
+            .collect();
+        (decisions, reach)
     }
 
     fn load_pass(
@@ -1557,6 +1871,7 @@ struct Plan {
     // candidate pages or blob downloads, and a line of zeros would read as
     // work that cost nothing instead of work that never happened.
     timing: Option<TimingLine>,
+    reach: Option<Value>,
 }
 
 // Keep the original literal universe unless at least one leg has a positive
@@ -1671,6 +1986,7 @@ fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven,
         log: logs,
         used,
         timing: None,
+        reach: None,
     }
 }
 
@@ -1772,14 +2088,24 @@ fn execute(o: &Options) -> Result<Plan, String> {
         let (deadline, final_deadline) =
             plan_deadlines(started, Duration::from_secs(o.budget), managed.is_some());
         let mut timing = Timing::new(started);
-        let github = timing.github.measure(Instant::now, || {
+        let no_history = |reason: &str, github: Option<&history::Budget>| {
+            let mut plan = run_all(reason);
+            if managed.is_some() {
+                plan.reach = Some(Reach::no_history(&entries, reason, deadline, github));
+            }
+            plan
+        };
+        let github = match timing.github.measure(Instant::now, || {
             history::Budget::new(managed.is_some(), deadline)
-        })?;
+        }) {
+            Ok(github) => github,
+            Err(reason) => return Ok(no_history(&reason, None)),
+        };
         let history = match timing.github.measure(Instant::now, || {
             history::recent(&repo, path, current, o.max_age, deadline, &github)
         }) {
             Ok(history) => history,
-            Err(reason) => return Ok(run_all(&reason)),
+            Err(reason) => return Ok(no_history(&reason, Some(&github))),
         };
         let gh = GhCtx::from_env()?;
         let proofs = Store::new(dir.clone());
@@ -1817,7 +2143,7 @@ fn execute(o: &Options) -> Result<Plan, String> {
             workflow: &workflow,
             history: &history,
             relay,
-            lookup: managed_lookup(&order),
+            lookup: Lookup::default(),
             managed,
             managed_candidates: BTreeMap::new(),
             candidate_failures: CandidateFailures::default(),
@@ -1833,20 +2159,19 @@ fn execute(o: &Options) -> Result<Plan, String> {
             ctx,
         };
         if sources.managed.is_none() {
-            return Ok(select(&entries, |id, leg| sources.check(id, leg)));
+            return Ok(select(&entries, |id, leg| sources.decide(id, leg, None)));
         }
         // Store results by the original eligible-leg position. Neither
         // reports nor the output matrix may inherit the scheduling order.
-        let mut slots: Vec<_> = (0..order.len()).map(|_| None).collect();
-        for visit in &order {
-            slots[visit.index] = Some(sources.check(visit.job, visit.leg));
-        }
-        let mut decisions: Vec<_> = slots
-            .into_iter()
-            .map(|slot| slot.expect("each eligible leg visited once"))
-            .collect();
+        let history_ms = millis(sources.timing.github.spent);
+        let (mut decisions, reach) = sources.discover(&order);
+        let proven = order
+            .iter()
+            .filter(|v| decisions[v.index].is_ok())
+            .collect::<Vec<_>>();
         sources.managed_candidates.clear();
         sources.managed_blobs.clear();
+        let revalidation = Instant::now();
         revalidate_managed(
             sources
                 .managed
@@ -1859,7 +2184,26 @@ fn execute(o: &Options) -> Result<Plan, String> {
             final_deadline,
         );
         // The window ends with the last remote read. What follows is CPU only.
+        let revalidation_ms = millis(revalidation.elapsed());
         let line = sources.timing.line(Instant::now(), &sources.lookup);
+        let mut kept = 0;
+        let mut omitted_commands = 0;
+        let mut stopped = 0;
+        for visit in proven {
+            match &decisions[visit.index] {
+                Ok(_) => {
+                    kept += 1;
+                    omitted_commands += visit.leg.commands.len();
+                }
+                Err(reason)
+                    if reason == "budget exhausted"
+                        || reason.starts_with(CandidateFailures::UNAVAILABLE) =>
+                {
+                    stopped += 1
+                }
+                Err(_) => {}
+            }
+        }
         let mut decisions = decisions.into_iter();
         let mut plan = select(&entries, |_, _| {
             decisions.next().expect("one decision per eligible leg")
@@ -1868,6 +2212,17 @@ fn execute(o: &Options) -> Result<Plan, String> {
         plan.report["pass_lookup"] = sources
             .lookup
             .report(failures.refused.len(), failures.throttled);
+        let counts = &plan.report["pass_lookup"];
+        plan.reach = Some(json!({
+            "legs":reach.legs, "commands":reach.commands,
+            "keys":sources.lookup.reach(), "github":sources.github.usage(reach.unused),
+            "service":{"index_requests":counts["discovery_requests"],"index_pages":counts["discovery_pages"],"blobs":line.blob_gets},
+            "ms":{"history":history_ms,"local":millis(reach.local),"index":line.discovery_ms,
+                  "admission":millis(reach.admission),"proof":millis(reach.proof),
+                  "revalidation":revalidation_ms},
+            "revalidation":{"legs":reach.legs.proven,"kept":kept,"stopped":stopped,
+                "vetoed":reach.legs.proven - kept - stopped,"omitted_commands":omitted_commands},
+        }));
         plan.timing = Some(line);
         Ok(plan)
     })();
@@ -1924,6 +2279,9 @@ fn publish(o: &Options, plan: &Plan) -> Result<(), String> {
             }
             if let Some(timing) = &plan.timing {
                 eprintln!("stoop: ci-plan-timing-v1 {timing}");
+            }
+            if let Some(reach) = &plan.reach {
+                eprintln!("stoop: ci-plan-reach-v1 {reach}");
             }
             for entry in &plan.log {
                 let safe = entry
@@ -2339,6 +2697,26 @@ jobs:
     }
 
     #[test]
+    fn log_overlap_counts_each_log_but_only_charges_the_wall_once() {
+        let clock = Stopwatch::new();
+        let mut timing = Timing::new(clock.now());
+        let ms = Duration::from_millis;
+        timing.github.measure(|| clock.now(), || clock.pass(ms(10)));
+        timing.blob.measure(|| clock.now(), || clock.pass(ms(5)));
+        let start = clock.now();
+        let before = timing.blob.spent;
+        timing.blob.measure(|| clock.now(), || clock.pass(ms(30)));
+        clock.pass(ms(20));
+        timing.log_window(4, clock.now() - start, before);
+        let line = timing.line(clock.now(), &Lookup::default());
+        assert_eq!(line.github_calls, 5);
+        assert_eq!(line.github_ms, 30);
+        assert_eq!(line.blob_gets, 2);
+        assert_eq!(line.blob_ms, 35);
+        assert_eq!(line.window_ms, line.github_ms + line.blob_ms);
+    }
+
+    #[test]
     fn a_plan_that_never_read_anything_reports_zeros_and_a_clock_never_runs_backward() {
         let clock = Stopwatch::new();
         let timing = Timing::new(clock.now());
@@ -2356,6 +2734,27 @@ jobs:
         assert_eq!(millis(Duration::from_micros(999)), 0);
         assert_eq!(millis(Duration::from_micros(1_999)), 1);
         assert_eq!(millis(Duration::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn failed_history_counts_commands_per_eligible_leg_without_reporting_an_unknown_cap() {
+        let mut entries = inventory();
+        let legs = &mut entries[0].legs;
+        legs[0].commands.push("another".into());
+        legs[1].unresolved = Some("invalid".into());
+        let line = Reach::no_history(
+            &entries,
+            "GitHub request budget exhausted",
+            Instant::now() + Duration::from_secs(10),
+            None,
+        );
+        assert_eq!(line["legs"]["eligible"], 4);
+        assert_eq!(line["commands"]["eligible"], 5);
+        assert_eq!(line["commands"]["unreached"]["github_requests"], 5);
+        assert_eq!(line["commands"]["reached"], 0);
+        assert!(line.get("github").is_none());
+        let line = Reach::no_history(&entries, "unavailable", Instant::now(), None);
+        assert_eq!(line["legs"]["unreached"]["wall"], 4);
     }
 
     #[test]
@@ -2388,7 +2787,7 @@ jobs:
             order.iter().map(|v| v.index).collect::<Vec<_>>(),
             [2, 3, 1, 4, 0]
         );
-        let keys = managed_lookup(&order);
+        let keys = managed_lookup(order.iter().map(|v| v.leg));
         let command = |i: usize| entries[0].legs[i].commands[0].as_str();
         assert_eq!(
             keys.fill(command(2), |_| false),
@@ -2527,7 +2926,7 @@ jobs:
         let mut blocked = inventory().remove(0);
         blocked.reason = Some("not plannable".into());
         entries.push(blocked);
-        let lookup = managed_lookup(&managed_order(&entries, &[]));
+        let lookup = managed_lookup(managed_order(&entries, &[]).iter().map(|v| v.leg));
         assert_eq!(
             lookup.fill("first", |_| false),
             ["third", "first", "second"]
