@@ -56,6 +56,9 @@ pub struct DirSeen {
     pub ino: u64,
     pub mtime_ns: i128,
     pub ctime_ns: i128,
+    /// Permission bits (`st_mode & 0o7777`), zero where the platform has none. A protected-named
+    /// directory is shared with these bits, which the run saw here.
+    pub mode: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,6 +208,7 @@ pub fn dir_stat(metadata: &fs::Metadata) -> DirSeen {
         ino: stat.ino,
         mtime_ns: stat.mtime_ns,
         ctime_ns: stat.ctime_ns,
+        mode: stat.mode & 0o7777,
     }
 }
 
@@ -532,6 +536,7 @@ mod tests {
             ino: 4,
             mtime_ns: NOW,
             ctime_ns: NOW,
+            mode: 0o755,
         }
     }
 

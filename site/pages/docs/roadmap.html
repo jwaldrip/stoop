@@ -16,7 +16,12 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.21.17</h2>
+<h2 id="shipped">Released in 0.21.18</h2>
+<ul>
+  <li>A command that reads a directory whose name matches a protected file rule can now publish and reuse a shared pass. Before, the pass was refused with a protected-kind error. The runner records the directory's name and permission bits and checks on disk that every level of its path is a real directory, never a link and never a listing of what is beneath it. A pass that names anything beneath such a directory stays local.</li>
+</ul>
+
+<h2 id="release-0-21-17">Released in 0.21.17</h2>
 <ul>
   <li>When a command creates a protected file and removes it, a shared pass can now match another checkout where that file is also absent. The runner checks the disk. A file that was already there must match its recorded fingerprint.</li>
 </ul>

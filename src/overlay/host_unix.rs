@@ -225,6 +225,44 @@ mod tests {
         assert_eq!(directory_names(&dir).unwrap().len(), 2);
         assert_eq!(directory_names(&dir).unwrap().len(), 2);
     }
+
+    /// A directory observation carries the permission bits the run saw, the four octal digits and
+    /// nothing of the file type, so a protected-named directory can be shared with the bits it had.
+    #[test]
+    fn a_directory_observation_carries_its_permission_bits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("stoop-host-dirmode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let parent: Directory = Arc::new(File::open(&root).unwrap());
+        for mode in [0o755, 0o700, 0o1777, 0o555] {
+            std::fs::create_dir(root.join("dir")).unwrap();
+            std::fs::set_permissions(root.join("dir"), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+            let name = component(OsStr::new("dir")).unwrap();
+            let stat = stat_at(&parent, &name).unwrap();
+            let alias = Alias {
+                parent: parent.clone(),
+                name,
+                path: root.join("dir"),
+            };
+            match observed(&stat, &alias).unwrap() {
+                Seen::Dir(seen) => assert_eq!(seen.mode, mode, "{mode:o}"),
+                other => panic!("not a directory observation: {other:?}"),
+            }
+            std::fs::set_permissions(root.join("dir"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            std::fs::remove_dir(root.join("dir")).unwrap();
+        }
+    }
 }
 
 use super::recorder::Recorder;
@@ -382,6 +420,7 @@ fn observed(stat: &libc::stat, alias: &Alias) -> io::Result<Seen> {
             ino,
             mtime_ns,
             ctime_ns,
+            mode: (stat.st_mode as u32) & 0o7777,
         }),
         Kind::Symlink => Seen::Symlink(LinkSeen {
             dev,

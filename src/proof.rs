@@ -3,7 +3,7 @@
 use crate::input::Input;
 use crate::trace::Provenance;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -151,6 +151,7 @@ impl Proof {
                 .inputs
                 .iter()
                 .any(|input| input.id == "a" && crate::capture_guard::protected_input(&input.path))
+            || self.protected_dir_outside_inputs()
         {
             return true;
         }
@@ -235,8 +236,50 @@ impl Proof {
         true
     }
 
+    /// Whether a prior or an output holds a directory by its name and permission bits (`pd:<mode>`). That
+    /// kind describes a directory the run looked at, so only an input may hold one: a prior is the state
+    /// before a write and an output is something the run wrote, and a name cannot establish either.
+    pub(crate) fn protected_dir_outside_inputs(&self) -> bool {
+        self.priors
+            .iter()
+            .flatten()
+            .chain(&self.outputs)
+            .any(|item| crate::input::protected_dir_mode(&item.id).is_some())
+    }
+
+    /// Whether the proof names a path beneath a directory it holds as `pd:<mode>`, in an input, a prior,
+    /// an output or a removed path. Such a directory stands for its own name alone: no file, link or name
+    /// beneath a protected directory travels with it, and dropping the observation would make the pass
+    /// unsafe to reuse, so the proof is not shared at all.
+    pub(crate) fn names_beneath_protected_dir(&self) -> bool {
+        let held: BTreeSet<&str> = self
+            .inputs
+            .iter()
+            .filter(|input| crate::input::protected_dir_mode(&input.id).is_some())
+            .map(|input| input.path.as_str())
+            .collect();
+        if held.is_empty() {
+            return false;
+        }
+        let beneath = |path: &str| {
+            path.match_indices('/')
+                .any(|(end, _)| held.contains(&path[..end]))
+        };
+        self.inputs
+            .iter()
+            .chain(self.priors.iter().flatten())
+            .chain(&self.outputs)
+            .any(|item| beneath(&item.path))
+            || self.removed.iter().any(|path| beneath(path))
+    }
+
     /// Index each start-state observation once, in the exact wire order.
     fn shared_inputs(&self) -> Option<BTreeMap<(&str, bool), &Input>> {
+        // A directory kept by its name is an input and nothing else, and nothing the run saw beneath it
+        // is kept with it. A recording that says otherwise is not one this client shares.
+        if self.protected_dir_outside_inputs() || self.names_beneath_protected_dir() {
+            return None;
+        }
         let mut paths = BTreeMap::new();
         for input in self.inputs.iter().chain(self.priors.iter().flatten()) {
             if !crate::input::known_id(&input.id)
@@ -460,8 +503,9 @@ pub(crate) fn pathset_content(root: &Path, proof: &Proof) -> Result<String, Path
         {
             return Err(PathsetError::ParentPath);
         }
-        let protected = crate::input::protected_id(&input.id);
-        if crate::capture_guard::protected_input(path) != protected {
+        let protected = crate::input::protected_id(&input.id)
+            || crate::input::protected_dir_mode(&input.id).is_some();
+        if !crate::input::protection_matches(path, &input.id) {
             return Err(PathsetError::ProtectionMismatch);
         }
         let presence = crate::input::is_presence(&input.id);
@@ -688,6 +732,15 @@ fn path_counts(
         counts.add(Kind::CollapsedParent, HIDDEN);
     }
     for item in &proof.inputs {
+        // A directory kept by its name never travels in a relay payload, whatever the allowed paths
+        // say about it: the allowance is for a file's bytes, and this kind holds none.
+        if crate::input::protected_dir_mode(&item.id).is_some() {
+            match crate::capture_guard::path_category(&item.path, false) {
+                Some(category) => counts.add_path(Kind::TrackedInput, category),
+                None => counts.add(Kind::TrackedInput, HIDDEN),
+            }
+            continue;
+        }
         let Some(category) = guard.path_class(&item.path, false) else {
             continue;
         };
@@ -2113,7 +2166,7 @@ mod tests {
         p.outputs.push(p.inputs[0].clone());
         assert_eq!(relay_secret(&guard, &p).unwrap(), SecretRefusal::Path);
         p.outputs.clear();
-        for id in ["f:1", "pf:1", "l:/outside", "d", "u"] {
+        for id in ["f:1", "pf:1", "l:/outside", "d", "pd", "pd:0755", "u"] {
             p.inputs[0].id = id.into();
             assert_eq!(relay_secret(&guard, &p).unwrap(), SecretRefusal::Path);
         }
@@ -2190,11 +2243,26 @@ mod tests {
         assert_eq!(relay_secret(&allowed, &p).unwrap(), SecretRefusal::None);
         assert_eq!(path_counts(&allowed, &p), Counts::default());
 
+        // A directory kept by its name and bits counts as a tracked input of its class, and no allowed
+        // path excuses it.
+        let allow_dir = std::sync::Arc::new(
+            crate::capture_guard::Guard::new(Vec::new(), Some("credentials-dir"), None).unwrap(),
+        );
+        let mut p = proof("a");
+        p.inputs = vec![
+            item("credentials-dir", "pd:0755"),
+            item("package.json", "f:1"),
+        ];
+        assert_eq!(counts(&p), "tracked-input/credentials-name=1");
+        assert_eq!(path_counts(&allow_dir, &p), path_counts(&guard, &p));
+        assert_eq!(relay_secret(&allow_dir, &p).unwrap(), SecretRefusal::Path);
+
         // Negative control: no name, not even a fragment, appears in what is rendered.
         let mut p = proof("a");
         p.inputs = vec![
             item("zz-private-name/credentials.json", "f:1"),
             item("zz-private-name/.env", "a"),
+            item("zz-private-name/credentials-dir", "pd:0755"),
         ];
         p.outputs = vec![item("zz-private-name/server.key", "f:2")];
         let text = counts(&p);
@@ -2628,6 +2696,335 @@ mod tests {
         fs::write(root.join(".env.private"), b"changed").unwrap();
         assert_ne!(current(".env.private", "n").unwrap(), absent);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn held_input(path: &str, id: &str) -> Input {
+        Input {
+            path: path.into(),
+            id: id.into(),
+            oid: None,
+            oid_basis: None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn held_proof(inputs: Vec<Input>) -> Proof {
+        let mut p = proof("a");
+        p.inputs = inputs;
+        p
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_protected_name_directory_is_shared_by_name_and_bits_and_refused_in_every_other_shape() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = std::env::temp_dir().join(format!("stoop-pd-shared-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for dir in [
+            "credentials-fixture",
+            "fixtures/credentials-fixture",
+            "plain-dir",
+            ".aws",
+            ".ssh/credentials-fixture",
+            ".docker/config.json",
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::set_permissions(root.join(dir), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let recording = |path: &str, id: &str| {
+            let mut p = proof(id);
+            p.inputs[0].path = path.into();
+            p
+        };
+        let current = |path: &str, id: &str| pathset_content(&root, &recording(path, id));
+
+        // A real directory is held by its name and bits, at any depth.
+        for path in ["credentials-fixture", "fixtures/credentials-fixture"] {
+            let held = recording(path, "pd:0755");
+            let (set, content) = held.shared_index().unwrap();
+            assert!(!set.paths[0].listed);
+            assert_eq!(pathset_content(&root, &held).unwrap(), content, "{path}");
+            // A pass that holds one is not turned away as unverifiable evidence.
+            let argv = [std::ffi::OsString::from("x")];
+            assert!(Proof::from_shared(&held.shared_bytes(&argv, None)).is_some());
+        }
+
+        // The protected-kind check is one predicate. `pd:<mode>` needs a protected name that no
+        // directory rule protects, and a plain `d` or a listing on a protected name is still refused.
+        let listing = format!("dl:{}", "c".repeat(64));
+        for (path, id) in [
+            ("plain-dir", "pd:0755"),
+            (".aws", "pd:0755"),
+            (".ssh/credentials-fixture", "pd:0755"),
+            (".docker/config.json", "pd:0755"),
+            (".GIT/credentials-fixture", "pd:0755"),
+            ("credentials-fixture", "d"),
+            ("credentials-fixture", listing.as_str()),
+        ] {
+            assert_eq!(
+                current(path, id),
+                Err(PathsetError::ProtectionMismatch),
+                "{path} {id}"
+            );
+        }
+        // A bare or misspelled kind is no kind at all, so nothing is compared.
+        for id in ["pd", "pd:755", "pd:0758", "PD:0755", "pd:0755 "] {
+            assert_eq!(
+                current("credentials-fixture", id),
+                Err(PathsetError::InvalidEvidence),
+                "{id}"
+            );
+            assert!(recording("credentials-fixture", id)
+                .shared_index()
+                .is_none());
+        }
+
+        // The permission bits are part of what is held. Another mode is another content, and the
+        // recorded one holds again once it is back.
+        let held = recording("credentials-fixture", "pd:0755");
+        let (_, content) = held.shared_index().unwrap();
+        let chmod = |bits: u32| {
+            fs::set_permissions(
+                root.join("credentials-fixture"),
+                fs::Permissions::from_mode(bits),
+            )
+            .unwrap()
+        };
+        for bits in [0o700, 0o775, 0o555, 0o1755] {
+            chmod(bits);
+            assert_ne!(pathset_content(&root, &held).unwrap(), content, "{bits:o}");
+        }
+        chmod(0o700);
+        let tight = recording("credentials-fixture", "pd:0700");
+        let (_, tight_content) = tight.shared_index().unwrap();
+        assert_eq!(pathset_content(&root, &tight).unwrap(), tight_content);
+        assert_ne!(tight_content, content);
+        chmod(0o755);
+        assert_eq!(pathset_content(&root, &held).unwrap(), content);
+
+        // What the disk holds decides the rest. A missing level, or a plain file where the directory
+        // was, is not the recorded content and is the same absence. A link at any level cannot be
+        // verified at all.
+        fs::remove_dir(root.join("credentials-fixture")).unwrap();
+        let absent = pathset_content(&root, &held).unwrap();
+        assert_ne!(absent, content);
+        fs::write(root.join("credentials-fixture"), b"bytes").unwrap();
+        assert_eq!(pathset_content(&root, &held).unwrap(), absent);
+        fs::remove_file(root.join("credentials-fixture")).unwrap();
+        symlink(
+            "fixtures/credentials-fixture",
+            root.join("credentials-fixture"),
+        )
+        .unwrap();
+        assert_eq!(
+            pathset_content(&root, &held),
+            Err(PathsetError::ProtectedIdentity)
+        );
+        fs::remove_file(root.join("credentials-fixture")).unwrap();
+        fs::create_dir(root.join("credentials-fixture")).unwrap();
+        chmod(0o755);
+        assert_eq!(pathset_content(&root, &held).unwrap(), content);
+
+        let nested = recording("fixtures/credentials-fixture", "pd:0755");
+        let (_, content) = nested.shared_index().unwrap();
+        fs::rename(root.join("fixtures"), root.join("moved")).unwrap();
+        assert_ne!(pathset_content(&root, &nested).unwrap(), content);
+        symlink("moved", root.join("fixtures")).unwrap();
+        assert!(root.join("fixtures/credentials-fixture").is_dir());
+        assert_eq!(
+            pathset_content(&root, &nested),
+            Err(PathsetError::ProtectedIdentity)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A directory held by its name is something the run looked at, so only an input can hold one. A
+    /// prior is the state before a write and an output is something the run wrote, and a name cannot
+    /// establish either.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_held_by_name_is_an_input_and_nothing_else() {
+        let argv = [std::ffi::OsString::from("x")];
+        let held = held_proof(vec![held_input("credentials-fixture", "pd:0755")]);
+        assert!(!held.protected_dir_outside_inputs());
+        assert!(!held.has_unverifiable_evidence());
+        assert!(held.shared_index().is_some());
+        assert!(Proof::from_shared(&held.shared_bytes(&argv, None)).is_some());
+        let file = |proof: &Proof| {
+            serde_json::to_vec(&ProofFile {
+                v: PROOF_VERSION,
+                key: "key".into(),
+                proofs: vec![proof.clone()],
+            })
+            .unwrap()
+        };
+        assert_eq!(ProofFile::decode(&file(&held)).unwrap().proofs.len(), 1);
+        assert_eq!(
+            import_file("key", &file(&held))
+                .unwrap()
+                .unwrap()
+                .proofs
+                .len(),
+            1
+        );
+
+        for place in ["prior", "output"] {
+            let mut p = held.clone();
+            let item = held_input("credentials-elsewhere", "pd:0755");
+            match place {
+                "prior" => p.priors = Some(vec![item]),
+                _ => p.outputs = vec![item],
+            }
+            assert!(p.protected_dir_outside_inputs(), "{place}");
+            assert!(p.has_unverifiable_evidence(), "{place}");
+            assert!(p.shared_index().is_none(), "{place}");
+            assert_eq!(
+                pathset_content(Path::new("/"), &p),
+                Err(PathsetError::InvalidEvidence),
+                "{place}"
+            );
+            assert!(
+                Proof::from_shared(&p.shared_bytes(&argv, None)).is_none(),
+                "{place}"
+            );
+            // A stored or imported file loses it, and keeps the proofs that do not hold one.
+            assert!(ProofFile::decode(&file(&p)).unwrap().proofs.is_empty());
+            assert!(import_file("key", &file(&p))
+                .unwrap()
+                .unwrap()
+                .proofs
+                .is_empty());
+        }
+    }
+
+    /// A directory held by its name stands for its own name alone. Nothing the proof names beneath it
+    /// travels with it, and dropping a name would make the pass unsafe to reuse, so the proof is not
+    /// shared at all. The names beside it, around it and above it are unaffected.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_beneath_a_directory_held_by_name_travels_with_it() {
+        let argv = [std::ffi::OsString::from("x")];
+        let dir = held_input("deps/credentials-fixture", "pd:0755");
+        let beneath = [
+            "deps/credentials-fixture/child",
+            "deps/credentials-fixture/a/b/c",
+        ];
+        let kinds = ["f:1", "x:1", "l:elsewhere", "d", "a", "n", "dl:listing"];
+        for path in beneath {
+            for id in kinds {
+                // As an input of its own.
+                let p = held_proof(vec![dir.clone(), held_input(path, id)]);
+                assert!(p.names_beneath_protected_dir(), "{path} {id}");
+                assert!(p.shared_index().is_none(), "{path} {id}");
+                assert_eq!(
+                    pathset_content(Path::new("/"), &p),
+                    Err(PathsetError::InvalidEvidence),
+                    "{path} {id}"
+                );
+                // As a prior, an output or a removed path.
+                for place in ["prior", "output", "removed"] {
+                    let mut p = held_proof(vec![dir.clone()]);
+                    match place {
+                        "prior" => p.priors = Some(vec![held_input(path, id)]),
+                        "output" => p.outputs = vec![held_input(path, id)],
+                        _ => p.removed = vec![path.to_owned()],
+                    }
+                    assert!(p.names_beneath_protected_dir(), "{place} {path} {id}");
+                    assert!(p.shared_index().is_none(), "{place} {path} {id}");
+                }
+            }
+        }
+
+        // Beside it, around it and above it, and a name that only starts like it, hold nothing back.
+        let around = held_proof(vec![
+            dir.clone(),
+            held_input("deps", "a"),
+            held_input("deps/credentials-fixture-two", "d"),
+            held_input("deps/credentials-fixture-two/child", "f:1"),
+            held_input("deps/credentials-fixtur", "d"),
+            held_input("deps/other/credentials-fixture", "d"),
+            held_input("credentials-fixture/deps", "d"),
+            held_input("package.json", "f:2"),
+        ]);
+        assert!(!around.names_beneath_protected_dir());
+        assert!(around.shared_index().is_some());
+        assert!(Proof::from_shared(&around.shared_bytes(&argv, None)).is_some());
+
+        // The shape of a dependency tree no Git tracks: the tree is held by its topmost untracked
+        // name, the directory by its name and bits, and nothing sits beneath the directory.
+        let tree = held_proof(vec![
+            held_input("deps", "a"),
+            held_input("deps/pkg/credentials-dir", "pd:0755"),
+            held_input("package.json", "f:1"),
+        ]);
+        assert!(!tree.names_beneath_protected_dir());
+        assert!(tree.shared_index().is_some());
+        assert!(Proof::from_shared(&tree.shared_bytes(&argv, None)).is_some());
+    }
+
+    /// One path is one observation. The recorder never keeps two for the same key, so a recording that
+    /// holds a directory by name beside another observation of that key is not one it made.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_held_by_name_cannot_share_its_key_with_another_observation() {
+        let name = "credentials-fixture";
+        for other in ["a", "d", "n", "f:1", "pd:0700"] {
+            for first in [true, false] {
+                let mut inputs = vec![held_input(name, "pd:0755"), held_input(name, other)];
+                if !first {
+                    inputs.reverse();
+                }
+                assert!(
+                    held_proof(inputs).shared_index().is_none(),
+                    "{other} {first}"
+                );
+            }
+        }
+        // The same observation twice is one.
+        let twice = held_proof(vec![
+            held_input(name, "pd:0755"),
+            held_input(name, "pd:0755"),
+        ]);
+        assert!(twice.shared_index().is_some());
+    }
+
+    /// The allowed paths excuse a file's bytes. A directory held by its name has none, so no allowance
+    /// lets it travel in a relay payload.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_held_by_name_never_travels_in_a_relay_payload() {
+        let guard = relay_guard();
+        let allowed = std::sync::Arc::new(
+            crate::capture_guard::Guard::new(Vec::new(), Some("credentials-fixture"), None)
+                .unwrap(),
+        );
+        // The allowance is real: it lets a file of that name through.
+        let file = held_proof(vec![held_input("credentials-fixture", "f:1")]);
+        assert_eq!(relay_secret(&guard, &file).unwrap(), SecretRefusal::Path);
+        assert_eq!(relay_secret(&allowed, &file).unwrap(), SecretRefusal::None);
+
+        let dir = held_proof(vec![held_input("credentials-fixture", "pd:0755")]);
+        for guard in [&guard, &allowed] {
+            assert_eq!(relay_secret(guard, &dir).unwrap(), SecretRefusal::Path);
+            assert_eq!(
+                path_counts(guard, &dir).render(),
+                "tracked-input/credentials-name=1"
+            );
+        }
+
+        let local = store("relay-pd-from");
+        let payload = store("relay-pd-into");
+        local.save("file", file.clone()).unwrap();
+        local.save("dir", dir).unwrap();
+        let selection = local.select_for_relay(&payload, 0, &allowed).unwrap();
+        assert_eq!(selection.proofs, 1);
+        assert_eq!(selection.secret_path, 1);
+        assert_eq!(payload.load("file").len(), 1);
+        assert!(payload.load("dir").is_empty());
+        let _ = fs::remove_dir_all(local.path());
+        let _ = fs::remove_dir_all(payload.path());
     }
 
     #[test]

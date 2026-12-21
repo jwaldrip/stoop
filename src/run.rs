@@ -5164,10 +5164,10 @@ fn publish_shared(
         ("input", proof.inputs.as_slice()),
         ("prior", proof.priors.as_deref().unwrap_or_default()),
     ] {
-        if let Some(item) = observations.iter().find(|item| {
-            crate::capture_guard::protected_input(&item.path)
-                != crate::input::protected_id(&item.id)
-        }) {
+        if let Some(item) = observations
+            .iter()
+            .find(|item| !crate::input::protection_matches(&item.path, &item.id))
+        {
             let kind = match item.id.as_str() {
                 "d" => "directory",
                 id if id.starts_with("dl:") => "directory listing",
@@ -5179,6 +5179,18 @@ fn publish_shared(
                 "protected {role} has an unverifiable kind ({kind})"
             )));
         }
+    }
+    // A directory shared by its name stands for that name and nothing else: it is an input, and
+    // nothing the run saw beneath it travels with it. Report the class, never a name.
+    if proof.protected_dir_outside_inputs() {
+        return Err(SharedPublishError::LocalOnly(
+            "protected directory recorded as more than an input".into(),
+        ));
+    }
+    if proof.names_beneath_protected_dir() {
+        return Err(SharedPublishError::LocalOnly(
+            "protected directory has an observation beneath it".into(),
+        ));
     }
     let (pathset, content) = proof
         .shared_index()
@@ -9457,6 +9469,28 @@ fn build_inputs_with(
             {
                 id = "n".to_owned();
             }
+            // A directory looked at and never listed (`d`, where a listing is `dl:`), whose name
+            // matches a protected file rule, is kept by its name and permission bits. The bits are the
+            // ones the run's own first look at it found, and they are kept only while the directory on
+            // disk is that directory, so the input never says more than the run saw (see
+            // `witness_protected_dir`). A first look that was not on the physical route, or that the
+            // run's own writes could have changed, is not a verified observation and stays raw. So does
+            // a path that has a Git absence marker, which is what holds an untracked child of the
+            // directory and is dropped once the key is taken. Everything else a protected name can be
+            // (a listing, a link, an alias) stays raw and is refused when the proof is shared.
+            if id == "d"
+                && verified_observation
+                && physical_key.as_deref() == Some(key.as_str())
+                && !markers.contains(key.as_str())
+            {
+                if let Some(first) = trace.seen.as_ref().and_then(|seen| seen.get(path)) {
+                    if let Some(witness) =
+                        crate::input::witness_protected_dir(root, key, &first.seen)
+                    {
+                        id = witness;
+                    }
+                }
+            }
             if let (true, trace::identity::Post::File { stat, hash }) = (*inside, post) {
                 let presence =
                     clean && verified_observation && trace.seen.is_some() && stat.size > 0;
@@ -10581,6 +10615,7 @@ mod read_identity_tests {
             ino: 2,
             mtime_ns: 3,
             ctime_ns: 4,
+            mode: 0o755,
         };
         let mut after = before;
         after.mtime_ns += 1;
@@ -10619,6 +10654,7 @@ mod read_identity_tests {
             ino: 2,
             mtime_ns: 3,
             ctime_ns: 4,
+            mode: 0o755,
         };
         let names = |items: &[&str]| {
             items
