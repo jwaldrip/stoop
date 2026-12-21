@@ -229,8 +229,27 @@ func TestGlobalAggregateReadsOverlap(t *testing.T) {
 	}
 }
 
+func TestFailedScanStopsAndJoinsOtherReads(t *testing.T) {
+	ctx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+	defer stop()
+	started := make(chan struct{})
+	var joined atomic.Bool
+	err := readTogether(ctx, func(context.Context) error {
+		<-started
+		return store.ErrIndexMissing
+	}, func(scan context.Context) error {
+		close(started)
+		<-scan.Done()
+		joined.Store(errors.Is(context.Cause(scan), store.ErrIndexMissing))
+		return scan.Err()
+	})
+	if !errors.Is(err, store.ErrIndexMissing) || !joined.Load() || ctx.Err() != nil {
+		t.Fatalf("scan error=%v joined=%v transaction=%v", err, joined.Load(), ctx.Err())
+	}
+}
+
 func TestReadTogetherContainsWorkerPanic(t *testing.T) {
-	if err := readTogether(func() error { panic("read failed") }); !errors.Is(err, store.ErrUnavailable) {
+	if err := readTogether(context.Background(), func(context.Context) error { panic("read failed") }); !errors.Is(err, store.ErrUnavailable) {
 		t.Fatalf("panic returned %v", err)
 	}
 }

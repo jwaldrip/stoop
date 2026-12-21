@@ -586,27 +586,25 @@ func countSkipping(ctx context.Context, tx *firestore.Transaction, q firestore.Q
 
 // All readers share a read-only transaction. Join even on failure: returning
 // from the transaction callback while a stream is open can end its snapshot.
-func readTogether(reads ...func() error) error {
+func readTogether(ctx context.Context, reads ...func(context.Context) error) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	var wg sync.WaitGroup
-	errs := make([]error, len(reads))
-	for i, read := range reads {
+	for _, read := range reads {
 		wg.Go(func() {
 			// The request's panic boundary runs on the caller, not this goroutine.
 			defer func() {
 				if recover() != nil {
-					errs[i] = store.ErrUnavailable
+					cancel(store.ErrUnavailable)
 				}
 			}()
-			errs[i] = read()
+			if err := read(ctx); err != nil {
+				cancel(err)
+			}
 		})
 	}
 	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	return context.Cause(ctx)
 }
 
 func (s *Store) skippingInChunk(ctx context.Context, tx *firestore.Transaction, f store.Filter, q firestore.Query) (int64, error) {
@@ -664,28 +662,29 @@ func (s *Store) aggregateChunk(ctx context.Context, tx *firestore.Transaction, f
 	// independent index scans, never the chunks or the checkpoint writes.
 	var out store.Agg
 	var first, second map[string]interface{}
-	reads := []func() error{
-		func() error {
+	reads := []func(context.Context) error{
+		func(ctx context.Context) error {
 			var err error
 			first, err = aggIn(ctx, q, firstSums, tx)
 			return err
 		},
-		func() error {
+		func(ctx context.Context) error {
 			var err error
 			second, err = aggIn(ctx, q, secondSums, tx)
 			return err
 		},
-		func() error {
+		func(ctx context.Context) error {
 			var err error
 			out.JobsSkipping, err = s.skippingInChunk(ctx, tx, f, q)
 			return err
 		},
-		func() error {
+		// Document iterators use the transaction's own deadline.
+		func(ctx context.Context) error {
 			var err error
 			out.Counters.LargestSavedMS, err = maximum(ctx, tx, q, "largest_saved_ms")
 			return err
 		},
-		func() error {
+		func(ctx context.Context) error {
 			var err error
 			out.Counters.LongestUnchangedS, err = maximum(ctx, tx, q, "longest_unchanged_s")
 			return err
@@ -693,13 +692,13 @@ func (s *Store) aggregateChunk(ctx context.Context, tx *firestore.Transaction, f
 	}
 	if f.Source == store.CI && f.PKey == "" {
 		t := &out.Timed
-		reads = append(reads, func() error {
+		reads = append(reads, func(ctx context.Context) error {
 			return timingSums(ctx, tx, q, timedNames, &t.Jobs, &t.Checks, &t.SavedMS, &t.OverheadMS, &t.BaselineMS)
-		}, func() error {
+		}, func(ctx context.Context) error {
 			return timingSums(ctx, tx, q, workNames, &t.Work.Jobs, &t.Work.BaselineMS, &t.Work.WorkMS)
 		})
 	}
-	if err := readTogether(reads...); err != nil {
+	if err := readTogether(ctx, reads...); err != nil {
 		return store.Agg{}, err
 	}
 	var ok bool
