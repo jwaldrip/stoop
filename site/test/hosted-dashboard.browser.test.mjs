@@ -763,6 +763,62 @@ const wordsOf = (cdp, outside = null) => run(cdp, (s) => {
 const splitOf = (cdp, id) => run(cdp, (i) => [...document.querySelectorAll(`#${i} tbody tr`)].map((tr) => [tr.querySelector("th").textContent, ...[...tr.querySelectorAll("td")].map((td) => td.textContent)]), id);
 // The daily figures as drawn: each day with its attempts, its Saved and its Saved to date.
 const daysOf = (cdp) => run(cdp, () => [...document.querySelectorAll("#table-days tbody tr")].map((tr) => [...tr.children].map((td) => td.textContent)));
+// The daily chart as drawn: its Saved areas and shadow line as lists of [x, y], the zero line, the span a reader points
+// into, the note shown instead of a chart, the resting readout and the chart's label.
+const dayChart = (cdp) => run(cdp, () => {
+  const svg = document.querySelector("#plot-days svg");
+  const vertices = (shape) => shape.getAttribute("points").trim().split(/\s+/).map((p) => p.split(",").map(Number));
+  const hit = svg?.querySelector("rect.hit");
+  return {
+    saved: Object.fromEntries([...document.querySelectorAll("#plot-days polygon")].map((p) => [p.getAttribute("class"), vertices(p)])),
+    shadow: [...document.querySelectorAll("#plot-days polyline.l-shadow")].map(vertices),
+    base: svg ? Number(svg.querySelector("line.base").getAttribute("y1")) : null,
+    hit: hit ? { x: Number(hit.getAttribute("x")), width: Number(hit.getAttribute("width")) } : null,
+    note: document.querySelector("#plot-days .empty-plot")?.textContent ?? null,
+    readout: document.getElementById("readout-days").textContent,
+    role: svg?.getAttribute("role") ?? null,
+    label: svg?.getAttribute("aria-label") ?? null,
+  };
+});
+const utcDay = (secs) => Math.floor(secs / 86400);
+// The first and last UTC days the daily chart spans for these attempts: the days they started on.
+const dayRange = (rows) => [Math.min(...rows.map((r) => utcDay(r.run.started_at))), Math.max(...rows.map((r) => utcDay(r.run.started_at)))];
+// Where the start of a UTC day sits along the chart, in the chart's own units.
+const dayX = (chart, rows, day) => {
+  const [lo, hi] = dayRange(rows);
+  return chart.hit.x + ((day - lo) / (hi + 1 - lo)) * chart.hit.width;
+};
+// Points at the middle of a UTC day in the daily chart, as a reader's pointer does, and reads what the chart shows.
+async function hoverDay(cdp, rows, day) {
+  const [lo, hi] = dayRange(rows);
+  const at = await run(cdp, (share) => {
+    const hit = document.querySelector("#plot-days rect.hit");
+    hit.scrollIntoView({ block: "center" });
+    const r = hit.getBoundingClientRect();
+    return { x: r.left + r.width * share, y: r.top + r.height / 2 };
+  }, (day - lo + 0.5) / (hi + 1 - lo));
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: at.x, y: at.y });
+  await settle(cdp);
+  return run(cdp, () => {
+    const guide = document.querySelector("#plot-days line.guide");
+    const dot = document.querySelector("#plot-days circle.dot");
+    return {
+      readout: document.getElementById("readout-days").textContent, guide: guide.getAttribute("visibility"), guideX: Number(guide.getAttribute("x1")),
+      dot: dot.getAttribute("visibility"), cx: Number(dot.getAttribute("cx")), cy: Number(dot.getAttribute("cy")),
+    };
+  });
+}
+// Moves the pointer off the daily chart, to the page's left edge level with it.
+async function leaveChart(cdp) {
+  const y = await run(cdp, () => {
+    const r = document.querySelector("#plot-days rect.hit").getBoundingClientRect();
+    return r.top + r.height / 2;
+  });
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y });
+  await settle(cdp);
+}
+// The y of a series at an x it has a vertex for, within the rounding the chart draws with.
+const yAt = (vertices, x) => vertices.find(([vx]) => Math.abs(vx - x) <= 0.051)?.[1] ?? null;
 // The README badge reading as drawn, line by line.
 const readingLines = (cdp) => run(cdp, () => [...document.querySelectorAll("#reading p")].map((p) => p.textContent));
 // What the reading says of itself, after its figure: Stoop's overhead, the whole repository, and which reading it is.
@@ -1910,7 +1966,7 @@ test("runs with no command that has both timings are not measured: the totals, t
   assert.equal(await run(cdp, () => document.getElementById("where-note").textContent),
     "Not measured: no command in view has both timings, so no line has a Saved. Select a name to show only its runs.");
   for (const [id, name] of [["by-source", "Branches"], ["by-workflow", "CI"], ["by-branch", "main"]]) {
-    assert.deepEqual(await splitOf(cdp, id), [[name, "2", "Not measured", "Not measured6 untimed, left out"]], id);
+    assert.deepEqual(await splitOf(cdp, id), [[name, "2", "Not measured6 untimed, left out"]], id);
   }
   assert.equal(await run(cdp, () => document.querySelector("#plot-days .empty-plot")?.textContent), "Not measured: no command in view has both timings.");
   assert.equal(await run(cdp, () => document.querySelectorAll("#plot-days svg").length), 0, "no chart of zero");
@@ -2362,11 +2418,13 @@ test("a breakdown line or a day whose runs measured nothing says so, beside line
   const workflows = await splitOf(cdp, "by-workflow");
   assert.deepEqual(workflows.map((l) => l[0]), ["CI", "Release"]);
   assert.match(workflows[0][3], /^55 s 100%/);
-  assert.deepEqual(workflows[1], ["Release", "1", "Not measured", "Not measured3 untimed, left out"]);
+  assert.deepEqual(workflows[1], ["Release", "1", "Not measured3 untimed, left out"]);
   const sources = await splitOf(cdp, "by-source");
   assert.deepEqual(sources.map((l) => l[0]), ["Branches", "Pull requests"]);
-  assert.deepEqual(sources[1].slice(1), ["2", "Not measured", "Not measured6 untimed, left out"]);
-  assert.deepEqual((await splitOf(cdp, "by-pr")).map((l) => l.slice(1)), [["2", "Not measured", "Not measured6 untimed, left out"]]);
+  assert.deepEqual(sources[1].slice(1), ["2", "Not measured6 untimed, left out"]);
+  assert.deepEqual((await splitOf(cdp, "by-pr")).map((l) => l.slice(1)), [["2", "Not measured6 untimed, left out"]]);
+  // Such a line has neither a cost nor a Saved, and says so once, in one cell under both; a measured line keeps both.
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#by-workflow tbody tr")].map((tr) => [...tr.children].map((c) => c.colSpan))), [[1, 1, 1, 1], [1, 1, 2]]);
   // A day with nothing measured, and the days before anything was, are not measured; a measured zero is 0 s.
   assert.deepEqual(await daysOf(cdp), [
     ["23 Nov 2026", "1", "Not measured", "Not measured"], ["26 Nov 2026", "1", "22 s", "22 s"], ["28 Nov 2026", "1", "0 s", "22 s"],
@@ -2375,17 +2433,9 @@ test("a breakdown line or a day whose runs measured nothing says so, beside line
   assert.equal(await run(cdp, () => document.getElementById("readout-runs").textContent),
     "6 run attempts in view, oldest on the left. A hollow mark at the base is a run not measured. Select a bar to open it in the run list.");
   // The chart's readout says the same, at the days a reader points to.
-  const point = async (day) => {
-    const at = await run(cdp, (d) => {
-      const hit = document.querySelector("#plot-days rect.hit");
-      hit.scrollIntoView({ block: "center" });
-      const r = hit.getBoundingClientRect();
-      return { x: r.left + r.width * ((d + 0.5) / 19), y: r.top + r.height / 2 };
-    }, day);
-    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: at.x, y: at.y });
-    await settle(cdp);
-    return run(cdp, () => document.getElementById("readout-days").textContent);
-  };
+  const rows = FIXTURES.whereMixed.rows;
+  const [lo] = dayRange(rows);
+  const point = async (day) => (await hoverDay(cdp, rows, lo + day)).readout;
   assert.equal(await point(0), "By the end of 23 Nov 2026: nothing measured yet. That day: 1 run attempt, none measured.");
   assert.equal(await point(5), "By the end of 28 Nov 2026: 22 s saved (0 s not launched, 22 s skipped). That day: 1 run attempt, 0 s saved.");
   assert.equal(await point(10), "By the end of 3 Dec 2026: 22 s saved (0 s not launched, 22 s skipped). That day: 2 run attempts, none measured.");
@@ -2401,8 +2451,156 @@ test("a breakdown line or a day whose runs measured nothing says so, beside line
   await press(history.cdp, `#rows tr.run[data-key="${keyOf(partly[0])}"] .toggle`);
   assert.match(await run(history.cdp, () => document.querySelector("tr.detail .related p").textContent),
     new RegExp(`^Pull request #${partly[0].run.pr_number} has ${partly.length} run attempts loaded, .+ saved between the ${measured(partly).length} measured\\. `));
+  // The lines a breakdown leaves out say what they hold: here some measured less, and some measured nothing.
+  const shownPrs = (await splitOf(history.cdp, "by-pr")).map(([name]) => Number(name.match(/#(\d+)/)[1]));
+  const hiddenPrs = [...prs.keys()].filter((n) => !shownPrs.includes(n));
+  assert.ok(hiddenPrs.some((n) => !measured(prs.get(n)).length) && hiddenPrs.some((n) => measured(prs.get(n)).length), "both kinds are left out");
+  assert.equal(await run(history.cdp, () => document.querySelector("#by-pr .more-note").textContent), `${hiddenPrs.length} more in view, with less saved or none measured.`);
+  // On a 320 px screen with wide fallback faces, breakdowns with lines that measured nothing fit.
+  for (const name of ["whereMixed", "noneMeasured"]) {
+    const small = await open(pages[name], HISTORY, SMALL);
+    await wideFaces(small.cdp);
+    const o = await overflow(small.cdp);
+    assert.ok(o.page <= o.vw, `${name}: the page scrolls sideways: ${o.page} > ${o.vw}; ${o.out.join("; ")}`);
+    assert.deepEqual(o.out, [], `${name}: elements leave the screen`);
+    await shotOf(small.cdp, `where-small-${name}`, "#where");
+  }
   await shotOf(cdp, "where-mixed", "#where");
   await shotOf(cdp, "trend-mixed", "#trend");
+});
+
+// One key, pressed and released on whatever has focus, as a keyboard does.
+async function key(cdp, name) {
+  const code = { Enter: ["Enter", 13, "\r"], " ": ["Space", 32, " "] }[name];
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: name, code: code[0], windowsVirtualKeyCode: code[1], text: code[2] });
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: name, code: code[0], windowsVirtualKeyCode: code[1] });
+  await settle(cdp);
+}
+// The daily figures, opened from the keyboard: the summary takes focus and Enter opens it.
+async function dailyFiguresByKeyboard(cdp) {
+  await run(cdp, () => document.querySelector("#chart-days details.data summary").focus());
+  assert.equal(await run(cdp, () => document.activeElement.matches("#chart-days details.data summary")), true, "the daily figures take focus");
+  await key(cdp, "Enter");
+  assert.equal(await run(cdp, () => document.querySelector("#chart-days details.data").open), true, "Enter opens the daily figures");
+  return daysOf(cdp);
+}
+const near = (a, b) => Math.abs(a - b) <= 0.051;
+
+// Saved to date is drawn from the first day with a measured run: before it there is no Saved, which is not a Saved of
+// zero, and a measured zero is drawn as zero. A historical shadow estimate is a series of its own, so older records
+// that hold one draw it whether or not anything was measured.
+test("the daily chart draws Saved from the first measured day, keeps a shadow line of its own, and marks only what was measured", async () => {
+  // Older records only, one of them holding a shadow estimate: the shadow line alone, no Saved shapes, no point where a
+  // reader points, and a readout that says Saved is not measured.
+  const old = FIXTURES.uncompared.rows;
+  assert.ok(old.every((r) => r.v === 1) && projectedOf(old) === 195340, "older records only, with a shadow estimate");
+  const one = await open(pages.uncompared);
+  await clean(one.cdp, one.problems, one.logged, one.requests);
+  const resting = "From 29 Nov to 29 Dec 2026: Saved is not measured, as these records carry no Full and Stooped timings. Historical shadow estimate 3 m 15 s, not added.";
+  let chart = await dayChart(one.cdp);
+  assert.deepEqual([chart.note, chart.saved, chart.shadow.length, chart.readout, chart.role, chart.label], [null, {}, 1, resting, "img", `Saved to date, by UTC day. ${resting}`]);
+  // The line starts on the first day at zero, as the records before the estimate hold none, and rises on its own day.
+  const [lo] = dayRange(old);
+  const shadowDay = utcDay(old.find((r) => r.savings.projected_ms).run.started_at);
+  const line = chart.shadow[0];
+  assert.ok(near(line[0][0], dayX(chart, old, lo)) && near(line[0][1], chart.base), `the shadow line starts at zero on the first day: ${line[0]}`);
+  assert.ok(near(yAt(line, dayX(chart, old, shadowDay)), chart.base), "still zero when its day starts");
+  const risen = yAt(line, dayX(chart, old, shadowDay + 1));
+  assert.ok(risen < chart.base - 10 && near(line.at(-1)[1], risen), `it rises on its day and stays: ${risen} against ${chart.base}`);
+  let at = await hoverDay(one.cdp, old, shadowDay);
+  assert.deepEqual([at.guide, at.dot, at.readout], ["visible", "hidden", "By the end of 21 Dec 2026: nothing measured yet; historical shadow estimate 3 m 15 s. That day: 1 run attempt, none measured."]);
+  assert.ok(near(at.guideX, dayX(chart, old, shadowDay + 1)), "the guide marks the end of the day pointed at");
+  at = await hoverDay(one.cdp, old, lo + 1);
+  assert.deepEqual([at.dot, at.readout], ["hidden", "By the end of 30 Nov 2026: nothing measured yet; historical shadow estimate 0 s. No run attempts that day."]);
+  await shotOf(one.cdp, "trend-shadow-only", "#chart-days");
+  // The pointer leaving puts the resting readout back.
+  await leaveChart(one.cdp);
+  assert.deepEqual(await run(one.cdp, () => ["guide", "dot"].map((c) => document.querySelector(`#plot-days .${c}`).getAttribute("visibility"))), ["hidden", "hidden"]);
+  assert.equal(await run(one.cdp, () => document.getElementById("readout-days").textContent), resting);
+  // The keyboard reaches the same figures through the daily table: each day not measured, and the estimate on its day.
+  const oldDays = await dailyFiguresByKeyboard(one.cdp);
+  assert.equal(oldDays.length, old.length);
+  assert.deepEqual(oldDays.filter((cells) => cells[2] !== "Not measured" || cells[3] !== "Not measured"), []);
+  assert.deepEqual(oldDays.find(([day]) => day === "21 Dec 2026"), ["21 Dec 2026", "1", "Not measured", "Not measured", "3 m 15 s"]);
+
+  // Three days before the first measured run: Saved starts at that day, from zero, and nothing is drawn before it.
+  const mixed = FIXTURES.whereMixed.rows;
+  const two = await open(pages.whereMixed);
+  await clean(two.cdp, two.problems, two.logged, two.requests);
+  chart = await dayChart(two.cdp);
+  const [mlo] = dayRange(mixed);
+  const firstMeasured = Math.min(...measured(mixed).map((r) => utcDay(r.run.started_at)));
+  assert.equal(firstMeasured, mlo + 3);
+  assert.deepEqual([Object.keys(chart.saved).sort(), chart.shadow.length], [["a-planner", "a-post"], 0]);
+  for (const [name, shape] of Object.entries(chart.saved)) {
+    assert.ok(near(Math.min(...shape.map(([x]) => x)), dayX(chart, mixed, firstMeasured)), `${name} begins at the first measured day`);
+    assert.ok(near(shape[0][0], dayX(chart, mixed, firstMeasured)) && near(shape[0][1], chart.base), `${name} begins from zero: ${shape[0]}`);
+  }
+  assert.equal(chart.readout, "From 23 Nov to 11 Dec 2026: 55 s saved, 0 s in jobs not launched and 55 s in skipped commands.");
+  // Pointing before it: the guide, no point, and nothing measured yet, whether the day had attempts or none.
+  for (const [day, words] of [[mlo, "That day: 1 run attempt, none measured."], [mlo + 1, "No run attempts that day."]]) {
+    at = await hoverDay(two.cdp, mixed, day);
+    assert.deepEqual([at.guide, at.dot], ["visible", "hidden"], `day ${day - mlo}`);
+    assert.match(at.readout, new RegExp(`: nothing measured yet\\. ${escapeRe(words)}$`));
+  }
+  // From it on, the point sits on Saved to date: on its first day, on a measured zero day, and on a day after it with
+  // nothing measured.
+  const post = chart.saved["a-post"];
+  for (const day of [firstMeasured, firstMeasured + 2, firstMeasured + 7]) {
+    at = await hoverDay(two.cdp, mixed, day);
+    const end = dayX(chart, mixed, day + 1);
+    assert.deepEqual([at.guide, at.dot], ["visible", "visible"], `day ${day - mlo}`);
+    assert.ok(near(at.cx, end) && near(at.cy, yAt(post, end)) && at.cy < chart.base - 10, `day ${day - mlo}: the point ${at.cx},${at.cy} is on Saved to date`);
+  }
+  await shotOf(two.cdp, "trend-late-start", "#chart-days");
+
+  // A measured zero is a point on the zero line, on its own day and on a later day with nothing measured.
+  const zeroRows = FIXTURES.zeroBeside.rows;
+  const zero = await open(pages.zeroBeside);
+  await clean(zero.cdp, zero.problems, zero.logged, zero.requests);
+  chart = await dayChart(zero.cdp);
+  const [zlo, zhi] = dayRange(zeroRows);
+  assert.equal(chart.readout, "From 28 Nov to 1 Dec 2026: 0 s saved, 0 s in jobs not launched and 0 s in skipped commands.");
+  for (const [day, words] of [[zlo, "0 s saved (0 s not launched, 0 s skipped). That day: 1 run attempt, 0 s saved."], [zhi, "0 s saved (0 s not launched, 0 s skipped). That day: 1 run attempt, none measured."]]) {
+    at = await hoverDay(zero.cdp, zeroRows, day);
+    assert.deepEqual([at.dot, at.cy], ["visible", chart.base], `day ${day - zlo}: a measured zero is on the zero line`);
+    assert.ok(at.readout.endsWith(words), at.readout);
+  }
+  assert.deepEqual(await dailyFiguresByKeyboard(zero.cdp), [["28 Nov 2026", "1", "0 s", "0 s"], ["1 Dec 2026", "1", "Not measured", "0 s"]]);
+  await shotOf(zero.cdp, "trend-measured-zero", "#chart-days");
+
+  // A day before the first measured run beside a shadow estimate: Saved starts a day in, the shadow line on the first day.
+  const reserved = FIXTURES.reserved.rows;
+  const three = await open(pages.reserved, RESERVED);
+  await clean(three.cdp, three.problems, three.logged, three.requests);
+  chart = await dayChart(three.cdp);
+  const [rlo] = dayRange(reserved);
+  assert.equal(Math.min(...measured(reserved).map((r) => utcDay(r.run.started_at))), rlo + 1);
+  for (const shape of Object.values(chart.saved)) assert.ok(near(Math.min(...shape.map(([x]) => x)), dayX(chart, reserved, rlo + 1)));
+  assert.ok(near(chart.shadow[0][0][0], dayX(chart, reserved, rlo)) && near(chart.shadow[0][0][1], chart.base), "the shadow line starts on the first day");
+  assert.match(chart.readout, / Historical shadow estimate 2 m 28 s, not added\.$/);
+  at = await hoverDay(three.cdp, reserved, rlo);
+  assert.deepEqual([at.dot, at.readout], ["hidden", "By the end of 25 Dec 2026: nothing measured yet; historical shadow estimate 0 s. That day: 2 run attempts, none measured."]);
+  await shotOf(three.cdp, "trend-late-start-shadow", "#chart-days");
+
+  // Measured from the first day, Saved is drawn from the first day, as it always was.
+  const history = await open(pages.history);
+  chart = await dayChart(history.cdp);
+  for (const shape of Object.values(chart.saved)) assert.ok(near(Math.min(...shape.map(([x]) => x)), chart.hit.x));
+
+  // On a 320 px screen with wide fallback faces the shadow line is drawn and its longer readout fits.
+  const small = await open(pages.uncompared, HISTORY, SMALL);
+  await wideFaces(small.cdp);
+  chart = await dayChart(small.cdp);
+  assert.deepEqual([chart.shadow.length, chart.saved, chart.readout], [1, {}, resting]);
+  at = await hoverDay(small.cdp, old, shadowDay);
+  assert.deepEqual([at.guide, at.dot], ["visible", "hidden"]);
+  assert.deepEqual(await spill(small.cdp, "#readout-days"), [], "the readout leaves its box");
+  const o = await overflow(small.cdp);
+  assert.ok(o.page <= o.vw, `the page scrolls sideways: ${o.page} > ${o.vw}; ${o.out.join("; ")}`);
+  assert.deepEqual(o.out, [], "elements leave the screen");
+  await clean(small.cdp, small.problems, small.logged, small.requests);
+  await shotOf(small.cdp, "trend-shadow-only-small", "#chart-days");
 });
 
 test("the reading and its reasons fit a 320 px screen", async () => {
