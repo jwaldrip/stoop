@@ -4,7 +4,7 @@
 //! Older runs end the search only after that order has been checked. API bodies and diagnostic
 //! output are never displayed.
 
-use crate::gh::JOBS_PER_PAGE;
+use crate::gh::jobs_per_page;
 use serde_json::Value;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -33,7 +33,6 @@ const MAX_BODY: usize = 4 * 1024 * 1024;
 const RUNS_PER_PAGE: usize = 100;
 const MAX_RUN_PAGES: usize = 5;
 const MAX_JOBS: usize = 500;
-const MAX_JOB_PAGES: usize = MAX_JOBS.div_ceil(JOBS_PER_PAGE);
 const MAX_SOURCE_RUNS: usize = 8;
 const MAX_JOB_RETRIES: u8 = 3;
 const MAX_LOGS_IN_FLIGHT: usize = 4;
@@ -905,8 +904,9 @@ where
             let mut fetched = 0usize;
             let mut expected = None;
             let mut all_idle = true;
-            for job_page in 1..=MAX_JOB_PAGES {
-                let listing = fetch(&format!("{base}/actions/runs/{id}/attempts/{attempt}/jobs?per_page={JOBS_PER_PAGE}&page={job_page}"))?;
+            let width = jobs_per_page(attempt);
+            for job_page in 1..=MAX_JOBS.div_ceil(width) {
+                let listing = fetch(&format!("{base}/actions/runs/{id}/attempts/{attempt}/jobs?per_page={width}&page={job_page}"))?;
                 let total = listing
                     .get("total_count")
                     .and_then(Value::as_u64)
@@ -919,7 +919,7 @@ where
                     .get("jobs")
                     .and_then(Value::as_array)
                     .ok_or("Incomplete GitHub response")?;
-                if jobs.len() > JOBS_PER_PAGE || fetched + jobs.len() > total {
+                if jobs.len() > width || fetched + jobs.len() > total {
                     return Err("Invalid GitHub jobs".into());
                 }
                 for job in jobs {
@@ -1546,7 +1546,10 @@ mod tests {
             ),
             (format!("{base}/actions/runs/10"), run),
             (
-                format!("{base}/actions/runs/10/attempts/{attempt}/jobs?per_page=50&page=1"),
+                format!(
+                    "{base}/actions/runs/10/attempts/{attempt}/jobs?per_page={}&page=1",
+                    jobs_per_page(attempt)
+                ),
                 json!({
                     "total_count": 1, "jobs": [{
                         "id": 20, "run_id": 10, "run_attempt": attempt, "name": "test (linux)",
@@ -1595,7 +1598,8 @@ mod tests {
             .as_u64()
             .unwrap();
         f.get_mut(&format!(
-            "/repos/{REPO}/actions/runs/10/attempts/{attempt}/jobs?per_page=50&page=1"
+            "/repos/{REPO}/actions/runs/10/attempts/{attempt}/jobs?per_page={}&page=1",
+            jobs_per_page(attempt)
         ))
         .unwrap()
     }
@@ -1692,7 +1696,7 @@ mod tests {
             entry["id"] = json!(id + 1000);
             f.insert(format!("/repos/{REPO}/actions/runs/{id}"), row.clone());
             f.insert(
-                format!("/repos/{REPO}/actions/runs/{id}/attempts/2/jobs?per_page=50&page=1"),
+                format!("/repos/{REPO}/actions/runs/{id}/attempts/2/jobs?per_page=25&page=1"),
                 json!({"total_count": 1, "jobs": [entry]}),
             );
             runs.push(row);
@@ -2160,9 +2164,9 @@ mod tests {
             })
         };
         let path =
-            |page| format!("/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=50&page={page}");
-        for count in [51, 194, 500] {
-            for (index, chunk) in (1..=count).collect::<Vec<_>>().chunks(50).enumerate() {
+            |page| format!("/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=25&page={page}");
+        for count in [51, 166, 194, 500] {
+            for (index, chunk) in (1..=count).collect::<Vec<_>>().chunks(25).enumerate() {
                 f.insert(
                     path(index + 1),
                     json!({"total_count": count, "jobs": chunk.iter().copied().map(make_job).collect::<Vec<_>>()}),
@@ -2396,7 +2400,8 @@ mod tests {
             f.insert(format!("/repos/{REPO}/actions/runs/{id}"), row.clone());
             f.insert(
                 format!(
-                    "/repos/{REPO}/actions/runs/{id}/attempts/{attempt}/jobs?per_page=50&page=1"
+                    "/repos/{REPO}/actions/runs/{id}/attempts/{attempt}/jobs?per_page={}&page=1",
+                    jobs_per_page(attempt)
                 ),
                 json!({"total_count":1,"jobs":[job]}),
             );
@@ -2412,7 +2417,7 @@ mod tests {
         for attempt in [2, 3] {
             let f = cancelled_prefix(1, attempt);
             let path =
-                format!("/repos/{REPO}/actions/runs/11/attempts/{attempt}/jobs?per_page=50&page=1");
+                format!("/repos/{REPO}/actions/runs/11/attempts/{attempt}/jobs?per_page=25&page=1");
             for runner_id in [Value::Null, json!(0)] {
                 let mut changed = f.clone();
                 changed.get_mut(&path).unwrap()["jobs"][0]["runner_id"] = runner_id;
@@ -2703,7 +2708,7 @@ mod tests {
         run_list(&mut f)["workflow_runs"][8] = rerun.clone();
         f.insert(format!("/repos/{REPO}/actions/runs/19"), rerun);
         f.insert(
-            jobs19.replace("attempts/1", "attempts/2"),
+            jobs19.replace("attempts/1/jobs?per_page=50", "attempts/2/jobs?per_page=25"),
             json!({"total_count":0,"jobs":[]}),
         );
         assert_eq!(run_managed(&f, 100_000, true).unwrap().len(), 8);
@@ -2723,7 +2728,7 @@ mod tests {
             if id < 18 {
                 f.insert(format!("/repos/{REPO}/actions/runs/{id}"), item);
                 let mut job = f
-                    [&format!("/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=50&page=1")]
+                    [&format!("/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=25&page=1")]
                     .clone();
                 job["jobs"][0]["run_id"] = json!(id);
                 job["jobs"][0]["id"] = json!(id + 100);
@@ -2731,7 +2736,7 @@ mod tests {
                     job["jobs"][0]["conclusion"] = json!("failure");
                 }
                 f.insert(
-                    format!("/repos/{REPO}/actions/runs/{id}/attempts/2/jobs?per_page=50&page=1"),
+                    format!("/repos/{REPO}/actions/runs/{id}/attempts/2/jobs?per_page=25&page=1"),
                     job,
                 );
             }

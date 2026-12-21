@@ -1,5 +1,5 @@
 //! Read-only collection of Actions evidence. Logs stay in memory and are never returned.
-use crate::gh::JOBS_PER_PAGE;
+use crate::gh::jobs_per_page;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 
 const MAX_BODY: usize = 16 * 1024 * 1024;
 const MAX_JOBS: usize = 10_000;
-const MAX_PAGES: usize = MAX_JOBS.div_ceil(JOBS_PER_PAGE);
 const WORKERS: usize = 4;
 
 fn valid_repo(repo: &str) -> bool {
@@ -182,9 +181,10 @@ where
     let mut inherited = Vec::new();
     let mut ids = BTreeSet::new();
     let mut expected = None;
-    for page in 1..=MAX_PAGES {
+    let width = jobs_per_page(attempt);
+    for page in 1..=MAX_JOBS.div_ceil(width) {
         let endpoint = format!(
-            "{base}/actions/runs/{run}/attempts/{attempt}/jobs?per_page={JOBS_PER_PAGE}&page={page}"
+            "{base}/actions/runs/{run}/attempts/{attempt}/jobs?per_page={width}&page={page}"
         );
         let data = fetch(&endpoint)?;
         let n = data
@@ -198,7 +198,7 @@ where
             .get("jobs")
             .and_then(Value::as_array)
             .ok_or("Incomplete job listing")?;
-        if list.len() > JOBS_PER_PAGE {
+        if list.len() > width {
             return Err("Invalid job listing".into());
         }
         for job in list {

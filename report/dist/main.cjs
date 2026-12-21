@@ -106487,7 +106487,7 @@ async function report({ env, coreApi, fetcher = fetch, artifact = new DefaultArt
       return response;
     };
     const completed = [];
-    const pageSize = 50;
+    const pageSize = run.run_attempt > 1 ? 25 : 50;
     const scanLimit = Math.max(1e4, max);
     let listed = 0, expected;
     for (let page = 1; max > 0; page++) {

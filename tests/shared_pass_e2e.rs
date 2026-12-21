@@ -2599,31 +2599,28 @@ fn changed_input_during_blob_fetch_runs_without_stale_restore() {
 fn a_later_recording_uses_the_probe_observed_after_its_download() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
-    let options = ["--probe", "cat probe"];
+    // The probe models external state. Keep it outside the observed workspace so
+    // that the file comparison can't rule out the second row before its download.
+    let probe = temp.0.join("probe");
+    let options = ["--probe", "cat ../probe"];
     let mut ids = Vec::new();
-    for (name, run) in [("first", "102"), ("second", "101")] {
+    for (name, run) in [("first", 102), ("second", 101)] {
         let root = workspace(&temp.0, name);
-        fs::write(root.join("probe"), name).unwrap();
-        recorded(&output(&root, &relay.path, SCRIPT, &options));
-        let mut state = relay.state.lock().unwrap();
-        let row = state
-            .records
-            .values_mut()
-            .find(|r| r.origin == origin())
-            .unwrap();
-        row.origin.run_id = run.into();
-        ids.push(row.envelope.proof_hash.clone());
+        fs::write(&probe, name).unwrap();
+        let row = record_row(&relay, &root, SCRIPT, &options, run);
+        ids.push(row.envelope.proof_hash);
     }
     let consumer = workspace(&temp.0, "consumer");
-    fs::write(consumer.join("probe"), "neither").unwrap();
+    fs::write(&probe, "neither").unwrap();
     {
         let mut state = relay.state.lock().unwrap();
         state.blob_reads.clear();
-        state.rewrite_during_blob =
-            Some((ids[1].clone(), consumer.join("probe"), b"second".to_vec()));
+        state.rewrite_during_blob = Some((ids[1].clone(), probe.clone(), b"second".to_vec()));
     }
-    skipped(&output(&consumer, &relay.path, SCRIPT, &options));
+    let result = output(&consumer, &relay.path, SCRIPT, &options);
     assert_eq!(relay.state.lock().unwrap().blob_reads, ids);
+    assert_eq!(fs::read(probe).unwrap(), b"second");
+    skipped(&result);
 }
 
 #[test]

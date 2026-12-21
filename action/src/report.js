@@ -60,7 +60,8 @@ export async function report({env, coreApi, fetcher = fetch, artifact = new Defa
       return response;
     };
     const completed = [];
-    const pageSize = 50;
+    // Match the CLI: a failed-only rerun can return 502 even at 50 jobs.
+    const pageSize = run.run_attempt > 1 ? 25 : 50;
     // Skipped matrix rows don't spend the log budget. Bound the listing separately.
     const scanLimit = Math.max(10_000, max);
     let listed = 0, expected;

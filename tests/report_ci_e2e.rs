@@ -41,7 +41,7 @@ case "$endpoint" in
     printf '%s' '{"total_count":1,"jobs":[{"id":203,"run_id":102,"run_attempt":1,"name":"Build","conclusion":"success","started_at":"2024-01-01T00:00:00Z","completed_at":"2024-01-01T00:00:03Z"}]}' ;;
   /repos/example/project/actions/runs/103|/repos/example/project/actions/runs/103/attempts/2)
     printf '%s' '{"id":103,"run_attempt":2,"repository":{"full_name":"example/project"},"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","path":".github/workflows/check.yml","event":"push","conclusion":"success","run_started_at":"2024-01-01T00:02:00Z","updated_at":"2024-01-01T00:03:00Z"}' ;;
-  '/repos/example/project/actions/runs/103/attempts/2/jobs?per_page=50&page=1')
+  '/repos/example/project/actions/runs/103/attempts/2/jobs?per_page=25&page=1')
     cat "${0%/*}/jobs.json" ;;
   /repos/example/project/actions/jobs/3*/logs)
     echo "$endpoint" >> "${0%/*}/fetched"
