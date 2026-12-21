@@ -103,6 +103,22 @@ steps:
 </ul>
 <p>The job summary distinguishes passes queued at the relay from passes the service confirmed at flush. Queued passes without a confirmation remain unconfirmed. Any process running as the job's user can publish a pass for that repository, so run jobs that can request its identity only with code you trust.</p>
 
+<h3 id="pass-lookup-counters">Read lookup counters</h3>
+<p>In GitHub Actions, each scan of the shared passes prints one line to standard error: <code>stoop: pass-lookup-v1</code> followed by a JSON object. It holds counts and milliseconds only, never a command key, a file name or a pass identifier. <code>--quiet</code> omits it, and nothing prints outside GitHub Actions.</p>
+<p>The service lists every pass recorded for the command. Stoop downloads and checks in full the first pass of each path list it meets. When a second pass of a path list needs a decision, Stoop reads the files that list covers and rules out the passes that cannot match them, without downloading those passes. A pass the files do not rule out is still compared with them in full before the command is skipped, so reading the files never grants a skip.</p>
+<ul>
+  <li><code>rows</code>: passes the service listed for the command.</li>
+  <li><code>seeds</code>: passes downloaded and checked in full because their path list had no view: the first pass of each path list, and every pass when the ignore rules could not be read.</li>
+  <li><code>views_exact</code>, <code>views_empty</code>, <code>views_primary</code>, <code>views_unknown</code>: path lists read from disk, by result. <code>exact</code> lists every content the files can have. <code>empty</code> found an entry no recording of it can match on this disk, so every pass of that path list is ruled out. <code>primary</code> had more than 256 possible contents and kept the likeliest one, so passes with another content wait until the rest have been tried. <code>unknown</code> could not read the Git index, so no pass is ruled out.</li>
+  <li><code>prefiltered</code>: passes ruled out without a download.</li>
+  <li><code>deferred</code>: passes put off until every other pass had been tried.</li>
+  <li><code>proof_downloads</code>: recordings downloaded.</li>
+  <li><code>listing_ms</code>: milliseconds spent listing the passes.</li>
+  <li><code>scan_ms</code>: milliseconds spent choosing and checking passes, downloads included.</li>
+  <li><code>outcome</code>: <code>hit</code>, <code>miss</code>, <code>budget</code> when the discovery budget ran out or the lookup was abandoned, or <code>error</code> when the service failed a request.</li>
+</ul>
+<p>A lookup whose match is the first pass of its path list builds no view. A lookup that ends on <code>budget</code> with a high <code>proof_downloads</code> and a low <code>prefiltered</code> spent its time on downloads that reading the files did not avoid.</p>
+
 <h2 id="github-actions">GitHub Actions</h2>
 <p>Pin a release tag: main is not a release and its action falls back to plain command execution. For supply-chain hardening, you may pin the commit SHA behind the release tag instead. To test a custom or locally built binary, pass its path with the action's <code>binary</code> input.</p>
 <p>This customer-operated recipe uses the Actions cache and a service at the repository variable <code>STOOP_PASS_URL</code>. Start the relay with a plain shell, run the check through <code>stoop sh</code>, then flush and stop the relay. For the closed managed pilot, use <a href="#managed-passes">managed setup</a> instead. Without a pass service, use the <a href="getting-started.html#ci">cache-only setup</a>.</p>

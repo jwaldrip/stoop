@@ -1032,6 +1032,109 @@ fn mismatch(inp: &Input, now: Option<&str>) -> Option<Mismatch> {
     })
 }
 
+/// What one discovery scan has read of this machine, shared by every path list it looks at. The Git
+/// index is read at most once.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) struct Observations {
+    names: std::sync::OnceLock<Result<TrackedNames, String>>,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl Observations {
+    pub(crate) fn new() -> Self {
+        Self {
+            names: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Whether an entry needed the Git index and it could not be read. Every entry that needed it then
+    /// lacks an id, which says nothing about what the disk holds.
+    pub(crate) fn index_unreadable(&self) -> bool {
+        matches!(self.names.get(), Some(Err(_)))
+    }
+}
+
+/// The ids one entry of a path list can have, as `entry_ids` answers.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) enum EntryIds {
+    /// Every id `pathset_content` would accept for the entry now, in order and without repeats. Empty when
+    /// it would refuse the entry whatever the recording held.
+    Ids(Vec<String>),
+    /// A protected name whose state is not decided here.
+    Unknown,
+}
+
+/// The ids `pathset_content` would accept for one entry of a path list on this disk. The path list does
+/// not say how a recording held an entry, so an entry answers for every kind its path and flags admit:
+/// a present name that Git does not track was recorded as `a` or by its bytes, and a protected name held
+/// a file or a directory witnessed by name. Each kind reads the disk through the functions the same
+/// branch of `current_id` uses, and an id `pathset_content` refuses (an error, an unreadable path) is
+/// left out.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn entry_ids(
+    root: &Path,
+    entry: &crate::pass::PathEntry,
+    ignore: &crate::ignore::Ignore,
+    obs: &mut Observations,
+) -> EntryIds {
+    let path = entry.path.as_str();
+    if (entry.listed && entry.presence)
+        || Path::new(path)
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return EntryIds::Ids(Vec::new());
+    }
+    let abs = from_key(root, path);
+    let inside = !path.starts_with('/');
+    let names = &obs.names;
+    let found = if entry.listed {
+        vec![protection_matches(path, "dl:")
+            .then(|| listed_id_now(root, &abs, inside, ignore, names))
+            .flatten()]
+    } else if entry.presence {
+        vec![
+            (!Path::new(path).is_absolute() && protection_matches(path, "fp"))
+                .then(|| presence_now(root, path, &abs, names))
+                .flatten(),
+        ]
+    } else if crate::capture_guard::protected_input(path) {
+        return protected_entry_ids(root, path, &abs);
+    } else {
+        let now = identify(&abs, inside, false);
+        vec![absent_adjust(root, path, now.clone(), names), now]
+    };
+    EntryIds::Ids(acceptable(found))
+}
+
+/// The ids a protected name can have: a file or an absent name as `n`, `pf:` and `px:` hold it, and a
+/// directory witnessed by its name as the directory kind holds it. A link or any other kind of file at a
+/// protected name is an observation this reading does not decide.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn protected_entry_ids(root: &Path, path: &str, abs: &Path) -> EntryIds {
+    let settled = match fs::symlink_metadata(abs) {
+        Ok(metadata) => metadata.is_file() || metadata.is_dir(),
+        Err(error) => matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        ),
+    };
+    if !settled {
+        return EntryIds::Unknown;
+    }
+    let file = identify(abs, true, false).and_then(|raw| protected_identity(path, &raw));
+    EntryIds::Ids(acceptable([file, protected_dir_now(root, path)]))
+}
+
+/// What `pathset_content` accepts of these answers: an id that exists and is not `u`, once each, in order.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn acceptable(found: impl IntoIterator<Item = Option<String>>) -> Vec<String> {
+    let mut ids: Vec<String> = found.into_iter().flatten().filter(|id| id != "u").collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

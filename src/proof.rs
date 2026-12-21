@@ -494,6 +494,134 @@ pub(crate) fn pathset_content(root: &Path, proof: &Proof) -> Result<String, Path
     Ok(content_id(&ids))
 }
 
+/// How many contents `pathset_view` lists before it settles for the likeliest one.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) const MAX_VIEW_VARIANTS: usize = 256;
+
+/// What a lookup can tell about a row from its path list alone, before it spends a download on the row.
+/// A view only ever puts a row off or rules it out. A row it lets through still faces `pathset_content`
+/// and every check after it, so a view that is wrong can lose a hit but never grant one.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum PathsetView {
+    /// Every content the path list can have on this disk now, whatever kinds its recording held.
+    Exact(std::collections::BTreeSet<String>),
+    /// Too many entries are ambiguous to list every content. This is the one a recording that held each of
+    /// them as absent (`a`) has, which is how the recorder holds a name Git does not track.
+    Primary(String),
+    /// The Git index could not be read, so nothing is ruled out.
+    Unknown,
+}
+
+/// What a view says of one row.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Admit {
+    /// Check the row now.
+    Now,
+    /// Check the row after every other row.
+    Later,
+    /// The row cannot match: leave it unread.
+    Never,
+}
+
+impl PathsetView {
+    /// What to do with a row that carries `content`.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn admit(&self, content: &str) -> Admit {
+        match self {
+            Self::Exact(contents) if contents.contains(content) => Admit::Now,
+            Self::Exact(_) => Admit::Never,
+            Self::Primary(primary) if primary == content => Admit::Now,
+            Self::Primary(_) => Admit::Later,
+            Self::Unknown => Admit::Now,
+        }
+    }
+}
+
+/// The view of a path list on this disk. `paths` come from a recording that passed every check before
+/// `pathset_content`, never from a blob nothing has vouched for. `abandoned` is asked between entries, and
+/// `None` means it said yes. Listings use `ignore`, the current rules as a recording stores them: a
+/// recording is only ever accepted under the same rules, and matching them does not depend on their order.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn pathset_view(
+    root: &Path,
+    paths: &[crate::pass::PathEntry],
+    ignore: &crate::ignore::Ignore,
+    obs: &mut crate::input::Observations,
+    abandoned: &dyn Fn() -> bool,
+) -> Option<PathsetView> {
+    let mut choices: Vec<Vec<String>> = Vec::with_capacity(paths.len());
+    for entry in paths {
+        if abandoned() {
+            return None;
+        }
+        match crate::input::entry_ids(root, entry, ignore, obs) {
+            crate::input::EntryIds::Unknown => return Some(PathsetView::Unknown),
+            // A failed read of the index leaves an id out for a reason that is not the disk's.
+            crate::input::EntryIds::Ids(ids) if ids.is_empty() => {
+                return Some(if obs.index_unreadable() {
+                    PathsetView::Unknown
+                } else {
+                    PathsetView::Exact(Default::default())
+                });
+            }
+            crate::input::EntryIds::Ids(ids) => choices.push(ids),
+        }
+    }
+    if obs.index_unreadable() {
+        return Some(PathsetView::Unknown);
+    }
+    let names: Vec<&str> = paths.iter().map(|entry| entry.path.as_str()).collect();
+    let variants = choices
+        .iter()
+        .try_fold(1usize, |all, ids| all.checked_mul(ids.len()))
+        .filter(|all| *all <= MAX_VIEW_VARIANTS);
+    if variants.is_none() {
+        // Every ambiguous entry is a name Git does not track: its two ids are `a` and what is there.
+        let primary = choices
+            .iter()
+            .map(|ids| match ids.as_slice() {
+                [only] => Some(only.as_str()),
+                _ => ids.iter().find(|id| *id == "a").map(String::as_str),
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(primary) = primary else {
+            return Some(PathsetView::Unknown);
+        };
+        let ids: Vec<(&str, &str)> = names.iter().copied().zip(primary).collect();
+        return Some(PathsetView::Primary(content_id(&ids)));
+    }
+    let mut contents = std::collections::BTreeSet::new();
+    let mut chosen = vec![0usize; choices.len()];
+    loop {
+        let ids: Vec<(&str, &str)> = names
+            .iter()
+            .copied()
+            .zip(
+                choices
+                    .iter()
+                    .zip(&chosen)
+                    .map(|(ids, at)| ids[*at].as_str()),
+            )
+            .collect();
+        contents.insert(content_id(&ids));
+        // Step to the next combination, the last entry fastest.
+        let mut place = chosen.len();
+        loop {
+            if place == 0 {
+                return Some(PathsetView::Exact(contents));
+            }
+            place -= 1;
+            chosen[place] += 1;
+            if chosen[place] < choices[place].len() {
+                break;
+            }
+            chosen[place] = 0;
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct ProofFile {
     v: u32,
@@ -2883,6 +3011,525 @@ mod tests {
             original.signature("key"),
             original.signature_with_version("key", PROOF_VERSION)
         );
+    }
+
+    /// A Git checkout holding one of everything an entry of a path list can be, and a directory outside it.
+    #[cfg(unix)]
+    struct ViewFixture {
+        base: PathBuf,
+        root: PathBuf,
+        outside: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl ViewFixture {
+        fn new(name: &str) -> Self {
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::{symlink, PermissionsExt};
+
+            let base =
+                std::env::temp_dir().join(format!("stoop-view-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+            let fixture = Self {
+                root: base.join("root"),
+                outside: base.join("outside"),
+                base,
+            };
+            for dir in ["lib", "bare", "credentials-fixture"] {
+                fs::create_dir_all(fixture.root.join(dir)).unwrap();
+            }
+            fs::create_dir_all(&fixture.outside).unwrap();
+            fixture.git(&["init", "-q"]);
+            for (path, bytes) in [
+                ("tracked.txt", "tracked"),
+                ("clean.txt", "clean"),
+                ("tool.sh", "#!/bin/sh\n"),
+                ("lib/a.txt", "a"),
+                ("lib/b.txt", "b"),
+            ] {
+                fs::write(fixture.root.join(path), bytes).unwrap();
+            }
+            fs::set_permissions(
+                fixture.root.join("tool.sh"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            fixture.git(&[
+                "add",
+                "--",
+                "tracked.txt",
+                "clean.txt",
+                "tool.sh",
+                "lib/a.txt",
+                "lib/b.txt",
+            ]);
+            for (path, bytes) in [
+                ("untracked.txt", "untracked"),
+                ("lib/local.txt", "local"),
+                ("bare/inner.txt", "inner"),
+                (".npmrc", "registry=x"),
+            ] {
+                fs::write(fixture.root.join(path), bytes).unwrap();
+            }
+            symlink("tracked.txt", fixture.root.join("link")).unwrap();
+            let fifo =
+                std::ffi::CString::new(fixture.root.join("fifo").as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            fs::write(fixture.outside.join("file"), b"outside").unwrap();
+            fixture
+        }
+
+        fn git(&self, args: &[&str]) {
+            let output = std::process::Command::new("git")
+                .current_dir(&self.root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        fn paths(&self) -> Vec<String> {
+            let mut paths: Vec<String> = [
+                "tracked.txt",
+                "clean.txt",
+                "tool.sh",
+                "lib",
+                "lib/a.txt",
+                "lib/local.txt",
+                "bare",
+                "bare/inner.txt",
+                "untracked.txt",
+                "absent.txt",
+                "link",
+                "fifo",
+                ".npmrc",
+                ".env.private",
+                "credentials-fixture",
+                "../outside-the-root",
+            ]
+            .map(String::from)
+            .to_vec();
+            for name in ["file", "missing"] {
+                paths.push(self.outside.join(name).to_string_lossy().into_owned());
+            }
+            paths
+        }
+
+        /// A recording whose only input is `path`, held as `kind`.
+        fn recording(&self, path: &str, kind: &str) -> Proof {
+            let mut recording = proof(kind);
+            recording.inputs[0].path = path.into();
+            recording
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ViewFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    /// Every kind a recording can hold an input as, whatever its name.
+    #[cfg(unix)]
+    fn recorded_kinds() -> Vec<String> {
+        let hex = "ab".repeat(32);
+        let mut kinds: Vec<String> = ["a", "d", "u", "n", "fp", "xp", "pd", "pd:0755"]
+            .map(String::from)
+            .to_vec();
+        kinds.extend([
+            format!("f:{hex}"),
+            format!("x:{hex}"),
+            "l:tracked.txt".into(),
+            format!("dl:{hex}"),
+            format!("pf:{hex}"),
+            format!("px:{hex}"),
+        ]);
+        kinds
+    }
+
+    #[cfg(unix)]
+    fn view_of(
+        root: &Path,
+        recording: &Proof,
+        obs: &mut crate::input::Observations,
+    ) -> Option<PathsetView> {
+        let (pathset, _) = recording.shared_index()?;
+        let ignore = crate::ignore::Ignore::recorded(recording.ignore.as_deref());
+        Some(pathset_view(root, &pathset.paths, &ignore, obs, &|| false).unwrap())
+    }
+
+    /// Asserts the view admits `current`, and lists it when the view lists contents.
+    #[cfg(unix)]
+    fn assert_admitted(view: &PathsetView, current: &str, what: &str) {
+        assert_ne!(view.admit(current), Admit::Never, "{what}: {view:?}");
+        if let PathsetView::Exact(contents) = view {
+            assert!(contents.contains(current), "{what}: {contents:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_view_admits_every_content_pathset_content_accepts() {
+        let fixture = ViewFixture::new("single");
+        let mut obs = crate::input::Observations::new();
+        let mut accepted = 0;
+        let mut views: BTreeMap<String, PathsetView> = BTreeMap::new();
+        for path in fixture.paths() {
+            for kind in recorded_kinds() {
+                let recording = fixture.recording(&path, &kind);
+                let Some((pathset, _)) = recording.shared_index() else {
+                    continue;
+                };
+                let Ok(current) = pathset_content(&fixture.root, &recording) else {
+                    continue;
+                };
+                let view = views
+                    .entry(pathset.id.clone())
+                    .or_insert_with(|| view_of(&fixture.root, &recording, &mut obs).unwrap());
+                assert_admitted(view, &current, &format!("{path} held as {kind}"));
+                accepted += 1;
+            }
+        }
+        // Every entry that can be read at all was read, as more than one kind where it admits more.
+        assert!(accepted >= 40, "only {accepted} recordings were accepted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_view_lists_the_contents_each_entry_admits_and_no_more() {
+        let fixture = ViewFixture::new("exact");
+        let mut obs = crate::input::Observations::new();
+        let hex = "ab".repeat(32);
+        let size = |path: &str, kind: &str, obs: &mut crate::input::Observations| match view_of(
+            &fixture.root,
+            &fixture.recording(path, kind),
+            obs,
+        )
+        .unwrap()
+        {
+            PathsetView::Exact(contents) => contents.len(),
+            other => panic!("{path}: {other:?}"),
+        };
+        let plain = format!("f:{hex}");
+        let listing = format!("dl:{hex}");
+        // A name Git does not track and that is there was recorded as absent or by its bytes.
+        for path in ["untracked.txt", "bare", "link", "lib/local.txt"] {
+            assert_eq!(size(path, &plain, &mut obs), 2, "{path}");
+        }
+        // Everything else has one id, or none.
+        for path in ["tracked.txt", "tool.sh", "absent.txt", "lib/a.txt"] {
+            assert_eq!(size(path, &plain, &mut obs), 1, "{path}");
+        }
+        assert_eq!(size("lib", &listing, &mut obs), 1);
+        assert_eq!(size("clean.txt", "fp", &mut obs), 1);
+        assert_eq!(size(".npmrc", "n", &mut obs), 1);
+        assert_eq!(size(".env.private", "n", &mut obs), 1);
+        for (path, kind) in [
+            ("fifo", &plain),
+            ("../outside-the-root", &plain),
+            (".npmrc", &listing),
+        ] {
+            assert_eq!(size(path, kind, &mut obs), 0, "{path} held as {kind}");
+        }
+        let outside = fixture.outside.join("file").to_string_lossy().into_owned();
+        assert_eq!(size(&outside, "fp", &mut obs), 0);
+        assert_eq!(size(&outside, &plain, &mut obs), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_protected_name_is_decided_only_where_the_disk_settles_it() {
+        use crate::input::{entry_ids, EntryIds};
+        use std::os::unix::fs::symlink;
+
+        let fixture = ViewFixture::new("protected");
+        symlink("tracked.txt", fixture.root.join(".env.linked")).unwrap();
+        let ignore = crate::ignore::Ignore::recorded(None);
+        let mut obs = crate::input::Observations::new();
+        let mut ids = |path: &str| {
+            let entry = crate::pass::PathEntry {
+                path: path.into(),
+                listed: false,
+                presence: false,
+            };
+            entry_ids(&fixture.root, &entry, &ignore, &mut obs)
+        };
+        // A directory witnessed by its name has an id of its own kind.
+        match ids("credentials-fixture") {
+            EntryIds::Ids(ids) => {
+                assert_eq!(ids.len(), 1);
+                assert!(ids[0].starts_with("pd"), "{ids:?}");
+            }
+            EntryIds::Unknown => panic!("a protected directory was left undecided"),
+        }
+        // A file and an absent name keep the ids they have always had.
+        assert!(
+            matches!(ids(".npmrc"), EntryIds::Ids(ids) if ids.len() == 1 && ids[0].starts_with("pf:"))
+        );
+        assert!(matches!(ids(".env.private"), EntryIds::Ids(ids) if ids == ["n"]));
+        // A link at a protected name is not decided here.
+        assert!(matches!(ids(".env.linked"), EntryIds::Unknown));
+        let mut recording = fixture.recording(".env.linked", "n");
+        assert!(matches!(
+            view_of(
+                &fixture.root,
+                &recording,
+                &mut crate::input::Observations::new()
+            ),
+            Some(PathsetView::Unknown)
+        ));
+        // A protected name flagged as a listing or as presence is refused, whatever is there.
+        recording.inputs[0].path = ".npmrc".into();
+        recording.inputs[0].id = format!("dl:{}", "ab".repeat(32));
+        assert!(matches!(
+            view_of(&fixture.root, &recording, &mut crate::input::Observations::new()),
+            Some(PathsetView::Exact(contents)) if contents.is_empty()
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_view_covers_multi_entry_recordings_in_order() {
+        let fixture = ViewFixture::new("multi");
+        let mut obs = crate::input::Observations::new();
+        let mut pool: Vec<(String, String)> = Vec::new();
+        for path in fixture.paths() {
+            for kind in recorded_kinds() {
+                let recording = fixture.recording(&path, &kind);
+                if recording.shared_index().is_some()
+                    && pathset_content(&fixture.root, &recording).is_ok()
+                {
+                    pool.push((path.clone(), kind));
+                }
+            }
+        }
+        assert!(pool.len() >= 40, "{} readable recordings", pool.len());
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut roll = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        let mut checked = 0;
+        for _ in 0..120 {
+            let mut chosen: Vec<&(String, String)> = Vec::new();
+            for _ in 0..1 + roll(6) {
+                let entry = &pool[roll(pool.len())];
+                if chosen.iter().all(|other| other.0 != entry.0) {
+                    chosen.push(entry);
+                }
+            }
+            let mut recording = proof("a");
+            recording.inputs = chosen
+                .iter()
+                .map(|(path, kind)| Input {
+                    path: path.clone(),
+                    id: kind.clone(),
+                    oid: None,
+                    oid_basis: None,
+                })
+                .collect();
+            let Some((pathset, _)) = recording.shared_index() else {
+                continue;
+            };
+            let Ok(current) = pathset_content(&fixture.root, &recording) else {
+                continue;
+            };
+            let ignore = crate::ignore::Ignore::recorded(recording.ignore.as_deref());
+            let view =
+                pathset_view(&fixture.root, &pathset.paths, &ignore, &mut obs, &|| false).unwrap();
+            // The inputs were given in no particular order. The view lists the entries as the
+            // content does: by path.
+            assert_admitted(&view, &current, &format!("{:?}", pathset.paths));
+            checked += 1;
+        }
+        assert!(
+            checked >= 60,
+            "only {checked} multi-entry recordings were checked"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_views_contents_are_the_hashes_a_recording_would_carry() {
+        let fixture = ViewFixture::new("hash");
+        let hex = "ab".repeat(32);
+        let mut recording = proof("a");
+        recording.inputs = ["tracked.txt", "untracked.txt", "bare", "absent.txt"]
+            .map(|path| Input {
+                path: path.into(),
+                id: format!("f:{hex}"),
+                oid: None,
+                oid_basis: None,
+            })
+            .to_vec();
+        let (pathset, _) = recording.shared_index().unwrap();
+        let view = view_of(
+            &fixture.root,
+            &recording,
+            &mut crate::input::Observations::new(),
+        )
+        .unwrap();
+        let PathsetView::Exact(contents) = view else {
+            panic!("{view:?}");
+        };
+        // Two names are ambiguous: untracked.txt and bare are each `a` or what they hold.
+        let held = |path: &str| {
+            let id = crate::input::identify(&fixture.root.join(path), true, false).unwrap();
+            (path.to_owned(), id)
+        };
+        let mut expected = std::collections::BTreeSet::new();
+        for untracked in ["a", "x"] {
+            for bare in ["a", "y"] {
+                let ids: Vec<(String, String)> = pathset
+                    .paths
+                    .iter()
+                    .map(|entry| match entry.path.as_str() {
+                        "untracked.txt" if untracked == "a" => {
+                            ("untracked.txt".to_owned(), "a".to_owned())
+                        }
+                        "bare" if bare == "a" => ("bare".to_owned(), "a".to_owned()),
+                        path => held(path),
+                    })
+                    .collect();
+                let ids: Vec<(&str, &str)> =
+                    ids.iter().map(|(p, i)| (p.as_str(), i.as_str())).collect();
+                expected.insert(content_id(&ids));
+            }
+        }
+        assert_eq!(contents, expected);
+        assert_eq!(contents.len(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn more_than_eight_ambiguous_entries_settle_for_the_absent_content() {
+        let fixture = ViewFixture::new("primary");
+        let hex = "ab".repeat(32);
+        for n in 0..9 {
+            fs::write(fixture.root.join(format!("loose{n}")), format!("loose {n}")).unwrap();
+        }
+        let recording = |count: usize, kind: &str| {
+            let mut recording = proof("a");
+            recording.inputs = (0..count)
+                .map(|n| Input {
+                    path: format!("loose{n}"),
+                    id: kind.into(),
+                    oid: None,
+                    oid_basis: None,
+                })
+                .collect();
+            recording
+        };
+        // Eight ambiguous entries are listed: every combination of absent and held.
+        let eight = recording(8, "a");
+        let view = view_of(
+            &fixture.root,
+            &eight,
+            &mut crate::input::Observations::new(),
+        )
+        .unwrap();
+        let PathsetView::Exact(contents) = &view else {
+            panic!("{view:?}");
+        };
+        assert_eq!(contents.len(), MAX_VIEW_VARIANTS);
+        assert_admitted(
+            &view,
+            &pathset_content(&fixture.root, &eight).unwrap(),
+            "eight absent",
+        );
+        assert_admitted(
+            &view,
+            &pathset_content(&fixture.root, &recording(8, &format!("f:{hex}"))).unwrap(),
+            "eight held",
+        );
+        // Nine are not. The view settles for the content a recording of all of them absent has.
+        let nine = recording(9, "a");
+        let all_absent = pathset_content(&fixture.root, &nine).unwrap();
+        let view = view_of(&fixture.root, &nine, &mut crate::input::Observations::new()).unwrap();
+        assert_eq!(view, PathsetView::Primary(all_absent.clone()));
+        assert_eq!(view.admit(&all_absent), Admit::Now);
+        let held = pathset_content(&fixture.root, &recording(9, &format!("f:{hex}"))).unwrap();
+        assert_ne!(held, all_absent);
+        assert_eq!(view.admit(&held), Admit::Later);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_order_and_repeats_of_the_ignore_rules_do_not_change_a_listing() {
+        let fixture = ViewFixture::new("ignore");
+        let mut recording = proof("a");
+        recording.ignore = Some(vec!["lib/a.txt".into(), "lib/b.txt".into()]);
+        let tracked = crate::input::TrackedNames::read(&fixture.root).unwrap();
+        let listing = tracked
+            .listing_id(
+                &fixture.root,
+                &fixture.root.join("lib"),
+                &crate::ignore::Ignore::recorded(recording.ignore.as_deref()),
+            )
+            .unwrap();
+        recording.inputs[0].path = "lib".into();
+        recording.inputs[0].id = listing;
+        let (pathset, content) = recording.shared_index().unwrap();
+        assert_eq!(pathset_content(&fixture.root, &recording).unwrap(), content);
+        let view = |rules: &[&str]| {
+            let rules: Vec<String> = rules.iter().map(|rule| (*rule).to_owned()).collect();
+            let ignore = crate::ignore::Ignore::recorded(Some(rules.as_slice()));
+            pathset_view(
+                &fixture.root,
+                &pathset.paths,
+                &ignore,
+                &mut crate::input::Observations::new(),
+                &|| false,
+            )
+            .unwrap()
+        };
+        for rules in [
+            ["lib/a.txt", "lib/b.txt"].as_slice(),
+            &["lib/b.txt", "lib/a.txt"],
+            &["lib/b.txt", "lib/a.txt", "lib/b.txt", "lib/a.txt"],
+        ] {
+            assert_eq!(view(rules).admit(&content), Admit::Now, "{rules:?}");
+        }
+        // A different set lists different names, so the recording's content is not one of them.
+        assert_eq!(view(&["lib/a.txt"]).admit(&content), Admit::Never);
+        assert_eq!(view(&[]).admit(&content), Admit::Never);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_git_index_rules_nothing_out_and_an_abandoned_view_is_none() {
+        let fixture = ViewFixture::new("index");
+        let recording = fixture.recording("untracked.txt", "a");
+        let (pathset, content) = recording.shared_index().unwrap();
+        let ignore = crate::ignore::Ignore::recorded(None);
+        let view = |root: &Path, abandoned: bool| {
+            pathset_view(
+                root,
+                &pathset.paths,
+                &ignore,
+                &mut crate::input::Observations::new(),
+                &|| abandoned,
+            )
+        };
+        assert!(matches!(
+            view(&fixture.root, false),
+            Some(PathsetView::Exact(_))
+        ));
+        assert_eq!(view(&fixture.root, true), None);
+        fs::write(fixture.root.join(".git/index"), b"not an index").unwrap();
+        let broken = view(&fixture.root, false).unwrap();
+        assert_eq!(broken, PathsetView::Unknown);
+        assert_eq!(broken.admit(&content), Admit::Now);
+        assert_eq!(broken.admit("c-unrelated"), Admit::Now);
     }
 
     fn legacy_proof() -> Proof {
