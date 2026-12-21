@@ -1073,24 +1073,34 @@
         el("th", { scope: "col", class: "n", text: "Est. cost" }),
         el("th", { scope: "col", class: "n", text: "Saved" }))),
       el("tbody", null, shown.map((g) => {
-        const part = g.measured ? share(g.realized, total) : null;
+        const notes = [
+          g.projected ? el("span", { class: "sub shadowed", title: `Historical shadow estimate, ${exact(g.projected)}: not added to Saved.` }, "historical shadow ", el("span", { class: "dur", text: dur(g.projected) })) : null,
+          g.unknown ? el("span", { class: "sub", title: `Left out of Saved: ${plural(g.unknown, "command")} without both timings.${g.measured ? " The rest of these runs still counts." : ""}`, text: `${count(g.unknown)} untimed, left out` }) : null,
+        ];
+        // A line whose runs measured nothing has neither a cost nor a Saved, so one cell under both says so, never 0 s.
+        // Said once, it also leaves the table room on the narrowest screens.
+        if (!g.measured) {
+          return el("tr", null,
+            el("th", { scope: "row" }, label(g)),
+            el("td", { class: "n num", text: count(g.runs) }),
+            el("td", { class: "n c-cost", colspan: 2 }, el("span", { class: "na", title: "No Full and Stooped timings: left out of the totals", text: "Not measured" }), notes));
+        }
+        const part = share(g.realized, total);
         return el("tr", null,
           el("th", { scope: "row" }, label(g)),
           el("td", { class: "n num", text: count(g.runs) }),
           el("td", { class: "n c-cost" }, costFigure({ usd: g.usd, priced: g.priced, realized: g.realized, unknown: g.unknown, measured: g.measured })),
           el("td", { class: "n" },
-            g.measured
-              ? [
-                el("span", { class: "num", title: exact(g.realized), text: dur(g.realized) }),
-                part ? el("span", { class: "share", text: ` ${part}` }) : null,
-                el("span", { class: `mini${g.realized ? "" : " zero"}`, "aria-hidden": "true", vars: { "--w": `${max > 0 ? (g.realized / max) * 100 : 0}%`, "--split": `${g.realized > 0 ? (g.planner / g.realized) * 100 : 0}%` } }),
-              ]
-              : el("span", { class: "na", title: "No Full and Stooped timings: left out of the totals", text: "Not measured" }),
-            g.projected ? el("span", { class: "sub shadowed", title: `Historical shadow estimate, ${exact(g.projected)}: not added to Saved.` }, "historical shadow ", el("span", { class: "dur", text: dur(g.projected) })) : null,
-            g.unknown ? el("span", { class: "sub", title: `Left out of Saved: ${plural(g.unknown, "command")} without both timings.${g.measured ? " The rest of these runs still counts." : ""}`, text: `${count(g.unknown)} untimed, left out` }) : null));
+            el("span", { class: "num", title: exact(g.realized), text: dur(g.realized) }),
+            part ? el("span", { class: "share", text: ` ${part}` }) : null,
+            el("span", { class: `mini${g.realized ? "" : " zero"}`, "aria-hidden": "true", vars: { "--w": `${max > 0 ? (g.realized / max) * 100 : 0}%`, "--split": `${g.realized > 0 ? (g.planner / g.realized) * 100 : 0}%` } }),
+            notes));
       })));
-    const rest = groups.length - shown.length;
-    return [table, rest > 0 ? el("p", { class: "more-note", text: `${count(rest)} more in view, with less saved.` }) : null];
+    // The lines left out sort below those shown: measured ones saved less, and the rest measured nothing.
+    const rest = groups.slice(TOP);
+    const none = rest.filter((g) => !g.measured).length;
+    const more = none === rest.length ? "none of them measured" : none ? "with less saved or none measured" : "with less saved";
+    return [table, rest.length ? el("p", { class: "more-note", text: `${count(rest.length)} more in view, ${more}.` }) : null];
   }
   function renderWhere(rows, t) {
     const section = byId("where");
@@ -1207,8 +1217,9 @@
         el("td", { class: "num" }, p.day.measured ? dur(p.day.planner + p.day.post) : unmeasured()),
         el("td", { class: "num" }, p.measured ? dur(p.planner + p.post) : unmeasured()),
         shadow ? el("td", { class: "num", text: dur(p.day.projected) }) : null))));
-    // With no run in view measured there is no Saved to draw, so the chart says why instead of drawing zero.
-    if (!t.measured) {
+    // With no run in view measured there is no Saved to draw. A historical shadow estimate is a series of its own, kept
+    // apart from Saved, so older records that hold one still draw it; with neither, the chart says why it is empty.
+    if (!t.measured && !shadow) {
       host.replaceChildren(el("p", { class: "empty-plot", text: `Not measured: ${notMeasuredNote(t)}.` }));
       readout.textContent = "";
       return;
@@ -1217,14 +1228,18 @@
     const g = sv("g");
     const y = grid(g, f, top);
     const x = (d) => f.left + ((d - lo) / (hi + 1 - lo)) * (f.width - f.left - f.right);
+    // Saved begins where measuring did, at the start of the first day with a measured run. The days before it have no
+    // Saved to draw, which is not a Saved of zero; a measured zero after it is drawn as zero.
+    const first = points.findIndex((p) => p.measured > 0);
+    const saved = first === -1 ? [] : points.slice(first - 1);
     const area = (lower, upper, cls) => {
-      const up = points.map((p) => `${x(p.d).toFixed(1)},${y(upper(p)).toFixed(1)}`);
-      const down = points.slice().reverse().map((p) => `${x(p.d).toFixed(1)},${y(lower(p)).toFixed(1)}`);
+      const up = saved.map((p) => `${x(p.d).toFixed(1)},${y(upper(p)).toFixed(1)}`);
+      const down = saved.slice().reverse().map((p) => `${x(p.d).toFixed(1)},${y(lower(p)).toFixed(1)}`);
       return sv("polygon", { class: cls, points: [...up, ...down].join(" ") });
     };
     kids(g, [
-      area(() => 0, (p) => p.planner, "a-planner"),
-      area((p) => p.planner, (p) => p.planner + p.post, "a-post"),
+      saved.length ? area(() => 0, (p) => p.planner, "a-planner") : null,
+      saved.length ? area((p) => p.planner, (p) => p.planner + p.post, "a-post") : null,
       shadow ? sv("polyline", { class: "l-shadow", points: points.map((p) => `${x(p.d).toFixed(1)},${y(p.shadow).toFixed(1)}`).join(" ") }) : null,
     ]);
     const labels = [[lo, "start"], [hi + 1, "end"]];
@@ -1236,7 +1251,11 @@
     const guide = sv("line", { class: "guide", y1: f.top, y2: f.height - f.bottom, visibility: "hidden" });
     const dot = sv("circle", { class: "dot", r: 3.5, visibility: "hidden" });
     const end = points[points.length - 1];
-    const resting = `${span(t.first, t.last)[0].toUpperCase()}${span(t.first, t.last).slice(1)}: ${dur(end.planner + end.post)} saved, ${dur(end.planner)} in jobs not launched and ${dur(end.post)} in skipped commands.${shadow ? ` Historical shadow estimate ${dur(end.shadow)}, not added.` : ""}`;
+    const when = span(t.first, t.last);
+    const total = t.measured
+      ? `${dur(end.planner + end.post)} saved, ${dur(end.planner)} in jobs not launched and ${dur(end.post)} in skipped commands.`
+      : `Saved is not measured, as ${notMeasuredNote(t)}.`;
+    const resting = `${when[0].toUpperCase()}${when.slice(1)}: ${total}${shadow ? ` Historical shadow estimate ${dur(end.shadow)}, not added.` : ""}`;
     readout.textContent = resting;
     const hit = sv("rect", { class: "hit", x: f.left, y: f.top, width: f.width - f.left - f.right, height: f.height - f.top - f.bottom });
     const show = (event) => {
@@ -1246,10 +1265,12 @@
       const p = points.find((q) => q.at === d);
       guide.setAttribute("x1", x(d + 1));
       guide.setAttribute("x2", x(d + 1));
+      guide.setAttribute("visibility", "visible");
+      // The dot marks Saved to date, so a day has one only once a run has been measured: a measured zero sits on the
+      // base line, and a day before anything was measured has no point to mark.
       dot.setAttribute("cx", x(d + 1));
       dot.setAttribute("cy", y(p.planner + p.post));
-      guide.setAttribute("visibility", "visible");
-      dot.setAttribute("visibility", "visible");
+      dot.setAttribute("visibility", p.measured ? "visible" : "hidden");
       const that = !p.day ? "No run attempts that day." : `That day: ${plural(p.day.runs, "run attempt")}, ${p.day.measured ? `${dur(p.day.planner + p.day.post)} saved` : "none measured"}.`;
       const toDate = p.measured ? `${dur(p.planner + p.post)} saved (${dur(p.planner)} not launched, ${dur(p.post)} skipped)` : "nothing measured yet";
       readout.textContent = `By the end of ${dayText(d, true)}: ${toDate}${shadow ? `; historical shadow estimate ${dur(p.shadow)}` : ""}. ${that}`;
