@@ -230,12 +230,12 @@ def check_pass_run(after, change, project, plan):
         require(quota is None or (type(quota) is int and 0 < quota <= 9223372036854775807),
                 "passes repository quota is invalid")
         quotas[repo_id] = quota
-    # Pin both approved tenants with null allowances when enabled. Leave
+    # Pin the approved tenants with null allowances when enabled. Leave
     # disabled plans deployable for containment even if quotas change.
     encoded_quotas = json.dumps(quotas, sort_keys=True, separators=(",", ":"))
     if enabled:
         require(hashlib.sha256(encoded_quotas.encode("utf-8")).hexdigest()
-                == "0f14f8eea95f8d9ed3271586bd9a2785e22f28ad18fe7435f41b80c99ee06d78",
+                == "e33ed8cf32375b41c604ca458068e5732f7ed1688696ca329ee5604b15738fd3",
                 "enabled passes require the approved repository allowlist and quotas")
     require(after.get("project") == project and after.get("name") == "stoop-passes"
             and after.get("location") == "us-central1", "unexpected passes service")
