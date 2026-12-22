@@ -61,6 +61,26 @@ func TestGitHubHistoryFollowsOnlyThisRepository(t *testing.T) {
 	}
 }
 
+func TestWorkflowRunsAnchorsAtThePageInsteadOfToday(t *testing.T) {
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if r.Method != "GET" || r.Header.Get("Authorization") != "Bearer reader" ||
+			r.URL.Path != "/repos/example/project/actions/workflows/42/runs" ||
+			q.Get("created") != "<=2026-01-02T03:04:05Z" || q.Get("per_page") != "40" ||
+			q.Get("exclude_pull_requests") != "true" {
+			t.Errorf("unexpected workflow request: %s", r.URL)
+		}
+		fmt.Fprint(w, `{"workflow_runs":[{"id":8,"workflow_id":42,"run_attempt":2,"head_sha":"abc","head_branch":"topic"}]}`)
+	}))
+	defer server.Close()
+	g := &githubClient{api: server.URL, client: server.Client()}
+	rows, err := g.WorkflowRuns(t.Context(), "example/project", "reader", 42, at.Unix())
+	if err != nil || len(rows) != 1 || rows[0].WorkflowID != 42 || rows[0].Branch == nil || *rows[0].Branch != "topic" {
+		t.Fatalf("workflow runs %+v: %v", rows, err)
+	}
+}
+
 func TestGitHubHistoryRejectsMissingOrTruncatedRuns(t *testing.T) {
 	for _, body := range []string{`{}`, `{"workflow_runs":null}`, `{"workflow_runs":[`} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

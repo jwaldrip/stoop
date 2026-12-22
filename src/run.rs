@@ -4445,6 +4445,8 @@ struct LookupRejections<'a> {
     vetoes: &'a HashMap<String, crate::pass::Origin>,
     #[cfg(unix)]
     search: &'a SharedSearch,
+    #[cfg(target_os = "linux")]
+    retry: Option<&'a ScanRetry>,
 }
 
 impl LookupControl {
@@ -4782,6 +4784,10 @@ fn lookup_inner(
     };
     let mut rejected = HashMap::new();
     let mut vetoed = HashMap::new();
+    #[cfg(target_os = "linux")]
+    let mut retry: Option<Arc<ScanRetry>> = None;
+    #[cfg(target_os = "linux")]
+    let mut replay_misses = Vec::new();
     loop {
         // A retry after fetching a log or restoring outputs needs fresh rows.
         #[cfg(unix)]
@@ -4814,6 +4820,8 @@ fn lookup_inner(
         let prior_vetoes = vetoed.clone();
         #[cfg(unix)]
         let worker_search = search.clone();
+        #[cfg(target_os = "linux")]
+        let worker_retry = retry.clone();
         if std::thread::Builder::new()
             .spawn(move || {
                 let remote =
@@ -4849,6 +4857,8 @@ fn lookup_inner(
                         vetoes: &prior_vetoes,
                         #[cfg(unix)]
                         search: &worker_search,
+                        #[cfg(target_os = "linux")]
+                        retry: worker_retry.as_deref(),
                     },
                 );
                 let _ = send.send(result);
@@ -4876,11 +4886,26 @@ fn lookup_inner(
             return None;
         };
         vetoed.extend(result.contested_signatures.clone());
+        #[cfg(target_os = "linux")]
+        let mut remember_scan = || {
+            if matches!(search, SharedSearch::Handoff | SharedSearch::Watch(_)) {
+                if let Some(progress) = result.backlog.take() {
+                    retry = Some(Arc::new(ScanRetry::after(
+                        retry.as_deref(),
+                        progress,
+                        control.scan_counts().proof_downloads,
+                    )));
+                }
+            }
+        };
         // Ask only after a local miss. Never trust the courier's answer as a
         // skip: reread the imported file and run the entire comparison again.
         #[cfg(unix)]
-        if result.lookup.hit_idx.is_none()
+        if courier.is_some()
+            && result.lookup.hit_idx.is_none()
             && !result.unauthenticated
+            // Once we hand off, the watcher owns peer imports too.
+            && control.scan_counts().end != ScanEnd::Paused
             && result.lookup.store_error.is_none()
             && result.lookup.ignore_error.is_none()
             && vetoed.is_empty()
@@ -4894,6 +4919,8 @@ fn lookup_inner(
                             courier = Some((client, true));
                         }
                         // A previously missing log or output bundle may now be available.
+                        #[cfg(target_os = "linux")]
+                        remember_scan();
                         rejected.clear();
                         continue;
                     }
@@ -4904,6 +4931,17 @@ fn lookup_inner(
                 }
             }
         }
+        let mut reject = |proof: &Proof, reason: String, _retry_transfer: bool| {
+            let id = replay_id(proof);
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(source) = result.shared_origins.get(&id.0).filter(|_| _retry_transfer) {
+                    replay_misses.push((proof.signature(key), source.proof_hash.clone()));
+                }
+                remember_scan();
+            }
+            rejected.insert(id, reason);
+        };
         let needs_recheck = result.pending_log.is_some() || result.pending_restore.is_some();
         // The log is read before any restore plan is built, so no plan, and none of its locks, is
         // held while the relay is asked for it. A proof whose log cannot be read is not a hit.
@@ -4927,13 +4965,15 @@ fn lookup_inner(
                 }
                 Err(crate::outputs::LogError::Expired) => return None,
                 Err(reason) => {
-                    rejected.insert(replay_id(&proof), reason.to_string());
+                    let retryable = !matches!(reason, crate::outputs::LogError::Refused(_));
+                    reject(&proof, reason.to_string(), retryable);
                     continue;
                 }
             }
         }
         if let Some(proof) = result.pending_restore.take() {
             let plan = restore_candidate(cx, key, &proof, deadline);
+            let missing = matches!(plan, Err(crate::outputs::RestoreError::MissingCas(_)));
             #[cfg(unix)]
             let source = result.shared_origins.get(&proof.digest());
             #[cfg(unix)]
@@ -4991,7 +5031,7 @@ fn lookup_inner(
                 }
                 Err(crate::outputs::RestoreError::Expired) => return None,
                 Err(reason) => {
-                    rejected.insert(replay_id(&proof), reason.to_string());
+                    reject(&proof, reason.to_string(), missing);
                     continue;
                 }
             }
@@ -5051,7 +5091,7 @@ fn lookup_inner(
                     if deadline.is_some_and(|end| Instant::now() >= end) {
                         return None;
                     }
-                    rejected.insert(replay_id(proof), reason);
+                    reject(proof, reason, true);
                     continue;
                 }
                 if restoring {
@@ -5059,7 +5099,9 @@ fn lookup_inner(
                         Ok(plan) => result.lookup.restore = Some(plan),
                         Err(crate::outputs::RestoreError::Expired) => return None,
                         Err(error) => {
-                            rejected.insert(replay_id(proof), error.to_string());
+                            let missing =
+                                matches!(error, crate::outputs::RestoreError::MissingCas(_));
+                            reject(proof, error.to_string(), missing);
                             continue;
                         }
                     }
@@ -5096,23 +5138,16 @@ fn lookup_inner(
             #[cfg(target_os = "linux")]
             {
                 if let Some(progress) = &mut result.backlog {
-                    if matches!(search, SharedSearch::All | SharedSearch::Handoff) {
-                        // A rejected log or output can become available without a
-                        // new index entry. Retry that recording, not the whole scan.
-                        if !rejected.is_empty() {
-                            for proof in &result.lookup.proofs {
-                                if rejected.contains_key(&replay_id(proof)) {
-                                    progress.known.remove(&proof.signature(key));
-                                }
-                            }
-                        }
-                        if control.scan_counts().end == ScanEnd::Paused
-                            && !cx.o.quiet
-                            && env_switch("GITHUB_ACTIONS", true)
-                        {
-                            runtime.paused.clone_from(&progress.unread);
-                        }
+                    if control.scan_counts().end == ScanEnd::Paused
+                        && !cx.o.quiet
+                        && env_switch("GITHUB_ACTIONS", true)
+                    {
+                        runtime.paused.clone_from(&progress.unread);
                     }
+                    // Playback can recover without a new index row. Give the
+                    // other rows a chance first. Already-read recordings do
+                    // not count as unread for pass-missed-v1.
+                    progress.retry_replays(replay_misses);
                 }
                 runtime.backlog = result.backlog;
             }
@@ -5576,6 +5611,27 @@ struct PathsetViewState {
     read_at: u64,
 }
 
+/// A log, restore or peer import can restart the worker within one lookup.
+/// Keep the cost and the exact rows we finished, never their old verdicts.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+struct ScanRetry {
+    reads: u64,
+    checked: HashMap<String, String>,
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+impl ScanRetry {
+    fn after(prior: Option<&Self>, mut progress: peer::Backlog, downloads: u64) -> Self {
+        for signature in progress.unread {
+            progress.known.remove(&signature);
+        }
+        Self {
+            reads: prior.map_or(0, |previous| previous.reads) + downloads,
+            checked: progress.known,
+        }
+    }
+}
+
 /// Sampled hits needed up to 12 reads. Misses still waiting at the
 /// discovery deadline had started at least 21. Move the tail off startup.
 #[cfg(unix)]
@@ -5589,6 +5645,7 @@ struct SharedCandidates {
     pending: VecDeque<usize>,
     untouched: usize,
     handoff: bool,
+    prior_reads: u64,
     remaining: usize,
     rejection: Option<(&'static str, &'static str)>,
     /// Every path list a verified recording has shown the scan, by pathset ID. The disk is read for one
@@ -5666,6 +5723,7 @@ impl SharedCandidates {
             untouched: pending.len(),
             pending,
             handoff: matches!(search, SharedSearch::Handoff),
+            prior_reads: 0,
             remaining: (2 * crate::pass::MAX_BLOB_SIZE) as usize,
             rejection: None,
             pathsets: HashMap::new(),
@@ -5676,6 +5734,21 @@ impl SharedCandidates {
                 ..ScanCounts::default()
             },
         }
+    }
+
+    /// The new listing's vetoes have already been applied. An updated
+    /// recording under a familiar signature still gets a fresh comparison.
+    #[cfg(any(target_os = "linux", test))]
+    fn resume(mut self, retry: Option<&ScanRetry>) -> Self {
+        if let Some(retry) = retry {
+            self.prior_reads = retry.reads;
+            self.pending.retain(|&i| {
+                let pass = &self.rows[i].pass;
+                retry.checked.get(&pass.signature) != Some(&pass.proof_hash)
+            });
+            self.untouched = self.pending.len();
+        }
+        self
     }
 
     /// Retain identities only, never a verdict or a downloaded proof. On a
@@ -5763,7 +5836,7 @@ impl SharedCandidates {
             }
             // A match on the last read still goes through every worker check.
             // Do not build another disk view just to hand off the next row.
-            if self.handoff && self.counts.proof_downloads >= FOREGROUND_READS {
+            if self.handoff && self.prior_reads + self.counts.proof_downloads >= FOREGROUND_READS {
                 return Ok(None);
             }
             let verdict = self.verdict(index, root, o, &out_of_time)?;
@@ -6104,23 +6177,29 @@ fn lookup_worker(
         let rows = rows?;
         let existing = proofs.iter().map(|p| p.signature(key)).collect();
         let cursor = SharedCandidates::new(rows, &existing, vetoes, rejections.search);
+        #[cfg(target_os = "linux")]
+        let cursor = cursor.resume(rejections.retry);
         control.record_scan(cursor.counts);
         if !vetoes.is_empty() {
             proofs.retain(|p| !vetoes.contains_key(&p.signature(key)));
         }
         Ok::<_, crate::pass::CallError>(cursor)
     };
-    // A poll and a post-stop lookup must apply every current veto even to
-    // a newly imported local proof. A partial listing authorizes no stop.
+    // A poll, a retry and a post-stop lookup must apply every current veto
+    // even to a newly imported local proof. A partial listing authorizes no stop.
     #[cfg(unix)]
     let mut list_error = None;
     #[cfg(unix)]
-    if !bypass
-        && matches!(
-            rejections.search,
-            SharedSearch::Watch(_) | SharedSearch::Winner(_)
-        )
-    {
+    let refresh = matches!(
+        rejections.search,
+        SharedSearch::Watch(_) | SharedSearch::Winner(_)
+    );
+    #[cfg(target_os = "linux")]
+    let refresh = refresh
+        || rejections.retry.is_some()
+        || (matches!(rejections.search, SharedSearch::Handoff) && !rejections.restore.is_empty());
+    #[cfg(unix)]
+    if !bypass && refresh {
         if let (Some(client), Some(first)) = (&pass_client, first_page.take()) {
             match list(client, first, &mut proofs, &mut vetoes) {
                 Ok(cursor) => shared = Some(cursor),
@@ -6727,12 +6806,20 @@ fn lookup_worker(
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    if hit_idx.is_none() && reason_code == "no-proof" && rejections.retry.is_some() {
+        if let Some(reason) = rejections.restore.values().min() {
+            why.clone_from(reason);
+            reason_code = "output";
+        }
+    }
     #[cfg(unix)]
     if let Some(cursor) = &shared {
         if cursor.counts.end == ScanEnd::Paused {
             why.push_str(&format!(
                 "; read {} of {} shared recordings",
-                cursor.counts.proof_downloads, cursor.counts.rows
+                cursor.prior_reads + cursor.counts.proof_downloads,
+                cursor.counts.rows
             ));
         }
     }
@@ -6742,7 +6829,10 @@ fn lookup_worker(
             .filter(|_| {
                 !unauthenticated
                     && (!unavailable || scan_failure.is_some())
-                    && (hit_idx.is_none() || matches!(rejections.search, SharedSearch::Watch(_)))
+                    && (hit_idx.is_none()
+                        || matches!(rejections.search, SharedSearch::Watch(_))
+                        || (matches!(rejections.search, SharedSearch::Handoff)
+                            && (pending_log.is_some() || pending_restore.is_some())))
                     && !matches!(rejections.search, SharedSearch::Winner(_))
             })
             .map(|cursor| cursor.into_backlog(rejections.search, scan_failure.as_deref())),
@@ -8610,6 +8700,33 @@ fn host_still_in_use(refusal: &mut Option<String>) {
     }
 }
 
+#[cfg(any(target_os = "linux", all(test, unix)))]
+const DEFAULT_LINUX_TIERS: &str = "fuse-userns,fuse-sudo,nfs-sudo,fuse-host";
+
+#[cfg(target_os = "linux")]
+fn linux_overlay_tiers() -> std::borrow::Cow<'static, str> {
+    std::env::var("STOOP_OVERLAY_TIERS")
+        .map(std::borrow::Cow::Owned)
+        .unwrap_or(std::borrow::Cow::Borrowed(DEFAULT_LINUX_TIERS))
+}
+
+/// Only the private namespace helper registers a stopper. Unknown tiers
+/// are skipped just as they are at launch. Mount success is only known then.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn first_tier_can_stop(observer: Observer, tiers: &str) -> bool {
+    if observer == Observer::Ptrace {
+        return false;
+    }
+    for tier in tiers.split(',').map(str::trim) {
+        match tier {
+            "fuse-userns" | "fuse-sudo" | "nfs-sudo" => return true,
+            "fuse-host" => return false,
+            _ => continue,
+        }
+    }
+    false
+}
+
 #[cfg(target_os = "linux")]
 fn launch_linux_overlay(
     spec: &crate::overlay::launch::LaunchSpec,
@@ -8622,8 +8739,7 @@ fn launch_linux_overlay(
     use crate::overlay::launch::{LaunchError, Launcher};
     use crate::overlay::{Bind, Server};
 
-    const ORDER: [&str; 4] = ["fuse-userns", "fuse-sudo", "nfs-sudo", "fuse-host"];
-    let selected = std::env::var("STOOP_OVERLAY_TIERS").unwrap_or_else(|_| ORDER.join(","));
+    let selected = linux_overlay_tiers();
     let mut reasons = Vec::new();
     for tier in selected.split(',').map(str::trim) {
         let (result, shutdown) = match tier {
@@ -12878,6 +12994,202 @@ mod discovery_scan_tests {
 
     fn selected(rows: &[crate::pass::Candidate], search: &SharedSearch) -> SharedCandidates {
         SharedCandidates::new(rows.to_vec(), &BTreeSet::new(), &mut HashMap::new(), search)
+    }
+
+    #[test]
+    fn only_a_stoppable_first_tier_can_receive_the_handoff() {
+        assert!(first_tier_can_stop(Observer::Auto, DEFAULT_LINUX_TIERS));
+        assert!(!first_tier_can_stop(Observer::Ptrace, DEFAULT_LINUX_TIERS));
+        for observer in [Observer::Overlay, Observer::Auto] {
+            for tiers in [
+                "fuse-userns",
+                "fuse-sudo",
+                "nfs-sudo",
+                "unknown, nfs-sudo, fuse-host",
+            ] {
+                assert!(first_tier_can_stop(observer, tiers), "{tiers}");
+            }
+            for tiers in ["", "unknown", "fuse-host", "fuse-host, nfs-sudo"] {
+                assert!(!first_tier_can_stop(observer, tiers), "{tiers}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_paused_lookup_leaves_the_auxiliary_relay_for_the_watcher() {
+        if super::launch_state_tests::isolated(
+            "run::discovery_scan_tests::a_paused_lookup_leaves_the_auxiliary_relay_for_the_watcher",
+        ) {
+            return;
+        }
+        let checkout = Checkout::new();
+        let socket = checkout.dir.join("peer.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::env::remove_var("STOOP_DEBUG");
+        std::env::remove_var("STOOP_PASS_SEALED");
+        std::env::remove_var("STOOP_SYNC");
+        std::env::set_var("STOOP_OVERLAY_TIERS", "nfs-sudo");
+        std::env::set_var("STOOP_PASS_MODE", "on");
+        std::env::set_var("STOOP_PASS", checkout.dir.join("relay.sock"));
+        std::env::set_var("STOOP_OUTPUTS_RELAY", &socket);
+        std::env::set_var("STOOP_PEER_RELAY", "1");
+        let relay = Relay::serve(&checkout.dir, &history(17), |_| {});
+        let options = Opts {
+            capture_log: true,
+            quiet: true,
+            ..opts()
+        };
+        let store = Store::new(checkout.dir.join("store"));
+        let cx = RunCx {
+            o: &options,
+            root: &checkout.root,
+            cwd: &checkout.root,
+            rel_cwd: &String::new(),
+            scope: &None,
+            store: &store,
+            hook: &None,
+            full_reason: &None,
+            max_age: 0,
+            bypass: false,
+            explain: false,
+            maintenance: None,
+            env_now: BTreeMap::new(),
+            env_excluded: Vec::new(),
+            env_learned: Vec::new(),
+            salt: &None,
+            remote: None,
+        };
+        assert!(crate::outputs_relay::Client::peer().is_some());
+        let result = lookup_until(&cx, &key(), 5).unwrap();
+        assert!(
+            result.why.contains("read 16 of 17 shared recordings"),
+            "{}",
+            result.why
+        );
+        assert_eq!(relay.reads().len(), 16);
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    }
+
+    #[test]
+    fn retrying_after_a_rejected_replay_keeps_the_read_limit_and_refreshes_vetoes() {
+        let checkout = Checkout::new();
+        let rows = history(19);
+        checkout.write("input-3", "current");
+        checkout.write("input-15", "current");
+        let relay = Relay::serve(&checkout.dir, &rows, |_| {});
+        let mut listing = relay.client().candidates(&key(), None).unwrap();
+        let mut prior = None;
+        let search = SharedSearch::Handoff;
+        for n in [3, 15] {
+            let mut scan = selected(&listing, &search).resume(prior.as_ref());
+            assert_eq!(
+                next(&mut scan, &relay, &checkout.root).unwrap(),
+                Some(rows[n].content())
+            );
+            let downloads = scan.counts.proof_downloads;
+            prior = Some(ScanRetry::after(
+                prior.as_ref(),
+                scan.into_backlog(&search, None),
+                downloads,
+            ));
+        }
+        // A veto arrived after the provisional sixteenth hit. The next
+        // worker must apply it even though it has no foreground reads left.
+        let contested = rows[17].clone().contested().candidate;
+        let signature = contested.pass.signature.clone();
+        *listing
+            .iter_mut()
+            .find(|row| row.pass.signature == signature)
+            .unwrap() = contested;
+        let mut vetoes = HashMap::new();
+        let mut scan = SharedCandidates::new(listing, &BTreeSet::new(), &mut vetoes, &search)
+            .resume(prior.as_ref());
+        assert!(vetoes.contains_key(&signature));
+        assert_eq!(next(&mut scan, &relay, &checkout.root).unwrap(), None);
+        assert!(scan.counts.end == ScanEnd::Paused);
+        assert_eq!(scan.counts.proof_downloads, 0);
+        assert_eq!(
+            relay.reads(),
+            rows[..16].iter().map(Row::hash).collect::<Vec<_>>()
+        );
+        let progress = scan.into_backlog(&search, None);
+        assert_eq!(
+            progress.unread,
+            [16, 18].map(|n| rows[n].candidate.pass.signature.clone())
+        );
+    }
+
+    #[test]
+    fn a_replay_retry_goes_behind_history_and_never_hides_a_replacement() {
+        let checkout = Checkout::new();
+        let rows = history(3);
+        checkout.write("input-0", "current");
+        let relay = Relay::serve(&checkout.dir, &rows, |_| {});
+        let listing = relay.client().candidates(&key(), None).unwrap();
+        let late = &rows[0].candidate.pass;
+        let older = &rows[1].candidate.pass;
+        let mut backlog = peer::Backlog {
+            known: rows[1..]
+                .iter()
+                .map(|row| (row.candidate.pass.signature.clone(), row.hash()))
+                .collect(),
+            unread: VecDeque::from([older.signature.clone()]),
+        };
+        let watch = SharedSearch::Watch(Arc::new(backlog.select(&listing)));
+        let mut scan = selected(&listing, &watch);
+        assert_eq!(
+            next(&mut scan, &relay, &checkout.root).unwrap(),
+            Some(rows[0].content())
+        );
+        let prior = ScanRetry::after(None, scan.into_backlog(&watch, None), 1);
+        let mut retry = selected(&listing, &watch).resume(Some(&prior));
+        assert_eq!(next(&mut retry, &relay, &checkout.root).unwrap(), None);
+        assert_eq!(relay.reads(), [rows[0].hash()]);
+        let mut progress = retry.into_backlog(&watch, None);
+        progress.retry_replays(vec![(late.signature.clone(), late.proof_hash.clone())]);
+        backlog.settle(progress);
+        assert_eq!(
+            backlog.select(&listing),
+            BTreeSet::from([older.signature.clone()])
+        );
+        let watch_old = SharedSearch::Watch(Arc::new(backlog.select(&listing)));
+        let mut old = selected(&listing, &watch_old);
+        assert_eq!(next(&mut old, &relay, &checkout.root).unwrap(), None);
+        backlog.settle(old.into_backlog(&watch_old, None));
+        assert_eq!(
+            backlog.select(&listing),
+            BTreeSet::from([late.signature.clone()])
+        );
+        let mut recovered = selected(&listing, &watch);
+        assert_eq!(
+            next(&mut recovered, &relay, &checkout.root).unwrap(),
+            Some(rows[0].content())
+        );
+        assert_eq!(
+            relay.reads(),
+            [rows[0].hash(), rows[1].hash(), rows[0].hash()]
+        );
+
+        // A replacement under the same signature must be tried even within
+        // a retry, and an old replay error must not requeue the replacement.
+        let mut proof = recording(&[("input-0", &held("current"))]);
+        proof.created = 1;
+        let replacement = Row::served(&proof, 2);
+        let dir = checkout.dir.join("updated");
+        std::fs::create_dir_all(&dir).unwrap();
+        let updated = Relay::serve(&dir, std::slice::from_ref(&replacement), |_| {});
+        let (mut changed, _) = updated.scan();
+        changed = changed.resume(Some(&prior));
+        assert_eq!(
+            next(&mut changed, &updated, &checkout.root).unwrap(),
+            Some(replacement.content())
+        );
+        let mut progress = changed.into_backlog(&watch, None);
+        progress.retry_replays(vec![(late.signature.clone(), late.proof_hash.clone())]);
+        assert!(progress.unread.is_empty());
+        assert_eq!(updated.reads(), [replacement.hash()]);
     }
 
     #[test]

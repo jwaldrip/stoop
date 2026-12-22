@@ -38,13 +38,14 @@ type githubRepo struct {
 	} `json:"owner"`
 }
 type githubRun struct {
-	ID      int64   `json:"id"`
-	Attempt int64   `json:"run_attempt"`
-	HeadSHA string  `json:"head_sha"`
-	Event   string  `json:"event"`
-	Path    string  `json:"path"`
-	Branch  *string `json:"head_branch"`
-	Name    *string `json:"name"`
+	ID         int64   `json:"id"`
+	WorkflowID int64   `json:"workflow_id"`
+	Attempt    int64   `json:"run_attempt"`
+	HeadSHA    string  `json:"head_sha"`
+	Event      string  `json:"event"`
+	Path       string  `json:"path"`
+	Branch     *string `json:"head_branch"`
+	Name       *string `json:"name"`
 }
 type labels struct {
 	Branch   *string
@@ -58,6 +59,7 @@ type githubAPI interface {
 	Installation(context.Context, string, string) (string, githubRepo, error)
 	Run(context.Context, string, string, int64, int64) (githubRun, error)
 	History(ctx context.Context, repo, repoID, token, cursor string) (githubHistory, error)
+	WorkflowRuns(ctx context.Context, repo, token string, workflow, through int64) ([]githubRun, error)
 	Jobs(context.Context, string, string, int64, int64) error
 	User(context.Context, string) (int64, error)
 	Exchange(context.Context, string, string) (string, time.Time, error)
@@ -247,6 +249,25 @@ func (g *githubClient) History(ctx context.Context, repo, repoID, token, cursor 
 		return nil
 	})
 	return page, err
+}
+
+// A report often covers just one workflow among dozens. Anchor one bounded
+// page at the newest missing row. Reruns and gaps still use the exact attempt.
+func (g *githubClient) WorkflowRuns(ctx context.Context, repo, token string, workflow, through int64) ([]githubRun, error) {
+	q := url.Values{
+		"per_page":              {strconv.Itoa(2 * reportPageSize)},
+		"exclude_pull_requests": {"true"},
+		"created":               {"<=" + time.Unix(through, 0).UTC().Format(time.RFC3339)},
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/actions/workflows/%d/runs?%s", g.api, repo, workflow, q.Encode())
+	var page githubHistory
+	err := g.callResponse(ctx, http.MethodGet, endpoint, token, nil, func(res *http.Response) error {
+		if err := githubJSON(res.Body, &page, 8<<20); err != nil || page.Runs == nil {
+			return errDenied
+		}
+		return nil
+	})
+	return page.Runs, err
 }
 
 func (g *githubClient) Jobs(ctx context.Context, repo, token string, id, attempt int64) error {

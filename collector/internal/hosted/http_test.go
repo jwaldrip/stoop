@@ -160,6 +160,9 @@ type fakeGitHub struct {
 	historyPages                 map[string]githubHistory
 	historyErrors                map[string]error
 	historyCalls                 []string
+	workflowRuns                 []githubRun
+	workflowErr                  error
+	workflowQueries              [][2]int64
 	runs                         map[string]githubRun
 	runErrors                    map[string]error
 	runCalls                     []string
@@ -217,6 +220,14 @@ func (f *fakeGitHub) History(_ context.Context, _, _, token, cursor string) (git
 		return page, nil
 	}
 	return githubHistory{}, errDenied
+}
+
+func (f *fakeGitHub) WorkflowRuns(_ context.Context, _ string, token string, workflow, through int64) ([]githubRun, error) {
+	if f.actionsToken != "" && token != f.actionsToken {
+		return nil, errDenied
+	}
+	f.workflowQueries = append(f.workflowQueries, [2]int64{workflow, through})
+	return f.workflowRuns, f.workflowErr
 }
 
 func (f *fakeGitHub) Jobs(_ context.Context, _ string, token string, _, _ int64) error {
@@ -953,6 +964,52 @@ func readReportResponse(t *testing.T, w *httptest.ResponseRecorder) reportView {
 		t.Fatalf("unexpected report: %s for %q, rows missing: %t", view.Schema, view.Repo, view.Rows == nil)
 	}
 	return view
+}
+
+func TestReportFetchesPageLabelsTogetherAfterCheckingAccess(t *testing.T) {
+	h, s, g, _ := pairedFixture(t)
+	cookie := userCookie(t, h)
+	g.actionsToken = "user"
+	populateReport(s, g, 41)
+	for _, rec := range s.records {
+		row := g.runs[reportLabelKey(&rec.Run)]
+		row.WorkflowID = rec.Run.WorkflowID
+		g.workflowRuns = append(g.workflowRuns, row)
+	}
+	const route = "/example/project/data.json?view=report&page=2"
+	g.errorActions = errDenied
+	if w := request(h, "GET", route, nil, cookie); w.Code != 404 || len(g.workflowQueries) != 0 {
+		t.Fatal("read a workflow without repository Actions access")
+	}
+	g.errorActions = nil
+	view := readReportResponse(t, request(h, "GET", route, nil, cookie))
+	newest := s.records[20].Run
+	if len(g.workflowQueries) != 1 || g.workflowQueries[0] != [2]int64{newest.WorkflowID, newest.StartedAt} ||
+		len(g.runCalls) != 0 || len(view.Rows) != 20 || view.Summary.Labeled != 0 {
+		t.Fatalf("queries %v, direct calls %v, labels in aggregate %d", g.workflowQueries, g.runCalls, view.Summary.Labeled)
+	}
+	for _, row := range view.Rows {
+		if row.Branch == nil || *row.Branch != fmt.Sprintf("topic/%d", row.Run.ID) {
+			t.Fatalf("wrong label for run %d", row.Run.ID)
+		}
+	}
+	// A different commit, workflow or attempt is not the requested row.
+	g.workflowRuns[1].HeadSHA = strings.Repeat("e", 40)
+	g.workflowRuns[2].WorkflowID++
+	g.workflowRuns[3].Attempt++
+	second := readReportResponse(t, request(h, "GET", route, nil, cookie))
+	if len(g.runCalls) != 3 || !reflect.DeepEqual(view, second) {
+		t.Fatalf("unexpected fallback labels or calls: %v", g.runCalls)
+	}
+	g.workflowErr = errDenied
+	if w := request(h, "GET", route, nil, cookie); w.Code != 404 || len(g.runCalls) != 3 {
+		t.Fatal("workflow denial fell back to individual reads")
+	}
+	g.workflowErr, g.runCalls = errGitHubNotFound, nil
+	fallback := readReportResponse(t, request(h, "GET", route, nil, cookie))
+	if len(g.runCalls) != 20 || !reflect.DeepEqual(view, fallback) {
+		t.Fatal("a removed workflow lost its retained attempts")
+	}
 }
 
 func TestReportLoadsOnlySelectedAttempts(t *testing.T) {

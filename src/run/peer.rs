@@ -109,6 +109,14 @@ impl Backlog {
         selected
     }
 
+    pub(super) fn retry_replays(&mut self, rejected: Vec<(String, String)>) {
+        for (signature, hash) in rejected {
+            if self.known.get(&signature) == Some(&hash) && !self.unread.contains(&signature) {
+                self.unread.push_back(signature);
+            }
+        }
+    }
+
     pub(super) fn settle(&mut self, progress: Self) {
         self.unread
             .retain(|signature| !progress.known.contains_key(signature));
@@ -136,7 +144,7 @@ pub(super) mod race {
                 && cx.full_reason.is_none()
                 && !cx.o.no_record
                 && cx.o.capture_log
-                && cx.o.observer != Observer::Ptrace
+                && first_tier_can_stop(cx.o.observer, &linux_overlay_tiers())
                 && cx.remote.is_none()
                 && std::env::var_os("STOOP_DEBUG").is_none()
                 && !RUNTIME.with(|runtime| runtime.borrow().peer_stopped)

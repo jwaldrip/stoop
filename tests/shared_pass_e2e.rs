@@ -1009,9 +1009,14 @@ fn a_missing_or_replaced_level_above_a_protected_name_directory_is_never_reused(
             stderr(&hit)
         );
 
-        // Neither level is a real directory below which the leaf can be trusted. A missing parent, a
-        // missing leaf and a file in the parent's place are an absence. A link in the parent's place
-        // that leads to a leaf which really is there cannot be verified at all.
+        // The first mismatch wins. A recorded directory changes to a link. If the parent was
+        // not observed or only held as absent from Git, the protected leaf refuses that link.
+        let parent_link_reason = match inputs.iter().find(|input| input["path"] == "nest") {
+            Some(parent) if parent["id"] == "d" => CHANGED,
+            Some(parent) if parent["id"] == "a" && git => UNVERIFIED,
+            None => UNVERIFIED,
+            Some(parent) => panic!("unexpected parent observation: {parent}"),
+        };
         let no_parent = root("no-parent");
         let no_leaf = root("no-leaf");
         fs::create_dir(no_leaf.join("nest")).unwrap();
@@ -1025,7 +1030,7 @@ fn a_missing_or_replaced_level_above_a_protected_name_directory_is_never_reused(
             ("no parent", &no_parent, CHANGED),
             ("no leaf", &no_leaf, CHANGED),
             ("a file for a parent", &file_parent, CHANGED),
-            ("a link for a parent", &link_parent, UNVERIFIED),
+            ("a link for a parent", &link_parent, parent_link_reason),
         ] {
             let line = lookup_miss(consumer, &relay.path, script);
             assert!(line.ends_with(reason), "git={git} {state}: {line}");
@@ -1477,22 +1482,26 @@ fn paused_lookup_advances_while_running_and_rechecks_a_late_older_pass() {
     use std::time::Instant;
 
     const ROWS: usize = 20;
-    fn assert_paused(result: &Output) {
+    fn foreground_scan(result: &Output) -> serde_json::Value {
         let log = stderr(result);
         assert!(result.status.success(), "{log}");
-        let scan: serde_json::Value = serde_json::from_str(
+        assert!(!log.contains("pass store unavailable"), "{log}");
+        assert!(!log.contains("lookup timed out"), "{log}");
+        serde_json::from_str(
             log.lines()
                 .find_map(|line| line.strip_prefix("stoop: pass-lookup-v1 "))
                 .unwrap_or_else(|| panic!("missing foreground scan: {log}")),
         )
-        .unwrap();
-        assert_eq!(scan["outcome"], "paused", "{log}");
-        assert_eq!(scan["rows"], ROWS, "{log}");
-        assert_eq!(scan["proof_downloads"], 16, "{log}");
-        assert_eq!(scan["unread"], ROWS - 16, "{log}");
-        assert!(scan["check_ms"].is_u64(), "{log}");
-        assert!(!log.contains("pass store unavailable"), "{log}");
-        assert!(!log.contains("lookup timed out"), "{log}");
+        .unwrap()
+    }
+
+    fn assert_paused(result: &Output) {
+        let scan = foreground_scan(result);
+        assert_eq!(scan["outcome"], "paused", "{scan}");
+        assert_eq!(scan["rows"], ROWS, "{scan}");
+        assert_eq!(scan["proof_downloads"], 16, "{scan}");
+        assert_eq!(scan["unread"], ROWS - 16, "{scan}");
+        assert!(scan["check_ms"].is_u64(), "{scan}");
     }
 
     let temp = Temp::new();
@@ -1525,9 +1534,20 @@ printf '%s' "$gate"
     // recording the others so setup does not itself scan a growing history.
     fs::write(temp.0.join("gate"), "ran\n").unwrap();
     let mut history = Vec::new();
+    let mut launch = String::new();
     for i in 0..ROWS {
         let branch = format!("old-{i}");
-        recorded(&job(&branch, &branch).output().unwrap());
+        let mut producer = job(&branch, &branch);
+        if i == 0 {
+            // Discover the actual launcher under this test run's tier selection. Debug
+            // disables peer stopping, so use it only on the first history producer.
+            producer.env("STOOP_DEBUG", "1");
+        }
+        let result = producer.output().unwrap();
+        recorded(&result);
+        if i == 0 {
+            launch = stderr(&result);
+        }
         let mut state = relay.state.lock().unwrap();
         let (signature, mut row) = state.records.drain().next().expect("published row");
         row.origin.run_id = (100 - i).to_string();
@@ -1539,6 +1559,41 @@ printf '%s' "$gate"
         .collect();
     relay.state.lock().unwrap().records.extend(history);
 
+    // A host-only lookup cannot hand off. It must find the oldest recording before
+    // launch even on a runner where the default launcher can stop a command.
+    fs::write(temp.0.join("gate"), "unexpected launch\n").unwrap();
+    let deep = job("host-only", &format!("old-{}", ROWS - 1))
+        .env("STOOP_OVERLAY_TIERS", "fuse-host")
+        .output()
+        .unwrap();
+    let scan = foreground_scan(&deep);
+    assert_eq!(scan["outcome"], "hit", "{scan}");
+    assert_eq!(scan["rows"], ROWS, "{scan}");
+    assert_eq!(scan["proof_downloads"], ROWS, "{scan}");
+    assert!(stderr(&deep).contains("stoop: skip"), "{deep:?}");
+    assert!(!stderr(&deep).contains("stoop: exited early"), "{deep:?}");
+    assert_eq!(deep.stdout, b"ran", "{deep:?}");
+    assert!(relay.state.lock().unwrap().blob_reads.starts_with(&hashes));
+
+    // Only the namespace launchers register a stopper. An unknown or missing
+    // launch diagnostic must not silently drop the watcher assertions.
+    let tier = launch.lines().rev().find_map(|line| {
+        line.strip_prefix("stoop: overlay frontend=")?
+            .split_once(" tier=")
+            .map(|(_, tier)| tier)
+    });
+    let tier = match tier {
+        _ if launch.contains("recording with the ptrace tracer instead") => {
+            eprintln!("ptrace fallback: checked foreground lookup only");
+            return;
+        }
+        Some("fuse-host") => {
+            eprintln!("fuse-host: checked foreground lookup only");
+            return;
+        }
+        Some(tier @ ("fuse-userns" | "fuse-sudo" | "nfs-sudo")) => tier,
+        _ => panic!("unknown launcher: {launch}"),
+    };
     let start = |name: &str| {
         {
             let mut state = relay.state.lock().unwrap();
@@ -1547,6 +1602,7 @@ printf '%s' "$gate"
             state.find_probes.clear();
         }
         let mut job = job(&format!("{name}/checkout"), "current");
+        job.env("STOOP_OVERLAY_TIERS", tier);
         let path = temp.0.join(name).join("gate");
         let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);

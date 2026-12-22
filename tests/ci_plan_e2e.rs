@@ -30,6 +30,7 @@ struct ManagedFixture {
     second_envelope: Option<Value>,
     pr_envelope: Option<Value>,
     extra_producers: BTreeMap<String, Vec<Value>>,
+    extra_candidate: Option<Value>,
     blobs: BTreeMap<String, (String, u64)>,
     withheld_blob: Option<String>,
     scenario: String,
@@ -155,7 +156,12 @@ impl ManagedFixture {
             }
             Some(candidate)
         });
-        json!({"candidates":candidate.into_iter().collect::<Vec<_>>(), "next_cursor":null})
+        let mut candidates: Vec<_> = candidate.into_iter().collect();
+        if let Some(extra) = &self.extra_candidate {
+            candidates.push(extra.clone());
+            candidates.sort_by(|a, b| a["signature"].as_str().cmp(&b["signature"].as_str()));
+        }
+        json!({"candidates":candidates, "next_cursor":null})
     }
 
     fn batch(&mut self, queries: &[Value]) -> Option<Value> {
@@ -1829,7 +1835,7 @@ fn dynamic_fixture(mode: &str) {
         "ubuntu-24.04"
     };
     let check = if mode == "checkout" {
-        "cat .env.zzprivate >/dev/null 2>&1 || :"
+        "if grep -q optional input; then cat .env.zzprivate >/dev/null 2>&1 || :; fi"
     } else {
         "test -s input"
     };
@@ -1885,6 +1891,8 @@ jobs:
         (0..24)
             .map(|i| json!({"leg":{"id":format!("role-{i}"),"install":"one"}}))
             .collect()
+    } else if mode == "checkout" {
+        vec![json!({"leg":{"id":"a","install":"one"}})]
     } else {
         vec![
             json!({"leg":{"id":"a","install":"one"}}),
@@ -1915,6 +1923,7 @@ jobs:
     let managed_socket = dir.0.join("managed.sock");
     let (managed_state, managed_worker) = managed_relay(&managed_socket);
     let mut expected_uses = Vec::new();
+    let mut checkout_sha = String::new();
     for (index, leg) in legs.iter().enumerate() {
         if mode == "refused" {
             break;
@@ -1977,11 +1986,61 @@ jobs:
             format!("2026-01-01T00:00:00.001Z {receipt}\n"),
         )
         .unwrap();
-        if matches!(mode, "turns" | "checkout") {
+        if mode == "checkout" {
+            // Only runs 11 and 12 look for the protected file. Run 10
+            // reads just the tracked input, which the consumer restores.
+            fs::write(root.join("input"), "optional").unwrap();
+            git(&["commit", "-qam", "look for optional settings"]);
+            checkout_sha = git(&["rev-parse", "HEAD"]);
+            let mut later = Vec::new();
+            for (run_id, job_id) in [("11", 30), ("12", 40)] {
+                managed_state.lock().unwrap().scenario = "force-miss".into();
+                let result = hosted(run_id)
+                    .env("GITHUB_SHA", &checkout_sha)
+                    .env("GITHUB_WORKFLOW_SHA", &checkout_sha)
+                    .env("STOOP_STORE", dir.0.join(format!("producer-{run_id}")))
+                    .output()
+                    .unwrap();
+                let stderr = String::from_utf8(result.stderr).unwrap();
+                assert!(result.status.success(), "{stderr}");
+                let receipt = stderr
+                    .lines()
+                    .find(|line| line.starts_with("stoop: ci-pass-v2 "))
+                    .unwrap_or_else(|| panic!("{stderr}"));
+                fs::write(
+                    dir.0.join(format!("log{job_id}")),
+                    format!("2026-01-01T00:00:00.001Z {receipt}\n"),
+                )
+                .unwrap();
+                later.push(
+                    managed_state
+                        .lock()
+                        .unwrap()
+                        .second_envelope
+                        .take()
+                        .unwrap(),
+                );
+            }
+            let mut state = managed_state.lock().unwrap();
+            let first = &later[0];
+            assert_eq!(first["key"], key);
+            assert_eq!(later[1]["key"], key);
+            assert_eq!(first["signature"], later[1]["signature"]);
+            assert_ne!(first["pathset"], state.envelopes[key]["pathset"]);
+            state.extra_candidate = Some(json!({
+                "signature":first["signature"], "pathset":first["pathset"],
+                "content":first["content"], "proof_hash":first["proof_hash"],
+                "origin":{"run_id":"11","run_attempt":1}, "contested_by":null,
+                "producers":[{"origin":{"run_id":"12","run_attempt":1},"proof_hash":later[1]["proof_hash"]}]
+            }));
+            fs::write(root.join("input"), "first").unwrap();
+            git(&["commit", "-qam", "restore tracked input"]);
+        }
+        if mode == "turns" {
             // Each newer candidate must really belong to that run and leg.
             // Only its GitHub log will be changed or withheld below.
             for (run_id, count) in [("11", 8), ("12", 1)] {
-                if index >= count || (mode == "checkout" && run_id == "12") {
+                if index >= count {
                     continue;
                 }
                 managed_state.lock().unwrap().scenario = "force-miss".into();
@@ -1994,18 +2053,6 @@ jobs:
                     "{}",
                     String::from_utf8_lossy(&other.stderr)
                 );
-                if mode == "checkout" {
-                    let stderr = String::from_utf8(other.stderr).unwrap();
-                    let receipt = stderr
-                        .lines()
-                        .find(|line| line.starts_with("stoop: ci-pass-v2 "))
-                        .unwrap_or_else(|| panic!("{stderr}"));
-                    fs::write(
-                        dir.0.join(format!("log{}", 30 + index)),
-                        format!("2026-01-01T00:00:00.001Z {receipt}\n"),
-                    )
-                    .unwrap();
-                }
                 let mut state = managed_state.lock().unwrap();
                 state.scenario.clear();
                 let extra = state.second_envelope.take().expect("new producer");
@@ -2053,7 +2100,7 @@ jobs:
         .unwrap();
     };
     let write_jobs = |count| write_history("jobs", 10, 20, count);
-    write_jobs(2);
+    write_jobs(legs.len().min(2));
     let gh = dir.0.join("gh");
     fs::write(
         &gh,
@@ -2468,33 +2515,68 @@ exec cat "$HOME/$name"
         );
     }
     if mode == "checkout" {
-        write_jobs(legs.len());
-        write_history("jobs11", 11, 30, legs.len());
-        let mut newer = run.clone();
-        newer["id"] = json!(11);
-        fs::write(dir.0.join("run11"), newer.to_string()).unwrap();
+        write_jobs(1);
+        let mut runs = Vec::new();
+        for (id, first_job) in [(12, 40), (11, 30)] {
+            let mut newer = run.clone();
+            newer["id"] = json!(id);
+            newer["head_sha"] = json!(checkout_sha);
+            fs::write(dir.0.join(format!("run{id}")), newer.to_string()).unwrap();
+            write_history(&format!("jobs{id}"), id, first_job, 1);
+            runs.push(newer);
+        }
+        let inspect = |history: &[Value], expected_logs: &[usize]| {
+            fs::write(
+                dir.0.join("runs"),
+                json!({"total_count":history.len(),"workflow_runs":history}).to_string(),
+            )
+            .unwrap();
+            let calls = dir.0.join("gh-calls");
+            fs::write(&calls, "").unwrap();
+            managed_state.lock().unwrap().begin_plan("batch");
+            let result = plan(&legs, false, Some(&managed_socket));
+            let requests = fs::read_to_string(calls).unwrap();
+            let logs: Vec<usize> = requests
+                .lines()
+                .filter(|s| s.ends_with("/logs"))
+                .map(|s| s.split('/').nth_back(1).unwrap().parse().unwrap())
+                .collect();
+            assert_eq!(logs, expected_logs);
+            result
+        };
+        // There is no alternative to the disk check. Don't fetch run 11.
+        let (report, remaining) = inspect(&runs, &[40]);
+        assert_eq!(remaining.unwrap()["include"], json!(legs));
+        assert_eq!(
+            report["jobs"][0]["legs"][0]["reason"],
+            "unplannable: protected-absence, step 1"
+        );
+        assert_eq!(last_reach.borrow().as_ref().unwrap()["service"]["blobs"], 1);
+        assert!(managed_state.lock().unwrap().uses.is_empty());
+
+        // Run 10 has a different list. Run 11 must now be read as an
+        // intervening result, not as an independent source.
+        runs.push(run.clone());
+        let (report, remaining) = inspect(&runs, &[40, 30, 20]);
+        assert!(remaining.is_none(), "{report}");
+        assert_eq!(
+            report["jobs"][0]["legs"][0]["log"],
+            "https://github.com/example/project/actions/runs/10/job/20"
+        );
+        assert_eq!(managed_state.lock().unwrap().uses, expected_uses);
+
+        let key = expected_uses[0]["key"].as_str().unwrap();
         fs::write(
-            dir.0.join("runs"),
-            json!({"total_count":2,"workflow_runs":[newer,run]}).to_string(),
+            dir.0.join("log30"),
+            format!("2026-01-01T00:00:00.001Z stoop: run {key}: no pass\n"),
         )
         .unwrap();
-        managed_state.lock().unwrap().begin_plan("batch");
-        let (report, remaining) = plan(&legs, false, Some(&managed_socket));
+        let (vetoed, remaining) = inspect(&runs, &[40, 30]);
         assert_eq!(remaining.unwrap()["include"], json!(legs));
-        for row in report["jobs"][0]["legs"].as_array().unwrap() {
-            assert_eq!(row["decision"], "run");
-            assert_eq!(row["reason"], "unplannable: protected-absence, step 1");
-        }
-        let reach = last_reach.borrow();
-        let reach = reach.as_ref().unwrap();
-        assert_eq!(reach["github"]["logs"], legs.len());
-        assert_eq!(reach["service"]["blobs"], legs.len());
-        assert_eq!(reach["revalidation"]["kept"], 0);
-        let requests = fs::read_to_string(dir.0.join("gh-calls")).unwrap();
-        for index in 0..legs.len() {
-            assert!(requests.contains(&format!("/actions/jobs/{}/logs", 30 + index)));
-            assert!(!requests.contains(&format!("/actions/jobs/{}/logs", 20 + index)));
-        }
+        assert_eq!(
+            vetoed["jobs"][0]["legs"][0]["reason"],
+            "later-outcome-unknown"
+        );
         assert!(managed_state.lock().unwrap().uses.is_empty());
     }
     if mode == "turns" {

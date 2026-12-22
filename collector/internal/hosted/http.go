@@ -334,9 +334,41 @@ func (h *Handler) historyLabels(ctx context.Context, repo, token string, records
 		run githubRun
 		err error
 	}
+	// One workflow lookup replaces several waves of per-attempt requests.
+	// Use only this reader's token and this request's label map, after the
+	// repository Actions check. It must not change aggregate groupings.
+	const parallel = 4
+	var missing int
+	var workflow, through int64
+	for i := range records {
+		run := &records[i].Run
+		if g, ok := recent[historyIdentity{run.ID, run.HeadSHA}]; ok && g.Attempt == run.Attempt {
+			continue
+		}
+		if missing > 0 && workflow != run.WorkflowID {
+			workflow = 0
+			break
+		}
+		missing++
+		workflow, through = run.WorkflowID, max(through, run.StartedAt)
+	}
+	if missing > parallel && workflow > 0 {
+		runs, err := h.GitHub.WorkflowRuns(ctx, repo, token, workflow, through)
+		if err != nil && !errors.Is(err, errGitHubNotFound) && !errors.Is(err, errGitHubTransient) {
+			return nil, err
+		}
+		if err == nil {
+			for _, run := range runs {
+				key := historyIdentity{run.ID, run.HeadSHA}
+				if _, found := recent[key]; !found && run.WorkflowID == workflow {
+					recent[key] = run
+				}
+			}
+		}
+	}
 	results := make([]result, len(records))
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 4)
+	sem := make(chan struct{}, parallel)
 	for i, record := range records {
 		key := historyIdentity{record.Run.ID, record.Run.HeadSHA}
 		if run, ok := recent[key]; ok && run.Attempt == record.Run.Attempt {
