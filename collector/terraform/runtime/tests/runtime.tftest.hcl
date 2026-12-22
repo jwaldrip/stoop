@@ -183,8 +183,8 @@ run "hosted_passes_without_usage_limits" {
     error_message = "The enabled passes service must publish its expected origin."
   }
   assert {
-    condition     = module.passes[0].repositories_env == jsonencode({ "1278135054" = null, "1461965814" = null })
-    error_message = "Only the two approved repositories may share hosted passes, both without byte quotas."
+    condition     = length(var.passes_repositories) == 48 && sha256(module.passes[0].repositories_env) == "e33ed8cf32375b41c604ca458068e5732f7ed1688696ca329ee5604b15738fd3"
+    error_message = "Only the approved repositories may share hosted passes, all without byte quotas."
   }
   assert {
     condition     = module.passes[0].requests_per_second_env == null

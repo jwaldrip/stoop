@@ -10,6 +10,16 @@ import unittest
 GUARD = pathlib.Path(__file__).with_name("check-plan.py")
 PROJECT = "stoop-ci-test"
 DIGEST = "a" * 64
+APPROVED_REPOSITORIES = """
+1044537650 1059768518 1098704958 1100192477 1177403904 1184547912
+1203344744 1205090572 1254061823 1255563392 1256629994 1264092232
+1268478308 1272905058 1278135054 1301215327 1301215394 1302227774
+1314515180 1316636189 1316834728 1322529003 1326204869 1330751402
+1331735891 1336565393 1336596422 1347500111 1362169433 1374019569
+1384376389 1385920304 1388127493 1408025489 1409674176 1420160816
+1427644698 1446061616 1461001280 1461965814 1477116421 1477117594
+1479398351 1479398443 1481549366 1483913266 1502220993 1503579584
+""".split()
 RULES = (
     "rules_version = '2';\n"
     "service cloud.firestore {\n"
@@ -620,7 +630,7 @@ class PassesPlanGuardTest(unittest.TestCase):
                                       passes_enabled={"value": False}, commit_sha={"value": "a"*40},
                                       image={"value": f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics@sha256:{DIGEST}"})
         candidate["variables"]["passes_repositories"] = {"value": {
-            "1278135054": {"quota_bytes": None}, "1461965814": {"quota_bytes": None},
+            repo_id: {"quota_bytes": None} for repo_id in APPROVED_REPOSITORIES
         }}
         values = {
             "GOOGLE_CLOUD_PROJECT": PROJECT,
@@ -628,7 +638,7 @@ class PassesPlanGuardTest(unittest.TestCase):
             "PASSES_BUCKET": f"{PROJECT}-passes",
             "PASSES_ORIGIN": "https://stoop-passes-123456.us-central1.run.app",
             "PASSES_ACCOUNT": f"stoop-metrics-passes-run@{PROJECT}.iam.gserviceaccount.com",
-            "PASSES_REPOSITORIES": '{"1278135054":null,"1461965814":null}',
+            "PASSES_REPOSITORIES": json.dumps(dict.fromkeys(APPROVED_REPOSITORIES), sort_keys=True, separators=(",", ":")),
             "PASSES_IDLE_DAYS": "5",
             "PASSES_ENABLED": "false",
             "PASSES_SEALED": "true",
@@ -718,6 +728,8 @@ class PassesPlanGuardTest(unittest.TestCase):
             {"1278135054": None},
             {"1278135054": None, "123": None},
             {**approved, "123": None},
+            {key: value for key, value in approved.items() if key != "1044537650"},
+            {**{key: value for key, value in approved.items() if key != "1044537650"}, "123": None},
             {**approved, "1461965814": 2147483648},
             old_quotas,
         ):
