@@ -811,14 +811,14 @@ pub(crate) fn with_job_log(
 }
 
 fn protected_cause(input: &Input) -> Option<Cause> {
-    (crate::input::protected_id(&input.id) || crate::capture_guard::protected_input(&input.path))
-        .then(|| {
-            if matches!(input.id.as_str(), "n" | "a") {
-                Cause::ProtectedAbsence
-            } else {
-                Cause::ProtectedFingerprint
-            }
-        })
+    if !crate::input::protected_id(&input.id) && !crate::capture_guard::protected_input(&input.path)
+    {
+        return None;
+    }
+    Some(match input.id.as_str() {
+        "n" | "a" => Cause::ProtectedAbsence,
+        _ => Cause::ProtectedFingerprint,
+    })
 }
 
 /// Whether a verified proof names a protected prior or input that needs a checkout comparison.
