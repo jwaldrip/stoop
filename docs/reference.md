@@ -40,6 +40,8 @@ The Action accepts `matrix: ${{ toJSON(matrix) }}` and `identity-env:` (one name
 
 Set `STOOP_MATRIX_CONTEXT: ${{ toJSON(matrix) }}` on each dynamic job so its recording binds the complete entry, independently of the command key. Use `--neutral-setup JOB` only if it is safe to omit setup and reporting with the check. List their tracked inputs with `--setup-input PATH` for each file or directory. Stoop compares committed paths, modes and contents. Missing or changed inputs keep the work. Declare a custom runner with `--runner LABEL=linux/x86_64` only for a pool with a single platform.
 
+For a Namespace `runs-on` pair, declare the `nscloud-...-with-features` pool with `--runner`. A companion `namespace-features:KEY=VALUE` label configures that pool. The planner keeps the feature in the job identity, so changing it cannot reuse the previous job's recording.
+
 The planner checks prior jobs from the same repository and workflow, newest first. It checks the committed workflow and setup before downloading logs. Managed sharing also requires a matching producer for every command. If no recording can qualify, the planner needs no job logs. Otherwise it verifies the original log and the later outcomes that could contradict that recording. A cancelled job with no steps and no assigned runner supplies no evidence.
 
 A missing required log, expired proof, unknown checkout or unavailable relay keeps the work. A `GitHub job log:` message identifies the failure without printing the response. The planner checks the current checkout but does not run probes or restore outputs. Runner tools, outside inputs and time remain assumptions. Public repositories must opt in to peer sharing. The summary links the original job logs.

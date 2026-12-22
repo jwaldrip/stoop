@@ -70,7 +70,7 @@
 <p>The caller's configuration entries remain inputs. An appended entry counts when forced, named by the command or an input, or when its scan is incomplete. It also counts for an environment dump or changed-unit hook unless explicitly ignored. An invalid or overflowing <code>GIT_CONFIG_COUNT</code> is left unchanged.</p>
 
 <h3 id="command-ci-totals">CI totals</h3>
-<p>For <a href="privacy.html#totals">CI totals</a>, GitHub Actions jobs can send <code>baseline_ms</code> (Full) and <code>work_ms</code> (Stooped) directly or through the <a href="ci.html#report-action">reporter workflow</a>. If a skip has no recorded duration, the job still contributes its counts but stays out of the comparison. Use <code>stoop report --dry-run</code> to inspect the pending report.</p>
+<p>For <a href="privacy.html#totals">CI totals</a>, GitHub Actions jobs can send <code>baseline_ms</code> (Full) and <code>work_ms</code> (Ran) directly or through the <a href="ci.html#report-action">reporter workflow</a>. If a skip has no recorded duration, the job still contributes its counts but stays out of the comparison. Use <code>stoop report --dry-run</code> to inspect the pending report.</p>
 <h2 id="ci-report">Read a CI run</h2>
 <p>Available in Stoop 0.19.0 and later. The source runs may use older versions. Their logs determine which measurements the report can show.</p>
 <p>Use <code>stoop report ci</code> to see which jobs started, which commands ran and which proofs Stoop reused. Give it the first GitHub Actions run ID and, optionally, a later run from the same repository. Append <code>:ATTEMPT</code> to select an attempt. The command reads GitHub with <code>gh</code> and never reruns the checks.</p>
@@ -84,8 +84,8 @@
 <p>Open the file in a browser. It works offline. The bars compare the same commands on both sides:</p>
 <ul>
   <li><strong>Full</strong> estimates the work if every command ran. It uses the recorded runtime for a skip and the command's own duration for a full run.</li>
-  <li><strong>Stooped</strong> counts the work that ran. A skip counts as zero. If another runner finishes first, the interrupted command counts only the work it did.</li>
-  <li><strong>Saved</strong> is Full minus Stooped. Neither side counts lookup, restore or replay time.</li>
+  <li><strong>Ran</strong> counts the work that ran. A skip counts as zero. If another runner finishes first, the interrupted command counts only the work it did.</li>
+  <li><strong>Saved</strong> is Full minus Ran. Neither side counts lookup, restore or replay time.</li>
 </ul>
 <p>A 12-second test that runs in full saves nothing. Skipping it saves 12 seconds. Stopping it after 2 seconds saves 10. A missing timing leaves the command out of both bars.</p>
 <p>Parallel commands add up independently. The bars exclude runner setup and queue time. The planner gets credit only for work that never ran, so the same skip cannot count twice.</p>
@@ -285,7 +285,7 @@ stoop report ci --input ci.json --output run.html</code></pre>
 <tr><td>Expanded or ambiguous hook shapes</td><td>Runs the recovered full form or typed argv; launch event before command</td></tr>
 <tr><td>STOOP_OFF, or a clean pre-mount overlay refusal</td><td>Launch event before command, then result</td></tr>
 <tr><td>Stoop killed or crashes after launch</td><td>Launch event remains; a missing result means unknown outcome</td></tr>
-<tr><td>Valid proof skip</td><td>Skipped result, no launch event; do not rerun</td></tr>
+<tr><td>Valid proof skip</td><td>Stooped result, no launch event; do not rerun</td></tr>
 </tbody></table>
 <p>Probes and other helpers can run before the command and may have side effects. Hook transformations can change the correct plain argv and environment. There is no separate <code>--status-file</code>: a caller-visible file is not a trustworthy retry channel.</p>
 

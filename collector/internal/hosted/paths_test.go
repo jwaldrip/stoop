@@ -110,7 +110,11 @@ func TestPrivateAndAbsentIndistinguishableAcrossRoutes(t *testing.T) {
 	}
 	cookie := &http.Cookie{Name: "__session", Value: value}
 	base := "/example/project"
-	for _, path := range []string{base, base + "?before=valid", base + "/data.json", fmt.Sprintf("%s/runs/%d/attempts/%d", base, s.rec.Run.ID, s.rec.Run.Attempt), fmt.Sprintf("%s/runs/%d/attempts/%d/data.json", base, s.rec.Run.ID, s.rec.Run.Attempt)} {
+	for _, path := range []string{
+		base, base + "?before=valid", base + "/data.json", base + "/data.json?view=report&page=2",
+		fmt.Sprintf("%s/runs/%d/attempts/%d", base, s.rec.Run.ID, s.rec.Run.Attempt),
+		fmt.Sprintf("%s/runs/%d/attempts/%d/data.json", base, s.rec.Run.ID, s.rec.Run.Attempt),
+	} {
 		s.missing = false
 		private := request(h, "GET", path, nil, nil)
 		s.missing = true

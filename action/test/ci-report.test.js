@@ -58,8 +58,8 @@ test('uploads exactly HTML and JSON for this attempt, and summarizes only fixed 
   assert.ok(state.calls.every((call) => !call.env['INPUT_GITHUB-TOKEN'] && !call.env.ACTIONS_RUNTIME_TOKEN &&
     !call.env.GITHUB_TOKEN && !call.args.join(' ').includes('a-secret-token')));
   assert.ok(!state.summary.includes('https://evil'));
-  assert.match(state.summary, /2 total, 1 ran, 1 skipped, 1 recorded/);
-  assert.match(state.summary, /Full \/ Stooped \/ Saved: no paired command timings available/);
+  assert.match(state.summary, /2 total, 1 ran, 1 stooped, 1 recorded/);
+  assert.match(state.summary, /Full \/ Ran \/ Saved: no paired command timings available/);
   assert.match(state.summary, /Historical projection: 40 ms/);
   assert.match(state.summary, /1 job still running, including this one/);
   assert.match(state.summary, /https:\/\/github.com\/owner\/repo\/actions\/runs\/123\/artifacts\/87/);
@@ -74,11 +74,11 @@ test('compares paired command work without wrapper overhead', async () => {
     Object.assign(report.runs[0].savings, {realized_ms: without - spent, planner_ms: 0, post_launch_ms: without - spent, projected_ms: 0});
     const {state, run} = harness({report});
     await run();
-    assert.match(state.summary, /Full \(estimate\) \| Stooped \| Saved/);
+    assert.match(state.summary, /Full \(estimate\) \| Ran \| Saved/);
     assert.ok(state.summary.includes(`| ${expected} |`));
     assert.match(state.summary, /2 commands with both timings\. Missing pairs: 1/);
     assert.match(state.summary, /wrapper overhead is excluded/);
-    assert.doesNotMatch(state.summary, /Historical projection|after launch|would skip/);
+    assert.doesNotMatch(state.summary, /Historical projection|after launch|would have stooped/);
     assert.equal(state.warnings.length, 1);
   }
 });

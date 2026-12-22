@@ -11,15 +11,54 @@ fn normalize_class(obj: &mut serde_json::Map<String, Value>) -> Result<(), Strin
             super::price::labels(Some(&json!([v])))?;
         }
     }
-    let class = obj.get("runner_class").unwrap_or(&Value::Null);
-    if !class.is_null()
-        && class
-            .as_str()
-            .is_none_or(|s| super::price::info(s, Some("private")).is_none())
-    {
-        return Err("invalid runner class".into());
+    for key in [
+        "runner_class",
+        "observed_runner_class",
+        "declared_runner_class",
+    ] {
+        if let Some(class) = obj.get(key).filter(|v| !v.is_null()) {
+            if class
+                .as_str()
+                .is_none_or(|s| super::price::info(s, Some("private")).is_none())
+            {
+                return Err("invalid runner class".into());
+            }
+        }
     }
     Ok(())
+}
+
+// Both GitHub collection and --input pass through here. Keep new classes
+// outside the field whose vocabulary older report/1 readers enforce.
+fn normalize_job_class(job: &mut Value) -> Result<(), String> {
+    let obj = job.as_object_mut().ok_or("invalid job")?;
+    normalize_class(obj)?;
+    let legacy = obj.get("runner_class").and_then(Value::as_str);
+    let observed = obj.get("observed_runner_class").and_then(Value::as_str);
+    if legacy.is_some() && observed.is_some() && legacy != observed {
+        return Err("conflicting runner classes".into());
+    }
+    let Some(class) = observed.or(legacy) else {
+        return Ok(());
+    };
+    if super::price::legacy_info(class).is_some() {
+        if let Some(value) = obj.remove("observed_runner_class").filter(|v| !v.is_null()) {
+            obj.insert("runner_class".into(), value);
+        }
+    } else {
+        let old = obj.entry("runner_class").or_insert(Value::Null);
+        if !old.is_null() {
+            let value = old.take();
+            obj.insert("observed_runner_class".into(), value);
+        }
+    }
+    Ok(())
+}
+
+fn job_class(job: &Value) -> Option<&str> {
+    job["observed_runner_class"]
+        .as_str()
+        .or_else(|| job["runner_class"].as_str())
 }
 
 fn valid_key(s: &str) -> bool {
@@ -351,7 +390,7 @@ pub(super) fn normalize(data: &mut Value) -> Result<(), String> {
             .and_then(Value::as_array_mut)
             .ok_or("invalid jobs")?
         {
-            normalize_class(job.as_object_mut().ok_or("invalid job")?)?;
+            normalize_job_class(job)?;
             normalize_commands(job, attempt == 1 || job["attempt"] == attempt)?;
         }
         let plan = obj
@@ -405,12 +444,13 @@ pub(super) fn normalize(data: &mut Value) -> Result<(), String> {
             entry.insert("commands".into(), checked);
         }
         assign_reporter(run, &repo);
-        let (result, comparison, receipts) = reconcile(run, &repo)?;
+        let result = reconcile(run, &repo)?;
         if attempt > 1 {
-            receipts.scope(&mut run["plan"]);
+            result.receipts.scope(&mut run["plan"]);
         }
-        run["savings"] = result;
-        if let Some(comparison) = comparison {
+        run["savings"] = result.savings;
+        run["outcomes"] = json!(result.outcomes);
+        if let Some(comparison) = result.comparison {
             run["comparison"] = comparison;
         } else if let Some(obj) = run.as_object_mut() {
             obj.remove("comparison");
@@ -512,7 +552,89 @@ impl Receipts {
     }
 }
 
-fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>, Receipts), String> {
+#[derive(Default, serde::Serialize)]
+struct JobOutcomes {
+    full: usize,
+    stooped: usize,
+    mixed: usize,
+    not_launched: usize,
+    other: usize,
+}
+
+impl JobOutcomes {
+    // Count decisions, even when a command has no usable clock. A complete
+    // job must have one decision per key and agree with its final ledger.
+    fn launched(&mut self, job: &Value, unique: usize) {
+        let totals = &job["totals"];
+        if job["conclusion"] != "success"
+            || job["coverage"] != "complete"
+            || unique == 0
+            || totals["commands"] != unique
+            || totals["failed"].as_u64().is_some_and(|n| n > 0)
+        {
+            return;
+        }
+        let Some(commands) = job["commands"].as_array().filter(|c| c.len() == unique) else {
+            return;
+        };
+        let (mut skipped, mut early) = (0usize, 0usize);
+        for command in commands {
+            match command["decision"].as_str() {
+                Some("run") => {}
+                Some("skip") => skipped += 1,
+                Some("early") => early += 1,
+                _ => return,
+            }
+        }
+        if totals["skipped"] != skipped || totals["exited_early"] != early {
+            return;
+        }
+        if skipped == unique {
+            self.stooped += 1;
+        } else if skipped + early == 0 {
+            self.full += 1;
+        } else {
+            self.mixed += 1;
+        }
+        self.other -= 1;
+    }
+
+    // GitHub can list a skipped placeholder for an entire matrix, individual
+    // skipped legs, or neither. Match names first and spend each row and
+    // verified omission at most once, regardless of listing order.
+    fn omissions(&mut self, mut names: BTreeMap<&str, &str>, skipped: Vec<&Value>) {
+        self.not_launched = names.len();
+        let mut families = BTreeMap::<&str, usize>::new();
+        for job in skipped {
+            let exact = job["name"].as_str().filter(|name| {
+                names
+                    .get(*name)
+                    .is_some_and(|family| job["family"].is_null() || job["family"] == *family)
+            });
+            if let Some(name) = exact {
+                names.remove(name);
+                self.other -= 1;
+            } else if let Some(family) = job["family"].as_str() {
+                *families.entry(family).or_default() += 1;
+            }
+        }
+        for family in names.into_values() {
+            if let Some(rows) = families.get_mut(family).filter(|n| **n > 0) {
+                *rows -= 1;
+                self.other -= 1;
+            }
+        }
+    }
+}
+
+struct Reconciled {
+    savings: Value,
+    comparison: Option<Value>,
+    receipts: Receipts,
+    outcomes: JobOutcomes,
+}
+
+fn reconcile(run: &Value, repo: &str) -> Result<Reconciled, String> {
     let mut comparison = Comparison::default();
     let mut planner_ms = 0u64;
     let mut post = 0u64;
@@ -525,21 +647,24 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>, Receipts)
     let plan = &run["plan"];
     let withheld = plan["unverified_entries"].as_array();
     let entries = withheld.or_else(|| plan["entries"].as_array());
-    let mut classes: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-    for item in run["jobs"]
-        .as_array()
+    let jobs = run["jobs"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let mut classes: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    let observed = jobs.iter().filter_map(job_class);
+    let declared = entries
         .into_iter()
         .flatten()
-        .chain(entries.into_iter().flatten())
-    {
-        if let Some(class) = item["runner_class"]
-            .as_str()
-            .filter(|c| super::price::info(c, visibility).is_some())
-        {
-            classes.entry(class.to_owned()).or_default();
+        .filter_map(|e| e["declared_runner_class"].as_str());
+    for class in observed.chain(declared) {
+        if super::price::info(class, visibility).is_some() {
+            classes.entry(class).or_default();
         }
     }
-    let jobs = run["jobs"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let mut outcomes = JobOutcomes {
+        other: jobs.len(),
+        ..Default::default()
+    };
+    let attempt = run["attempt"].as_u64().unwrap_or(1);
+    let mut skipped_rows = Vec::new();
     let mut job_ids = BTreeMap::new();
     for job in jobs {
         if let Some(id) = job["id"].as_u64() {
@@ -560,6 +685,11 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>, Receipts)
         if job["coverage"] == "pending" {
             continue;
         }
+        let current =
+            id > 0 && (job["attempt"] == attempt || (attempt == 1 && job.get("attempt").is_none()));
+        if current && job["coverage"] == "not-run" && job["conclusion"] == "skipped" {
+            skipped_rows.push(job);
+        }
         if started(job) {
             let mut pairs = BTreeMap::new();
             for command in job["commands"].as_array().into_iter().flatten() {
@@ -578,6 +708,9 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>, Receipts)
                         });
                 }
             }
+            if current {
+                outcomes.launched(job, pairs.len());
+            }
             // Include ledger-only executions without counting duplicate keys twice.
             let count = job["totals"]["commands"].as_u64().unwrap_or(0);
             let missing = count.saturating_sub(pairs.len() as u64);
@@ -595,10 +728,7 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>, Receipts)
                 if let Some((full, work)) = pair {
                     let saved = full - work;
                     post = post.saturating_add(saved);
-                    if let Some(class) = job["runner_class"]
-                        .as_str()
-                        .and_then(|c| classes.get_mut(c))
-                    {
+                    if let Some(class) = job_class(job).and_then(|c| classes.get_mut(c)) {
                         class.0 = class.0.saturating_add(saved);
                     }
                 } else {
@@ -670,6 +800,7 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>, Receipts)
             }
         }
     }
+    let mut omissions = BTreeMap::new();
     for ((family, name, leg_key), copies) in &groups {
         let first = copies[0];
         if copies.iter().skip(1).any(|e| {
@@ -783,7 +914,14 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>, Receipts)
             if rerun {
                 eligible.insert(leg_key.clone());
             }
+            omissions.insert(name.as_str(), family.as_str());
             if let Some(commands) = commands {
+                // A class disagreement invalidates the price, not the recorded time.
+                let class = first["declared_runner_class"].as_str().filter(|_| {
+                    copies
+                        .iter()
+                        .all(|e| e["declared_runner_class"] == first["declared_runner_class"])
+                });
                 for c in commands {
                     let baseline = c["ms"].as_u64();
                     if baseline.is_some_and(|ms| ms > MAX_COMPARISON_MS) {
@@ -792,16 +930,8 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>, Receipts)
                     comparison.add(baseline.map(|ms| (ms, 0)))?;
                     if let Some(ms) = baseline {
                         planner_ms = planner_ms.saturating_add(ms);
-                        if copies
-                            .iter()
-                            .all(|e| e["runner_class"] == first["runner_class"])
-                        {
-                            if let Some(class) = first["runner_class"]
-                                .as_str()
-                                .and_then(|c| classes.get_mut(c))
-                            {
-                                class.0 = class.0.saturating_add(ms);
-                            }
+                        if let Some(totals) = class.and_then(|c| classes.get_mut(c)) {
+                            totals.0 = totals.0.saturating_add(ms);
                         }
                     } else {
                         unknown += 1;
@@ -856,10 +986,7 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>, Receipts)
                     overlap += 1;
                 } else if let Some(ms) = c["ms"].as_u64() {
                     projected = projected.saturating_add(ms);
-                    if let Some(class) = matched[0]["runner_class"]
-                        .as_str()
-                        .and_then(|c| classes.get_mut(c))
-                    {
+                    if let Some(class) = job_class(matched[0]).and_then(|c| classes.get_mut(c)) {
                         class.1 = class.1.saturating_add(ms);
                     }
                 } else {
@@ -868,12 +995,13 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>, Receipts)
             }
         }
     }
+    outcomes.omissions(omissions, skipped_rows);
     let mut priced_ms = 0u64;
     let mut projected_priced_ms = 0u64;
     let mut usd_micros = 0u64;
     let mut projected_usd_micros = 0u64;
     let rows: Vec<Value> = classes.into_iter().map(|(class, (realized, projection))| {
-        let (name, rate) = super::price::info(&class, visibility).unwrap();
+        let (name, rate) = super::price::info(class, visibility).unwrap();
         let cost = ((realized as u128 * rate as u128) / 60000).min(u64::MAX as u128) as u64;
         let projected_cost = ((projection as u128 * rate as u128) / 60000).min(u64::MAX as u128) as u64;
         priced_ms = priced_ms.saturating_add(realized);
@@ -886,14 +1014,15 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>, Receipts)
     let cost = json!({"rates":super::price::RATES,"usd_micros":usd_micros,"priced_ms":priced_ms,"unpriced_ms":realized.saturating_sub(priced_ms),"projected_usd_micros":projected_usd_micros,"projected_priced_ms":projected_priced_ms,"projected_unpriced_ms":projected.saturating_sub(projected_priced_ms),"classes":rows});
     let result = json!({"realized_ms":realized,"planner_ms":planner_ms,"post_launch_ms":post,"projected_ms":projected,"overlap_commands":overlap,"unknown":unknown,"unverified":unverified,"conflicts":conflicts,"cost":cost});
     let comparison = (comparison.matched + comparison.unmatched > 0).then(|| comparison.value());
-    Ok((
-        result,
+    Ok(Reconciled {
+        savings: result,
         comparison,
-        Receipts {
+        receipts: Receipts {
             attributed,
             eligible,
         },
-    ))
+        outcomes,
+    })
 }
 
 #[cfg(test)]
@@ -1012,7 +1141,8 @@ mod tests {
     fn mixed_costs_and_disagreeing_receipts() {
         let mut r = report();
         r["runs"][0]["visibility"] = json!("private");
-        r["runs"][0]["plan"]["entries"][0]["runner_class"] = json!("namespace-linux-amd64-2x4");
+        r["runs"][0]["plan"]["entries"][0]["declared_runner_class"] =
+            json!("namespace-linux-amd64-2x4");
         r["runs"][0]["plan"]["entries"][0]["commands"] = json!([{"key":"cmd-a","ms":60000}]);
         r["runs"][0]["jobs"].as_array_mut().unwrap().extend([
             json!({"id":11,"name":"Linux","family":"linux","conclusion":"success","coverage":"complete","commands":[{"key":"linux","decision":"skip","without_ms":90000,"with_ms":0}],"totals":{"saved_ms":1},"runner_class":"github-linux-x64"}),
@@ -1023,7 +1153,7 @@ mod tests {
         assert_eq!(s["cost"]["priced_ms"], 150000);
         assert_eq!(s["cost"]["unpriced_ms"], 30000);
         let mut copy = r["runs"][0]["plan"]["entries"][0].clone();
-        copy["runner_class"] = json!("github-linux-x64");
+        copy["declared_runner_class"] = json!("github-linux-x64");
         r["runs"][0]["plan"]["entries"]
             .as_array_mut()
             .unwrap()
@@ -1037,10 +1167,71 @@ mod tests {
         assert_eq!(s["cost"]["usd_micros"], 0);
         assert_eq!(s["cost"]["priced_ms"], 90000);
     }
+
+    #[test]
+    fn omissions_and_launched_savings_round_once_per_runner_class() {
+        let mut r = report();
+        r["runs"][0]["plan"]["entries"][0]["declared_runner_class"] =
+            json!("namespace-linux-amd64-2x4");
+        r["runs"][0]["plan"]["entries"][0]["commands"] = json!([{"key":"cmd-a","ms":17}]);
+        r["runs"][0]["jobs"].as_array_mut().unwrap().push(json!({
+            "id":11,"name":"Other","conclusion":"success","coverage":"complete",
+            "commands":[{"key":"cached","decision":"skip","without_ms":13,"with_ms":0}],
+            "totals":{"commands":1,"skipped":1,"exited_early":0},
+            "runner_class":"namespace-linux-amd64-2x4"
+        }));
+        let s = calc(&mut r);
+        assert_eq!(s["cost"]["rates"], "stoop-rates/2");
+        assert_eq!(s["cost"]["usd_micros"], 1);
+        assert_eq!(s["cost"]["classes"][0]["realized_ms"], 30);
+        assert_eq!(s["cost"]["classes"][0]["usd_micros"], 1);
+        assert_eq!(s["cost"]["unpriced_ms"], 0);
+    }
+
+    #[test]
+    fn additive_observed_class_survives_replay_and_prices_shadow_and_actual_work() {
+        let mut data = report();
+        let run = &mut data["runs"][0];
+        run["plan"]["state"] = json!("shadow");
+        run["plan"]["entries"][0]["decision"] = json!("run");
+        run["jobs"].as_array_mut().unwrap().push(json!({
+            "id":11,"name":"Test A","family":"test","conclusion":"success","coverage":"complete",
+            "runner_class":"namespace-linux-amd64-8x16",
+            "commands":[{"key":"cmd-a","decision":"skip","without_ms":60,"with_ms":0},
+                {"key":"cmd-b","decision":"run","without_ms":30,"with_ms":30}],
+            "totals":{"commands":2,"skipped":1,"exited_early":0}
+        }));
+        let savings = calc(&mut data);
+        let job = &data["runs"][0]["jobs"][1];
+        assert_eq!(job.get("runner_class"), Some(&Value::Null));
+        assert_eq!(job["observed_runner_class"], "namespace-linux-amd64-8x16");
+        assert_eq!(savings["cost"]["usd_micros"], 8);
+        assert_eq!(savings["cost"]["projected_usd_micros"], 4);
+        let once = data.clone();
+        normalize(&mut data).unwrap();
+        assert_eq!(data, once);
+
+        data["runs"][0]["jobs"][1]["runner_class"] = json!("github-linux-x64");
+        assert_eq!(
+            normalize(&mut data).unwrap_err(),
+            "conflicting runner classes"
+        );
+        data["runs"][0]["jobs"][1]["observed_runner_class"] = json!("unknown");
+        assert_eq!(normalize(&mut data).unwrap_err(), "invalid runner class");
+        data["runs"][0]["jobs"][1]["observed_runner_class"] = json!("github-linux-x64");
+        normalize(&mut data).unwrap();
+        let job = &data["runs"][0]["jobs"][1];
+        assert_eq!(job["runner_class"], "github-linux-x64");
+        assert!(job.get("observed_runner_class").is_none());
+    }
+
     #[test]
     fn malformed_runner_fields_are_rejected_and_old_reports_unpriced() {
         let mut r = report();
         assert_eq!(calc(&mut r)["cost"]["unpriced_ms"], 50);
+        r["runs"][0]["plan"]["entries"][0]["declared_runner_class"] = json!("custom-pool");
+        assert!(normalize(&mut r).is_err());
+        r["runs"][0]["plan"]["entries"][0]["declared_runner_class"] = Value::Null;
         r["runs"][0]["jobs"][0]["labels"] = json!([]);
         assert!(normalize(&mut r).is_err());
         r["runs"][0]["jobs"][0]["labels"] = json!(["valid"]);
@@ -1056,11 +1247,107 @@ mod tests {
             .unwrap()
             .push(leg());
         assert_eq!(calc(&mut r)["planner_ms"], 50);
+        assert_eq!(r["runs"][0]["outcomes"]["not_launched"], 1);
         r["runs"][0]["plan"]["entries"][1]["commands"][0]["ms"] = json!(21);
         let s = calc(&mut r);
         assert_eq!(s["planner_ms"], 0);
         assert_eq!(s["conflicts"], 1);
+        assert_eq!(r["runs"][0]["outcomes"]["not_launched"], 0);
     }
+
+    #[test]
+    fn job_outcomes_use_complete_current_decisions_without_requiring_clocks() {
+        let mut data = report();
+        let run = &mut data["runs"][0];
+        run["plan"]["entries"] = json!([]);
+        run["outcomes"] = json!({"full":999});
+        let job = |id: u64, decisions: &[&str]| {
+            let commands: Vec<_> = decisions
+                .iter()
+                .enumerate()
+                .map(|(i, d)| json!({"key":format!("c{id}-{i}"),"decision":d}))
+                .collect();
+            json!({"id":id,"name":format!("job-{id}"),"coverage":"complete","conclusion":"success",
+                "commands":commands,"totals":{"commands":decisions.len(),
+                    "skipped":decisions.iter().filter(|d| **d == "skip").count(),
+                    "exited_early":decisions.iter().filter(|d| **d == "early").count()}})
+        };
+        let jobs = run["jobs"].as_array_mut().unwrap();
+        jobs.extend([
+            job(11, &["run", "run"]),
+            job(12, &["skip", "skip"]),
+            job(13, &["skip", "run"]),
+            job(14, &["early"]),
+            job(15, &[]),
+            job(16, &["run"]),
+            job(16, &["run"]),
+        ]);
+        for (id, field, value) in [
+            (17, "coverage", json!("partial")),
+            (18, "conclusion", json!("failure")),
+            (19, "conclusion", json!("cancelled")),
+            (20, "attempt", json!(2)),
+            (21, "coverage", json!("pending")),
+        ] {
+            let mut row = job(id, &["skip"]);
+            row[field] = value;
+            jobs.push(row);
+        }
+        let mut contradictory = job(22, &["skip"]);
+        contradictory["totals"]["skipped"] = json!(0);
+        jobs.push(contradictory);
+        let s = calc(&mut data);
+        assert_eq!(s["realized_ms"], 0);
+        assert_eq!(
+            data["runs"][0]["outcomes"],
+            json!({"full":1,"stooped":1,"mixed":2,"not_launched":0,"other":10})
+        );
+    }
+
+    #[test]
+    fn skipped_placeholders_match_verified_omissions_once_by_name_then_family() {
+        let mut data = report();
+        let run = &mut data["runs"][0];
+        let mut second = leg();
+        second["name"] = json!("Test B");
+        second["key"] = json!("job-b");
+        second["commands"] = Value::Null;
+        run["plan"]["entries"] = json!([leg(), leg(), second]);
+        run["jobs"].as_array_mut().unwrap().extend([
+            json!({"id":11,"name":"matrix","family":"test","conclusion":"skipped","coverage":"not-run","commands":[]}),
+            json!({"id":12,"name":"Test A","conclusion":"skipped","coverage":"not-run","commands":[]}),
+            json!({"id":13,"name":"another","family":"test","conclusion":"skipped","coverage":"not-run","commands":[]}),
+            json!({"id":14,"name":"other","family":"other","conclusion":"skipped","coverage":"not-run","commands":[]}),
+            json!({"id":15,"name":"cancelled","family":"test","conclusion":"cancelled","coverage":"not-run","commands":[]}),
+        ]);
+        assert_eq!(calc(&mut data)["unknown"], 1);
+        assert_eq!(
+            data["runs"][0]["outcomes"],
+            json!({"full":0,"stooped":0,"mixed":0,"not_launched":2,"other":4})
+        );
+        data["runs"][0]["jobs"][0]["conclusion"] = json!("failure");
+        calc(&mut data);
+        assert_eq!(
+            data["runs"][0]["outcomes"],
+            json!({"full":0,"stooped":0,"mixed":0,"not_launched":0,"other":6})
+        );
+    }
+
+    #[test]
+    fn matching_name_cannot_hide_a_skipped_job_in_another_family() {
+        for (family, other) in [(json!("docs"), 2), (json!("test"), 1), (Value::Null, 1)] {
+            let mut data = report();
+            data["runs"][0]["jobs"].as_array_mut().unwrap().push(json!({
+                "id":11,"name":"Test A","family":family,"conclusion":"skipped",
+                "coverage":"not-run","commands":[]
+            }));
+            assert_eq!(calc(&mut data)["planner_ms"], 50);
+            let outcomes = &data["runs"][0]["outcomes"];
+            assert_eq!(outcomes["not_launched"], 1);
+            assert_eq!(outcomes["other"], other);
+        }
+    }
+
     #[test]
     fn run_only_collisions_count_only_against_proposed_savings() {
         let mut r = report();
@@ -1115,6 +1402,7 @@ mod tests {
         assert_eq!(s["realized_ms"], 11);
         assert_eq!(s["projected_ms"], 30);
         assert_eq!(s["overlap_commands"], 1);
+        assert_eq!(r["runs"][0]["outcomes"]["not_launched"], 0);
         r["runs"][0]["jobs"][1]["coverage"] = json!("partial");
         let s = calc(&mut r);
         assert_eq!(s["projected_ms"], 0);
@@ -1152,7 +1440,7 @@ mod tests {
         let mut r = report();
         r["runs"][0]["jobs"].as_array_mut().unwrap().push(json!({"id":12,"name":"Report","family":null,"conclusion":"in_progress","coverage":"pending","commands":[],"reporter":true}));
         assert_eq!(
-            reconcile(&r["runs"][0], "example/project").unwrap().0["planner_ms"],
+            reconcile(&r["runs"][0], "example/project").unwrap().savings["planner_ms"],
             50
         );
         assert_eq!(calc(&mut r)["unverified"], 1); // A stored flag alone is not trusted.
@@ -1160,7 +1448,7 @@ mod tests {
         r["runs"][0]["plan"]["entries"][0]["log"] =
             json!("https://github.com/example/project/actions/runs/2/job/9");
         assert_eq!(
-            reconcile(&r["runs"][0], "example/project").unwrap().0["unverified"],
+            reconcile(&r["runs"][0], "example/project").unwrap().savings["unverified"],
             1
         );
         r["runs"][0]["attempt"] = json!(2);
@@ -1210,6 +1498,7 @@ mod tests {
             data["runs"][0]["jobs"][1][field] = value;
             assert_eq!(calc(&mut data)["unverified"], 1, "{data}");
             assert_eq!(data["runs"][0]["savings"]["planner_ms"], 0);
+            assert_eq!(data["runs"][0]["outcomes"]["not_launched"], 0);
         }
         for clock in ["2024-01-01T00:00:30Z", "2024-01-01T00:01:00Z"] {
             let mut data = eligible_rerun();

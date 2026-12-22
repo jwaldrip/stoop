@@ -21,8 +21,9 @@ import (
 )
 
 var (
-	ErrNotFound      = errors.New("hosted record not found")
-	ErrInvalidCursor = errors.New("invalid history cursor")
+	ErrNotFound       = errors.New("hosted record not found")
+	ErrInvalidCursor  = errors.New("invalid history cursor")
+	ErrHistoryChanged = errors.New("hosted run changed since selection")
 )
 
 type (
@@ -31,6 +32,8 @@ type (
 		Lookup(context.Context, string) (Repository, error)
 		Publish(context.Context, string, Repository, RunRecord) error
 		List(context.Context, Repository, string, int) ([]RunRecord, string, error)
+		Attempts(context.Context, Repository) (string, []RunRecord, error)
+		Records(context.Context, Repository, string, []RunRecord) ([]RunRecord, error)
 		Get(context.Context, Repository, int64, int64) (RunRecord, error)
 		Withdraw(context.Context, Repository) error
 		RememberLogin(context.Context, string, time.Time) error
@@ -51,14 +54,16 @@ var (
 )
 
 type repositoryDoc struct {
-	ID             string    `firestore:"id"`
-	OwnerID        string    `firestore:"owner_id"`
-	InstallationID string    `firestore:"installation_id"`
-	Mode           string    `firestore:"mode"`
-	Visibility     string    `firestore:"visibility"`
-	NameHash       string    `firestore:"name_hash"`
-	Generation     string    `firestore:"generation"`
-	ExpireAt       time.Time `firestore:"expire_at"`
+	ID             string        `firestore:"id"`
+	OwnerID        string        `firestore:"owner_id"`
+	InstallationID string        `firestore:"installation_id"`
+	Mode           string        `firestore:"mode"`
+	Visibility     string        `firestore:"visibility"`
+	NameHash       string        `firestore:"name_hash"`
+	Generation     string        `firestore:"generation"`
+	ExpireAt       time.Time     `firestore:"expire_at"`
+	Index          *attemptIndex `firestore:"attempt_index,omitempty"`
+	UpdateTime     time.Time     `firestore:"-"`
 }
 type nameDoc struct {
 	ID       string    `firestore:"repo_id"`
@@ -184,6 +189,7 @@ func (s *firestoreStore) current(tx *firestore.Transaction, repo Repository, now
 	if n.ID != repo.ID || !n.ExpireAt.After(now) {
 		return doc, ErrNotFound
 	}
+	doc.UpdateTime = snap.UpdateTime
 	return doc, nil
 }
 
@@ -242,8 +248,6 @@ func (s *firestoreStore) Publish(ctx context.Context, fullName string, repo Repo
 		return err
 	}
 	hash := nameHash(fullName)
-	now := time.Now().UTC()
-	expires := now.Add(retention)
 	return s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		ref := s.repoRef(repo.ID)
 		snap, err := tx.Get(ref)
@@ -266,11 +270,23 @@ func (s *firestoreStore) Publish(ctx context.Context, fullName string, repo Repo
 		}
 		// A new generation makes all previous records unreachable after identity,
 		// visibility, mode, name or retention changes, including withdrawal.
-		g := gen
-		if old.repo() == repo && old.NameHash == hash && old.ExpireAt.After(now) && generationPattern.MatchString(old.Generation) && nameErr == nil && existing.ID == repo.ID && existing.ExpireAt.After(now) {
-			g = old.Generation
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		expires := now.Add(retention)
+		d := repositoryDoc{
+			ID: repo.ID, OwnerID: repo.OwnerID, InstallationID: repo.InstallationID,
+			Mode: repo.Mode, Visibility: repo.Visibility, NameHash: hash,
+			Generation: gen, ExpireAt: expires, Index: newAttemptIndex(gen),
 		}
-		d := repositoryDoc{repo.ID, repo.OwnerID, repo.InstallationID, repo.Mode, repo.Visibility, hash, g, expires}
+		if old.repo() == repo && old.NameHash == hash && old.ExpireAt.After(now) && generationPattern.MatchString(old.Generation) && nameErr == nil && existing.ID == repo.ID && existing.ExpireAt.After(now) {
+			d.Generation = old.Generation
+			d.Index = old.Index
+			if !d.Index.current() {
+				d.Index = nil
+			}
+		}
+		if err := s.indexPublish(tx, &d, rec, now); err != nil {
+			return err
+		}
 		key := fmt.Sprintf("%016d-%05d-%016d", rec.Run.StartedAt, rec.Run.Attempt, rec.Run.ID)
 		if err = tx.Set(ref, d); err != nil {
 			return err
@@ -278,7 +294,7 @@ func (s *firestoreStore) Publish(ctx context.Context, fullName string, repo Repo
 		if err = tx.Set(s.nameRef(hash), nameDoc{repo.ID, expires}); err != nil {
 			return err
 		}
-		return tx.Set(s.runs(repo.ID, g).Doc(runID(rec.Run.ID, rec.Run.Attempt)), runDoc{rec, key, expires})
+		return tx.Set(s.runs(repo.ID, d.Generation).Doc(runID(rec.Run.ID, rec.Run.Attempt)), runDoc{rec, key, expires})
 	})
 }
 
@@ -411,6 +427,7 @@ func (s *firestoreStore) Withdraw(ctx context.Context, repo Repository) error {
 		}
 		d.Mode = "withdrawn"
 		d.Generation = ""
+		d.Index = nil
 		d.ExpireAt = now.Add(retention)
 		if err = tx.Set(s.repoRef(repo.ID), d); err != nil {
 			return err

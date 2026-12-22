@@ -2,9 +2,12 @@
 // Pages come from the Go presenter itself when a Go toolchain that can build the collector is on
 // PATH, offline; otherwise from a mirror of its token assembly, and when Go is present the two are
 // compared. Each page is served from inside the browser with its own Content-Security-Policy, and
-// every other request is answered here or refused, so a load from the network fails the test. The page's
-// clock is fixed, and its requests for older history are counted inside the page.
-// Totals are compared exactly with sums computed here from the invented fixtures.
+// every other request is answered here or refused, so a load from the network fails the test.
+//
+// The report service behind a page is support/report-backend.mjs, compared here with the Go rollup view
+// for view. A test keeps every question the page asks it, so what goes over the wire is part of what is
+// tested: nothing on opening, and one question for each choice. Figures are compared exactly with sums
+// computed here from the invented fixtures, never with the page's own arithmetic.
 //
 // STOOP_DASHBOARD_SHOTS=<directory outside the repository> also saves screenshots and the pages for
 // review. STOOP_DASHBOARD_REQUIRE_GO=1 fails instead of falling back to the mirror.
@@ -17,6 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { findChrome, launchChrome, newTarget } from "./support/chrome.mjs";
+import { reportBackend } from "./support/report-backend.mjs";
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const HOSTED = join(ROOT, "collector", "internal", "hosted");
@@ -26,10 +30,11 @@ const HISTORY = `${ORIGIN}/${REPO}`;
 // An owner named like one of the service's own paths keeps the "/github" prefix in every link.
 const RESERVED_REPO = "github/widgets";
 const RESERVED = `${ORIGIN}/github/${RESERVED_REPO}`;
-const NEXT = "c2+older/=";
-// The page reads the clock for its last-30-days figure. Every page here sees this instant, so the window
-// is the same whenever the suite runs: 21 Nov to 20 Dec 2026 (UTC).
+// The service's clock: the last 30 UTC days are 21 Nov to 20 Dec 2026 whenever the suite runs. The reader's own
+// clock is set years away from it, since no date on the page may come from there.
 const NOW = "2026-12-20T12:00:00Z";
+const NOW_S = Date.parse(NOW) / 1000;
+const READER_CLOCK = "2031-03-04T05:06:07Z";
 const DESKTOP = { width: 1440, height: 900, mobile: false };
 const MOBILE = { width: 390, height: 844, mobile: true };
 const SMALL = { width: 320, height: 640, mobile: true };
@@ -86,12 +91,14 @@ function mirror(history) {
   return { html: html + template, csp, by: "mirror" };
 }
 
-// Renders every fixture through dashboard.go, offline. Returns null when no Go toolchain here can
-// build the collector without downloading anything, and throws when Go builds but refuses a page.
-function goRender(fixtures) {
+// Renders every fixture through dashboard.go, offline, and answers every parity question with the Go rollup. Returns
+// null when no Go toolchain here can build the collector without downloading anything, and throws when Go builds but
+// refuses a page.
+function goRender(fixtures, questions) {
   const dir = mkdtempSync(join(tmpdir(), "stoop-dashboard-"));
   try {
     for (const [name, history] of Object.entries(fixtures)) writeFileSync(join(dir, `${name}.input.json`), JSON.stringify(history));
+    for (const [name, question] of Object.entries(questions)) writeFileSync(join(dir, `${name}.records.json`), JSON.stringify(question));
     const run = spawnSync("go", ["test", "./internal/hosted", "-run", "^TestDashboardRenderFixtures$", "-count=1"], {
       cwd: join(ROOT, "collector"), encoding: "utf8",
       env: { ...process.env, STOOP_DASHBOARD_FIXTURES: dir, GOTOOLCHAIN: "local", GOPROXY: "off", GOFLAGS: "-mod=readonly" },
@@ -99,16 +106,18 @@ function goRender(fixtures) {
     const said = `${run.stdout ?? ""}${run.stderr ?? ""}`;
     if (run.error || /GOTOOLCHAIN=local|GOPROXY=off|module lookup disabled|missing go\.sum entry|cannot find module/.test(said)) return null;
     if (run.status !== 0) throw new Error(`the Go presenter refused a fixture:\n${said}`);
-    const out = {};
+    const pages = {};
     for (const name of Object.keys(fixtures)) {
-      out[name] = {
+      pages[name] = {
         html: readFileSync(join(dir, `${name}.html`), "utf8"),
         csp: JSON.parse(readFileSync(join(dir, `${name}.headers.json`), "utf8"))["content-security-policy"],
         headers: JSON.parse(readFileSync(join(dir, `${name}.headers.json`), "utf8")),
         by: "go",
       };
     }
-    return out;
+    // A view the Go side did not write is a failure to compare, never a comparison that passed.
+    const views = Object.fromEntries(Object.keys(questions).map((name) => [name, JSON.parse(readFileSync(join(dir, `${name}.view.json`), "utf8"))]));
+    return { pages, views };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -129,10 +138,12 @@ function record(o) {
   const totals = { tracked: 0, partial: 0, unavailable: 0, untracked: 0, not_run: 0, pending: 0, commands: 0, skipped: 0, ran: 0, exited_early: 0, failed: 0, command_ms: 0, lookup_ms: 0, runner_ms: 0, ...o.totals };
   totals.jobs = totals.tracked + totals.partial + totals.unavailable + totals.untracked + totals.not_run + totals.pending;
   const savings = { planner_ms: 0, post_launch_ms: 0, projected_ms: 0, overlap_commands: 0, unknown: 0, unverified: 0, conflicts: 0, ...o.savings };
-  // o.price, when given, makes a version 2 record: Full and Stooped command work (unless o.compare is
-  // false, in which case nothing is measured and Saved is 0), a price for Saved, and per-command pairs.
-  // Without it the record is version 1, with its older net figure, which the page leaves out.
-  const v2 = Boolean(o.price);
+  const mode = o.mode ?? "public";
+  // o.price or o.sizes makes a version 2 record: Full and Ran command work (unless o.compare is false, in
+  // which case nothing is measured and Saved is 0), a price for Saved, and per-command pairs. o.price is a
+  // record from before runner sizes and job outcomes were kept; o.sizes names the runner sizes and carries a
+  // breakdown. Without either the record is version 1, with its older figure, which the page leaves out.
+  const v2 = Boolean(o.price || o.sizes);
   let commands = o.commands ?? null;
   let comparison;
   if (v2 && o.compare === false) {
@@ -143,9 +154,10 @@ function record(o) {
     comparison = compareOf(totals, savings, commands);
   }
   savings.realized_ms = savings.planner_ms + savings.post_launch_ms;
-  const cost = v2 ? priceOf(savings, o.price) : undefined;
+  const sized = o.sizes ? sizesOf(savings, o.sizes, mode) : null;
+  const cost = sized?.cost ?? (v2 ? priceOf(savings, o.price) : undefined);
   return {
-    v: v2 ? 2 : 1, mode: o.mode ?? "public",
+    v: v2 ? 2 : 1, mode,
     run: {
       id: o.id, attempt: o.attempt ?? 1, workflow_id: o.workflowId, head_sha: commit(o.id), event: o.event, ref_kind: o.ref,
       pr_number: o.pr ?? null, started_at: o.start, updated_at: o.start + 540, conclusion: o.conclusion ?? "success",
@@ -154,18 +166,56 @@ function record(o) {
     branch: o.branch ?? null, workflow: o.workflow ?? null,
     ...(cost ? { cost } : {}),
     ...(comparison ? { comparison } : {}),
+    ...(sized ? { breakdown: { jobs: o.jobs ?? outcomesOf(totals, savings), ...(sized.classes.length ? { classes: sized.classes } : {}) } } : {}),
   };
 }
-// One command's Full and Stooped: a command that ran did the same work either way, a skip did none of
+// Published rates for a private repository, in millionths of a dollar a minute (collector/internal/hosted/schema.go).
+// GitHub's own runners are free for a public one.
+const RATES = {
+  "github-linux-arm64": 5000, "github-linux-slim": 2000, "github-linux-x64": 6000, "github-macos": 62000, "github-windows-arm64": 10000, "github-windows-x64": 10000,
+  "namespace-linux-amd64-2x4": 2000, "namespace-linux-amd64-4x8": 4000, "namespace-linux-amd64-8x16": 8000,
+};
+// Saved priced by runner size: each size's share of it, or null for all the others leave, at its rate, rounded down to
+// a millionth of a dollar. What the shares leave over has no published rate.
+function sizesOf(savings, shares, mode) {
+  const names = Object.keys(shares).sort();
+  const part = (name) => Math.floor(savings.realized_ms * shares[name]);
+  const parts = names.filter((name) => shares[name] !== null).reduce((a, name) => a + part(name), 0);
+  const classes = names.map((name) => {
+    const ms = shares[name] === null ? savings.realized_ms - parts : part(name);
+    const rate = name.startsWith("github-") && mode === "public" ? 0 : RATES[name];
+    return { class: name, usd_micros_per_minute: rate, realized_ms: ms, usd_micros: Number((BigInt(ms) * BigInt(rate)) / 60000n) };
+  }).filter((c) => c.realized_ms > 0);
+  const priced = classes.reduce((a, c) => a + c.realized_ms, 0);
+  return {
+    classes,
+    cost: {
+      rates: "stoop-rates/2", usd_micros: classes.reduce((a, c) => a + c.usd_micros, 0), priced_ms: priced, unpriced_ms: savings.realized_ms - priced,
+      projected_usd_micros: 0, projected_priced_ms: 0, projected_unpriced_ms: savings.projected_ms,
+    },
+  };
+}
+// What became of the jobs, within what the record's own counts allow: a job is judged only with a complete record, one
+// that ran in full needs a command that ran, a stooped or mixed one needs a command that was, and an omission that
+// GitHub also listed as not run is counted once.
+function outcomesOf(t, s) {
+  const left = t.skipped + t.exited_early;
+  const stooped = Math.min(Math.floor(t.tracked * 0.4), left);
+  const mixed = Math.min(Math.floor((t.tracked - stooped) / 3), left - stooped);
+  const full = Math.min(t.tracked - stooped - mixed, t.ran);
+  const omitted = s.planner_ms > 0 ? t.not_run + 1 : 0;
+  return { full, stooped, mixed, not_launched: omitted, other: t.jobs - full - stooped - mixed - Math.min(t.not_run, omitted) };
+}
+// One command's Full and Ran: a command that ran did the same work either way, a stooped one did none of
 // it. Anything else, or a missing duration, stays unpaired.
 function paired(c) {
   if (c.decision === "skip" && c.prior_ms !== null) return { ...c, without_ms: c.prior_ms, with_ms: 0 };
   if (c.decision === "run" && c.ms !== null) return { ...c, without_ms: c.ms, with_ms: c.ms };
   return c;
 }
-// Full and Stooped for a record, with Saved set to their difference. With a command list, the pairs are
+// Full and Ran for a record, with Saved set to their difference. With a command list, the pairs are
 // its commands' plus the jobs the planner did not launch; without one, every timed command that ran is
-// Full and Stooped alike, and each skip or early exit adds its saving to Full.
+// Full and Ran alike, and each skip or early exit adds its saving to Full.
 function compareOf(totals, savings, commands) {
   if (commands) {
     const pairs = commands.filter((c) => Object.hasOwn(c, "without_ms"));
@@ -245,9 +295,16 @@ function runs() {
       },
     };
     o.totals.runner_ms = (o.totals.tracked + o.totals.partial + o.totals.unavailable + o.totals.untracked) * (480000 + Math.floor(rnd() * 1320000));
-    // Every ninth record is version 1 (no price); the rest mix Namespace-rated, free public GitHub-hosted
-    // and partly unpriced runs.
-    if (i % 9 !== 4) o.price = { share: i % 5 === 0 ? 0.6 : 1, rate: i % 7 === 0 ? 0 : i % 2 ? 4000 : 2000 };
+    // Every ninth record is version 1 (no price). Of the rest, the older half were published before runner sizes and
+    // job outcomes were kept. The newer half carry both: a free GitHub runner, one Namespace size or two, and some with
+    // time on runners that have no published rate.
+    if (i % 9 !== 4) {
+      if (i < 62) o.price = { share: i % 5 === 0 ? 0.6 : 1, rate: i % 7 === 0 ? 0 : i % 2 ? 4000 : 2000 };
+      else if (i % 7 === 0) o.sizes = { "github-linux-x64": null };
+      else if (i % 5 === 0) o.sizes = { "namespace-linux-amd64-4x8": 0.6 };
+      else if (i % 3 === 0) o.sizes = { "namespace-linux-amd64-2x4": 0.7, "namespace-linux-amd64-8x16": null };
+      else o.sizes = { "namespace-linux-amd64-2x4": null };
+    }
     // Some version 2 records come from a reporter before the comparison.
     if (i % 11 === 3) o.compare = false;
     if (i === 120) Object.assign(o, { ref: "pull_request", event: "pull_request", pr: 777, branch: HOSTILE, workflowId: 404, workflow: `${HOSTILE} \u2028 & co` });
@@ -265,15 +322,15 @@ function runs() {
 const ALL = runs();
 const newest = (a, b) => b.run.started_at - a.run.started_at || b.run.attempt - a.run.attempt;
 const SORTED = ALL.slice().sort(newest);
-const PAGE1 = SORTED.slice(0, 84);
-const PAGE2 = [...SORTED.slice(84), PAGE1[83]];
-const page = (rows, next, extra = {}) => ({ schema: "stoop.hosted.history/1", repo: REPO, mode: "public", rows, next, ...extra });
+// The runs a page lists, twenty to a page, in the order given.
+const PAGE = 20;
+const paged = (rows, n = 1) => rows.slice((n - 1) * PAGE, n * PAGE);
 const SINGLE = { ...ALL[100], commands: commandList(1024, 5000), truncated: true };
-// A later read of the first page: one run newer than any above, and the oldest of PAGE1 gone.
+// A run published after the page was read, newer than any above.
 const NEWER = record({
   id: 7000999001, start: SORTED[0].run.started_at + 3600, ref: "branch", event: "push", workflowId: 101, branch: "main", workflow: "CI",
   totals: { tracked: 5, commands: 10, skipped: 4, ran: 6, command_ms: 90000, lookup_ms: 700, runner_ms: 3000000 },
-  savings: { post_launch_ms: 240000 },
+  savings: { post_launch_ms: 240000 }, sizes: { "namespace-linux-amd64-2x4": null },
 });
 // A 300 ms skip on a runner at $0.002 a minute: ten millionths of a dollar, never shown as $0.00.
 const TINY = record({
@@ -289,54 +346,38 @@ const UNTIMED = Array.from({ length: 5 }, (_, i) => record({
   savings: { post_launch_ms: 180000 + i * 30000, unknown: 1 + (i % 3) },
   price: { share: 1, rate: 2000 },
 }));
-const FRESH = page([NEWER, ...PAGE1.slice(0, 83)], "c3-fresh");
 const PRIVATE = ALL.slice(118, 121).map((r) => ({ ...r, mode: "private", branch: r.branch === HOSTILE ? "feature/private" : r.branch, workflow: "CI" }));
 // A current history: the shadow setting is gone, so no record in view carries an estimate.
 const noShadow = (r) => {
   const savings = { ...r.savings, projected_ms: 0, overlap_commands: 0 };
   return r.cost ? { ...r, savings, cost: { ...r.cost, projected_usd_micros: 0, projected_priced_ms: 0, projected_unpriced_ms: 0 } } : { ...r, savings };
 };
-const CURRENT = PAGE1.slice(0, 30).map(noShadow);
-// ---------- older pages, as the service serves them: newest first, twenty to a page, each page's cursor
-// naming the next. The first page is the page's own data island; the rest are asked for by cursor.
-const CHAIN = Array.from({ length: Math.ceil(SORTED.length / 20) }, (_, i) => SORTED.slice(i * 20, i * 20 + 20));
-const chainPage = (i) => page(CHAIN[i], i + 1 < CHAIN.length ? `p${i + 1}` : null);
-// The chain page a request asks for by cursor, or -1 for any other request.
-const chainIndex = (url) => (url.startsWith(`${HISTORY}/data.json?before=p`) ? Number(url.slice(`${HISTORY}/data.json?before=p`.length)) : -1);
-// A read of the first page after a cursor went stale: one run newer than any above, and the last of the first page gone.
-const FRESH_CHAIN = page([NEWER, ...CHAIN[0].slice(0, 19)], "p1");
-const PRIVATE_CHAIN = CHAIN.map((rows) => rows.map((r) => ({ ...r, mode: "private", branch: r.branch === HOSTILE ? "feature/private" : r.branch, workflow: "CI" })));
-// Pages that never end: one run attempt to a page, every page naming another.
-const endlessRow = (i) => record({
-  id: 7200000000 + i, start: T0 + 86400 * 10 - i * 600, ref: "branch", event: "push", workflowId: 101, branch: "main", workflow: "CI",
-  totals: { tracked: 1, commands: 1, skipped: 1, lookup_ms: 40 }, savings: { post_launch_ms: 1000 + i }, price: { share: 1, rate: 2000 },
-});
-const endlessPage = (i) => page([endlessRow(i)], `e${i + 1}`);
-// The last 30 UTC days are the 30 dates that end today by the page's own clock (NOW), and an attempt belongs
+const CURRENT = SORTED.slice(0, 30).map(noShadow);
+// Runs whose branch GitHub no longer names, among others it does: three more than the one in ALL.
+const UNNAMED = SORTED.map((r, i) => ([7, 47, 87].includes(i) ? { ...r, branch: null } : r));
+// The last 30 UTC days are the 30 dates that end today by the service's clock (NOW), and an attempt belongs
 // to the day it started. These sit at the window's edges, each with a Saved of its own, so a sum names
 // the attempts it holds.
-const TODAY = Math.floor(Date.parse(NOW) / 86400000);
+const TODAY = Math.floor(NOW_S / 86400);
 const FIRST = TODAY - 29;
-const edge = (id, start, saved) => record({
+const edge = (id, start, saved, extra = {}) => record({
   id, start, ref: "branch", event: "push", workflowId: 101, branch: "main", workflow: "CI",
   totals: { tracked: 1, commands: 4, skipped: 2, ran: 2, command_ms: 20000, lookup_ms: 100, runner_ms: 600000 },
-  savings: { post_launch_ms: saved }, price: { share: 1, rate: 2000 },
+  savings: { post_launch_ms: saved }, price: { share: 1, rate: 2000 }, ...extra,
 });
 const EDGE = {
   tomorrow: edge(7300000001, (TODAY + 1) * 86400 + 3600, 11000),
   today: edge(7300000002, TODAY * 86400 + 7200, 22000),
   first: edge(7300000003, FIRST * 86400 + 60, 33000),
   before: edge(7300000004, FIRST * 86400 - 60, 44000),
-  // Exactly the window's first second: not before it.
-  onTheEdge: edge(7300000005, FIRST * 86400, 55000),
 };
-const EDGES = [EDGE.tomorrow, EDGE.today, EDGE.first, EDGE.before].sort(newest);
+const EDGES = [EDGE.tomorrow, EDGE.today, EDGE.first, EDGE.before];
 // Attempts of every kind that can start inside the window. The line for the window counts only an attempt with
 // a command that has both timings, and says how many it left out, so each kind is here:
 // - a run the reporter could pair, with a Saved of its own (edge above);
 // - a run whose comparison holds only commands without both timings, as the reporter emits when none has a pair
 //   (src/report/savings.rs: matched 0, unmatched N): the attempt's own page says "Not measured";
-// - a run whose commands all ran, so Full and Stooped are the same: a measured zero, which is not unmeasured;
+// - a run whose commands all ran, so Full and Ran are the same: a measured zero, which is not unmeasured;
 // - a version 1 record and a version 2 record that carries no comparison: no timings at all.
 const inWindow = (day, secs = 3600) => (FIRST + day) * 86400 + secs;
 const unpairedRun = (id, start) => record({
@@ -372,30 +413,23 @@ const MIX = {
   before: edge(7400000008, FIRST * 86400 - 3600, 44000),
   tomorrow: edge(7400000009, (TODAY + 1) * 86400 + 60, 11000),
 };
-const windowPage = (...rows) => page(rows.flat().sort(newest), null);
 // The README badge as a CI report read it (badge_snapshot): when it was read, how many CI jobs it counted, and its
 // signed figure in milliseconds, carried by the attempt whose report read it. Readings overlap, so the page shows
-// the newest one loaded and never adds them up.
-const NOW_S = Date.parse(NOW) / 1000;
+// the newest one kept and never adds them up.
 const withReading = (r, asOf, ms, jobs = 340) => ({ ...r, badge_snapshot: { as_of: asOf, jobs, net_saved_ms: ms } });
-// 1 h 12 m and a second, read two minutes before the page's clock, beside attempts that carry none.
+// 1 h 12 m and a second, read two minutes before the service's clock, beside attempts that carry none.
 const READ = withReading(MIX.paired[0], NOW_S - 120, 4321000);
-// Three readings on one page. The newest is on an attempt that started earlier than another's, and it is neither
-// the largest figure nor the first row: the page shows it alone.
+// Three readings. The newest is on an attempt that started earlier than another's, and it is neither the largest
+// figure nor the first row: the page shows it alone.
 const READINGS = [
   withReading(MIX.paired[1], NOW_S - 3 * 86400, 600000, 290),
   withReading(MIX.paired[0], NOW_S - 3600, 7559999, 412),
   withReading(MIX.zero, NOW_S - 12 * 86400, 120000, 77),
 ];
-// Pages of history whose newest reading is on the second page: an attempt that started earlier, whose report was
-// read later. The first page holds a reading ten days old, and the last page an older one still.
-const READING_CHAIN = [
-  [withReading(edge(7800000001, inWindow(27), 10000), NOW_S - 10 * 86400, 600000, 120), edge(7800000002, inWindow(26), 12000)],
-  [withReading(edge(7800000003, inWindow(15), 14000), NOW_S - 600, 7559999, 412), edge(7800000004, inWindow(14), 16000)],
-  [withReading(edge(7800000005, inWindow(4), 18000), NOW_S - 20 * 86400, -300, 51)],
-].map((rows) => rows.slice().sort(newest));
-const readingPage = (i) => page(READING_CHAIN[i], i + 1 < READING_CHAIN.length ? `r${i + 1}` : null);
-const readingIndex = (url) => (url.startsWith(`${HISTORY}/data.json?before=r`) ? Number(url.slice(`${HISTORY}/data.json?before=r`.length)) : -1);
+// More runs than a page lists, with the newest reading on one that only the second page lists: it started earlier,
+// and its report was read later. A run on the first page carries a reading ten days old.
+const READING_DEEP = Array.from({ length: 25 }, (_, i) => edge(7800000001 + i, inWindow(27) - i * 3600, 1000 + i))
+  .map((r, i) => (i === 0 ? withReading(r, NOW_S - 10 * 86400, 600000, 120) : i === 22 ? withReading(r, NOW_S - 600, 7559999, 412) : r));
 // The README badge's own cases, and the value each one draws (collector/badge/cases.json and golden/*.svg).
 const BADGE_DIR = join(ROOT, "collector", "badge");
 const BADGE_CASES = JSON.parse(readFileSync(join(BADGE_DIR, "cases.json"), "utf8")).filter((c) => c.kind === "ci" && c.net_ms !== null).map((c) => ({
@@ -417,89 +451,132 @@ const WHERE = {
 };
 // A workflow name and a branch search of 80 characters with no place to break them.
 const LONG = `LongNameWithoutBreaks${"x".repeat(59)}`;
-const longRun = (id, start, saved, workflowId, workflow, branch) => record({
+const namedRun = (id, start, saved, workflowId, workflow, branch, unknown = 0) => record({
   id, start, ref: "branch", event: "push", workflowId, branch, workflow,
   totals: { tracked: 1, commands: 4, skipped: 2, ran: 2, command_ms: 20000, lookup_ms: 100, runner_ms: 600000 },
-  savings: { post_launch_ms: saved }, price: { share: 1, rate: 2000 },
+  savings: { post_launch_ms: saved, unknown }, price: { share: 1, rate: 2000 },
 });
-// Two pages whose breakdown changes order: the first puts CI ahead of Release, the second adds so much to Release
-// that it leads, so the line for CI moves from the first place to the second while the pages load.
+// Runs whose breakdown changes order with a filter: CI leads Release over all of them, and Release leads among the
+// ones with evidence gaps, so the line for CI moves from the first place to the second when that filter is answered.
 const FLIP = [
-  [longRun(7600000001, inWindow(25), 20000, 101, "CI", "main"), longRun(7600000002, inWindow(24), 10000, 202, "Release", "main")],
-  [longRun(7600000003, inWindow(10), 60000, 202, "Release", "main"), longRun(7600000004, inWindow(9), 5000, 202, "Release", "main")],
+  namedRun(7600000001, inWindow(25), 20000, 101, "CI", "main"), namedRun(7600000002, inWindow(24), 10000, 202, "Release", "main", 1),
+  namedRun(7600000003, inWindow(10), 5000, 101, "CI", "main", 1),
 ];
-const flipPage = (i) => page(FLIP[i].slice().sort(newest), i === 0 ? "f1" : null);
-const FIXTURES = {
-  history: page(PAGE1, NEXT),
-  current: page(CURRENT, null),
-  single: page([SINGLE], null),
-  private: page(PRIVATE, null, { mode: "private" }),
-  empty: page([], null),
-  reserved: page(PAGE1.slice(0, 12), null, { repo: RESERVED_REPO }),
-  reservedRun: page([PAGE1[3]], null, { repo: RESERVED_REPO }),
-  uncompared: page(PAGE1.filter((r) => r.v === 1).slice(0, 8), null),
-  tiny: page([TINY], null),
-  free: page([{ ...TINY, cost: { ...TINY.cost, usd_micros: 0 } }], null),
-  untimed: page(UNTIMED, null),
-  paged: chainPage(0),
-  privatePaged: page(PRIVATE_CHAIN[0], "p1", { mode: "private" }),
-  endless: endlessPage(0),
-  // The oldest page was reached.
-  windowAll: page(EDGES, null),
-  // More is left, but one attempt started before the window, and the report lists newest first: held attempts
-  // that reach past the window do not make it shown, since the pages are read one at a time.
-  windowOlder: page(EDGES, "w1"),
-  // More is left, and the oldest attempt held started inside the window.
-  windowRecent: page(EDGES.filter((r) => r !== EDGE.before), "w1"),
-  // More is left, and the oldest attempt held started on the window's first second.
-  windowEdge: page([EDGE.today, EDGE.onTheEdge].sort(newest), "w1"),
+// Jobs counted by outcome, on three days: every attempt records them, only one of two does, and none does. The day in
+// the middle has as many jobs as the first and takes a tenth of its time, so a column cannot be drawn from time.
+const jobsRun = (id, start, jobs, post, extra = {}) => record({
+  id, start, ref: "branch", event: "push", workflowId: 101, branch: "main", workflow: "CI",
+  totals: { tracked: jobs.full + jobs.stooped + jobs.mixed, partial: jobs.other, not_run: jobs.not_launched, commands: 40, skipped: 20, ran: 20, command_ms: post, lookup_ms: 100, runner_ms: 600000 },
+  savings: { post_launch_ms: post, planner_ms: jobs.not_launched ? post / 2 : 0 }, sizes: { "namespace-linux-amd64-4x8": null }, jobs, ...extra,
+});
+const OUTCOME_ROWS = [
+  jobsRun(7900000001, inWindow(20), { full: 5, stooped: 3, mixed: 1, not_launched: 2, other: 1 }, 600000),
+  jobsRun(7900000002, inWindow(20, 7200), { full: 1, stooped: 0, mixed: 0, not_launched: 0, other: 7 }, 60000),
+  jobsRun(7900000003, inWindow(22), { full: 2, stooped: 10, mixed: 0, not_launched: 8, other: 0 }, 60000),
+  edge(7900000004, inWindow(22, 7200), 30000),
+  edge(7900000005, inWindow(25), 40000),
+];
+// Saved priced by runner size, in a private repository: two runs on one Namespace size, one split between GitHub and
+// another Namespace size, one priced before sizes were kept, and one with no published rate.
+const PRICED = [
+  [{ "namespace-linux-amd64-2x4": null }, 744000], [{ "github-linux-x64": 0.5, "namespace-linux-amd64-8x16": null }, 3600000], [null, 600000], [{}, 120000],
+  [{ "namespace-linux-amd64-2x4": null }, 45001],
+].map(([sizes, saved], i) => edge(7950000001 + i, inWindow(5 + i), saved, { mode: "private", ...(sizes ? { sizes, price: undefined } : { price: { share: 1, rate: 4000 } }) }));
+
+// ---------- the reports: one answer of the service for each set of runs, as the page's own data island carries it
+const report = (rows, choice = {}, { repo = REPO, mode = "public" } = {}) => reportBackend({ repo, mode, rows, now: NOW_S }).view(choice);
+const attempt = (r, { repo = REPO } = {}) => ({ schema: "stoop.hosted.history/1", repo, mode: r.mode, rows: [r], next: null });
+const ROWS = {
+  history: ALL,
+  current: CURRENT,
+  empty: [],
+  uncompared: SORTED.slice(0, 84).filter((r) => r.v === 1).slice(0, 8),
+  tiny: [TINY],
+  free: [{ ...TINY, cost: { ...TINY.cost, usd_micros: 0 } }],
+  untimed: UNTIMED,
+  unnamed: UNNAMED,
+  outcomes: OUTCOME_ROWS,
+  // The 30 dates of the window, and the day on either side of them.
+  windowAll: EDGES,
   // Two attempts with a measurement, three without, one before the window and one after it.
-  windowMixed: windowPage(MIX.paired, MIX.unpaired, MIX.older, MIX.before, MIX.tomorrow),
+  windowMixed: [...MIX.paired, ...MIX.unpaired, MIX.older, MIX.before, MIX.tomorrow],
   // Two with a measurement, one whose comparison holds nothing paired, and a version 2 record that carries no
   // comparison at all.
-  windowBare: windowPage(MIX.paired, MIX.unpaired[0], MIX.bare, MIX.before),
+  windowBare: [...MIX.paired, MIX.unpaired[0], MIX.bare, MIX.before],
   // No attempt in the window has a command with both timings: three kinds of attempt, none of them measured.
-  windowUnmeasured: windowPage(MIX.unpaired, MIX.older, MIX.bare, MIX.before),
+  windowUnmeasured: [...MIX.unpaired, MIX.older, MIX.bare, MIX.before],
   // A measured zero.
-  windowZero: windowPage(MIX.zero, MIX.before),
+  windowZero: [MIX.zero, MIX.before],
   // A measured zero beside one attempt without timings.
-  windowZeroMixed: windowPage(MIX.zero, MIX.unpaired[0], MIX.before),
+  windowZeroMixed: [MIX.zero, MIX.unpaired[0], MIX.before],
   // One attempt only, without timings.
-  windowOneUnmeasured: windowPage(MIX.unpaired[0]),
+  windowOneUnmeasured: [MIX.unpaired[0]],
   // Attempts only before the window.
-  windowOnlyBefore: windowPage(MIX.before),
+  windowOnlyBefore: [MIX.before],
   // Nothing measured: two attempts whose comparison holds only commands without both timings, three each.
-  noneMeasured: windowPage(MIX.unpaired),
+  noneMeasured: MIX.unpaired,
   // The same, beside an older record and a version 2 record that carries no comparison.
-  noneMeasuredOlder: windowPage(MIX.unpaired, MIX.older, MIX.bare),
+  noneMeasuredOlder: [...MIX.unpaired, MIX.older, MIX.bare],
   // A measured zero alone, and beside an attempt with no paired command.
-  zeroAlone: windowPage(MIX.zero),
-  zeroBeside: windowPage(MIX.zero, MIX.unpaired[0]),
+  zeroAlone: [MIX.zero],
+  zeroBeside: [MIX.zero, MIX.unpaired[0]],
   // Nothing counted in the one comparison there is.
-  emptyComparison: windowPage(emptyRun(7700000001, inWindow(3))),
-  // The breakdown changes order as the second page arrives.
-  flip: flipPage(0),
+  emptyComparison: [emptyRun(7700000001, inWindow(3))],
+  // The breakdown changes order with a filter.
+  flip: FLIP,
   // Long names in the filters.
-  longNames: windowPage(longRun(7500000001, inWindow(4), 12000, 505, LONG, LONG), longRun(7500000002, inWindow(9), 15000, 505, LONG, LONG), longRun(7500000003, inWindow(6), 9000, 101, "CI", "main")),
-  // A badge reading beside attempts that carry none, an older record among them, all loaded.
-  readingSaved: windowPage(READ, MIX.paired[1], MIX.unpaired, MIX.older),
+  longNames: [namedRun(7500000001, inWindow(4), 12000, 505, LONG, LONG), namedRun(7500000002, inWindow(9), 15000, 505, LONG, LONG), namedRun(7500000003, inWindow(6), 9000, 101, "CI", "main")],
+  // A badge reading beside attempts that carry none, an older record among them.
+  readingSaved: [READ, MIX.paired[1], ...MIX.unpaired, MIX.older],
   // A reading of exactly zero, and one below it.
-  readingZero: windowPage(withReading(MIX.paired[0], NOW_S - 120, 0), MIX.paired[1]),
-  readingNegative: windowPage(withReading(MIX.paired[0], NOW_S - 120, -300), MIX.paired[1]),
-  // Three readings on one page.
-  readingNewest: windowPage(READINGS),
-  // The first of three pages, its reading ten days old.
-  readingPaged: readingPage(0),
-  // One attempt that carries a reading, on its own page and in a history of pages that never end.
-  readingRun: page([READ], null),
-  readingEndless: page([withReading(endlessRow(0), NOW_S - 60, 120000)], "e1"),
+  readingZero: [withReading(MIX.paired[0], NOW_S - 120, 0), MIX.paired[1]],
+  readingNegative: [withReading(MIX.paired[0], NOW_S - 120, -300), MIX.paired[1]],
+  readingNewest: READINGS,
+  readingDeep: READING_DEEP,
   // A breakdown line and a day whose runs measured nothing, beside lines and days that did, a measured zero among them.
-  whereMixed: windowPage(MIX.paired, MIX.zero, WHERE.release, WHERE.pr),
+  whereMixed: [...MIX.paired, MIX.zero, WHERE.release, ...WHERE.pr],
 };
-for (const c of BADGE_CASES) FIXTURES[`badge-${c.name}`] = windowPage(withReading(MIX.paired[0], NOW_S - 60, c.ms), MIX.paired[1]);
-for (const ms of Object.keys(READING_EDGES)) FIXTURES[`reading${ms}`] = windowPage(withReading(MIX.paired[0], NOW_S - 60, Number(ms)), MIX.paired[1]);
+for (const c of BADGE_CASES) ROWS[`badge-${c.name}`] = [withReading(MIX.paired[0], NOW_S - 60, c.ms), MIX.paired[1]];
+for (const ms of Object.keys(READING_EDGES)) ROWS[`reading${ms}`] = [withReading(MIX.paired[0], NOW_S - 60, Number(ms)), MIX.paired[1]];
+const FIXTURES = {
+  ...Object.fromEntries(Object.entries(ROWS).map(([name, rows]) => [name, report(rows)])),
+  private: report(PRIVATE, {}, { mode: "private" }),
+  priced: report(PRICED, {}, { mode: "private" }),
+  reserved: report(SORTED.slice(0, 12), {}, { repo: RESERVED_REPO }),
+  // The page an address's own query opens: filtered, and part way through the list.
+  queried: report(ALL, { source: "pull_request", page: 2 }),
+  // The page an older bookmark opens: from its place in the history to the end of the page it is on, and past the end.
+  placed: reportBackend({ repo: REPO, mode: "public", rows: ALL, now: NOW_S }).placed(30),
+  pastEnd: reportBackend({ repo: REPO, mode: "public", rows: SORTED.slice(0, 40), now: NOW_S }).placed(40),
+  // The same, part way down the only page there is.
+  placedOnly: reportBackend({ repo: REPO, mode: "public", rows: SORTED.slice(0, 15), now: NOW_S }).placed(5),
+  // One attempt's own page.
+  single: attempt(SINGLE),
+  reservedRun: attempt(SORTED[3], { repo: RESERVED_REPO }),
+  readingRun: attempt(READ),
+  unmeasuredRun: attempt(MIX.unpaired[0]),
+  pricedRun: attempt(PRICED[1]),
+  olderRun: attempt(SORTED.find((r) => r.v === 1 && r.savings.realized_ms > 0)),
+};
+// Where a page of one attempt is served, and everything else at the report's own address.
+const runAt = (at, r) => `${at}/runs/${r.run.id}/attempts/${r.run.attempt}`;
+const ADDRESS = {
+  single: runAt(HISTORY, SINGLE), reservedRun: runAt(RESERVED, SORTED[3]), readingRun: runAt(HISTORY, READ), unmeasuredRun: runAt(HISTORY, MIX.unpaired[0]),
+  pricedRun: runAt(HISTORY, PRICED[1]), olderRun: runAt(HISTORY, FIXTURES.olderRun.rows[0]), reserved: RESERVED,
+  queried: `${HISTORY}?source=pull_request&page=2`, placed: `${HISTORY}?before=c2-older`, pastEnd: `${HISTORY}?before=c9-older`, placedOnly: `${HISTORY}?before=c1-older`,
+};
+// Questions put to the mock service and to the Go rollup alike: every filter, order, search and page, on their own and
+// together, over runs of every kind.
+const QUESTIONS = Object.fromEntries([
+  ["all", ALL, {}], ["page", ALL, { page: 3 }], ["last", ALL, { page: 7 }], ["past", ALL, { page: 99 }], ["source", ALL, { source: "merge_queue" }], ["workflow", ALL, { workflow: "303" }],
+  ["gaps", ALL, { gaps: true }], ["unpriced", ALL, { unpriced: true }], ["cost", ALL, { sort: "cost" }], ["cheapest", ALL, { sort: "cost", dir: "asc", page: 2 }],
+  ["saved", ALL, { sort: "saved" }], ["least", ALL, { sort: "saved", dir: "asc" }], ["oldest", ALL, { dir: "asc", page: 2 }], ["pull", ALL, { q: `#${ALL.find((r) => r.run.pr_number).run.pr_number}` }],
+  ["run", ALL, { q: String(ALL[40].run.id) }], ["commit", ALL, { q: ALL[41].run.head_sha.slice(0, 9).toUpperCase() }], ["branch", ALL, { q: "  Feature/Widget-1 " }], ["nothing", ALL, { q: "no-such-branch" }],
+  ["together", ALL, { source: "pull_request", workflow: "101", gaps: true, q: "widget", sort: "saved", dir: "asc" }], ["unnamed", UNNAMED, { q: "main" }], ["none", [], {}],
+  ["edges", EDGES, {}], ["mixed", ROWS.windowMixed, {}], ["where", ROWS.whereMixed, {}], ["readings", READING_DEEP, { page: 2 }], ["outcomes", OUTCOME_ROWS, {}], ["priced", PRICED, {}, "private"],
+].map(([name, rows, choice, mode = "public"]) => [`ask-${name}`, { now: NOW_S, repo: REPO, mode, rows, query: { source: "all", workflow: "all", q: "", gaps: false, unpriced: false, sort: "started", dir: "desc", page: 1, ...choice } }]));
 const keyOf = (r) => `${r.run.id}/${r.run.attempt}`;
-// Saved counts only measured records, version 2 with Full and Stooped; older records are left out.
+// Saved counts only measured records, version 2 with Full and Ran; older records are left out.
 const realized = (rows) => rows.reduce((a, r) => a + (r.comparison ? r.savings.realized_ms : 0), 0);
 const costMicros = (rows) => rows.reduce((a, r) => a + (r.comparison ? r.cost.usd_micros : 0), 0);
 const unpricedMs = (rows) => rows.reduce((a, r) => a + (r.comparison ? r.cost.unpriced_ms : 0), 0);
@@ -512,7 +589,14 @@ const measured = (rows) => rows.filter(isMeasured);
 const sumOf = (rows, key) => compared(rows).reduce((a, r) => a + r.comparison[key], 0);
 const msOf = (cdp, selector) => run(cdp, (s) => Number(document.querySelector(s)?.dataset.ms ?? NaN), selector);
 const microsOf = (cdp, selector) => run(cdp, (s) => Number(document.querySelector(s)?.dataset.micros ?? NaN), selector);
-const unique = (rows) => [...new Map(rows.map((r) => [keyOf(r), r])).values()];
+// Runs with evidence gaps, and measured ones whose Saved has no rate at all.
+const gappy = (r) => r.savings.unknown + r.savings.unverified + r.savings.conflicts + r.totals.partial + r.totals.unavailable + r.totals.pending > 0;
+const dark = (r) => isMeasured(r) && r.savings.realized_ms > 0 && r.cost.priced_ms === 0;
+// The runs a search names, by any of the four things it looks at.
+const searched = (rows, text) => {
+  const t = text.toLowerCase().replace(/^#/, "");
+  return rows.filter((r) => String(r.run.pr_number) === t || String(r.run.id) === t || (t.length >= 4 && r.run.head_sha.startsWith(t)) || (r.branch ?? "").toLowerCase().includes(t));
+};
 const untimedOf = (rows) => rows.reduce((a, r) => a + r.savings.unknown, 0);
 const projectedOf = (rows) => rows.reduce((a, r) => a + r.savings.projected_ms, 0);
 // Energy and carbon at the page's two averages, figured here from the fixtures: Saved hours × 5.4 W ÷
@@ -533,9 +617,9 @@ const sumsOf = (cdp) => run(cdp, () => Object.fromEntries([...document.querySele
 ])));
 
 // ---------- the browser
-const rendered = goRender(FIXTURES);
+const rendered = goRender(FIXTURES, QUESTIONS);
 if (!rendered && process.env.STOOP_DASHBOARD_REQUIRE_GO === "1") throw new Error("STOOP_DASHBOARD_REQUIRE_GO=1, but no Go toolchain here can build the collector offline");
-const pages = rendered ?? Object.fromEntries(Object.entries(FIXTURES).map(([name, h]) => [name, mirror(h)]));
+const pages = rendered?.pages ?? Object.fromEntries(Object.entries(FIXTURES).map(([name, h]) => [name, mirror(h)]));
 if (process.env.STOOP_DASHBOARD_SHOTS) {
   for (const [name, p] of Object.entries(pages)) writeFileSync(join(process.env.STOOP_DASHBOARD_SHOTS, `${name}.html`), p.html);
 }
@@ -548,31 +632,60 @@ const settle = (cdp) => cdp.evaluate("document.fonts.ready.then(() => new Promis
 // Waits inside the page until fn returns true, for a fetch the page answers asynchronously.
 const until = (cdp, fn, ...args) => cdp.evaluate(`new Promise((resolve, reject) => { const t0 = performance.now(); const tick = () => { let ok = false; try { ok = (${fn})(${args.map((a) => JSON.stringify(a)).join(", ")}); } catch {} if (ok) resolve(true); else if (performance.now() - t0 > 10000) reject(new Error("condition not met")); else requestAnimationFrame(tick); }; tick(); })`);
 
-// By default a page's request for older history is left pending, so a page with a cursor stays as it was
-// drawn: its first page, loading. Tests that want older pages answer them.
-const holdOlder = (request) => (/\/data\.json\?before=/.test(request.url) ? undefined : null);
-// Installed before the page's own script runs: the clock the page reads, and a count of its history
-// requests in flight at once. With hold, those requests wait inside the page until window.__release().
-const probe = (iso, hold) => `(() => {
+// Installed before the page's own script runs: a clock that is not the service's, and a count of the page's questions
+// in flight at once. With hold, each question waits inside the page until window.__release() lets them all through, or
+// window.__release(n) the nth alone. With deaf, giving up on a question does not stop its answer from coming back, as
+// when it is already on its way.
+const probe = ({ hold = false, deaf = false } = {}) => `(() => {
   const Real = Date;
-  const shift = Real.parse(${JSON.stringify(iso)}) - Real.now();
+  const shift = Real.parse(${JSON.stringify(READER_CLOCK)}) - Real.now();
   window.Date = class extends Real {
     constructor(...args) { if (args.length) super(...args); else super(Real.now() + shift); }
     static now() { return Real.now() + shift; }
   };
   const flight = { now: 0, most: 0, asked: [] };
-  let gate = ${hold ? "new Promise((resolve) => { window.__release = () => { gate = null; resolve(); }; })" : "null"};
+  const gates = [];
+  let through = ${!hold};
   const real = window.fetch.bind(window);
-  window.fetch = (...args) => {
-    const url = String(args[0]);
-    const history = url.includes("/data.json");
-    if (history) { flight.now += 1; flight.most = Math.max(flight.most, flight.now); flight.asked.push(url); }
-    return Promise.resolve(history ? gate : null).then(() => real(...args)).finally(() => { if (history) flight.now -= 1; });
+  window.fetch = (address, init = {}) => {
+    const url = String(address);
+    if (!url.includes("/data.json")) return real(address, init);
+    flight.now += 1;
+    flight.most = Math.max(flight.most, flight.now);
+    flight.asked.push(url);
+    const gate = through ? Promise.resolve() : new Promise((open) => gates.push(open));
+    const { signal, ...rest } = init;
+    return gate.then(() => real(address, ${deaf} ? rest : init)).finally(() => { flight.now -= 1; });
+  };
+  window.__release = (n) => {
+    if (n === undefined) through = true;
+    (n === undefined ? gates : [gates[n]]).forEach((open) => open());
   };
   window.__flight = flight;
 })()`;
 
-async function open({ html, csp }, url = HISTORY, view = DESKTOP, { dark = false, answer = holdOlder, now = NOW, hold = false } = {}) {
+// The service behind a page: every question is answered by the mock backend over these runs, and kept as it went over
+// the wire. reply, when given, may answer one itself: with a status and body, or null to lose the connection.
+function service(rows, { repo = REPO, mode = "public", reply = null } = {}) {
+  const at = `${ORIGIN}${reportPath(repo)}/data.json`;
+  const backend = reportBackend({ repo, mode, rows, now: NOW_S });
+  const wire = [];
+  const answer = (request) => {
+    if (!request.url.startsWith(`${at}?`)) return null;
+    const search = Object.entries(request.headers).find(([name]) => name.toLowerCase() === "x-stoop-search")?.[1] ?? null;
+    wire.push({ method: request.method, url: request.url, search });
+    const own = reply?.(wire.length, wire[wire.length - 1]);
+    if (own !== undefined) return own;
+    const { status, body } = backend.answer(new URL(request.url).search, search);
+    return { status, headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
+  };
+  // Each question in short, in the order asked: "page=1&source=branch", and a search after it.
+  const asked = () => wire.map((w) => `${w.url.slice(at.length + 1).replace(/^view=report&/, "")}${w.search === null ? "" : ` search:${decodeURIComponent(w.search)}`}`);
+  return { answer, wire, asked, view: backend.view, allowed: [`${at}?view=report&`] };
+}
+
+// By default nothing answers, so a page that asks for anything loses the connection and is caught by clean.
+async function open({ html, csp }, url = HISTORY, view = DESKTOP, { dark = false, answer = () => null, hold = false, deaf = false } = {}) {
   const cdp = await newTarget(chrome);
   await cdp.send("Page.enable");
   await cdp.send("Runtime.enable");
@@ -584,7 +697,7 @@ async function open({ html, csp }, url = HISTORY, view = DESKTOP, { dark = false
     if (message.method === "Runtime.consoleAPICalled" && ["error", "warning"].includes(message.params.type)) logged.push(message.params.args.map((a) => a.value).join(" "));
   });
   await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: "window.__violations = []; document.addEventListener('securitypolicyviolation', (e) => window.__violations.push(`${e.violatedDirective} ${e.blockedURI}`));" });
-  await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: probe(now, hold) });
+  await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: probe({ hold, deaf }) });
   // A fragment never reaches the server, so the page is served for the address without it.
   const served = url.split("#")[0];
   const requests = await cdp.intercept("*", (request) => {
@@ -601,7 +714,16 @@ async function open({ html, csp }, url = HISTORY, view = DESKTOP, { dark = false
   await settle(cdp);
   return { cdp, problems, logged, requests };
 }
-
+// A page with the service behind it, over the runs its own first answer was made from.
+const openLive = async (name, { url = ADDRESS[name] ?? HISTORY, view = DESKTOP, rows = ROWS[name], reply = null, ...opts } = {}) => {
+  const live = service(rows, { reply });
+  return { live, ...(await open(pages[name], url, view, { answer: live.answer, ...opts })) };
+};
+// Nothing is on its way: the last question was answered, or failed.
+const answered = async (cdp) => {
+  await until(cdp, () => document.getElementById("main").dataset.asking === undefined);
+  await settle(cdp);
+};
 async function shot(cdp, name) {
   const dir = process.env.STOOP_DASHBOARD_SHOTS;
   if (!dir) return;
@@ -627,18 +749,18 @@ const exactOf = (cdp, selector) => run(cdp, (s) => {
   return el ? Number(el.title.replace(/[^0-9]/g, "")) : null;
 }, selector);
 const keysShown = (cdp) => run(cdp, () => [...document.querySelectorAll("#rows tr.run")].map((r) => r.dataset.key));
+// Changes one of the filter controls as a reader does, and waits for the answer. Words typed in the search field ask
+// for nothing until they are searched for, so searching presses Enter on the field.
 async function setField(cdp, selector, value) {
   await run(cdp, (s, v) => {
     const el = document.querySelector(s);
-    if (el.type === "checkbox") {
-      el.checked = v;
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-    } else {
-      el.value = v;
-      el.dispatchEvent(new Event(el.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
-    }
+    if (el.type === "checkbox") el.checked = v;
+    else el.value = v;
+    el.dispatchEvent(new Event(el.type === "search" ? "input" : "change", { bubbles: true }));
+    el.focus();
   }, selector, value);
-  await settle(cdp);
+  if (selector === "#f-query") await key(cdp, "Enter");
+  await answered(cdp);
 }
 async function press(cdp, selector) {
   const point = await run(cdp, (s) => {
@@ -656,10 +778,12 @@ async function press(cdp, selector) {
     await cdp.send("Input.dispatchMouseEvent", { type, x: point.x, y: point.y, button: "left", clickCount: 1 });
   }
   await settle(cdp);
+  return point;
 }
 // Elements that leave the viewport sideways, outside the boxes that scroll on purpose: data tables,
 // and the section strip, which scrolls sideways on narrow screens. Each is the outermost element
-// that leaves, with its width and text, so a failure names what to fix.
+// that leaves, with its width and text, so a failure names what to fix. The marks of a chart are its
+// own affair, but its words are read like any others, and none of them can wrap.
 const overflow = (cdp) => run(cdp, () => {
   const vw = document.documentElement.clientWidth;
   const leaves = (el) => {
@@ -668,13 +792,19 @@ const overflow = (cdp) => run(cdp, () => {
   };
   const out = [];
   for (const el of document.querySelectorAll("body *")) {
-    if (el.closest(".scroll, svg, .skip, thead, script, style, noscript, #section-links") || !leaves(el)) continue;
-    if (el.parentElement !== document.body && leaves(el.parentElement)) continue;
+    const word = el.localName === "text";
+    if (el.closest(".scroll, .skip, thead, script, style, noscript, #section-links") || (el.closest("svg") && !word) || !leaves(el)) continue;
+    if (!word && el.parentElement !== document.body && leaves(el.parentElement)) continue;
     const r = el.getBoundingClientRect();
-    out.push(`${el.tagName.toLowerCase()}#${el.id}.${String(el.className).split(" ")[0]} ${Math.round(r.left)}..${Math.round(r.right)} (${Math.round(r.width)} wide) "${el.textContent.trim().slice(0, 30)}"`);
+    out.push(`${el.tagName.toLowerCase()}#${el.id}.${(el.getAttribute("class") ?? "").split(" ")[0]} ${Math.round(r.left)}..${Math.round(r.right)} (${Math.round(r.width)} wide) "${el.textContent.trim().slice(0, 30)}"`);
   }
   return { vw, page: document.documentElement.scrollWidth, out: out.slice(0, 8) };
 });
+// Words of a chart that run into each other, as two labels with too little room between them do.
+const tangled = (cdp) => run(cdp, () => [...document.querySelectorAll(".plot svg")].flatMap((svg) => {
+  const words = [...svg.querySelectorAll("text")].map((n) => [n.textContent, n.getBoundingClientRect()]);
+  return words.flatMap(([a, r], i) => words.slice(i + 1).filter(([, q]) => r.left < q.right && q.left < r.right && r.top < q.bottom && q.top < r.bottom).map(([b]) => `${a} / ${b}`));
+}));
 // The faces a Linux runner falls back to are wider than the ones the page names. These swap in
 // faces wider still, on any machine that has them, through the page's own custom properties.
 async function wideFaces(cdp) {
@@ -687,31 +817,43 @@ async function wideFaces(cdp) {
   await settle(cdp);
   await settle(cdp);
 }
+// The page threw nothing, broke no policy of its own, drew only words as words, and asked for nothing but itself and
+// what is allowed: on opening, that is nothing at all.
 async function clean(cdp, problems, logged, requests, allowed = []) {
   assert.deepEqual(problems, [], "the page threw");
+  // A list of nodes, or a value that is missing, put where words go is drawn as one of these.
+  assert.deepEqual((await run(cdp, () => document.getElementById("main").textContent)).match(/\[object \w+\]|\bundefined\b|\bNaN\b/g), null, "something that is not words was drawn as words");
   assert.deepEqual(await run(cdp, () => window.__violations), [], "the page broke its own policy");
   assert.deepEqual(logged.filter((l) => /Content Security Policy|Refused|Trusted Type/i.test(l)), []);
-  // A page whose data island holds a cursor asks its own address for older pages, and for nothing else.
-  const cursor = await run(cdp, () => JSON.parse(document.getElementById("stoop-data")?.textContent ?? "null")?.next ?? null);
-  const own = cursor === null ? [] : [`${requests[0].url}/data.json?before=`];
-  const outside = requests.filter((r) => ![...allowed, ...own].some((a) => r.url.startsWith(a)) && r.url !== requests[0].url);
+  const outside = requests.filter((r) => !allowed.some((a) => r.url.startsWith(a)) && r.url !== requests[0].url);
   assert.deepEqual(outside.map((r) => r.url), [], "the page asked for something it should not");
 }
-// ---------- what the loading did, read back from the page
+// ---------- what the page asked and says, read back from it
 const quiet = (ms = 400) => new Promise((resolve) => setTimeout(resolve, ms));
 const flightOf = (cdp) => run(cdp, () => JSON.parse(JSON.stringify(window.__flight)));
-const scopeOf = (cdp) => run(cdp, () => document.getElementById("scope").textContent);
+const textOf = (cdp, id) => run(cdp, (i) => document.getElementById(i).textContent, id);
+const scopeOf = (cdp) => textOf(cdp, "scope");
 // The statement of what the totals cover, as every block of totals repeats it: [the block, its words].
-const coversOf = (cdp) => run(cdp, () => [...document.querySelectorAll(".covers")].map((p) => [p.parentElement.id, p.textContent]));
-const coverageOf = (cdp) => run(cdp, () => document.getElementById("coverage").textContent);
-const buttonsOf = (cdp) => run(cdp, () => [...document.querySelectorAll("#coverage button")].map((b) => b.textContent));
-// What the page says once the last page is in: how far back it loaded, and that it cannot promise more. The
-// history cursor reads each page on its own, so an attempt published while the pages load can be in none of them.
-const OLDEST = "Coverage: loaded to the oldest page; attempts published since this page opened may not be included.";
+const coversOf = (cdp) => run(cdp, () => [...document.querySelectorAll(".covers")].map((p) => [p.closest("section").id, p.textContent]));
+const COVERAGE = "Coverage: the whole kept history when this page was read. Run attempts published since are not included.";
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const oldestReached = (cdp) => until(cdp, () => /Coverage: loaded to the oldest page/.test(document.getElementById("scope").textContent));
-// The controls' own line under the overview, once everything is loaded.
-const BACK_TO_OLDEST = "All pages are loaded, back to the oldest (reports keep 90 days). Attempts published since this page opened may not be included.";
+// The notice over the report when a question failed, or null when there is none.
+const noticeOf = (cdp) => run(cdp, () => {
+  const box = document.getElementById("notice");
+  return box.hidden ? null : { words: box.querySelector("p").textContent, act: box.querySelector("button, a").textContent, href: box.querySelector("a")?.getAttribute("href") ?? null };
+});
+// The pages above the list as drawn: each step and number, with what it links to (null for one that is no link).
+const pagerOf = (cdp, id = "pager") => run(cdp, (i) => {
+  const nav = document.getElementById(i);
+  return nav.hidden ? null : [...nav.querySelectorAll(".step, .page")].map((p) => [p.textContent, p.getAttribute("href")]);
+}, id);
+const go = async (cdp, name, id = "pager") => {
+  const hand = await press(cdp, `#${id} a[data-go="${name}"]`);
+  await answered(cdp);
+  return hand;
+};
+// The step a second press in the same place would take, or null when something else is there now.
+const stepAt = (cdp, { x, y }) => run(cdp, (px, py) => document.elementFromPoint(px, py)?.closest(".pager a")?.dataset.go ?? null, x, y);
 // Text that leaves its box (a headline cut off by the band, a statement past the screen), measured as the
 // text's own extent against its element and the viewport, for the elements that name the filters.
 const spill = (cdp, selector) => run(cdp, (s) => [...document.querySelectorAll(s)].filter((el) => el.getClientRects().length).map((el) => {
@@ -822,13 +964,13 @@ const yAt = (vertices, x) => vertices.find(([vx]) => Math.abs(vx - x) <= 0.051)?
 // The README badge reading as drawn, line by line.
 const readingLines = (cdp) => run(cdp, () => [...document.querySelectorAll("#reading p")].map((p) => p.textContent));
 // What the reading says of itself, after its figure: Stoop's overhead, the whole repository, and which reading it is.
-const READING_SCOPE = "Net: Stoop's own overhead is taken off, and the badge covers the whole repository, so the filters do not apply. This is the newest reading in the loaded run attempts.";
+const READING_SCOPE = "Net: Stoop's own overhead is taken off, and the badge covers the whole repository, so the filters do not apply. This is the newest reading in the kept run attempts.";
 const NET = /\bnet\b/i;
-const json = (body) => ({ status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+const NO_FILTERS = "No filters: all branches and workflows.";
 const plain = (status, body) => ({ status, headers: { "content-type": "text/plain" }, body });
 const PATH = `/${REPO}`;
 
-test("the Go presenter and the mirror this test falls back on make the same page", { skip: pages.history.by !== "go" && "no Go toolchain here can build the collector offline" }, () => {
+test("the Go presenter and the mirror this test falls back on make the same page", { skip: !rendered && "no Go toolchain here can build the collector offline" }, () => {
   for (const [name, history] of Object.entries(FIXTURES)) {
     const ours = mirror(history);
     const theirs = pages[name];
@@ -841,119 +983,372 @@ test("the Go presenter and the mirror this test falls back on make the same page
   }
 });
 
-test("the history page draws its totals under its own policy, asking only for its own older pages", async () => {
+test("the mock service these tests ask answers every question as the Go rollup does", { skip: !rendered && "no Go toolchain here can build the collector offline" }, () => {
+  assert.deepEqual(Object.keys(rendered.views).sort(), Object.keys(QUESTIONS).sort());
+  for (const [name, { repo, mode, rows, query }] of Object.entries(QUESTIONS)) {
+    // The Go side of this comparison is not asked which branch names it lacked, so it counts none.
+    assert.deepEqual(rendered.views[name], { ...reportBackend({ repo, mode, rows, now: NOW_S }).view(query), unlabeled: 0 }, name);
+  }
+});
+
+test("the first answer draws the whole report, and the page asks for nothing", async () => {
   const { cdp, problems, logged, requests } = await open(pages.history);
+  await quiet();
   await clean(cdp, problems, logged, requests);
-  assert.equal(await exactOf(cdp, "#saved"), realized(PAGE1));
-  assert.equal(await exactOf(cdp, ".tally .total .amt"), realized(PAGE1));
-  assert.deepEqual(await keysShown(cdp), PAGE1.map(keyOf));
-  assert.equal(await run(cdp, () => document.querySelectorAll("#plot-runs .slot").length), 84);
-  const days = new Set(PAGE1.map((r) => Math.floor(r.run.started_at / 86400))).size;
-  assert.equal(await run(cdp, () => document.querySelectorAll("#table-days tbody tr").length), days);
-  const scope = await run(cdp, () => document.getElementById("scope").textContent);
-  assert.match(scope, /^84 run attempts started from .+ to .+ 2026 \(UTC\)\./);
-  const untimed = untimedOf(PAGE1);
-  assert.ok(untimed > 1 && scope.endsWith(` ${untimed} commands without both timings are left out of the totals; the rest of each run still counts.`), scope);
-  // The estimated cost is the sum of the published costs; version 1 records count as not priced.
-  assert.ok(PAGE1.some((r) => r.v === 1) && costMicros(PAGE1) > 0);
-  assert.equal(await microsOf(cdp, "#cost"), costMicros(PAGE1));
-  assert.equal(await microsOf(cdp, ".tally [data-metric='cost-usd-micros']"), costMicros(PAGE1));
-  assert.equal(await exactOf(cdp, ".tally [data-metric='unpriced-ms']"), unpricedMs(PAGE1));
-  assert.match(await run(cdp, () => document.getElementById("cost").textContent), /^\$[0-9,]+\.[0-9]{2,4}$/);
-  assert.match(await run(cdp, () => document.getElementById("cost-note").textContent), /^for [0-9]+% of Saved; the rest is not priced$/);
+  assert.equal(requests.length, 1, "the page itself, and no other request");
+  assert.deepEqual(await flightOf(cdp), { now: 0, most: 0, asked: [] });
+  // The page was sent the newest twenty runs and no more, and every figure is of all 124.
+  assert.equal(await run(cdp, () => JSON.parse(document.getElementById("stoop-data").textContent).rows.length), PAGE);
+  assert.deepEqual(await keysShown(cdp), paged(SORTED).map(keyOf));
+  assert.ok(realized(ALL) !== realized(paged(SORTED)));
+  assert.equal(await exactOf(cdp, "#saved"), realized(ALL));
+  assert.equal(await exactOf(cdp, ".tally .total .amt"), realized(ALL));
+  assert.equal(await run(cdp, () => document.querySelectorAll("#table-days tbody tr").length), new Set(ALL.map((r) => utcDay(r.run.started_at))).size);
+  const scope = await scopeOf(cdp);
+  assert.match(scope, new RegExp(`^124 run attempts started from .+ to .+ 2026 \\(UTC\\)\\. ${escapeRe(NO_FILTERS)} ${escapeRe(COVERAGE)} Gross: Stoop's own checking, restoring and replay time is not taken off\\.`));
+  assert.ok(untimedOf(ALL) > 1 && scope.endsWith(` ${untimedOf(ALL)} commands without both timings are left out of the totals; the rest of each run still counts.`), scope);
+  // The estimated cost is the sum of the published costs; version 1 records are left out.
+  assert.ok(ALL.some((r) => r.v === 1) && costMicros(ALL) > 0);
+  assert.equal(await microsOf(cdp, "#cost"), costMicros(ALL));
+  assert.equal(await microsOf(cdp, ".tally [data-metric='cost-usd-micros']"), costMicros(ALL));
+  assert.equal(await exactOf(cdp, ".tally [data-metric='unpriced-ms']"), unpricedMs(ALL));
+  assert.match(await textOf(cdp, "cost"), /^\$[0-9,]+\.[0-9]{2,4}$/);
+  assert.match(await textOf(cdp, "cost-note"), /^for [0-9]+% of Saved; the rest is not priced$/);
   // Needs attention: evidence gaps, or saved time with no rate at all; partly priced runs are routine.
-  const flagged = PAGE1.filter((r) => r.savings.unknown + r.savings.unverified + r.savings.conflicts + r.totals.partial + r.totals.unavailable + r.totals.pending > 0 ||
-    (r.comparison && r.savings.realized_ms > 0 && r.cost.priced_ms === 0));
-  assert.equal(await run(cdp, () => document.getElementById("attention").textContent), String(flagged.length));
+  assert.equal(await textOf(cdp, "attention"), String(ALL.filter((r) => gappy(r) || dark(r)).length));
   assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#attention-list a")].map((a) => a.getAttribute("href"))), ["#ledger?gaps=1", "#ledger?unpriced=1"]);
   // No run here goes wholly unpriced, so the note names only the gaps; partly priced time is listed apart.
-  assert.equal(PAGE1.filter((r) => r.comparison && r.savings.realized_ms > 0 && r.cost.priced_ms === 0).length, 0);
-  assert.equal(await run(cdp, () => document.getElementById("attention-note").textContent), "of 84 runs: evidence gaps");
-  // Without Stoop and with Stoop: the summed pairs of every record that carries them, on one scale.
-  assert.ok(compared(PAGE1).length && compared(PAGE1).length < PAGE1.length);
-  assert.equal(await msOf(cdp, "#cmp-full"), sumOf(PAGE1, "without_ms"));
-  assert.equal(await msOf(cdp, "#cmp-stooped"), sumOf(PAGE1, "with_ms"));
-  // Saved is exactly Full minus Stooped, the one time figure in the headline.
-  assert.equal(await msOf(cdp, "#saved"), sumOf(PAGE1, "without_ms") - sumOf(PAGE1, "with_ms"));
-  assert.equal(await exactOf(cdp, "#saved"), realized(PAGE1));
-  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#compare .pl")].map((l) => l.textContent)), ["Full", "Stooped"]);
+  assert.equal(ALL.filter(dark).length, 0);
+  assert.equal(await textOf(cdp, "attention-note"), "of 124 runs: evidence gaps");
+  // Full and Ran: the summed pairs of every record that carries them, on one scale.
+  assert.ok(compared(ALL).length && compared(ALL).length < ALL.length);
+  assert.equal(await msOf(cdp, "#cmp-full"), sumOf(ALL, "without_ms"));
+  assert.equal(await msOf(cdp, "#cmp-ran"), sumOf(ALL, "with_ms"));
+  // Saved is exactly Full minus Ran, the one time figure in the headline.
+  assert.equal(await msOf(cdp, "#saved"), sumOf(ALL, "without_ms") - sumOf(ALL, "with_ms"));
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#compare .pl")].map((l) => l.textContent)), ["Full", "Ran"]);
   const widths = await run(cdp, () => [...document.querySelectorAll("#compare .pf")].map((f) => Math.round(f.getBoundingClientRect().width)));
   assert.ok(widths[0] > widths[1] && widths[1] > 0, `common scale: ${widths}`);
-  assert.equal(await run(cdp, () => document.getElementById("cmp-cover").textContent),
-    `${fmtN(sumOf(PAGE1, "matched"))} of ${fmtN(sumOf(PAGE1, "matched") + sumOf(PAGE1, "unmatched"))} commands paired; ${PAGE1.length - compared(PAGE1).length} older runs left out`);
-  assert.match(await run(cdp, () => document.getElementById("cmp-pct").textContent), /^[0-9<>]+% of Full$/);
-  assert.equal(await exactOf(cdp, ".tally [data-metric='full-ms']"), sumOf(PAGE1, "without_ms"));
-  assert.equal(await exactOf(cdp, ".tally [data-metric='stooped-ms']"), sumOf(PAGE1, "with_ms"));
-  assert.equal(await exactOf(cdp, ".tally [data-metric='saved-ms']"), realized(PAGE1));
-  // No second time figure competes with Saved, and none of the older labels remain.
+  assert.equal(await textOf(cdp, "cmp-cover"),
+    `${fmtN(sumOf(ALL, "matched"))} of ${fmtN(sumOf(ALL, "matched") + sumOf(ALL, "unmatched"))} commands paired; ${ALL.length - compared(ALL).length} older runs left out`);
+  assert.match(await textOf(cdp, "cmp-pct"), /^[0-9<>]+% of Full$/);
+  const part = (key) => measured(ALL).reduce((a, r) => a + r.savings[key], 0);
+  for (const [metric, ms] of [["full-ms", sumOf(ALL, "without_ms")], ["ran-ms", sumOf(ALL, "with_ms")], ["saved-ms", realized(ALL)], ["stooped-ms", part("post_launch_ms")], ["not-launched-ms", part("planner_ms")]]) {
+    assert.equal(await exactOf(cdp, `.tally [data-metric='${metric}']`), ms, metric);
+  }
+  // No second time figure competes with Saved, and none of the older labels remain: what Stoop left out is stooped,
+  // and what ran is Ran, wherever a reader looks.
   assert.equal(await run(cdp, () => document.querySelectorAll("#tiles .big").length), 2);
-  assert.doesNotMatch(await run(cdp, () => document.getElementById("main").innerText), /without stoop|with stoop|time avoided/i);
-  // The words "before" and "after" no longer name what Stoop did.
-  assert.doesNotMatch(await run(cdp, () => document.getElementById("main").innerText), /\b(before|after) jobs\b/i);
-  // Every outside link is GitHub's, for this repository, or the stoop site; every other link stays on
-  // this repository's canonical path or in this page.
+  const said = await run(cdp, () => [...document.getElementById("main").children].filter((s) => s.id !== "method")
+    .flatMap((s) => [s.innerText, ...[...s.querySelectorAll("[title], [aria-label]")].map((n) => `${n.title ?? ""} ${n.getAttribute("aria-label") ?? ""}`)]).join(" "));
+  assert.doesNotMatch(said, /without stoop|with stoop|time avoided|\b(before|after) jobs\b/i);
+  assert.doesNotMatch(said, /\bskip(s|ped|ping)?\b/i);
+  assert.match(said, /Commands stooped/);
+  // Every outside link is GitHub's, for this repository, the stoop site, or one of the two pages the rates come from;
+  // every other link stays on this repository's canonical path or in this page.
+  const rates = ["https://namespace.so/pricing#shape-unit-minutes", "https://docs.github.com/en/billing/reference/actions-runner-pricing"];
   const hrefs = await run(cdp, () => [...document.querySelectorAll("a[href]")].map((a) => a.getAttribute("href")));
-  for (const href of hrefs) assert.ok(href.startsWith(`https://github.com/${REPO}/`) || href.startsWith("https://stoop.build/") || href === `https://github.com/${REPO}` || href.startsWith("#") || href === `/${REPO}` || href.startsWith(`/${REPO}/`), href);
+  for (const href of hrefs) {
+    assert.ok(href.startsWith(`https://github.com/${REPO}/`) || href.startsWith("https://stoop.build/") || rates.includes(href) || href === `https://github.com/${REPO}` || href.startsWith("#") || href === `/${REPO}` || href.startsWith(`/${REPO}/`), href);
+  }
+  for (const href of rates) assert.equal(hrefs.filter((h) => h === href).length, 1, href);
   assert.equal(hrefs.filter((h) => h.startsWith("/github/")).length, 0, "no link takes the prefixed form for an owner that does not need it");
   // Labels arrive as text, never markup.
+  assert.ok(paged(SORTED).includes(ALL[120]), "the run with hostile names is listed");
   assert.equal(await run(cdp, () => window.__pwned), undefined);
-  assert.equal(await run(cdp, () => document.querySelectorAll("img").length), 1);
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("img")].map((i) => i.parentElement.className)), ["plate", "perch"], "the page's own two pictures, and none from a label");
   assert.ok(await run(cdp, (h) => [...document.querySelectorAll("#rows .lab")].some((e) => e.textContent.includes(h)), HOSTILE));
   assert.equal(await run(cdp, () => document.getElementById("signout").hidden), true, "a public page offers no sign-out");
   await shot(cdp, "history-desktop");
 });
 
-test("filters change the figure, the statement, the charts and the ledger together", async () => {
-  const { cdp, problems, logged, requests } = await open(pages.history);
-  const expect = async (rows, label) => {
-    assert.equal(await exactOf(cdp, "#saved"), realized(rows), `${label}: figure`);
-    assert.equal(await exactOf(cdp, ".tally .total .amt"), realized(rows), `${label}: statement`);
-    assert.deepEqual((await keysShown(cdp)).sort(), rows.map(keyOf).sort(), `${label}: ledger`);
-    assert.equal(await run(cdp, () => document.querySelectorAll("#plot-runs .slot").length), rows.length, `${label}: chart`);
+test("a page of runs is one question whose answer takes the place of the last, and no total moves", async () => {
+  const { cdp, live, problems, logged, requests } = await openLive("history");
+  const link = (n) => `#ledger?page=${n}`;
+  assert.deepEqual(await pagerOf(cdp), [["Previous", null], ["Page 1", null], ...[2, 3, 4, 5, 6, 7].map((n) => [`Page ${n}`, link(n)]), ["Next", link(2)]]);
+  assert.deepEqual(await pagerOf(cdp, "pager-end"), await pagerOf(cdp), "the same steps below the list");
+  // Keep hold of everything drawn outside the run list, to tell afterwards that none of it was drawn again.
+  await run(cdp, () => {
+    window.__drawn = [...document.querySelectorAll("#top *, #overview *, #where *, #trend *, #pricing *, #worth *")].filter((n) => n.localName !== "option");
+    window.__words = window.__drawn.map((n) => n.textContent).join("|");
+  });
+  const still = async (label) => {
+    assert.deepEqual(await run(cdp, () => [window.__drawn.every((n) => n.isConnected), window.__drawn.map((n) => n.textContent).join("|") === window.__words]), [true, true], `${label}: nothing outside the runs changed`);
+    assert.equal(await exactOf(cdp, "#saved"), realized(ALL), label);
   };
+  const listed = async (n, label) => {
+    assert.deepEqual(await keysShown(cdp), paged(SORTED, n).map(keyOf), `${label}: page ${n} and nothing else`);
+    assert.equal(await run(cdp, () => document.querySelectorAll("#plot-runs .slot").length), paged(SORTED, n).length, `${label}: its chart`);
+    const from = (n - 1) * PAGE + 1;
+    assert.match(await textOf(cdp, "ledger-note"), new RegExp(`^Runs ${from} to ${from + paged(SORTED, n).length - 1} of 124, newest first\\.`), label);
+    assert.equal(await run(cdp, () => document.querySelector("#pager [aria-current='page']").textContent), `Page ${n}`, label);
+    await still(label);
+  };
+  const focus = () => run(cdp, () => [document.activeElement.dataset.go ?? document.activeElement.id, document.activeElement.closest("nav, section").id]);
+  const hand = await go(cdp, "next");
+  assert.deepEqual(live.asked(), ["page=2"]);
+  assert.equal(await run(cdp, () => location.hash), link(2));
+  await listed(2, "next");
+  assert.deepEqual(await focus(), ["next", "pager"], "the same step is ready to be taken again");
+  assert.equal(await stepAt(cdp, hand), "next", "and still under the pointer that took it");
+  await go(cdp, "page-7");
+  assert.deepEqual(live.asked(), ["page=2", "page=7"]);
+  await listed(7, "a page by its number");
+  assert.deepEqual((await pagerOf(cdp)).at(-1), ["Next", null], "nothing follows the last page");
+  // From below the list, the same step above it takes the focus, since the page moves up to the runs.
+  await go(cdp, "previous", "pager-end");
+  await listed(6, "previous, from below the list");
+  assert.deepEqual(await focus(), ["previous", "pager"]);
+  // The last page has no next step, so focus goes to the line that names the runs listed.
+  await go(cdp, "next");
+  await listed(7, "next, to the last page");
+  assert.deepEqual(await focus(), ["ledger-note", "ledger"]);
+  // Back undoes one page at a time, and each is asked for again, once.
+  for (const n of [6, 7, 2, 1]) {
+    await run(cdp, () => history.back());
+    await until(cdp, (p) => document.querySelector("#pager [aria-current='page']").textContent === `Page ${p}`, n);
+    await answered(cdp);
+    await listed(n, `back to page ${n}`);
+  }
+  assert.deepEqual(live.asked(), ["page=2", "page=7", "page=6", "page=7", "page=6", "page=7", "page=2", "page=1"]);
+  assert.equal((await flightOf(cdp)).most, 1, "never two questions at once");
+  assert.deepEqual([...new Set(live.wire.map((w) => w.method))], ["GET"]);
+  await clean(cdp, problems, logged, requests, live.allowed);
+});
+
+test("a page past the end is answered with the last one, and the address says so", async () => {
+  const { cdp, live, problems, logged, requests } = await openLive("history", { url: `${HISTORY}#ledger?page=99` });
+  await answered(cdp);
+  assert.deepEqual(live.asked(), ["page=99"]);
+  assert.deepEqual(await keysShown(cdp), paged(SORTED, 7).map(keyOf));
+  assert.equal(await run(cdp, () => location.hash), "#ledger?page=7");
+  await clean(cdp, problems, logged, requests, live.allowed);
+});
+
+test("a run published while the report is open is counted by the next answer, in every figure at once", async () => {
+  const rows = [NEWER, ...SORTED];
+  const { cdp, live } = await openLive("history", { rows });
+  await go(cdp, "next");
+  assert.deepEqual(await keysShown(cdp), paged(rows, 2).map(keyOf));
+  assert.equal(await exactOf(cdp, "#saved"), realized(rows));
+  assert.equal(await exactOf(cdp, ".tally .total .amt"), realized(rows));
+  assert.match(await textOf(cdp, "ledger-note"), /^Runs 21 to 40 of 125, newest first\./);
+  assert.match(await scopeOf(cdp), /^125 run attempts started /);
+  assert.deepEqual(live.asked(), ["page=2"]);
+});
+
+test("each filter is one question for the service, and its answer changes every figure and the list together", async () => {
+  const { cdp, live, problems, logged, requests } = await openLive("history");
+  const questions = [];
+  const expect = async (rows, question) => {
+    questions.push(question);
+    assert.deepEqual(live.asked(), questions);
+    assert.equal(await run(cdp, () => document.getElementById("saved").dataset.ms), measured(rows).length ? String(realized(rows)) : "", `${question}: figure`);
+    assert.equal(await microsOf(cdp, ".tally [data-metric='cost-usd-micros']"), costMicros(rows), `${question}: cost`);
+    assert.deepEqual(await keysShown(cdp), paged(rows).map(keyOf), `${question}: the first page of the ones that match, across everything kept`);
+    assert.equal(await run(cdp, () => document.querySelectorAll("#plot-runs .slot").length), Math.min(PAGE, rows.length), `${question}: chart`);
+    assert.match(await scopeOf(cdp), rows.length === ALL.length ? /^124 run attempts started / : new RegExp(`^${rows.length} of 124 run attempts match the filters, started `), question);
+  };
+  const of = (fn) => SORTED.filter(fn);
   await setField(cdp, "#f-source", "pull_request");
-  const prs = PAGE1.filter((r) => r.run.ref_kind === "pull_request");
-  await expect(prs, "pull requests");
-  assert.match(await run(cdp, () => document.getElementById("scope").textContent), new RegExp(`^${prs.length} of 84 loaded run attempts match the filters`));
-  assert.equal(await microsOf(cdp, "#cost"), costMicros(prs), "pull requests: cost");
+  await expect(of((r) => r.run.ref_kind === "pull_request"), "page=1&source=pull_request");
   await setField(cdp, "#f-source", "merge_queue");
-  await expect(PAGE1.filter((r) => r.run.ref_kind === "merge_queue"), "merge queue");
-  await setField(cdp, "#f-source", "all");
+  await expect(of((r) => r.run.ref_kind === "merge_queue"), "page=1&source=merge_queue");
+  // Filters hold together: the next one narrows what the last one left.
   await setField(cdp, "#f-workflow", "202");
-  await expect(PAGE1.filter((r) => r.run.workflow_id === 202), "workflow");
+  await expect(of((r) => r.run.ref_kind === "merge_queue" && r.run.workflow_id === 202), "page=1&source=merge_queue&workflow=202");
+  await setField(cdp, "#f-source", "all");
+  await expect(of((r) => r.run.workflow_id === 202), "page=1&workflow=202");
   await setField(cdp, "#f-workflow", "all");
-  const pr = PAGE1.find((r) => r.run.pr_number !== null).run.pr_number;
-  await setField(cdp, "#f-query", `#${pr}`);
-  await expect(PAGE1.filter((r) => r.run.pr_number === pr), "one pull request");
-  await setField(cdp, "#f-query", "main");
-  await expect(PAGE1.filter((r) => r.branch !== null && r.branch.toLowerCase().includes("main")), "branch text");
-  await setField(cdp, "#f-query", PAGE1[5].run.head_sha.slice(0, 8));
-  await expect([PAGE1[5]], "commit prefix");
-  await setField(cdp, "#f-query", "");
+  await expect(SORTED, "page=1");
   await setField(cdp, "#f-gaps", true);
-  const gappy = PAGE1.filter((r) => r.savings.unknown + r.savings.unverified + r.savings.conflicts + r.totals.partial + r.totals.unavailable + r.totals.pending > 0);
-  await expect(gappy, "evidence gaps");
+  await expect(of(gappy), "page=1&gaps=1");
   await setField(cdp, "#f-gaps", false);
+  await expect(SORTED, "page=1");
   await setField(cdp, "#f-unpriced", true);
-  const loose = PAGE1.filter((r) => r.comparison && r.cost.unpriced_ms > 0);
-  await expect(loose, "time not priced");
+  await expect(of((r) => isMeasured(r) && r.cost.unpriced_ms > 0), "page=1&unpriced=1");
   assert.equal(await run(cdp, () => location.hash), "#overview?unpriced=1");
+  await setField(cdp, "#f-unpriced", false);
+  await expect(SORTED, "page=1");
+  // Paging holds a filter, and a new choice starts from the first page of its own answer.
+  const pulls = of((r) => r.run.ref_kind === "pull_request");
+  assert.ok(pulls.length > PAGE);
+  await setField(cdp, "#f-source", "pull_request");
+  await expect(pulls, "page=1&source=pull_request");
+  await go(cdp, "next");
+  questions.push("page=2&source=pull_request");
+  assert.deepEqual(live.asked(), questions);
+  assert.deepEqual(await keysShown(cdp), paged(pulls, 2).map(keyOf));
   await press(cdp, "#f-clear");
-  await expect(PAGE1, "cleared");
-  await setField(cdp, "#f-query", "no-such-branch");
+  await answered(cdp);
+  await expect(SORTED, "page=1");
+  // Back undoes one choice at a time, whichever control made it.
+  const back = async (source, page) => {
+    await run(cdp, () => history.back());
+    await until(cdp, (s, p) => document.getElementById("f-source").value === s && document.querySelector("#pager [aria-current='page']").textContent === `Page ${p}`, source, page);
+    await answered(cdp);
+  };
+  await back("pull_request", 2);
+  assert.deepEqual(await keysShown(cdp), paged(pulls, 2).map(keyOf));
+  await back("pull_request", 1);
+  await back("all", 1);
+  assert.deepEqual(live.asked().slice(questions.length), ["page=2&source=pull_request", "page=1&source=pull_request", "page=1"]);
+  assert.equal(await exactOf(cdp, "#saved"), realized(ALL));
+  await clean(cdp, problems, logged, requests, live.allowed);
+});
+
+test("a search reaches every run kept, whichever page it is on, and travels in a header", async () => {
+  const { cdp, live, problems, logged, requests } = await openLive("history");
+  // A run far from the first page, by each thing a search can name.
+  const far = SORTED[70];
+  assert.ok(!paged(SORTED).includes(far));
+  for (const text of [far.run.head_sha.slice(0, 8), String(far.run.id), far.branch, `#${SORTED.find((r, i) => i > 60 && r.run.pr_number !== null).run.pr_number}`]) {
+    const want = searched(SORTED, text);
+    assert.ok(want.length > 0 && want.some((r) => !paged(SORTED).includes(r)), text);
+    await setField(cdp, "#f-query", text);
+    assert.deepEqual(await keysShown(cdp), paged(want).map(keyOf), text);
+    assert.equal(await run(cdp, () => document.getElementById("saved").dataset.ms), measured(want).length ? String(realized(want)) : "", text);
+    // The words are in the header and nowhere in the address asked, since they can name a private branch.
+    const last = live.wire.at(-1);
+    assert.equal(last.search, encodeURIComponent(text));
+    assert.equal(last.url, `${HISTORY}/data.json?view=report&page=1`);
+  }
+  assert.equal(live.wire.length, 4, "one question for each search");
+  // An empty search is the whole report again.
+  await setField(cdp, "#f-query", "");
+  assert.deepEqual(live.asked().slice(4), ["page=1"]);
+  assert.equal(live.wire.at(-1).search, null);
+  assert.deepEqual(await keysShown(cdp), paged(SORTED).map(keyOf));
+  // Characters an address cannot hold, and ones that mean something in it, arrive as they were typed.
+  await setField(cdp, "#f-query", "féature/+&=%20 日本");
+  assert.deepEqual(live.asked().slice(5), ["page=1 search:féature/+&=%20 日本"]);
+  assert.equal(await run(cdp, () => new URLSearchParams(location.hash.split("?")[1]).get("q")), "féature/+&=%20 日本");
+  // Nothing matches: the page says so, and shows no saving and no price rather than zeros.
   assert.equal(await run(cdp, () => document.getElementById("empty").hidden), false);
-  assert.equal(await exactOf(cdp, "#saved"), 0);
-  await clean(cdp, problems, logged, requests);
+  assert.deepEqual(await run(cdp, () => ["saved", "saved-note", "cost", "cost-note", "attention", "attention-note"].map((id) => document.getElementById(id).textContent)),
+    ["Not measured", "no run attempt matches the filters", "Not measured", "no run attempt matches the filters", "No runs", "no run attempt matches the filters"]);
+  assert.doesNotMatch(await run(cdp, () => ["top", "where", "trend", "pricing", "worth", "ledger"].map((id) => document.getElementById(id).innerText).join(" ")), /\b0 s\b|\$0\.00(?!\d)|\b0\s*kWh\b|\b0 jobs\b/);
+  assert.equal(await textOf(cdp, "ledger-note"), "No runs to list.");
+  await press(cdp, "#empty button");
+  await answered(cdp);
+  assert.deepEqual(await keysShown(cdp), paged(SORTED).map(keyOf));
+  assert.deepEqual(await run(cdp, () => document.activeElement.id), "ledger-note", "the button is gone, so focus goes to the line that names the runs");
+  await clean(cdp, problems, logged, requests, live.allowed);
+});
+
+test("typing asks for nothing until it is searched for, and keeps its place while an answer arrives", async () => {
+  const { cdp, live, problems } = await openLive("history", { hold: true });
+  const type = (text) => run(cdp, (t) => {
+    const q = document.getElementById("f-query");
+    q.focus();
+    q.value = t;
+    q.dispatchEvent(new Event("input", { bubbles: true }));
+  }, text);
+  const strong = () => run(cdp, () => document.getElementById("f-search").classList.contains("strong"));
+  assert.equal(await strong(), false);
+  // A question is on its way when the reader starts typing. Its answer leaves the field, the words and the caret alone.
+  await run(cdp, () => {
+    const box = document.getElementById("f-gaps");
+    box.checked = true;
+    box.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await type("feature");
+  await run(cdp, () => document.getElementById("f-query").setSelectionRange(2, 5));
+  assert.equal(await strong(), true, "the button that searches stands out while there is something to search for");
+  await run(cdp, () => window.__release());
+  await answered(cdp);
+  assert.deepEqual(await run(cdp, () => [document.activeElement.id, document.activeElement.value, document.activeElement.selectionStart, document.activeElement.selectionEnd]), ["f-query", "feature", 2, 5]);
+  assert.deepEqual(live.asked(), ["page=1&gaps=1"], "typing asked for nothing");
+  // Its button searches as Enter does, and holds the filter already there.
+  await press(cdp, "#f-search");
+  await answered(cdp);
+  assert.deepEqual(live.asked(), ["page=1&gaps=1", "page=1&gaps=1 search:feature"]);
+  assert.deepEqual(await keysShown(cdp), paged(searched(SORTED, "feature").filter(gappy)).map(keyOf));
+  assert.equal(await strong(), false);
+  // Searching for the same words again asks for nothing new.
+  await press(cdp, "#f-search");
+  await quiet(200);
+  assert.equal(live.wire.length, 2);
+  // The field's own cross empties it and reports a search of nothing.
+  await run(cdp, () => {
+    const q = document.getElementById("f-query");
+    q.value = "";
+    q.dispatchEvent(new Event("search", { bubbles: true }));
+  });
+  await answered(cdp);
+  assert.deepEqual(live.asked().slice(2), ["page=1&gaps=1"]);
+  assert.deepEqual(problems, []);
+});
+
+test("a search GitHub cannot fully answer lists what it knows, and says how many runs it could not check", async () => {
+  const { cdp, live, problems, logged, requests } = await openLive("unnamed");
+  const nameless = UNNAMED.filter((r) => r.branch === null);
+  assert.equal(nameless.length, 4);
+  // With no search there is nothing partial: every run counts, and only the branch breakdown says what it cannot split.
+  assert.equal(await run(cdp, () => document.getElementById("partial").hidden), true);
+  assert.equal(await exactOf(cdp, "#saved"), realized(ALL));
+  assert.match(await scopeOf(cdp), new RegExp(escapeRe(COVERAGE)));
+  assert.equal(await textOf(cdp, "branch-cover"), "GitHub gave a branch name for 120 of the 124 run attempts in view, so pushes without one are not on a line here.");
+  await setField(cdp, "#f-query", "main");
+  const want = searched(UNNAMED, "main");
+  assert.ok(want.length > 0);
+  assert.deepEqual(await keysShown(cdp), paged(want).map(keyOf), "the runs known to match are listed");
+  assert.equal(await textOf(cdp, "partial"), "Partial branch search. A search also looks in branch names, which GitHub gives the page as it is read. It gave none for 4 run attempts, so any of them may match and not be listed or counted here. Their reports are kept, and count again when the search is cleared.");
+  // Every block of totals says so too, in the place where it says how far it reaches.
+  const covers = await coversOf(cdp);
+  assert.deepEqual(covers.map(([block]) => block), ["overview", "where", "trend", "pricing", "worth"]);
+  for (const words of [await scopeOf(cdp), ...covers.map(([, w]) => w)]) assert.match(words, / Coverage: partial for this search\. 4 run attempts could not be checked by branch name and may be missing here\./);
+  assert.match(await run(cdp, () => document.querySelector("#filtered p").textContent), /^Filtered: “main”\. \d+ of 124 run attempts, a partial branch search\.$/);
+  await shot(cdp, "history-partial-search");
+  await press(cdp, "#filtered button");
+  await answered(cdp);
+  assert.equal(await run(cdp, () => document.getElementById("partial").hidden), true);
+  assert.match(await scopeOf(cdp), new RegExp(escapeRe(COVERAGE)));
+  await clean(cdp, problems, logged, requests, live.allowed);
+});
+
+test("the list is put in order by the service, by cost, by Saved and by date, either way round", async () => {
+  const { cdp, live, problems, logged, requests } = await openLive("history");
+  assert.equal(await run(cdp, () => document.querySelectorAll("#s-price, [id^='s-price']").length), 0, "the cost needs no input");
+  // Unknown is never in with the zeros: a run with nothing measured, or nothing priced, is below every other.
+  const worth = (r) => (isMeasured(r) && (r.cost.priced_ms > 0 || (r.savings.realized_ms === 0 && !r.savings.unknown)) ? r.cost.usd_micros : -1);
+  const saved = (r) => (isMeasured(r) ? r.savings.realized_ms : -1);
+  const by = (value, way) => SORTED.slice().sort((a, b) => way * (value(a) - value(b)) || newest(a, b));
+  const sorted = (col) => run(cdp, (c) => [...document.querySelectorAll("#runs th")].filter((th) => th.hasAttribute("aria-sort")).map((th) => [th.className, th.getAttribute("aria-sort")]).filter(([, v]) => v !== "none").concat([[c, document.getElementById("ledger-note").textContent]]), col);
+  for (const [key, question, rows, col, way, words] of [
+    ["cost", "page=1&sort=cost", by(worth, -1), "c-cost", "descending", "highest estimated cost first"],
+    ["cost", "page=1&sort=cost&dir=asc", by(worth, 1), "c-cost", "ascending", "lowest estimated cost first, after runs with none"],
+    ["saved", "page=1&sort=saved", by(saved, -1), "c-saved", "descending", "most saved first"],
+    ["saved", "page=1&sort=saved&dir=asc", by(saved, 1), "c-saved", "ascending", "least saved first, after runs not measured"],
+    ["started", "page=1", SORTED, "c-when", "descending", "newest first"],
+    ["started", "page=1&dir=asc", SORTED.slice().reverse(), "c-when", "ascending", "oldest first"],
+  ]) {
+    await press(cdp, `#runs .sort[data-sort='${key}']`);
+    await answered(cdp);
+    assert.equal(live.asked().at(-1), question);
+    assert.deepEqual(await keysShown(cdp), paged(rows).map(keyOf), question);
+    const [head, note] = await sorted(col);
+    assert.deepEqual(head, [col, way], question);
+    assert.ok(note[1].startsWith(`Runs 1 to 20 of 124, ${words}. `), note[1]);
+    assert.equal(await microsOf(cdp, "#cost"), costMicros(ALL), "order changes no total");
+    assert.equal(await run(cdp, () => document.activeElement.dataset.sort), key, "focus stays on the heading");
+  }
+  assert.equal(live.wire.length, 6);
+  // The next page is of the same order.
+  await go(cdp, "next");
+  assert.equal(live.asked().at(-1), "page=2&dir=asc");
+  assert.deepEqual(await keysShown(cdp), paged(SORTED.slice().reverse(), 2).map(keyOf));
+  await clean(cdp, problems, logged, requests, live.allowed);
 });
 
 test("the strip reaches every section and marks the one in view", async () => {
   const { cdp, problems, logged, requests } = await open(pages.history);
   assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#section-links a")].map((a) => [a.textContent, a.getAttribute("href")])), [
-    ["Overview", "#overview"], ["Where", "#where"], ["Over time", "#trend"], ["Runs", "#ledger"], ["Energy", "#worth"], ["How it's counted", "#method"],
+    ["Overview", "#overview"], ["Where", "#where"], ["Over time", "#trend"], ["Runs", "#ledger"], ["Cost", "#pricing"], ["Energy", "#worth"], ["How it's counted", "#method"],
   ]);
-  assert.equal(await run(cdp, () => document.getElementById("back").hidden), true, "the history page has no way back to itself");
+  assert.equal(await run(cdp, () => document.getElementById("back").hidden), true, "the report has no way back to itself");
   assert.equal(await run(cdp, () => document.getElementById("crumb-repo").getAttribute("aria-current")), "page");
-  for (const [id, label] of [["ledger", "Runs"], ["where", "Where"], ["trend", "Over time"]]) {
+  for (const [id, label] of [["ledger", "Runs"], ["where", "Where"], ["pricing", "Cost"], ["trend", "Over time"]]) {
     await press(cdp, `#section-links a[href='#${id}']`);
     await until(cdp, (s) => location.hash === `#${s}`, id);
     await until(cdp, (l) => document.querySelector("#section-links a[aria-current='true']")?.textContent === l, label);
@@ -965,71 +1360,76 @@ test("the strip reaches every section and marks the one in view", async () => {
     assert.equal(placed.strip, 0, `${id}: the strip stays at the top`);
     assert.ok(placed.below && placed.hit === id, `${id}: the heading sits under the strip, uncovered: ${JSON.stringify(placed)}`);
   }
+  // Moving through the report asks for nothing.
   await clean(cdp, problems, logged, requests);
 });
 
 test("a breakdown line opens only its runs, and Back undoes it", async () => {
-  const { cdp, problems, logged, requests } = await open(pages.history);
-  const queue = PAGE1.filter((r) => r.run.ref_kind === "merge_queue");
+  const { cdp, live, problems, logged, requests } = await openLive("history");
+  const queue = SORTED.filter((r) => r.run.ref_kind === "merge_queue");
   const lineOf = (sel, text) => run(cdp, (s, t) => {
     const a = [...document.querySelectorAll(`${s} a.drill`)].find((x) => x.textContent === t);
     const tr = a.closest("tr");
     return { href: a.getAttribute("href"), runs: tr.children[1].textContent, ms: Number(tr.querySelector("td:last-child .num").title.replace(/[^0-9]/g, "")) };
   }, sel, text);
-  // Every source line adds up from the rows, and the lines together make the total.
+  // Every source line adds up from all the runs kept, and the lines together make the total.
   let total = 0;
   for (const [kind, label] of [["pull_request", "Pull requests"], ["merge_queue", "Merge queue"], ["branch", "Branches"], ["tag", "Tags"], ["other", "Other"]]) {
-    const rows = PAGE1.filter((r) => r.run.ref_kind === kind);
-    if (!rows.length) continue;
+    const rows = ALL.filter((r) => r.run.ref_kind === kind);
+    if (!measured(rows).length) continue;
     const line = await lineOf("#by-source", label);
     assert.deepEqual(line, { href: `#ledger?source=${kind}`, runs: String(rows.length), ms: realized(rows) }, label);
     total += line.ms;
   }
-  assert.equal(total, realized(PAGE1));
+  assert.equal(total, realized(ALL));
   await press(cdp, "#by-source a[href='#ledger?source=merge_queue']");
-  await until(cdp, () => document.getElementById("f-source").value === "merge_queue");
-  assert.deepEqual((await keysShown(cdp)).sort(), queue.map(keyOf).sort());
+  await answered(cdp);
+  assert.equal(await run(cdp, () => document.getElementById("f-source").value), "merge_queue");
+  assert.deepEqual(await keysShown(cdp), paged(queue).map(keyOf));
   assert.equal(await exactOf(cdp, "#saved"), realized(queue));
   assert.equal(await exactOf(cdp, ".tally .total .amt"), realized(queue));
   assert.equal(await run(cdp, () => location.hash), "#ledger?source=merge_queue");
-  assert.equal(await run(cdp, () => document.querySelector("#filtered p").textContent), `Filtered: Merge queue. ${queue.length} of 84 loaded run attempts.`);
+  assert.equal(await run(cdp, () => document.querySelector("#filtered p").textContent), `Filtered: Merge queue. ${queue.length} of 124 run attempts.`);
+  // The link led to the runs, so focus follows it there, to the line that says which these are.
+  assert.equal(await run(cdp, () => document.activeElement.id), "ledger-note");
   // A workflow line from here keeps the source already held.
-  const wf = queue[0].run.workflow_id;
+  const wf = queue.find((r) => isMeasured(r)).run.workflow_id;
   const both = queue.filter((r) => r.run.workflow_id === wf);
   await press(cdp, `#by-workflow a[href='#ledger?source=merge_queue&workflow=${wf}']`);
-  await until(cdp, (w) => document.getElementById("f-workflow").value === w, String(wf));
-  assert.deepEqual((await keysShown(cdp)).sort(), both.map(keyOf).sort());
+  await answered(cdp);
+  assert.equal(await run(cdp, () => document.getElementById("f-workflow").value), String(wf));
+  assert.deepEqual(await keysShown(cdp), paged(both).map(keyOf));
   // Back undoes one step at a time, and Forward takes it again.
-  await run(cdp, () => history.back());
-  await until(cdp, () => document.getElementById("f-workflow").value === "all" && document.getElementById("f-source").value === "merge_queue");
+  const step = async (way, source, workflow) => {
+    await run(cdp, (w) => history[w](), way);
+    await until(cdp, (s, w) => document.getElementById("f-source").value === s && document.getElementById("f-workflow").value === w, source, workflow);
+    await answered(cdp);
+  };
+  await step("back", "merge_queue", "all");
   assert.equal(await exactOf(cdp, "#saved"), realized(queue));
-  await run(cdp, () => history.back());
-  await until(cdp, () => document.getElementById("f-source").value === "all");
-  assert.equal(await exactOf(cdp, "#saved"), realized(PAGE1));
+  await step("back", "all", "all");
+  assert.equal(await exactOf(cdp, "#saved"), realized(ALL));
   assert.equal(await run(cdp, () => document.getElementById("filtered").hidden), true);
-  await run(cdp, () => history.forward());
-  await until(cdp, () => document.getElementById("f-source").value === "merge_queue");
+  await step("forward", "merge_queue", "all");
   assert.equal(await exactOf(cdp, "#saved"), realized(queue));
   // The strip's own button clears every filter and keeps the reader where they are.
   await press(cdp, "#filtered button");
-  assert.equal(await exactOf(cdp, "#saved"), realized(PAGE1));
+  await answered(cdp);
+  assert.equal(await exactOf(cdp, "#saved"), realized(ALL));
   assert.equal(await run(cdp, () => location.hash), "#ledger");
-  assert.deepEqual(await keysShown(cdp), PAGE1.map(keyOf));
-  await clean(cdp, problems, logged, requests);
+  assert.deepEqual(await keysShown(cdp), paged(SORTED).map(keyOf));
+  assert.deepEqual(live.asked(), ["page=1&source=merge_queue", `page=1&source=merge_queue&workflow=${wf}`, "page=1&source=merge_queue", "page=1", "page=1&source=merge_queue", "page=1"], "one question for each step");
+  await clean(cdp, problems, logged, requests, live.allowed);
 });
 
-test("pull requests carry their merge queue runs into one line", async () => {
-  const { cdp, problems, logged, requests } = await open(pages.history);
-  const byPr = new Map();
-  for (const r of PAGE1) {
-    if (r.run.pr_number === null) continue;
-    byPr.set(r.run.pr_number, [...(byPr.get(r.run.pr_number) ?? []), r]);
-  }
+test("pull requests carry their merge queue runs into one line, and one step finds the rest of them on any page", async () => {
+  const { cdp, live, problems, logged, requests } = await openLive("history");
+  const byPr = Map.groupBy(SORTED.filter((r) => r.run.pr_number !== null), (r) => r.run.pr_number);
   const lines = await run(cdp, () => [...document.querySelectorAll("#by-pr tbody tr")].map((tr) => ({
     pr: tr.querySelector("a.drill").textContent, href: tr.querySelector("a.drill").getAttribute("href"), gh: tr.querySelector("a.ext").getAttribute("href"),
     runs: tr.children[1].textContent, ms: Number(tr.querySelector("td:last-child .num").title.replace(/[^0-9]/g, "")), sub: tr.querySelector("th .sub").textContent,
   })));
-  assert.equal(lines.length, Math.min(8, byPr.size));
+  assert.equal(lines.length, 8);
   for (const l of lines) {
     const n = Number(l.pr.slice(1));
     const rows = byPr.get(n);
@@ -1040,349 +1440,812 @@ test("pull requests carry their merge queue runs into one line", async () => {
     const queued = rows.filter((r) => r.run.ref_kind === "merge_queue").length;
     assert.match(l.sub, queued ? new RegExp(`, ${queued} merge queue runs?$`) : /^\d+ pull request runs?$/, l.pr);
   }
-  assert.deepEqual(lines.map((l) => l.ms), lines.map((l) => l.ms).slice().sort((a, b) => b - a), "most time avoided first");
-  assert.match(await run(cdp, () => document.querySelector("#by-pr .more-note")?.textContent ?? ""), byPr.size > 8 ? new RegExp(`^${byPr.size - 8} more in view`) : /^$/);
-  // The opened run names the rest of its pull request, queue runs included.
-  const pick = [...byPr.values()].find((rows) => rows.length > 1 && rows.some((r) => r.run.ref_kind === "merge_queue"));
-  assert.ok(pick, "the fixtures hold a pull request with a merge queue run");
+  assert.deepEqual(lines.map((l) => l.ms), lines.map((l) => l.ms).slice().sort((a, b) => b - a), "most saved first");
+  assert.equal(await run(cdp, () => document.querySelector("#by-pr .more-note").textContent), `${byPr.size - 8} more in view, with less saved or none measured.`);
+  // An opened run leads to the rest of its pull request, queue runs included, though other pages hold them.
+  const pick = [...byPr.values()].find((rows) => paged(SORTED).includes(rows[0]) && rows.some((r) => !paged(SORTED).includes(r)));
+  assert.ok(pick, "the fixtures hold a pull request with runs on the first page and on another");
   await press(cdp, `#rows tr.run[data-key="${keyOf(pick[0])}"] .toggle`);
-  const related = await run(cdp, () => document.querySelector("tr.detail .related").textContent);
-  assert.match(related, new RegExp(`Pull request #${pick[0].run.pr_number} has ${pick.length} run attempts loaded, \\d+ of them in the merge queue`));
-  // Its Saved covers only the attempts measured, and says so when that is not all of them.
-  const counted = measured(pick).length;
-  assert.match(related, !counted ? /, none of them measured\. / : counted < pick.length ? new RegExp(` saved between the ${counted} measured\\. `) : / saved between them\. /);
+  const n = pick[0].run.pr_number;
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("tr.detail .related a")].map((a) => [a.textContent, a.getAttribute("href")])), [
+    [`Every kept run of pull request #${n}, merge queue included`, `#ledger?q=%23${n}`], [`Every kept attempt of run ${pick[0].run.id}`, `#ledger?q=${pick[0].run.id}`],
+  ]);
+  assert.equal(live.wire.length, 0, "opening a run asks for nothing");
   await press(cdp, "tr.detail .related a.drill");
-  await until(cdp, (n) => document.getElementById("f-query").value === `#${n}`, pick[0].run.pr_number);
-  assert.deepEqual((await keysShown(cdp)).sort(), pick.map(keyOf).sort());
-  await clean(cdp, problems, logged, requests);
-  await run(cdp, () => window.scrollTo(0, document.getElementById("where").offsetTop));
+  await answered(cdp);
+  assert.deepEqual(live.asked(), [`page=1 search:#${n}`]);
+  const found = searched(SORTED, `#${n}`);
+  assert.ok(pick.every((r) => found.includes(r)));
+  assert.deepEqual(await keysShown(cdp), paged(found).map(keyOf));
+  await clean(cdp, problems, logged, requests, live.allowed);
 });
 
-test("an address with filters in its fragment opens filtered, at its section", async () => {
-  const want = PAGE1.filter((r) => r.run.ref_kind === "pull_request" && r.savings.unknown + r.savings.unverified + r.savings.conflicts + r.totals.partial + r.totals.unavailable + r.totals.pending > 0);
-  const { cdp, problems, logged, requests } = await open(pages.history, `${HISTORY}#ledger?source=pull_request&gaps=1`);
-  assert.deepEqual(await run(cdp, () => [document.getElementById("f-source").value, document.getElementById("f-gaps").checked]), ["pull_request", true]);
-  assert.deepEqual((await keysShown(cdp)).sort(), want.map(keyOf).sort());
+test("an address with a choice in its fragment asks for it once, and says so while it waits", async () => {
+  const want = SORTED.filter((r) => r.run.ref_kind === "pull_request" && gappy(r));
+  const { cdp, live, problems, logged, requests } = await openLive("history", { url: `${HISTORY}#ledger?source=pull_request&gaps=1`, hold: true });
+  // Until the answer comes, the figures drawn are the whole report's and say so, while the controls show what was asked.
+  assert.deepEqual(await run(cdp, () => [document.getElementById("f-source").value, document.getElementById("f-gaps").checked, document.getElementById("main").dataset.asking]), ["pull_request", true, "all"]);
+  assert.equal(await exactOf(cdp, "#saved"), realized(ALL));
+  assert.match(await scopeOf(cdp), new RegExp(escapeRe(NO_FILTERS)));
+  assert.deepEqual(await run(cdp, () => ["top", "ledger"].map((id) => document.getElementById(id).getAttribute("aria-busy"))), ["true", "true"]);
+  assert.equal(await textOf(cdp, "said"), "Loading the report with those filters.");
+  await run(cdp, () => window.__release());
+  await answered(cdp);
+  assert.deepEqual(live.asked(), ["page=1&source=pull_request&gaps=1"]);
+  assert.deepEqual(await keysShown(cdp), paged(want).map(keyOf));
   assert.equal(await exactOf(cdp, "#saved"), realized(want));
+  assert.deepEqual(await run(cdp, () => ["top", "ledger"].map((id) => document.getElementById(id).getAttribute("aria-busy"))), ["false", "false"]);
+  assert.equal(await textOf(cdp, "said"), `Runs 1 to ${Math.min(PAGE, want.length)} of ${want.length}, filtered: Pull requests, with evidence gaps.`);
   // The section stops just below the strip, which now names the filters, with its heading uncovered.
   await until(cdp, () => {
-    const gap = document.querySelector("#ledger h2").getBoundingClientRect().top - document.getElementById("sections").getBoundingClientRect().bottom;
+    const gap = document.querySelector("#ledger h2").getBoundingClientRect().top - document.getElementById("strip").getBoundingClientRect().bottom;
     return gap >= 0 && gap < 90;
   });
-  // Values outside the closed lists are dropped, never shown or matched.
-  const odd = await open(pages.history, `${HISTORY}#ledger?source=%3Cb%3E&workflow=abc`);
+  await clean(cdp, problems, logged, requests, live.allowed);
+  // A link kept from before the pages were numbered still finds its pull request.
+  const pr = SORTED.find((r) => r.run.pr_number !== null).run.pr_number;
+  const old = await openLive("history", { url: `${HISTORY}#ledger?q=%23${pr}` });
+  await answered(old.cdp);
+  assert.deepEqual(old.live.asked(), [`page=1 search:#${pr}`]);
+  assert.deepEqual(await keysShown(old.cdp), paged(searched(SORTED, `#${pr}`)).map(keyOf));
+  // Values outside the closed lists are dropped, so what is left is the report as it opens, and nothing is asked for.
+  const odd = await open(pages.history, `${HISTORY}#ledger?source=%3Cb%3E&workflow=abc&page=0&sort=jobs&dir=up`);
   assert.deepEqual(await run(odd.cdp, () => [document.getElementById("f-source").value, document.getElementById("f-workflow").value]), ["all", "all"]);
-  assert.equal(await exactOf(odd.cdp, "#saved"), realized(PAGE1));
-  await clean(cdp, problems, logged, requests);
+  assert.equal(await exactOf(odd.cdp, "#saved"), realized(ALL));
+  await clean(odd.cdp, odd.problems, odd.logged, odd.requests);
+  // A workflow with no kept run is still named by the control that holds it.
+  const none = await openLive("history", { url: `${HISTORY}#ledger?workflow=999` });
+  await answered(none.cdp);
+  assert.deepEqual(await run(none.cdp, () => [document.getElementById("f-workflow").value, document.getElementById("f-workflow").selectedOptions[0].textContent]), ["999", "Workflow 999 (no kept runs)"]);
+  assert.match(await scopeOf(none.cdp), /^No run attempt matches the filters\. 124 run attempts are kept\. Filters: workflow 999\. /);
 });
 
-test("an owner named like the service's own paths keeps the /github prefix in every link", async () => {
-  const { cdp, problems, logged, requests } = await open(pages.reserved, RESERVED);
-  await clean(cdp, problems, logged, requests);
-  const own = await run(cdp, () => [...document.querySelectorAll("a[href^='/']")].map((a) => a.getAttribute("href")));
-  assert.ok(own.length > 12, own.join(" "));
-  for (const href of own) assert.ok(href === `/github/${RESERVED_REPO}` || href.startsWith(`/github/${RESERVED_REPO}/`), href);
-  const r = PAGE1[3];
-  assert.equal(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .c-run > a`).getAttribute("href"), keyOf(r)), `/github/${RESERVED_REPO}/runs/${r.run.id}/attempts/${r.run.attempt}`);
-  assert.ok(pages.reserved.html.includes(`<a href="/github/${RESERVED_REPO}/data.json">JSON</a>`), "the no-script link names the same path");
-  const page = await open(pages.reservedRun, `${RESERVED}/runs/${r.run.id}/attempts/${r.run.attempt}`);
-  assert.equal(await run(page.cdp, () => document.getElementById("back").getAttribute("href")), `/github/${RESERVED_REPO}`);
-  assert.equal(await run(page.cdp, () => document.getElementById("attempt").hidden), false);
-  assert.equal(await exactOf(page.cdp, "#saved"), r.savings.realized_ms);
-  await clean(page.cdp, page.problems, page.logged, page.requests);
-});
-
-test("older pages load by themselves through data.json, and each attempt counts once", async () => {
-  const asked = [];
-  const answer = (request) => {
-    asked.push(request);
-    if (request.url === `${HISTORY}/data.json?before=${encodeURIComponent(NEXT)}`) return json(page(PAGE2, null));
-    return null;
-  };
-  const { cdp, problems, logged, requests } = await open(pages.history, HISTORY, DESKTOP, { answer });
-  await until(cdp, () => document.querySelectorAll("#rows tr.run").length === 124);
-  const everything = unique([...PAGE1, ...PAGE2]);
-  assert.equal(everything.length, 124);
-  assert.equal(await exactOf(cdp, "#saved"), realized(everything));
-  // Energy and carbon follow every page loaded.
-  const s = await sumsOf(cdp);
-  assert.ok(realized(everything) !== realized(PAGE1));
-  assert.deepEqual([s.Energy[0], s.Carbon[0]], [kwhText(kwhOf(realized(everything))), co2Text(kwhOf(realized(everything)) * GRID_G)]);
-  assert.equal(await run(cdp, () => document.querySelector("#coverage button")), null, "no more pages to load");
-  assert.equal(await coverageOf(cdp), `124 run attempts loaded, newest first. ${BACK_TO_OLDEST} Newest page as JSON`);
-  assert.equal(asked.length, 1);
-  assert.equal(asked[0].method, "GET");
-  // The older rows' missing workflow names fall back to the name the newer rows carry.
-  const nightly = await run(cdp, () => [...document.querySelectorAll("#f-workflow option")].map((o) => o.textContent));
-  assert.ok(nightly.includes("Nightly checks"), nightly.join(" | "));
-  await clean(cdp, problems, logged, requests, [`${HISTORY}/data.json`]);
-});
-
-test("every older page loads on its own, one request at a time, and the headline says how far back it loaded, with the exact count", async () => {
-  const asked = [];
-  const answer = (request) => {
-    const i = chainIndex(request.url);
-    if (i < 1) return null;
-    asked.push(i);
-    return json(chainPage(i));
-  };
-  // The first older request waits inside the page, so the headline can be read while loading is under way.
-  const { cdp, problems, logged, requests } = await open(pages.paged, HISTORY, DESKTOP, { answer, hold: true });
-  await quiet();
-  assert.deepEqual(await flightOf(cdp), { now: 1, most: 1, asked: [`${PATH}/data.json?before=p1`] }, "one request, and no second while it is in flight");
-  assert.match(await scopeOf(cdp), /^20 run attempts started from .+ \(UTC\)\. No filters: all branches and workflows\. Coverage: partial: older attempts not loaded\. Gross: /);
-  assert.deepEqual(await buttonsOf(cdp), ["Loading older runs…"]);
-  assert.equal(await run(cdp, () => document.querySelector("#coverage button").disabled), true);
-  assert.equal(await exactOf(cdp, "#saved"), realized(CHAIN[0]));
-  assert.equal(await run(cdp, () => document.getElementById("saved-note").textContent), "Saved, gross");
-  assert.doesNotMatch(await wordsOf(cdp), NET);
-  await shot(cdp, "history-loading");
-  await run(cdp, () => window.__release());
-  await oldestReached(cdp);
-  await quiet();
-  assert.deepEqual(asked, [1, 2, 3, 4, 5, 6], "each older page once, in order");
-  assert.deepEqual(await flightOf(cdp), { now: 0, most: 1, asked: [1, 2, 3, 4, 5, 6].map((i) => `${PATH}/data.json?before=p${i}`) }, "never two requests at once");
-  assert.match(await scopeOf(cdp), new RegExp(`^124 run attempts started from .+ to .+ 2026 \\(UTC\\)\\. No filters: all branches and workflows\\. ${escapeRe(OLDEST)} Gross: Stoop's own checking, restoring and replay time is not taken off\\.`));
-  // Every block of totals carries the same statement of what it covers, and the headline says it first.
-  const covers = await coversOf(cdp);
-  assert.deepEqual(covers.map(([block]) => block), ["statement", "where", "trend", "worth"]);
-  assert.ok(covers.every(([, words]) => words === covers[0][1]), JSON.stringify(covers));
-  assert.match(covers[0][1], new RegExp(`^124 run attempts started from .+ to .+ 2026 \\(UTC\\)\\. No filters: all branches and workflows\\. ${escapeRe(OLDEST)}$`));
-  assert.ok((await scopeOf(cdp)).startsWith(covers[0][1]));
-  // Nothing says complete, and nothing says every attempt: only how far back it loaded, and what that cannot promise.
-  assert.doesNotMatch(await wordsOf(cdp), /every attempt the report keeps|Coverage: complete|complete, every/i);
-  assert.equal(await exactOf(cdp, "#saved"), realized(ALL), "the headline totals the attempts loaded to the oldest page");
-  assert.equal(await exactOf(cdp, ".tally .total .amt"), realized(ALL));
-  assert.deepEqual((await keysShown(cdp)).sort(), ALL.map(keyOf).sort());
-  assert.equal(await run(cdp, () => document.querySelectorAll("#coverage button").length), 0, "nothing is left to load");
-  assert.equal(await coverageOf(cdp), `124 run attempts loaded, newest first. ${BACK_TO_OLDEST} Newest page as JSON`);
-  // The oldest page was reached, so the last 30 UTC days show: the attempts that started on those dates, counted
-  // only where a command has both timings, with how many that is and how many were left out.
-  const inside = ALL.filter((r) => Math.floor(r.run.started_at / 86400) >= FIRST && Math.floor(r.run.started_at / 86400) <= TODAY);
-  const paired = inside.filter((r) => r.comparison && r.comparison.matched > 0);
-  assert.ok(paired.length > 0 && paired.length < inside.length && inside.length < ALL.length, "the fixtures start before the window, and inside it with and without timings");
-  assert.equal(await msOf(cdp, "#window-saved"), realized(paired));
-  const figure = await run(cdp, () => document.getElementById("window-saved").textContent);
-  const left = inside.length - paired.length;
-  assert.equal((await windowLines(cdp))[0], `Last 30 UTC days, from 21 Nov to 20 Dec 2026: ${figure} saved, gross, from ${paired.length} of ${inside.length} run attempts; ${left} ${left === 1 ? "has" : "have"} no command with both timings and ${left === 1 ? "is" : "are"} left out. No filters: all branches and workflows.`);
-  assert.doesNotMatch(await wordsOf(cdp), NET);
-  await clean(cdp, problems, logged, requests, [`${HISTORY}/data.json`]);
-  await shot(cdp, "history-oldest-page");
-});
-
-test("the headline names the filters it covers, and says how far back the pages are loaded", async () => {
-  const { cdp, problems, logged, requests } = await open(pages.history);
-  assert.match(await scopeOf(cdp), /^84 run attempts started from .+ \(UTC\)\. No filters: all branches and workflows\. Coverage: partial: older attempts not loaded\. Gross: /);
-  await setField(cdp, "#f-source", "pull_request");
-  const prs = PAGE1.filter((r) => r.run.ref_kind === "pull_request");
-  assert.match(await scopeOf(cdp), new RegExp(`^${prs.length} of 84 loaded run attempts match the filters, started from .+ \\(UTC\\)\\. Filters: Pull requests\\. Coverage: partial: older attempts not loaded\\.`));
-  await setField(cdp, "#f-workflow", "101");
-  await setField(cdp, "#f-query", "feature");
-  const some = prs.filter((r) => r.run.workflow_id === 101 && r.branch !== null && r.branch.toLowerCase().includes("feature"));
-  assert.ok(some.length > 0 && some.length < prs.length);
-  assert.match(await scopeOf(cdp), new RegExp(`^${some.length} of 84 loaded run attempts match the filters, started .+ \\(UTC\\)\\. Filters: Pull requests, workflow CI, “feature”\\. Coverage: partial: older attempts not loaded\\. Gross: `));
-  // The blocks of totals below say the same: which attempts, under which filters, and that more is unloaded.
-  const covers = await coversOf(cdp);
-  assert.equal(covers.length, 4);
-  assert.ok(covers.every(([, words]) => words === covers[0][1]), JSON.stringify(covers));
-  assert.match(covers[0][1], new RegExp(`^${some.length} of 84 loaded run attempts match the filters, started .+ \\(UTC\\)\\. Filters: Pull requests, workflow CI, “feature”\\. Coverage: partial: older attempts not loaded\\.$`));
-  // With nothing matching, it still says what was asked for, and how much is loaded.
-  await setField(cdp, "#f-query", "no-such-branch");
-  assert.equal(await scopeOf(cdp), "No loaded run attempt matches the filters. 84 run attempts are loaded. Filters: Pull requests, workflow CI, “no-such-branch”. Coverage: partial: older attempts not loaded.");
-  assert.doesNotMatch(await wordsOf(cdp), NET);
-  await press(cdp, "#f-clear");
-  assert.match(await scopeOf(cdp), /^84 run attempts started from .+\. No filters: all branches and workflows\. Coverage: partial/);
-  await clean(cdp, problems, logged, requests);
-});
-
-test("an expired session, a bad page or a failure stops the loading and leaves the totals as they were", async () => {
-  for (const [reply, text, button] of [
-    [plain(401, "Unauthorized"), /Your session ended\. Sign in again/, "Load older runs"],
-    [json(page([{ ...PAGE2[0], job_names: ["build"] }], null)), /did not match the expected format/, "Try again"],
-    [plain(503, "unavailable"), /server answered 503/, "Try again"],
-    [null, /could not be loaded\. Check the connection and try again\./, "Try again"],
+test("a question that fails leaves everything as it was, says why, and is asked again only when the reader says so", async () => {
+  const broken = report(ALL, { page: 2 });
+  const refuse = (status) => ({ status, headers: { "content-type": "text/plain" }, body: "no" });
+  const ok = (body) => ({ status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  for (const [what, reply, why] of [
+    ["a lost connection", null, "the connection failed. Check it, then try again."],
+    ["a limit", refuse(429), "the server answered 429, too many requests for now. Wait a little, then try again."],
+    ["a server error", refuse(503), "the server answered 503."],
+    ["a history that changed under the question", refuse(409), "the report changed while it was being read."],
+    ["a refusal", refuse(400), "the service refused what was asked for."],
+    ["a report no longer there", refuse(404), "the server answered 404. The report may have been withdrawn, or your access to it may have ended."],
+    ["an answer that is not data", { status: 200, headers: { "content-type": "text/html" }, body: "<p>hello</p>" }, "the answer did not match the expected format."],
+    ["a record outside the shape", ok({ ...broken, rows: [{ ...broken.rows[0], job_names: ["build"] }, ...broken.rows.slice(1)] }), "the answer did not match the expected format."],
+    ["an answer to another question", ok(report(ALL, { page: 2, source: "branch" })), "the answer did not match the expected format."],
+    ["another repository's answer", ok({ ...broken, repo: "example/gadgets" }), "the answer did not match the expected format."],
+    ["the older shape, from an older service", ok({ schema: "stoop.hosted.history/1", repo: REPO, mode: "public", rows: broken.rows, next: null }), "the answer did not match the expected format."],
+    ["totals that do not add up", ok({ ...broken, summary: { ...broken.summary, all: { ...broken.summary.all, realized: broken.summary.all.realized + 1 } } }), "the answer did not match the expected format."],
   ]) {
-    const asked = [];
-    const answer = (request) => {
-      if (!request.url.includes("/data.json")) return null;
-      asked.push(request.url);
-      return reply;
-    };
-    const { cdp, problems, requests } = await open(pages.history, HISTORY, DESKTOP, { answer });
-    await until(cdp, (s) => new RegExp(s).test(document.getElementById("coverage").textContent), text.source);
+    const { cdp, live, problems, logged, requests } = await openLive("history", { reply: (n) => (n <= 2 ? reply : undefined) });
+    const before = await run(cdp, () => ["top", "overview", "where", "trend", "ledger", "pricing", "worth"].map((id) => document.getElementById(id).textContent));
+    const hand = await go(cdp, "next");
     await quiet(200);
-    assert.deepEqual(asked, [`${HISTORY}/data.json?before=${encodeURIComponent(NEXT)}`], "asked once, and never again by itself");
-    assert.equal(await exactOf(cdp, "#saved"), realized(PAGE1));
-    assert.equal(await run(cdp, () => document.querySelectorAll("#rows tr.run").length), 84);
-    assert.deepEqual(await buttonsOf(cdp), [button], "the existing button stays");
-    assert.match(await scopeOf(cdp), /Coverage: partial: older attempts not loaded\./);
-    if (reply?.status === 401) {
-      assert.equal(await run(cdp, () => document.querySelector("#coverage a[href^='/auth/login']").getAttribute("href")), `/auth/login?return=${encodeURIComponent(PATH)}`);
-      assert.equal(await run(cdp, () => location.pathname), PATH, "the page never sends itself to sign in");
-      assert.deepEqual(requests.filter((r) => r.url.includes("/auth/login")), [], "and never asks for the sign-in page");
-    }
-    assert.deepEqual(problems, []);
+    assert.deepEqual(live.asked(), ["page=2"], `${what}: asked once, and never again by itself`);
+    assert.deepEqual(await noticeOf(cdp), { words: `Page 2 of the runs could not be loaded: ${why} What is shown is as it was.`, act: "Try again", href: null }, what);
+    assert.deepEqual(await run(cdp, () => ["top", "overview", "where", "trend", "ledger", "pricing", "worth"].map((id) => document.getElementById(id).textContent)), before, `${what}: nothing drawn changed`);
+    assert.deepEqual(await run(cdp, () => [document.activeElement.dataset.go, document.getElementById("main").dataset.asking ?? null]), ["next", null], what);
+    // The notice moved nothing under the pointer either: pressed again there, it is the same step, not a run in the chart.
+    assert.equal(await stepAt(cdp, hand), "next", `${what}: the step is where it was`);
+    // Asked again, it fails again: the button stays under the reader's hand.
+    await run(cdp, () => document.querySelector("#notice button").focus());
+    await key(cdp, "Enter");
+    await answered(cdp);
+    assert.deepEqual(live.asked(), ["page=2", "page=2"], what);
+    assert.equal(await run(cdp, () => document.activeElement.textContent), "Try again", `${what}: focus is still on the button`);
+    // The third time it is answered, and the notice goes.
+    await key(cdp, "Enter");
+    await answered(cdp);
+    assert.deepEqual(live.asked(), ["page=2", "page=2", "page=2"], what);
+    assert.equal(await noticeOf(cdp), null, what);
+    assert.deepEqual(await keysShown(cdp), paged(SORTED, 2).map(keyOf), what);
+    assert.equal(await run(cdp, () => document.activeElement.closest("#strip, #ledger") !== null), true, `${what}: focus did not fall off the page`);
+    // The browser logs a lost connection as refused, a word the policy check takes for its own, so it is left out here.
+    await clean(cdp, problems, logged.filter((l) => !/ERR_CONNECTION_REFUSED/.test(l)), requests, live.allowed);
   }
 });
 
-test("a refused cursor stops the loading at once, and Reload takes the newest page and loads on from it without mixing reads", async () => {
-  const asked = [];
-  const state = { refuse: true };
-  const answer = (request) => {
-    if (request.url === `${HISTORY}/data.json`) {
-      asked.push(0);
-      return json(FRESH_CHAIN);
-    }
-    const i = chainIndex(request.url);
-    if (i < 1) return null;
-    asked.push(i);
-    return i === 3 && state.refuse ? plain(400, "Bad Request") : json(chainPage(i));
-  };
-  const { cdp, problems, logged, requests } = await open(pages.paged, HISTORY, DESKTOP, { answer });
-  await until(cdp, () => /can no longer continue from where this page left off/.test(document.getElementById("coverage").textContent));
-  await quiet();
-  assert.deepEqual(asked, [1, 2, 3], "the refused page is asked for once, and nothing retries");
-  const held = CHAIN.slice(0, 3).flat();
-  assert.deepEqual((await keysShown(cdp)).sort(), held.map(keyOf).sort(), "what was loaded stays");
-  assert.equal(await exactOf(cdp, "#saved"), realized(held), "the totals stay as they were");
-  assert.match(await scopeOf(cdp), /Coverage: partial: older attempts not loaded\./);
-  assert.deepEqual(await buttonsOf(cdp), ["Reload from the newest runs"], "the stale cursor is not offered again");
-  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#more button")].map((b) => b.textContent)), ["Reload from the newest runs"]);
-  assert.doesNotMatch(await wordsOf(cdp), NET);
-  await run(cdp, () => window.scrollTo(0, 0));
-  await shot(cdp, "history-cursor-refused");
-  // Reload starts again from the newest page, and older pages follow from it.
-  state.refuse = false;
-  await press(cdp, "#coverage button");
-  await oldestReached(cdp);
-  await quiet();
-  assert.deepEqual(asked, [1, 2, 3, 0, 1, 2, 3, 4, 5, 6]);
-  const fresh = [NEWER, ...CHAIN[0].slice(0, 19), ...CHAIN.slice(1).flat()];
-  assert.deepEqual((await keysShown(cdp)).sort(), fresh.map(keyOf).sort(), "only the new read is held");
-  assert.ok(!(await keysShown(cdp)).includes(keyOf(CHAIN[0][19])), "nothing from the read before the cursor went stale");
-  assert.equal(await exactOf(cdp, "#saved"), realized(fresh));
-  assert.equal((await flightOf(cdp)).most, 1);
-  await clean(cdp, problems, logged, requests, [`${HISTORY}/data.json`]);
-});
-
-test("a 429 stops the loading where it is, and the button asks again from there", async () => {
-  const asked = [];
-  const state = { limited: true };
-  const answer = (request) => {
-    const i = chainIndex(request.url);
-    if (i < 1) return null;
-    asked.push(i);
-    return i === 3 && state.limited ? plain(429, "Too Many Requests") : json(chainPage(i));
-  };
-  const { cdp, problems, logged, requests } = await open(pages.paged, HISTORY, DESKTOP, { answer });
-  await until(cdp, () => /the server answered 429/.test(document.getElementById("coverage").textContent));
-  await quiet();
-  assert.deepEqual(asked, [1, 2, 3], "the limited page is asked for once, and nothing retries");
-  const held = CHAIN.slice(0, 3).flat();
-  assert.equal(await exactOf(cdp, "#saved"), realized(held));
-  assert.deepEqual((await keysShown(cdp)).sort(), held.map(keyOf).sort());
-  assert.match(await coverageOf(cdp), /The older runs could not be loaded: the server answered 429\./);
-  assert.deepEqual(await buttonsOf(cdp), ["Try again"], "the existing button stays");
-  assert.match(await scopeOf(cdp), /Coverage: partial: older attempts not loaded\./);
-  assert.equal(await run(cdp, () => location.pathname), PATH, "the page stays where it is");
-  assert.doesNotMatch(await wordsOf(cdp), NET);
-  await run(cdp, () => window.scrollTo(0, 0));
-  await shot(cdp, "history-limited");
-  // Asking again goes on from the same page, to the end.
-  state.limited = false;
-  await press(cdp, "#coverage button");
-  await oldestReached(cdp);
-  await quiet();
-  assert.deepEqual(asked, [1, 2, 3, 3, 4, 5, 6]);
+test("a session that ended offers the way back in, and the page never sends itself there", async () => {
+  const { cdp, live, problems, requests } = await openLive("history", { reply: () => plain(401, "Unauthorized") });
+  await setField(cdp, "#f-source", "merge_queue");
+  assert.deepEqual(await noticeOf(cdp), {
+    words: "The report with those filters could not be loaded: your session ended. What is shown is as it was.", act: "Sign in again", href: `/auth/login?return=${encodeURIComponent(PATH)}`,
+  });
+  // The controls go back to what is drawn, since that is what the figures are of.
+  assert.equal(await run(cdp, () => document.getElementById("f-source").value), "all");
   assert.equal(await exactOf(cdp, "#saved"), realized(ALL));
-  assert.equal((await flightOf(cdp)).most, 1);
-  await clean(cdp, problems, logged, requests, [`${HISTORY}/data.json`]);
+  assert.equal(await run(cdp, () => location.pathname), PATH);
+  assert.deepEqual(requests.filter((r) => r.url.includes("/auth/login")), []);
+  assert.equal(live.wire.length, 1);
+  assert.deepEqual(problems, []);
+  await run(cdp, () => window.scrollTo(0, document.getElementById("overview").offsetTop));
+  await shot(cdp, "history-signed-out");
 });
 
-test("a failure that may pass keeps the cursor, and the button tries the same page again", async () => {
-  const replies = [null, plain(503, "unavailable"), json(page(PAGE2, null))];
-  const asked = [];
-  const answer = (request) => {
-    if (!request.url.startsWith(`${HISTORY}/data.json`)) return null;
-    asked.push(request.url);
-    return replies[asked.length - 1] ?? null;
-  };
-  const { cdp, problems } = await open(pages.history, HISTORY, DESKTOP, { answer });
-  await until(cdp, () => /could not be loaded\. Check the connection and try again\./.test(document.getElementById("coverage").textContent));
-  assert.equal(await exactOf(cdp, "#saved"), realized(PAGE1));
-  assert.match(await coverageOf(cdp), /Try again/);
-  await press(cdp, "#coverage button");
-  await until(cdp, () => /server answered 503\./.test(document.getElementById("coverage").textContent));
-  assert.equal(await exactOf(cdp, "#saved"), realized(PAGE1));
-  await press(cdp, "#coverage button");
-  await until(cdp, () => document.querySelectorAll("#rows tr.run").length === 124);
-  assert.equal(await exactOf(cdp, "#saved"), realized(unique([...PAGE1, ...PAGE2])));
-  assert.deepEqual(asked, Array(3).fill(`${HISTORY}/data.json?before=${encodeURIComponent(NEXT)}`));
-  assert.doesNotMatch(await coverageOf(cdp), /Try again|could not be loaded/);
+test("a failed search keeps its words, and a failed choice can be chosen again or left", async () => {
+  const { cdp, live, problems } = await openLive("history", { reply: (n) => (n === 1 || n === 3 ? plain(503, "unavailable") : undefined) });
+  await setField(cdp, "#f-query", "feature");
+  assert.equal(await run(cdp, () => document.getElementById("f-query").value), "feature", "the words are still there to search for");
+  assert.match((await noticeOf(cdp)).words, /^The report with those filters could not be loaded: the server answered 503\./);
+  const depth = await run(cdp, () => history.length);
+  await key(cdp, "Enter");
+  await answered(cdp);
+  assert.deepEqual(live.asked(), ["page=1 search:feature", "page=1 search:feature"]);
+  assert.equal(await noticeOf(cdp), null);
+  assert.deepEqual(await keysShown(cdp), paged(searched(SORTED, "feature")).map(keyOf));
+  assert.equal(await run(cdp, () => history.length), depth, "trying the same choice again adds no step for Back");
+  // Left alone, a failed page is forgotten as soon as the reader goes elsewhere in the report.
+  await go(cdp, "next");
+  assert.match((await noticeOf(cdp)).words, /^Page 2 of the runs could not be loaded/);
+  await press(cdp, "#section-links a[data-section='where']");
+  await answered(cdp);
+  assert.equal(await noticeOf(cdp), null);
+  assert.equal(live.wire.length, 3, "and leaving it asks for nothing");
+  // The same step can be taken again.
+  await go(cdp, "next");
+  assert.deepEqual(live.asked().slice(3), ["page=2 search:feature"]);
+  assert.deepEqual(await keysShown(cdp), paged(searched(SORTED, "feature"), 2).map(keyOf));
   assert.deepEqual(problems, []);
 });
 
-test("loading on its own stops after 25 older pages, says so, and the button goes on", async () => {
-  const asked = [];
-  const answer = (request) => {
-    const m = /\/data\.json\?before=e([0-9]+)$/.exec(request.url);
-    if (!m) return null;
-    asked.push(Number(m[1]));
-    return json(endlessPage(Number(m[1])));
+test("a newer choice takes the place of one still on its way, whichever answer comes back first", async () => {
+  // deaf: the page gives the first question up and its answer comes all the same, as when it was already on the wire.
+  for (const deaf of [false, true]) {
+    const { cdp, live, problems } = await openLive("history", { hold: true, deaf });
+    const choose = (value) => run(cdp, (v) => {
+      const el = document.getElementById("f-source");
+      el.value = v;
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    }, value);
+    await choose("merge_queue");
+    await choose("branch");
+    assert.equal((await flightOf(cdp)).asked.length, 2);
+    // The second answer arrives, and is drawn.
+    await run(cdp, () => window.__release(1));
+    await answered(cdp);
+    const rows = SORTED.filter((r) => r.run.ref_kind === "branch");
+    assert.deepEqual(await keysShown(cdp), paged(rows).map(keyOf));
+    // Then the first, for a choice the reader has left. It changes nothing.
+    await run(cdp, () => window.__release(0));
+    await quiet();
+    assert.deepEqual(await keysShown(cdp), paged(rows).map(keyOf), "the late answer is dropped");
+    assert.equal(await run(cdp, () => document.getElementById("f-source").value), "branch");
+    assert.equal(await exactOf(cdp, "#saved"), realized(rows));
+    assert.equal(await noticeOf(cdp), null, "and giving a question up is not a failure");
+    assert.equal(live.wire.length, deaf ? 2 : 1);
+    // Choosing what is drawn while another choice is on its way gives that one up and asks for nothing.
+    const again = await openLive("history", { hold: true });
+    await run(again.cdp, () => { const el = document.getElementById("f-gaps"); el.checked = true; el.dispatchEvent(new Event("change", { bubbles: true })); });
+    await run(again.cdp, () => { const el = document.getElementById("f-gaps"); el.checked = false; el.dispatchEvent(new Event("change", { bubbles: true })); });
+    await answered(again.cdp);
+    await run(again.cdp, () => window.__release());
+    await quiet(200);
+    assert.deepEqual(await keysShown(again.cdp), paged(SORTED).map(keyOf));
+    assert.equal(again.live.wire.length, 0);
+    assert.deepEqual([...problems, ...again.problems], []);
+  }
+});
+
+test("an address with its own filters or an older bookmark opens on what the service sent, and asks for nothing", async () => {
+  // Filtered, and on its second page, from the address's own query.
+  const pulls = SORTED.filter((r) => r.run.ref_kind === "pull_request");
+  const { cdp, live, problems, logged, requests } = await openLive("queried", { rows: ALL });
+  await clean(cdp, problems, logged, requests);
+  assert.deepEqual(await run(cdp, () => [document.getElementById("f-source").value, document.querySelector("#pager [aria-current='page']").textContent]), ["pull_request", "Page 2"]);
+  assert.deepEqual(await keysShown(cdp), paged(pulls, 2).map(keyOf));
+  assert.equal(await exactOf(cdp, "#saved"), realized(pulls));
+  // The first choice after it moves the whole choice into the fragment, so the address never says two things.
+  await press(cdp, "#f-clear");
+  await answered(cdp);
+  assert.deepEqual(await run(cdp, () => [location.search, location.hash]), ["", ""]);
+  assert.deepEqual(live.asked(), ["page=1"]);
+  assert.equal(await exactOf(cdp, "#saved"), realized(ALL));
+  // A bookmark from before the pages were numbered names a place in the history: its list starts there, and runs to
+  // the end of the page that place is on. Every total is still of everything kept.
+  const old = await openLive("placed", { rows: ALL });
+  await clean(old.cdp, old.problems, old.logged, old.requests);
+  assert.deepEqual(await keysShown(old.cdp), SORTED.slice(30, 40).map(keyOf));
+  assert.match(await textOf(old.cdp, "ledger-note"), /^Runs 31 to 40 of 124, newest first\. .+ The link that opened this report starts the list part way down page 2\. Show the whole page$/);
+  assert.equal(await exactOf(old.cdp, "#saved"), realized(ALL));
+  // The steps lead to the pages on either side, and the page's own number to the whole of it.
+  const pager = await pagerOf(old.cdp);
+  assert.deepEqual([pager[0], pager[2], pager.at(-1)], [["Previous", "#ledger?page=1"], ["Page 2", "#ledger?page=2"], ["Next", "#ledger?page=3"]]);
+  // Moving to another section asks for nothing. Taking a step does, and the bookmark leaves the address.
+  await press(old.cdp, "#section-links a[href='#where']");
+  await quiet(200);
+  assert.equal(old.live.wire.length, 0);
+  await go(old.cdp, "page-2");
+  assert.deepEqual(old.live.asked(), ["page=2"]);
+  assert.deepEqual(await keysShown(old.cdp), paged(SORTED, 2).map(keyOf));
+  assert.deepEqual(await run(old.cdp, () => [location.search, location.hash]), ["", "#ledger?page=2"]);
+  assert.deepEqual(old.problems, []);
+  // A bookmark older than anything kept: the list is empty and says why, and the figures are not.
+  const end = await openLive("pastEnd", { rows: SORTED.slice(0, 40) });
+  await clean(end.cdp, end.problems, end.logged, end.requests);
+  assert.equal(await run(end.cdp, () => document.getElementById("ledger-list").hidden), true);
+  assert.equal(await run(end.cdp, () => document.querySelector("#empty p").textContent), "This is the end of the kept history: the link that opened this page points past the oldest run attempt.");
+  assert.equal(await textOf(end.cdp, "ledger-note"), "None of the 40 run attempts in view is listed here.");
+  assert.equal(await exactOf(end.cdp, "#saved"), realized(SORTED.slice(0, 40)));
+  await press(end.cdp, "#empty a");
+  await answered(end.cdp);
+  assert.deepEqual(end.live.asked(), ["page=1"]);
+  assert.deepEqual(await keysShown(end.cdp), paged(SORTED).map(keyOf));
+  // Part way down the only page, on a phone: there is no page to step to, so the line that says which runs are listed
+  // holds the way to the rest of them, and takes focus once they are all there.
+  const only = await openLive("placedOnly", { rows: SORTED.slice(0, 15), view: MOBILE });
+  await clean(only.cdp, only.problems, only.logged, only.requests);
+  assert.deepEqual(await keysShown(only.cdp), SORTED.slice(5, 15).map(keyOf));
+  assert.match(await textOf(only.cdp, "ledger-note"), /^Runs 6 to 15 of 15, newest first\. .+ part way down page 1\. Show the whole page$/);
+  assert.equal(await pagerOf(only.cdp), null);
+  await shotOf(only.cdp, "bookmark-only-mobile", "#ledger");
+  await press(only.cdp, "#ledger-note a");
+  await answered(only.cdp);
+  assert.deepEqual(only.live.asked(), ["page=1"]);
+  assert.deepEqual(await keysShown(only.cdp), SORTED.slice(0, 15).map(keyOf));
+  assert.match(await textOf(only.cdp, "ledger-note"), /^Runs 1 to 15 of 15, newest first\. Open a row for its jobs, commands and cost\.$/);
+  assert.deepEqual(await run(only.cdp, () => [document.activeElement.id, location.search, location.hash]), ["ledger-note", "", "#ledger?page=1"]);
+  assert.deepEqual(only.problems, []);
+});
+
+test("signing out while an answer is on its way leaves nothing to draw on, and no error", async () => {
+  const live = service(PRIVATE, { mode: "private" });
+  const answer = (request) => (request.url === `${ORIGIN}/auth/logout` ? { status: 303, headers: { location: "/" }, body: "" } : live.answer(request));
+  const { cdp, problems } = await open(pages.private, `${HISTORY}#overview`, DESKTOP, { answer, hold: true, deaf: true });
+  await run(cdp, () => {
+    const el = document.getElementById("f-source");
+    el.value = "branch";
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  assert.equal((await flightOf(cdp)).now, 1, "a question is on its way");
+  await press(cdp, "#signout");
+  await until(cdp, () => /You are signed out/.test(document.getElementById("main").textContent));
+  await run(cdp, () => window.__release());
+  await quiet();
+  assert.deepEqual(problems, [], "the late answer did not throw");
+  assert.match(await textOf(cdp, "main"), /^You are signed out/);
+  assert.equal(await run(cdp, () => document.getElementById("stoop-data")), null);
+  assert.deepEqual(await run(cdp, () => [location.pathname, location.search, location.hash]), [PATH, "", ""], "the address keeps no choice either");
+  assert.equal((await flightOf(cdp)).asked.length, 1, "nothing more was asked for once signed out");
+});
+
+// Where keyboard focus is, and whether it is the very control that had it before: the page redraws a block by
+// drawing new nodes, so the same control is a new node with the same kind, class and place.
+const focusNow = (cdp) => run(cdp, () => {
+  const at = document.activeElement;
+  return {
+    tag: at.localName, text: at.textContent.trim().slice(0, 60), cls: at.getAttribute("class"), home: at.closest("[id]")?.id ?? null,
+    sameNode: at === window.__was, oldNodeStillDrawn: window.__was?.isConnected ?? null,
   };
-  const { cdp, problems, logged, requests } = await open(pages.endless, HISTORY, DESKTOP, { answer });
-  const stopped = () => until(cdp, () => /Loading on its own stopped after 25 older pages\./.test(document.getElementById("coverage").textContent));
-  await stopped();
-  await quiet();
-  assert.deepEqual(asked, Array.from({ length: 25 }, (_, i) => i + 1), "twenty-five older pages, one after the other, and no more");
-  assert.equal((await flightOf(cdp)).most, 1);
-  assert.equal(await run(cdp, () => document.querySelectorAll("#rows tr.run").length), 26);
-  assert.match(await scopeOf(cdp), /Coverage: partial: older attempts not loaded\./);
-  assert.match(await coverageOf(cdp), /^26 run attempts loaded, newest first\. Older attempts are not loaded yet, and no total includes them\. Loading on its own stopped after 25 older pages\./);
-  assert.deepEqual(await buttonsOf(cdp), ["Load older runs"], "the existing button stays");
+});
+// A filter answered while the reader is somewhere else in the report.
+const ask = (cdp, selector, value) => run(cdp, (s, v) => {
+  const el = document.querySelector(s);
+  if (el.type === "checkbox") el.checked = v;
+  else el.value = v;
+  el.dispatchEvent(new Event("change", { bubbles: true }));
+}, selector, value);
+
+test("an answer arriving keeps keyboard focus on the control a reader is on, in a row, in its details or elsewhere in the report", async () => {
+  // A run on the first page before and after: the filter keeps every pull request run, this one among them.
+  const row = paged(SORTED).find((r) => r.run.ref_kind === "pull_request" && r.run.pr_number !== null && gappy(r)) ?? paged(SORTED).find((r) => r.run.ref_kind === "pull_request" && r.run.pr_number !== null);
+  const tr = `#run-${keyOf(row).replace("/", "-")}`;
+  const controls = [
+    // [what it is, where it is, whether the run's details must be opened first]
+    ["the row's toggle", `${tr} .toggle`, false],
+    ["the run's page link", `${tr} .c-run > a`, false],
+    ["the run's GitHub link", `${tr} .c-run .sub a`, false],
+    ["the pull request link in the row", `${tr} .c-source a.ext`, false],
+    ["Run on GitHub, in the opened details", `${tr}-detail .links a[href*="/actions/runs/"]`, true],
+    ["the commit link, in the opened details", `${tr}-detail .links a[href*="/commit/"]`, true],
+    ["the attempt as JSON, in the opened details", `${tr}-detail .links a[download]`, true],
+    ["a link in the headline's attention list", "#attention-list a", false],
+    ["a line in the breakdown", "#by-source a.drill[data-narrows='source=pull_request']", false],
+    ["the JSON link under the overview", "#coverage a[download]", false],
+  ];
+  for (const [name, selector, details] of controls) {
+    const { cdp, problems } = await openLive("history", { hold: true });
+    if (details) await press(cdp, `${tr} .toggle`);
+    await ask(cdp, "#f-source", "pull_request");
+    // The answer is held, so the reader has time to get to the control. Take focus there, and keep a hold of the
+    // node, to tell afterwards that what has focus is a new one.
+    const was = await run(cdp, (s) => {
+      const el = document.querySelector(s);
+      if (!el) throw new Error(`nothing matches ${s}`);
+      el.focus();
+      window.__was = el;
+      return { tag: el.localName, cls: el.getAttribute("class"), home: el.closest("[id]").id };
+    }, selector);
+    assert.equal((await focusNow(cdp)).sameNode, true, `${name}: it took focus`);
+    await run(cdp, () => window.__release());
+    await answered(cdp);
+    const now = await focusNow(cdp);
+    assert.deepEqual([now.sameNode, now.oldNodeStillDrawn], [false, false], `${name}: the answer drew a new control, and the one that had focus is gone`);
+    assert.deepEqual([now.tag, now.cls, now.home], [was.tag, was.cls, was.home], `${name}: focus is on the same control`);
+    assert.deepEqual(problems, [], name);
+  }
+});
+
+test("focus follows the control, not its place, when an answer changes the order of a block", async () => {
+  const { cdp, problems } = await openLive("flip", { hold: true });
+  const order = () => run(cdp, () => [...document.querySelectorAll("#by-workflow a.drill")].map((a) => a.textContent));
+  assert.deepEqual(await order(), ["CI", "Release"]);
+  await ask(cdp, "#f-gaps", true);
+  await run(cdp, () => {
+    const a = document.querySelector("#by-workflow a.drill");
+    a.focus();
+    window.__was = a;
+  });
+  await run(cdp, () => window.__release());
+  await answered(cdp);
+  assert.deepEqual(await order(), ["Release", "CI"], "the lines changed places");
+  const now = await focusNow(cdp);
+  assert.deepEqual([now.sameNode, now.tag, now.text, now.home], [false, "a", "CI", "by-workflow"], "focus stayed with the line it was on, now second in its block");
+  // The line holds the new filter in its address, so it still opens what it says.
+  assert.equal(await run(cdp, () => document.activeElement.getAttribute("href")), "#ledger?workflow=101&gaps=1");
+  assert.deepEqual(problems, []);
+});
+
+test("a control that is no longer drawn hands focus to the line that names the runs, never to another control", async () => {
+  // A reader on a link in a row turns the page from elsewhere: the row goes, and its link with it.
+  const { cdp, problems } = await openLive("history", { hold: true });
+  const gone = paged(SORTED)[19];
+  await run(cdp, () => document.querySelector('#pager a[data-go="next"]').click());
+  await until(cdp, () => document.getElementById("main").dataset.asking === "runs");
+  await run(cdp, (k) => document.querySelector(`#run-${k.replace("/", "-")} .c-run > a`).focus(), keyOf(gone));
+  await run(cdp, () => window.__release());
+  await answered(cdp);
+  assert.ok(!(await keysShown(cdp)).includes(keyOf(gone)), "the row is gone");
+  assert.equal(await run(cdp, () => document.activeElement.id), "ledger-note");
+  assert.deepEqual(problems, []);
+  // One who has gone on to another part of the report is left there: the answer does not call them back.
+  const away = await openLive("history", { hold: true });
+  await run(away.cdp, () => document.querySelector('#pager a[data-go="next"]').click());
+  await until(away.cdp, () => document.getElementById("main").dataset.asking === "runs");
+  await run(away.cdp, () => { window.__was = document.querySelector("#by-source a.drill"); window.__was.focus(); });
+  await run(away.cdp, () => window.__release());
+  await answered(away.cdp);
+  assert.deepEqual(await keysShown(away.cdp), paged(SORTED, 2).map(keyOf));
+  assert.equal((await focusNow(away.cdp)).sameNode, true);
+  assert.deepEqual(away.problems, []);
+});
+
+test("a run opens with its links, jobs, evidence and command timing", async () => {
+  const { cdp, live, problems, logged, requests } = await openLive("history", { url: `${HISTORY}#ledger?q=${ALL[100].run.id}` });
+  await answered(cdp);
+  const r = ALL[100];
+  const id = keyOf(r);
+  await press(cdp, `#rows tr.run[data-key="${id}"] .toggle`);
+  const detail = await run(cdp, (k) => {
+    const row = document.querySelector(`#rows tr.run[data-key="${k}"]`);
+    const panel = row.nextElementSibling;
+    return {
+      expanded: row.querySelector(".toggle").getAttribute("aria-expanded"),
+      detail: panel.classList.contains("detail"),
+      links: [...panel.querySelectorAll(".links a")].map((a) => [a.textContent, a.getAttribute("href"), a.getAttribute("download")]),
+      commands: panel.querySelectorAll(".cmd-table tbody tr").length,
+      first: [...panel.querySelectorAll(".cmd-table tbody tr:first-child td")].map((td) => td.textContent),
+      heads: [...panel.querySelectorAll(".cmd-table thead th")].map((th) => th.textContent),
+      timing: panel.querySelector(".cmd-table").textContent,
+      own: [...panel.querySelectorAll(".cmp-facts .pval")].map((v) => Number(v.dataset.ms)),
+      focused: document.activeElement?.closest("tr")?.dataset.key,
+    };
+  }, id);
+  assert.equal(detail.expanded, "true");
+  assert.ok(detail.detail);
+  assert.equal(detail.focused, id, "focus stays on the row's control");
+  assert.deepEqual(detail.links.map(([, href]) => href), [
+    `/${REPO}/runs/${r.run.id}/attempts/1`,
+    `https://github.com/${REPO}/actions/runs/${r.run.id}/attempts/1`,
+    `https://github.com/${REPO}/commit/${r.run.head_sha}`,
+    ...(r.run.pr_number !== null ? [`https://github.com/${REPO}/pull/${r.run.pr_number}`] : []),
+    `/${REPO}/runs/${r.run.id}/attempts/1/data.json`,
+  ]);
+  assert.equal(detail.links[0][0], "Open this attempt's page");
+  // The run number in the row is the way to the attempt's own page.
+  assert.equal(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .c-run > a`).getAttribute("href"), id), `/${REPO}/runs/${r.run.id}/attempts/1`);
+  assert.equal(detail.links.at(-1)[2], `example-widgets-run-${r.run.id}-attempt-1.json`);
+  const facts = await factsOf(cdp);
+  assert.deepEqual(facts[`Job records (${r.totals.jobs})`][0], ["Complete record", String(r.totals.tracked)]);
+  assert.deepEqual(facts[`Commands (${r.totals.commands})`].slice(0, 3), [["Stooped", String(r.totals.skipped)], ["Ran", String(r.totals.ran)], ["Exited early", String(r.totals.exited_early)]]);
+  assert.deepEqual(facts.Evidence[0], ["Commands without both timings", String(r.savings.unknown)]);
+  // The heaviest command comes first, with its own pair; a command without both timings says so.
+  assert.equal(detail.commands, 12);
+  const weight = (c) => Math.max(c.without_ms ?? 0, c.ms ?? 0, c.prior_ms ?? 0);
+  assert.equal(detail.first[0], r.commands.slice().sort((a, b) => weight(b) - weight(a) || a.cmd.localeCompare(b.cmd))[0].cmd.slice(0, 12));
+  assert.deepEqual(detail.heads, ["Command digest", "Outcome", "Full", "Ran", "Saved"]);
+  assert.deepEqual(["Stooped", "Ran", "Exited early", "Unknown"].filter((w) => !detail.timing.includes(w)), []);
+  assert.ok(r.commands.some((c) => !Object.hasOwn(c, "without_ms")) && detail.timing.includes("not paired"));
+  // The run's own comparison sits above its facts, on its own scale.
+  assert.deepEqual(detail.own, [r.comparison.without_ms, r.comparison.with_ms]);
+  await shot(cdp, "history-run-open");
+  // Without command detail, or with an empty list, the panel says which.
+  for (const [other, words] of [[ALL[95], /published command detail, and it listed no commands/], [ALL[96], /Command detail was not published/]]) {
+    await setField(cdp, "#f-query", String(other.run.id));
+    await press(cdp, `#rows tr.run[data-key="${keyOf(other)}"] .toggle`);
+    assert.match(await run(cdp, () => document.querySelector("tr.detail").textContent), words);
+  }
+  // Selecting a column in the chart of the page opens that run in the list, and turning the page closes it.
+  await setField(cdp, "#f-query", "");
+  const target = keyOf(paged(SORTED)[12]);
+  await press(cdp, `#plot-runs .slot[data-key="${target}"]`);
+  assert.equal(await run(cdp, () => document.querySelector("tr.run.open")?.dataset.key), target);
+  assert.equal(await run(cdp, (k) => document.querySelector(`#plot-runs .slot[data-key="${k}"]`).classList.contains("sel"), target), true);
+  await go(cdp, "next");
+  assert.equal(await run(cdp, () => document.querySelectorAll("tr.run.open, tr.detail, #plot-runs .sel").length), 0);
+  await clean(cdp, problems, logged, requests, live.allowed);
+});
+
+test("zero, unknown and unavailable stay distinct in the list", async () => {
+  // Runs of each kind, listed together: a measured zero, one with untimed commands, an older record, and ones whose
+  // names GitHub did not give.
+  const older = SORTED.find((r) => r.v === 1 && r.savings.realized_ms > 0);
+  const named = SORTED.find((r) => r.run.workflow_id === 101 && r.workflow === "CI");
+  const { cdp } = await open(mirror(report([...new Set([ALL[110], ALL[105], ALL[90], ALL[115], ALL[85], older, named])])));
+  const cell = (r, c) => run(cdp, (k, col) => document.querySelector(`#rows tr.run[data-key="${k}"] .${col}`).textContent, keyOf(r), c);
+  const saved = (r) => run(cdp, (k) => {
+    const c = document.querySelector(`#rows tr.run[data-key="${k}"] .c-saved`);
+    return [c.querySelector(".num, .na").textContent, c.querySelector(".gapnote")?.textContent ?? null];
+  }, keyOf(r));
+  // Commands without both timings are left out of Saved on their own: never added to it, never taken for stooped.
+  assert.deepEqual(await saved(ALL[110]), ["0 s", "2 untimed, left out"]);
+  assert.deepEqual(await saved(ALL[105]), ["0 s", null]);
+  assert.equal(await cell(ALL[105], "c-saved"), "Saved 0 s");
+  // Untimed savings are not measured, not free; a record with no pairs is not paired, not zero.
+  assert.equal(await cell(ALL[110], "c-cost"), "Est. cost Not measured");
+  assert.match(await cell(ALL[110], "c-cmp"), /^Full .+, Ran .+$/);
+  assert.equal(await cell(older, "c-cmp"), "Older record");
+  assert.equal(await cell(older, "c-cost"), "Est. cost Not measured");
+  assert.equal(await cell(older, "c-saved"), "Saved Not measured");
+  assert.match(await cell(ALL[105], "c-gaps"), /No gaps|not fully read/);
+  assert.match(await cell(ALL[110], "c-gaps"), /2 untimed/);
+  assert.match(await cell(ALL[90], "c-source"), /Branch name not available/);
+  assert.match(await cell(ALL[115], "c-source"), /Pull request \(number not available\)/);
+  assert.match(await cell(ALL[85], "c-source"), /CI$/, "a missing name falls back to the workflow's known name");
+  // Unknown time is said to be left out, never counted as zero.
+  const why = await run(cdp, () => [...document.querySelectorAll(".tally > div")].find((d) => d.querySelector("dt").textContent === "Evidence gaps").querySelector(".why").textContent);
+  assert.match(why, /^\d+ untimed commands?, \d+ unverified and \d+ conflicting receipts; only that work is left out$/);
+  assert.equal(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .gapnote`).title, keyOf(ALL[110])),
+    "2 commands without both timings: their time is unknown and left out of Saved, and the rest of this run still counts.");
+  const method = await textOf(cdp, "method");
+  assert.match(method, /left out of every total rather than counted as zero, and only that time: the rest of its job and run still counts/);
+  assert.match(method, /successful command can lack a timing/);
+  assert.match(method, /missing price affects only the cost estimate/);
+  // No sentence or title presumes an untimed command was one Stoop left out.
+  const said = await run(cdp, () => `${document.getElementById("main").textContent} ${[...document.querySelectorAll("[title]")].map((n) => n.title).join(" ")}`);
+  assert.doesNotMatch(said, /skips? or omissions?|untimed skips?|skips? untimed|untimed stooped|stooped untimed/i);
+});
+
+// The jobs in the headline as drawn: the total, each outcome's count and share of the bar, and what they cover.
+const jobsOf = (cdp) => run(cdp, () => {
+  const bar = document.querySelector("#jobs-bar .stack");
+  const whole = bar?.getBoundingClientRect().width ?? 0;
+  return {
+    total: document.getElementById("jobs-n").textContent, cover: document.getElementById("jobs-cover").textContent,
+    counts: Object.fromEntries([...document.querySelectorAll("#jobs-key > div")].map((d) => [d.querySelector("dt").textContent, d.querySelector("dd").textContent])),
+    bar: bar ? Object.fromEntries([...bar.children].map((s) => [s.className, s.getBoundingClientRect().width / whole])) : null,
+  };
+});
+// A column of a chart as drawn: the height of each part, by outcome, and whether it carries the mark for no record.
+const columnsOf = (cdp, selector) => run(cdp, (s) => [...document.querySelectorAll(s)].map((g) => ({
+  key: g.dataset.day ?? g.dataset.key,
+  parts: Object.fromEntries([...g.querySelectorAll("rect[class^='k-']")].map((r) => [r.getAttribute("class").split(" ")[0], Number(r.getAttribute("height"))])),
+  hollow: g.querySelector(".m-none") !== null,
+})), selector);
+
+test("jobs are counted by outcome beside the time, never from it, and the ones not recorded are never zero", async () => {
+  const { cdp, problems, logged, requests } = await open(pages.outcomes);
+  await clean(cdp, problems, logged, requests);
+  // Three of the five runs carry outcomes. Their jobs are added one by one; the other two are left out and counted so.
+  const told = OUTCOME_ROWS.filter((r) => r.breakdown);
+  assert.equal(told.length, 3);
+  const jobs = await jobsOf(cdp);
+  assert.deepEqual([jobs.total, jobs.counts, jobs.cover], ["40 jobs", { "Ran in full": "8", Mixed: "1", Stooped: "13", "Not launched": "10", Other: "8" },
+    "Recorded in 3 of 5 run attempts; the others carry no job outcomes and are not counted here."]);
+  assert.deepEqual(Object.keys(jobs.bar), ["k-full", "k-mixed", "k-stooped", "k-not_launched", "k-other"], "work that ran first, then what Stoop left out, then the rest");
+  for (const [kind, n] of [["k-full", 8], ["k-stooped", 13], ["k-not_launched", 10], ["k-other", 8]]) assert.ok(Math.abs(jobs.bar[kind] - n / 40) < 0.01, `${kind} is ${jobs.bar[kind]} of the bar`);
+  // By day. The first and the second day have twenty jobs each, and the second took a tenth of the time: the columns
+  // are equally tall, since they are jobs and not time.
+  const [d1, d2, d3] = [20, 22, 25].map((d) => FIRST + d);
+  const days = await columnsOf(cdp, "#plot-jobs .day");
+  assert.deepEqual(days.map((d) => [Number(d.key), Object.keys(d.parts), d.hollow]), [
+    [d1, ["k-full", "k-mixed", "k-stooped", "k-not_launched", "k-other"], false], [d2, ["k-full", "k-stooped", "k-not_launched"], true], [d3, [], true],
+  ], "a day only some runs recorded has its column and the mark, and one that none did has the mark alone");
+  const tall = (d) => Object.values(d.parts).reduce((a, b) => a + b, 0);
+  assert.ok(Math.abs(tall(days[0]) - tall(days[1])) < 6, `${tall(days[0])} and ${tall(days[1])}`);
+  assert.ok(Math.abs(days[1].parts["k-stooped"] / days[1].parts["k-not_launched"] - 10 / 8) < 0.05, "ten jobs against eight");
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#table-jobs tbody tr")].map((tr) => [...tr.children].map((td) => td.textContent))), [
+    ["11 Dec 2026", "2", "6", "1", "3", "2", "8"], ["13 Dec 2026", "1 of 2 recorded", "2", "0", "10", "8", "0"], ["16 Dec 2026", "1", "Not recorded"],
+  ]);
+  assert.equal(await textOf(cdp, "readout-jobs"),
+    "From 11 Dec to 16 Dec 2026: 40 jobs, 8 ran in full, 1 mixed, 13 stooped, 10 not launched and 8 other. A hollow mark under a day means some of its run attempts carry no job outcomes.");
+  const point = async (day) => {
+    const at = await run(cdp, (d) => {
+      const hit = document.querySelector(`#plot-jobs .day[data-day="${d}"] .hit`);
+      hit.scrollIntoView({ block: "center" });
+      const r = hit.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    }, day);
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...at });
+    await settle(cdp);
+    return textOf(cdp, "readout-jobs");
+  };
+  assert.equal(await point(d1), "11 Dec 2026: 20 jobs in 2 run attempts, 6 ran in full, 1 mixed, 3 stooped, 2 not launched and 8 other.");
+  assert.equal(await point(d2), "13 Dec 2026: 20 jobs in the 1 of 2 run attempts that recorded them, 2 ran in full, 10 stooped and 8 not launched.");
+  assert.equal(await point(d3), "16 Dec 2026: 1 run attempt, with no job outcomes recorded.");
+  // Each run on the page, its jobs drawn above its Saved on a scale of their own.
+  const columns = await columnsOf(cdp, "#plot-runs .slot");
+  assert.deepEqual(columns.map((c) => c.key), OUTCOME_ROWS.slice().sort(newest).map(keyOf), "in the order of the list");
+  assert.deepEqual(columns.map((c) => c.hollow), [true, true, false, false, false]);
+  assert.match(await textOf(cdp, "readout-runs"), /^The 5 runs on this page, left to right as listed: jobs above, Saved below\. A hollow mark above is a run with no job outcomes\. Select a column to open its row\.$/);
+  await shotOf(cdp, "outcomes-top", "#top");
+  await shotOf(cdp, "outcomes-trend", "#trend");
+  // Opened, a run says what became of its jobs, or that it was not recorded: words, never five zeros.
+  const [with_, without] = [OUTCOME_ROWS[0], OUTCOME_ROWS[4]];
+  await press(cdp, `#rows tr.run[data-key="${keyOf(with_)}"] .toggle`);
+  assert.deepEqual((await factsOf(cdp))["Jobs by outcome (12)"], [["Ran in full", "5"], ["Mixed", "1"], ["Stooped", "3"], ["Not launched", "2"], ["Other", "1"]]);
+  await press(cdp, `#rows tr.run[data-key="${keyOf(without)}"] .toggle`);
+  assert.deepEqual((await factsOf(cdp))["Jobs by outcome"], []);
+  assert.match(await run(cdp, () => document.querySelector("tr.detail .facts").textContent), /Jobs by outcomeNot recorded: this attempt was published without job outcomes\./);
+  // The headline of the whole invented history counts the same way, over every run kept and not the page of them.
+  const history = await open(pages.history);
+  const sums = ALL.filter((r) => r.breakdown).reduce((a, r) => Object.fromEntries(Object.keys(a).map((k) => [k, a[k] + r.breakdown.jobs[k]])), { full: 0, mixed: 0, stooped: 0, not_launched: 0, other: 0 });
+  const drawn = await jobsOf(history.cdp);
+  assert.deepEqual(Object.values(drawn.counts), Object.values(sums).map(fmtN));
+  assert.equal(drawn.cover, `Recorded in ${ALL.filter((r) => r.breakdown).length} of 124 run attempts; the others carry no job outcomes and are not counted here.`);
+  assert.deepEqual(problems, []);
+});
+
+test("a report with no job outcomes says so in every place that would draw them", async () => {
+  const { cdp, problems, logged, requests } = await open(pages.windowAll);
+  await clean(cdp, problems, logged, requests);
+  const words = "Not recorded: no run attempt in view carries job outcomes.";
+  assert.deepEqual(await jobsOf(cdp), { total: "", cover: words, counts: {}, bar: null });
+  assert.equal(await run(cdp, () => document.querySelector("#plot-jobs .empty-plot").textContent), words);
+  assert.equal(await run(cdp, () => document.querySelectorAll("#plot-jobs svg").length), 0, "no chart of zeros");
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#table-jobs tbody tr td:last-child")].map((td) => td.textContent)), Array(4).fill("Not recorded"));
+  // Words in a chart cannot wrap, so where the runs' jobs would be there are only two. The line under the chart says it
+  // in full, and so does the chart's own label, for a reader who cannot see it.
+  const why = "Job outcomes were not recorded for these runs.";
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#plot-runs .tick")].map((n) => n.textContent).filter((t) => /record/i.test(t))), ["Not recorded"]);
+  assert.ok((await textOf(cdp, "readout-runs")).includes(` ${why} `), "the line under the chart");
+  assert.ok((await run(cdp, () => document.querySelector("#plot-runs svg").getAttribute("aria-label"))).includes(` ${why} `), "the chart's label");
+  // On the narrowest screen, in the page's faces and in wider ones, all of it stays inside the screen and its own box.
+  for (const wide of [false, true]) {
+    const small = await open(pages.windowAll, HISTORY, SMALL);
+    if (wide) await wideFaces(small.cdp);
+    const o = await overflow(small.cdp);
+    assert.deepEqual(o.out, [], `elements leave the screen${wide ? ", in wide faces" : ""}`);
+    assert.deepEqual(await spill(small.cdp, "#jobs-cover, #plot-jobs .empty-plot, #readout-runs"), [], "a note leaves its box");
+    const label = await run(small.cdp, () => {
+      const box = document.getElementById("plot-runs").getBoundingClientRect();
+      const words = [...document.querySelectorAll("#plot-runs .tick")].find((n) => n.textContent === "Not recorded").getBoundingClientRect();
+      return { left: words.left - box.left, right: box.right - words.right };
+    });
+    assert.ok(label.left >= 0 && label.right >= 0, `the words leave the chart: ${JSON.stringify(label)}`);
+    assert.deepEqual(await tangled(small.cdp), [], "words in a chart run into each other");
+    await shotOf(small.cdp, `outcomes-none-small${wide ? "-wide-faces" : ""}`, "#ledger");
+    await shotOf(small.cdp, `outcomes-none-small-days${wide ? "-wide-faces" : ""}`, "#chart-jobs");
+  }
+  // In another order the ends of the runs' chart are named in words, which are longer than dates. A list this short has
+  // no room there for both, so only the first is named; a full page has, and names both.
+  const ends = (page) => run(page, () => [...document.querySelectorAll("#plot-runs .tick")].map((n) => n.textContent).filter((t) => /listed/.test(t)));
+  for (const [name, rows, want] of [["windowAll", ROWS.windowAll, ["first listed"]], ["history", ROWS.history, ["first listed", "last listed"]]]) {
+    const byCost = await openLive(name, { url: `${HISTORY}#ledger?sort=cost`, rows, view: SMALL });
+    await answered(byCost.cdp);
+    assert.deepEqual(byCost.live.asked(), ["page=1&sort=cost"], name);
+    assert.deepEqual(await ends(byCost.cdp), want, name);
+    assert.deepEqual(await tangled(byCost.cdp), [], `${name}: words in a chart run into each other`);
+    await clean(byCost.cdp, byCost.problems, byCost.logged, byCost.requests, byCost.live.allowed);
+  }
+  const one = await open(pages.olderRun, ADDRESS.olderRun);
+  await clean(one.cdp, one.problems, one.logged, one.requests);
+  assert.equal(await textOf(one.cdp, "jobs-cover"), "Not recorded: this attempt carries no job outcomes.");
+});
+
+// The cost's own sum as drawn: each line's name and note, its time, how it was made and what it came to, then the total.
+const sumTable = (cdp) => run(cdp, () => ({
+  lines: [...document.querySelectorAll("#pricing-sum tbody tr")].map((tr) => [tr.querySelector("th").firstChild.textContent, tr.querySelector("th .sub")?.textContent ?? null, ...[...tr.querySelectorAll("td")].map((td) => td.textContent)]),
+  total: [...document.querySelectorAll("#pricing-sum tfoot td")].map((td) => td.textContent),
+  micros: Number(document.querySelector("#pricing-sum tfoot [data-micros]")?.dataset.micros ?? NaN),
+  ms: [...document.querySelectorAll("#pricing-sum tbody tr td:nth-child(2) .num")].map((n) => Number(n.title.replace(/[^0-9]/g, ""))),
+}));
+
+test("the cost adds up by runner size, at rates it names and links to, with nothing guessed for older runs", async () => {
+  const { cdp, problems, logged, requests } = await open(pages.priced);
+  await clean(cdp, problems, logged, requests);
+  const sum = await sumTable(cdp);
+  assert.deepEqual(sum.lines, [
+    ["GitHub-hosted Linux x64", null, "30 m", "30 min × $0.006", "$0.18"],
+    ["Namespace Linux amd64 2x4", "2 vCPU, 4 GB, prepaid rate", "13 m 9 s", "13.15 min × $0.002", "$0.0263"],
+    ["Namespace Linux amd64 8x16", "8 vCPU, 16 GB, prepaid rate", "30 m", "30 min × $0.008", "$0.24"],
+    ["Runner size not recorded", "older run attempts, priced when they were published", "10 m", "size and rate not kept", "$0.04"],
+    ["No published rate", "self-hosted, larger or unrecognised runners", "2 m", "not priced", "Not priced"],
+  ]);
+  // The lines come to the total, and the total is the headline's own figure and time.
+  assert.equal(sum.ms.reduce((a, b) => a + b, 0), realized(PRICED));
+  assert.deepEqual([sum.total, sum.micros], [["1 h 25 m", "", "$0.4863"], 486300]);
+  assert.equal(await microsOf(cdp, "#cost"), 486300);
+  assert.equal(await textOf(cdp, "cost"), "$0.4863");
+  assert.equal(await run(cdp, () => document.querySelector("#pricing-sum .more-note").textContent),
+    "Each run attempt's amount is rounded down to a millionth of a dollar for each runner size before they are added up, so a line can come to a little less than its minutes times its rate.");
+  // The headline leads here, and the rates stand beside the sum with the pages they come from.
+  assert.deepEqual(await run(cdp, () => { const a = document.getElementById("cost-how"); return [a.textContent, a.getAttribute("href"), a.hidden]; }), ["How it adds up", "#pricing", false]);
+  const sheet = await run(cdp, () => Object.fromEntries([...document.querySelectorAll(".rate-table tbody tr")].map((tr) => [tr.querySelector("th").firstChild.textContent.trim(), [...tr.querySelectorAll("td")].map((td) => td.textContent)])));
+  const named = {
+    "github-linux-arm64": "GitHub-hosted Linux arm64", "github-linux-slim": "GitHub-hosted Linux slim", "github-linux-x64": "GitHub-hosted Linux x64", "github-macos": "GitHub-hosted macOS",
+    "github-windows-arm64": "GitHub-hosted Windows arm64", "github-windows-x64": "GitHub-hosted Windows x64",
+    "namespace-linux-amd64-2x4": "Namespace Linux amd64 2x4", "namespace-linux-amd64-4x8": "Namespace Linux amd64 4x8", "namespace-linux-amd64-8x16": "Namespace Linux amd64 8x16",
+  };
+  for (const [key, rate] of Object.entries(RATES)) {
+    const price = `$${(rate / 1e6).toFixed(3)}`;
+    assert.deepEqual(sheet[named[key]], [price, key.startsWith("github-") ? "free" : price], key);
+  }
+  assert.deepEqual(sheet["Any other runner"], ["not priced", "not priced"]);
+  assert.equal(Object.keys(sheet).length, Object.keys(RATES).length + 1, "the sheet lists every size with a rate and no other");
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll(".sheet a")].map((a) => [a.textContent, a.href])), [
+    ["Namespace prepaid rates", "https://namespace.so/pricing#shape-unit-minutes"], ["GitHub runner rates", "https://docs.github.com/en/billing/reference/actions-runner-pricing"],
+  ]);
+  await shotOf(cdp, "cost-sum", "#pricing");
+  // A public report: GitHub's own runners are free, which their line says, and the older half of the history stays whole.
+  const history = await open(pages.history);
+  const lines = (await sumTable(history.cdp)).lines;
+  assert.deepEqual(lines.find(([name]) => name === "GitHub-hosted Linux x64").slice(1, 2), ["free for public repositories"]);
+  assert.match(lines.find(([name]) => name === "GitHub-hosted Linux x64")[3], / min × \$0$/);
+  const legacy = measured(ALL).filter((r) => !r.breakdown);
+  const line = lines.find(([name]) => name === "Runner size not recorded");
+  assert.ok(legacy.length > 0 && line);
+  assert.equal(await run(history.cdp, () => Number(document.querySelector("#pricing-sum tr.legacy [data-micros]").dataset.micros)), costMicros(legacy));
+  assert.equal((await sumTable(history.cdp)).micros, costMicros(ALL));
+});
+
+test("one attempt's own page shows its jobs and how its cost was made", async () => {
+  const { cdp, problems, logged, requests } = await open(pages.pricedRun, ADDRESS.pricedRun);
+  await clean(cdp, problems, logged, requests);
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#section-links a")].map((a) => [a.textContent, a.getAttribute("href")])), [
+    ["Summary", "#attempt-summary"], ["Jobs and commands", "#attempt-jobs"], ["Command timing", "#attempt-commands"], ["Cost", "#pricing"], ["How it's counted", "#method"],
+  ]);
+  const sum = await sumTable(cdp);
+  assert.deepEqual(sum.lines, [["GitHub-hosted Linux x64", null, "30 m", "30 min × $0.006", "$0.18"], ["Namespace Linux amd64 8x16", "8 vCPU, 16 GB, prepaid rate", "30 m", "30 min × $0.008", "$0.24"]]);
+  assert.deepEqual(sum.total, ["1 h", "", "$0.42"]);
+  const facts = await factsOf(cdp);
+  assert.deepEqual(facts["Estimated cost saved"], [["Total", "$0.42"], ["GitHub-hosted Linux x64", "$0.18 for 30 m"], ["Namespace Linux amd64 8x16", "$0.24 for 30 m"], ["Priced time", "1 h"], ["Saved, not priced", "0 s"]]);
+  assert.deepEqual([(await jobsOf(cdp)).total, (await jobsOf(cdp)).cover], ["1 job", ""]);
+});
+
+test("a breakdown outside the service's closed shape is refused, as the service refuses it", async () => {
+  const REFUSAL = "This report's data did not match the expected format, so nothing is shown.";
+  const good = report(PRICED, {}, { mode: "private" });
+  const at = good.rows.findIndex((r) => r.breakdown?.classes?.length === 2);
+  const spoil = (fn) => {
+    const copy = structuredClone(good);
+    fn(copy.rows[at], copy);
+    return mirror(copy);
+  };
+  for (const [name, fn] of Object.entries({
+    "null breakdown": (r) => { r.breakdown = null; },
+    "a job's own id": (r) => { r.breakdown.job_ids = [1]; },
+    "a missing outcome": (r) => { delete r.breakdown.jobs.other; },
+    "a negative count": (r) => { r.breakdown.jobs.full = -1; },
+    "more jobs than the run had": (r) => { r.breakdown.jobs.other = 5; },
+    "jobs that ran in full with no command that ran": (r) => { r.totals.ran = 0; r.totals.commands = 2; },
+    "saved in jobs not launched, and none": (r) => { r.savings.planner_ms = r.savings.post_launch_ms; r.savings.post_launch_ms = 0; },
+    "an unknown runner size": (r) => { r.breakdown.classes[0].class = "github-linux-x128"; },
+    "a size named twice": (r) => { r.breakdown.classes[1] = { ...r.breakdown.classes[0] }; },
+    "sizes out of order": (r) => { r.breakdown.classes.reverse(); },
+    "a rate that is not published": (r) => { r.breakdown.classes[0].usd_micros_per_minute = 7000; },
+    "an amount rounded up": (r) => { r.breakdown.classes[0].usd_micros += 1; r.cost.usd_micros += 1; },
+    "sizes that miss some of the cost": (r) => { r.breakdown.classes.pop(); },
+    "an older rate sheet": (r) => { r.cost.rates = "stoop-rates/1"; },
+    "a version 1 record": (r, h) => { h.rows[at] = { ...ALL.find((x) => x.v === 1), mode: "private", breakdown: r.breakdown }; },
+  })) {
+    const { cdp, problems } = await open(spoil(fn));
+    assert.deepEqual(problems, [], name);
+    assert.equal(await textOf(cdp, "main"), REFUSAL, name);
+  }
+  // The same report untouched is drawn, so each refusal above is the shape's.
+  const { cdp } = await open(spoil(() => {}));
+  assert.equal(await textOf(cdp, "cost"), "$0.4863");
+});
+
+test("a report whose shape or totals are not the service's own draws nothing but the refusal", async () => {
+  const REFUSAL = "This report's data did not match the expected format, so nothing is shown.";
+  const good = report(ALL);
+  for (const [name, fn] of Object.entries({
+    "a record with a field of its own": (h) => { h.rows[0].job_names = ["build"]; },
+    "a field beside the report's": (h) => { h.total = 1; },
+    "no count of names not found": (h) => { delete h.unlabeled; },
+    "a page past the last": (h) => { h.page = 9; },
+    "more runs than a page": (h) => { h.rows.push(...structuredClone(SORTED.slice(20, 21))); },
+    "a page short of one of its runs": (h) => { h.rows.pop(); },
+    "an empty page with runs in view": (h) => { h.rows = []; },
+    "fewer pages than its runs fill": (h) => { h.pages -= 1; },
+    "a page number its place is not on": (h) => { h.offset = 30; h.rows = h.rows.slice(10); },
+    "an order it does not know": (h) => { h.query.sort = "jobs"; },
+    "no figures": (h) => { h.summary = null; },
+    "Saved that is not Full minus Ran": (h) => { h.summary.all.with += 1; },
+    "a cost its sizes do not come to": (h) => { h.summary.all.legacy_usd_micros += 1; },
+    "more matching than kept": (h) => { h.summary.kept = 3; },
+    "days out of order": (h) => { h.summary.days.reverse(); },
+    "nine lines of a breakdown": (h) => { h.summary.by_pr.push({ ...h.summary.by_pr[0], key: "1" }); },
+    "the older shape": (h) => { for (const k of ["page", "pages", "query", "summary", "unlabeled"]) delete h[k]; h.schema = "stoop.hosted.history/1"; h.next = null; },
+    "a place past the end": (h) => { h.offset = 999; },
+  })) {
+    const copy = structuredClone(good);
+    fn(copy);
+    const { cdp, problems } = await open(mirror(copy));
+    assert.deepEqual(problems, [], name);
+    assert.equal(await textOf(cdp, "main"), REFUSAL, name);
+  }
+  // A run's own page takes the one record and nothing else.
+  for (const [name, body] of Object.entries({
+    "two records": { ...FIXTURES.single, rows: [SINGLE, SORTED[0]] }, "another run's record": attempt(SORTED[0]), "a cursor": { ...FIXTURES.single, next: "c2" }, "a whole report": good,
+  })) {
+    const { cdp } = await open(mirror(body), ADDRESS.single);
+    assert.equal(await textOf(cdp, "main"), REFUSAL, name);
+  }
+});
+
+test("the headline names the filters it covers, and every block of totals says the same", async () => {
+  const { cdp, live, problems, logged, requests } = await openLive("history");
+  assert.match(await scopeOf(cdp), new RegExp(`^124 run attempts started from .+ \\(UTC\\)\\. ${escapeRe(NO_FILTERS)} ${escapeRe(COVERAGE)} Gross: `));
+  await setField(cdp, "#f-source", "pull_request");
+  const prs = SORTED.filter((r) => r.run.ref_kind === "pull_request");
+  assert.match(await scopeOf(cdp), new RegExp(`^${prs.length} of 124 run attempts match the filters, started from .+ \\(UTC\\)\\. Filters: Pull requests\\. ${escapeRe(COVERAGE)}`));
+  await setField(cdp, "#f-workflow", "101");
+  await setField(cdp, "#f-query", "feature");
+  const some = searched(prs.filter((r) => r.run.workflow_id === 101), "feature");
+  assert.ok(some.length > 0 && some.length < prs.length);
+  const words = `${some.length} of 124 run attempts match the filters, started .+ \\(UTC\\)\\. Filters: Pull requests, workflow CI, “feature”\\. ${escapeRe(COVERAGE)}`;
+  assert.match(await scopeOf(cdp), new RegExp(`^${words} Gross: `));
+  // The blocks of totals below say the same: which attempts, under which filters, and how far they reach.
+  const covers = await coversOf(cdp);
+  assert.deepEqual(covers.map(([block]) => block), ["overview", "where", "trend", "pricing", "worth"]);
+  assert.ok(covers.every(([, w]) => w === covers[0][1]), JSON.stringify(covers));
+  assert.match(covers[0][1], new RegExp(`^${words}$`));
+  // With nothing matching, it still says what was asked for, and how much is kept.
+  await setField(cdp, "#f-query", "no-such-branch");
+  assert.equal(await scopeOf(cdp), `No run attempt matches the filters. 124 run attempts are kept. Filters: Pull requests, workflow CI, “no-such-branch”. ${COVERAGE}`);
   assert.doesNotMatch(await wordsOf(cdp), NET);
-  // The button goes on from there, another 25 at most.
-  await press(cdp, "#coverage button");
-  await until(cdp, () => document.querySelectorAll("#rows tr.run").length === 51 && /stopped after 25 older pages/.test(document.getElementById("coverage").textContent));
-  await quiet();
-  assert.deepEqual(asked, Array.from({ length: 50 }, (_, i) => i + 1));
-  assert.equal((await flightOf(cdp)).most, 1);
-  await clean(cdp, problems, logged, requests, [`${HISTORY}/data.json`]);
+  await press(cdp, "#f-clear");
+  await answered(cdp);
+  assert.match(await scopeOf(cdp), new RegExp(`^124 run attempts started from .+\\. ${escapeRe(NO_FILTERS)}`));
+  assert.equal(live.wire.length, 5);
+  await clean(cdp, problems, logged, requests, live.allowed);
 });
 
 const WINDOW = "Last 30 UTC days, from 21 Nov to 20 Dec 2026: ";
-const NO_FILTERS = "No filters: all branches and workflows.";
 const BADGE = "The README badge is a different measurement: saved time after Stoop's own overhead is taken off, from Stoop Metrics, over CI jobs only.";
 
-test("the last 30 UTC days show only once the oldest page was reached, on the README badge's own 30 dates", async () => {
-  // The window is the 30 dates that end today, and an attempt belongs to the day it started: a day and a
-  // minute before the first date is outside it, and so is tomorrow.
+test("the last 30 UTC days show at once, on the service's own 30 dates and not the reader's clock", async () => {
+  // The window is the 30 dates that end today by the service's clock, and an attempt belongs to the day it started: a
+  // minute before the first date is outside it, and so is tomorrow. The reader's clock here is years ahead.
   assert.equal(FIRST * 86400, Date.parse("2026-11-21T00:00:00Z") / 1000);
   assert.equal(realized([EDGE.today, EDGE.first]), 55000);
-  const reached = await open(pages.windowAll);
-  assert.equal(await run(reached.cdp, () => document.getElementById("window").hidden), false);
-  assert.deepEqual(await windowLines(reached.cdp), [`${WINDOW}55 s saved, gross, from 2 run attempts. ${NO_FILTERS}`, BADGE]);
-  assert.equal(await msOf(reached.cdp, "#window-saved"), 55000);
-  assert.equal(await exactOf(reached.cdp, "#window-saved"), 55000);
-  assert.match(await scopeOf(reached.cdp), new RegExp(escapeRe(OLDEST)));
-  assert.doesNotMatch(await wordsOf(reached.cdp), NET);
-  await clean(reached.cdp, reached.problems, reached.logged, reached.requests);
-  // Before it was reached the page cannot say which of those dates it holds, however far back it has read:
-  // an attempt that started before the window is held, and it still does not show.
-  assert.ok(FIXTURES.windowOlder.rows.some((r) => r.run.started_at < FIRST * 86400));
-  for (const name of ["windowOlder", "windowRecent", "windowEdge", "history"]) {
-    const { cdp } = await open(pages[name]);
-    assert.equal(await run(cdp, () => document.getElementById("window").hidden), true, name);
-    assert.deepEqual(await windowLines(cdp), [], name);
-    assert.match(await scopeOf(cdp), /Coverage: partial: older attempts not loaded\./, name);
-  }
+  const { cdp, problems, logged, requests } = await open(pages.windowAll);
+  assert.equal(await run(cdp, () => new Date().getUTCFullYear()), 2031);
+  assert.equal(await run(cdp, () => document.getElementById("window").hidden), false);
+  assert.deepEqual(await windowLines(cdp), [`${WINDOW}55 s saved, gross, from 2 run attempts. ${NO_FILTERS}`, BADGE]);
+  assert.equal(await msOf(cdp, "#window-saved"), 55000);
+  assert.equal(await exactOf(cdp, "#window-saved"), 55000);
+  assert.equal(await exactOf(cdp, "#saved"), realized(EDGES), "the headline still covers everything kept");
+  assert.doesNotMatch(await wordsOf(cdp), NET);
+  await clean(cdp, problems, logged, requests);
+  // Over the whole history, from the first answer: the attempts that started on those dates, counted only where a
+  // command has both timings, with how many that is and how many were left out.
+  const inside = ALL.filter((r) => utcDay(r.run.started_at) >= FIRST && utcDay(r.run.started_at) <= TODAY);
+  const paired = measured(inside);
+  assert.ok(paired.length > 0 && paired.length < inside.length && inside.length < ALL.length && inside.length > PAGE);
+  const history = await open(pages.history);
+  assert.equal(await msOf(history.cdp, "#window-saved"), realized(paired));
+  assert.equal((await windowLines(history.cdp))[0], `${WINDOW}${await textOf(history.cdp, "window-saved")} saved, gross, from ${paired.length} of ${inside.length} run attempts; ${inside.length - paired.length} have no command with both timings and are left out. ${NO_FILTERS}`);
   // A run's own page has none.
-  const single = await open(pages.single, `${HISTORY}/runs/${SINGLE.run.id}/attempts/1`);
+  const single = await open(pages.single, ADDRESS.single);
   assert.equal(await run(single.cdp, () => document.getElementById("window").hidden), true);
 });
 
 test("the 30 day line follows the filters, and names them", async () => {
-  const { cdp } = await open(pages.windowAll);
+  const { cdp } = await openLive("windowAll");
   await setField(cdp, "#f-source", "branch");
   assert.deepEqual(await windowLines(cdp), [`${WINDOW}55 s saved, gross, from 2 run attempts. Filters: Branches.`, BADGE]);
   await setField(cdp, "#f-source", "merge_queue");
@@ -1402,7 +2265,7 @@ test("the 30 day line counts only attempts with a command that has both timings,
   // Two attempts with a measurement, two whose comparison holds only commands without both timings, and one
   // with only its older figure: the sum is the two, and the line says so. One attempt before the window and
   // one after it are not in it at all.
-  const mixed = await open(pages.windowMixed);
+  const mixed = await openLive("windowMixed");
   assert.equal(realized(MIX.paired), 55000);
   assert.ok(MIX.unpaired.every((r) => r.comparison.matched === 0 && r.comparison.unmatched === 3), "these comparisons hold nothing paired");
   assert.equal(MIX.older.comparison, undefined);
@@ -1433,7 +2296,7 @@ test("a 30 day window with no paired command is not measured, and a measured zer
   await shot(unmeasured.cdp, "history-window-unmeasured");
   const one = await open(pages.windowOneUnmeasured);
   assert.deepEqual(await windowLines(one.cdp), [`${WINDOW}not measured, as no command in the 1 run attempt has both timings. ${NO_FILTERS}`, BADGE]);
-  // Every command ran, so Full and Stooped are the same and Saved is a measured 0.
+  // Every command ran, so Full and Ran are the same and Saved is a measured 0.
   assert.deepEqual([MIX.zero.comparison.matched, MIX.zero.comparison.without_ms === MIX.zero.comparison.with_ms, MIX.zero.savings.realized_ms], [1, true, 0]);
   const zero = await open(pages.windowZero);
   assert.deepEqual(await windowLines(zero.cdp), [`${WINDOW}0 s saved, gross, from 1 run attempt. ${NO_FILTERS}`, BADGE]);
@@ -1444,11 +2307,11 @@ test("a 30 day window with no paired command is not measured, and a measured zer
   assert.deepEqual(await windowLines(both.cdp), [`${WINDOW}0 s saved, gross, from 1 of 2 run attempts; 1 has no command with both timings and is left out. ${NO_FILTERS}`, BADGE]);
 });
 
-test("a long workflow name or branch search stays inside the headline, the statements and the 30 day line on a narrow screen", async () => {
+test("a long workflow name or branch search stays inside the headline, the statements, the notices and the 30 day line on a narrow screen", async () => {
   assert.equal(LONG.length, 80);
-  const { cdp, problems, logged, requests } = await open(pages.longNames, HISTORY, SMALL);
+  const { cdp, live, problems, logged, requests } = await openLive("longNames", { view: SMALL, reply: (n) => (n === 5 ? plain(503, "unavailable") : undefined) });
   await wideFaces(cdp);
-  const inScope = "#scope, .covers, #window p, #filtered p";
+  const inScope = "#scope, .covers, #window p, #filtered p, #ledger-note, #partial, #notice p";
   const fits = async (label) => {
     assert.deepEqual(await spill(cdp, inScope), [], `${label}: text leaves its box`);
     const o = await overflow(cdp);
@@ -1474,33 +2337,33 @@ test("a long workflow name or branch search stays inside the headline, the state
   await fits("a workflow name and a search of 80 characters each");
   // With nothing matching, the same statements still hold the values, and still fit.
   await setField(cdp, "#f-query", `${LONG}-and-more`);
-  assert.match(await scopeOf(cdp), /^No loaded run attempt matches the filters\. 3 run attempts are loaded\. Filters: workflow /);
+  assert.match(await scopeOf(cdp), /^No run attempt matches the filters\. 3 run attempts are kept\. Filters: workflow /);
   await fits("a search that matches nothing");
   // Past 80 characters the page cuts the value short, and what it shows wraps as well.
   await setField(cdp, "#f-query", "q".repeat(120));
   assert.match(await scopeOf(cdp), new RegExp(`“${"q".repeat(79)}…”`));
   await fits("a search of 120 characters");
   await shotOf(cdp, "headline-long-filters-small", "#top");
-  await clean(cdp, problems, logged, requests);
+  // A question that fails says so inside the screen too.
+  await setField(cdp, "#f-source", "branch");
+  assert.match((await noticeOf(cdp)).words, /the server answered 503/);
+  await fits("a notice of a question that failed");
+  await shotOf(cdp, "notice-small", "#strip");
+  await clean(cdp, problems, logged, requests, live.allowed);
 });
 
 // Saved and everything figured from it is gross. The README badge reading is the one figure that is net, so a page
-// says the word only inside that reading, and only when an attempt it loaded carries one; a run's own page shows
-// none, whatever its attempt carries.
-test("a page says net only in the README badge reading, and only when a loaded attempt carries one", async () => {
-  const where = {
-    single: `${HISTORY}/runs/${SINGLE.run.id}/attempts/1`, reserved: RESERVED, reservedRun: `${RESERVED}/runs/${PAGE1[3].run.id}/attempts/${PAGE1[3].run.attempt}`,
-    readingRun: `${HISTORY}/runs/${READ.run.id}/attempts/1`,
-  };
+// says the word only inside that reading, and only when an attempt kept carries one; a run's own page shows none,
+// whatever its attempt carries.
+test("a page says net only in the README badge reading, and only when a kept attempt carries one", async () => {
   let shown = 0;
   for (const name of Object.keys(pages)) {
-    const url = where[name] ?? HISTORY;
-    const { cdp, problems } = await open(pages[name], url);
-    const carried = !url.includes("/runs/") && FIXTURES[name].rows.some((r) => Object.hasOwn(r, "badge_snapshot"));
+    const { cdp, problems } = await open(pages[name], ADDRESS[name] ?? HISTORY);
+    const carried = Boolean(FIXTURES[name].summary?.badge_snapshot);
     assert.equal(await run(cdp, () => document.getElementById("reading").hidden), !carried, name);
     if (carried) {
       shown += 1;
-      assert.match(await run(cdp, () => document.getElementById("reading").textContent), NET, name);
+      assert.match(await textOf(cdp, "reading"), NET, name);
       assert.doesNotMatch(await wordsOf(cdp, "#reading"), NET, name);
     } else assert.doesNotMatch(await wordsOf(cdp), NET, name);
     assert.deepEqual(problems, [], name);
@@ -1508,289 +2371,36 @@ test("a page says net only in the README badge reading, and only when a loaded a
   assert.ok(shown >= BADGE_CASES.length, `${shown} pages showed a reading`);
 });
 
-test("signing out while older pages are loading leaves nothing to draw on, and no error", async () => {
-  const answer = (request) => {
-    if (request.url === `${ORIGIN}/auth/logout`) return { status: 303, headers: { location: "/" }, body: "" };
-    return chainIndex(request.url) === 1 ? json(page(PRIVATE_CHAIN[1], "p2", { mode: "private" })) : null;
-  };
-  const { cdp, problems } = await open(pages.privatePaged, HISTORY, DESKTOP, { answer, hold: true });
-  await quiet(200);
-  assert.equal((await flightOf(cdp)).now, 1, "the first older page is in flight");
-  await press(cdp, "#signout");
-  await until(cdp, () => /You are signed out/.test(document.getElementById("main").textContent));
-  await run(cdp, () => window.__release());
-  await quiet();
-  assert.deepEqual(problems, [], "the late page did not throw");
-  assert.match(await run(cdp, () => document.getElementById("main").textContent), /You are signed out/);
-  assert.equal(await run(cdp, () => document.getElementById("stoop-data")), null);
-  assert.deepEqual((await flightOf(cdp)).asked, [`${PATH}/data.json?before=p1`], "nothing more was asked for once signed out");
-});
-
-// Where keyboard focus is, and whether it is the very control that had it before: the page redraws a block by
-// drawing new nodes, so the same control is a new node with the same kind, address, class and place.
-const focusNow = (cdp) => run(cdp, () => {
-  const at = document.activeElement;
-  return {
-    tag: at.localName, href: at.getAttribute("href"), cls: at.getAttribute("class"), home: at.closest("[id]")?.id ?? null,
-    sameNode: at === window.__was, oldNodeStillDrawn: window.__was?.isConnected ?? null,
-  };
-});
-
-test("a page of older runs arriving keeps keyboard focus on the control a reader is on, in a row, in its details or elsewhere in the report", async () => {
-  const answer = (request) => (chainIndex(request.url) >= 1 ? json(chainPage(chainIndex(request.url))) : null);
-  const row = CHAIN[0].find((r) => r.run.ref_kind === "pull_request" && r.run.pr_number !== null);
-  const tr = `#run-${keyOf(row).replace("/", "-")}`;
-  const controls = [
-    // [what it is, where it is, whether the run's details must be opened first]
-    ["the row's toggle", `${tr} .toggle`, false],
-    ["the run's page link", `${tr} .c-run > a`, false],
-    ["the run's GitHub link", `${tr} .c-run .sub a`, false],
-    ["the pull request link in the row", `${tr} .c-source a.ext`, false],
-    ["Run on GitHub, in the opened details", `${tr}-detail .links a[href*="/actions/runs/"]`, true],
-    ["the commit link, in the opened details", `${tr}-detail .links a[href*="/commit/"]`, true],
-    ["the attempt as JSON, in the opened details", `${tr}-detail .links a[download]`, true],
-    ["a link in the headline's attention list", "#attention-list a", false],
-    ["a line in the breakdown", "#by-source a.drill", false],
-    ["the JSON link under the overview", "#coverage a[download]", false],
-  ];
-  for (const [name, selector, details] of controls) {
-    const { cdp, problems } = await open(pages.paged, HISTORY, DESKTOP, { answer, hold: true });
-    if (details) await press(cdp, `${tr} .toggle`);
-    // The older page is held, so the reader has time to get to the control. Take focus there, and keep a hold
-    // of the node, to tell afterwards that what has focus is a new one.
-    const was = await run(cdp, (s) => {
-      const el = document.querySelector(s);
-      if (!el) throw new Error(`nothing matches ${s}`);
-      el.focus();
-      window.__was = el;
-      return { tag: el.localName, href: el.getAttribute("href"), cls: el.getAttribute("class"), home: el.closest("[id]").id };
-    }, selector);
-    assert.equal((await focusNow(cdp)).sameNode, true, `${name}: it took focus`);
-    await run(cdp, () => window.__release());
-    await oldestReached(cdp);
-    const now = await focusNow(cdp);
-    assert.equal(now.sameNode, false, `${name}: the redraw drew a new control`);
-    assert.equal(now.oldNodeStillDrawn, false, `${name}: and the one that had focus is gone`);
-    assert.deepEqual([now.tag, now.href, now.cls, now.home], [was.tag, was.href, was.cls, was.home], `${name}: focus is on the same control`);
-    assert.deepEqual(problems, [], name);
-  }
-});
-
-test("focus follows the control, not its place, when a redraw changes the order of a block", async () => {
-  const answer = (request) => (request.url === `${HISTORY}/data.json?before=f1` ? json(flipPage(1)) : null);
-  const { cdp, problems } = await open(pages.flip, HISTORY, DESKTOP, { answer, hold: true });
-  const order = () => run(cdp, () => [...document.querySelectorAll("#by-workflow a.drill")].map((a) => a.getAttribute("href")));
-  assert.deepEqual(await order(), ["#ledger?workflow=101", "#ledger?workflow=202"]);
-  await run(cdp, () => {
-    const a = document.querySelector('#by-workflow a.drill[href="#ledger?workflow=101"]');
-    a.focus();
-    window.__was = a;
-  });
-  await run(cdp, () => window.__release());
-  await oldestReached(cdp);
-  assert.deepEqual(await order(), ["#ledger?workflow=202", "#ledger?workflow=101"], "the lines changed places");
-  const now = await focusNow(cdp);
-  assert.equal(now.sameNode, false, "the redraw drew a new control");
-  assert.deepEqual([now.tag, now.href, now.home], ["a", "#ledger?workflow=101", "by-workflow"], "focus stayed with the control it was on, now second in its block");
-  assert.deepEqual(problems, []);
-});
-
-test("a control that is no longer drawn is not swapped for another, and a reader typing elsewhere keeps their place", async () => {
-  // A refused cursor, then Reload: the newer read of the first page drops the last row of the old one, and a
-  // link in that row had focus. Nothing else may take it, and nothing may throw.
-  const state = { refuse: true };
-  const answer = (request) => {
-    if (request.url === `${HISTORY}/data.json`) return json(FRESH_CHAIN);
-    const i = chainIndex(request.url);
-    if (i < 1) return null;
-    return i === 3 && state.refuse ? plain(400, "Bad Request") : json(chainPage(i));
-  };
-  const gone = CHAIN[0][19];
-  assert.ok(!FRESH_CHAIN.rows.some((r) => keyOf(r) === keyOf(gone)) && !CHAIN.slice(1).flat().some((r) => keyOf(r) === keyOf(gone)));
-  const reload = await open(pages.paged, HISTORY, DESKTOP, { answer });
-  await until(reload.cdp, () => /can no longer continue from where this page left off/.test(document.getElementById("coverage").textContent));
-  state.refuse = false;
-  await run(reload.cdp, (k) => document.querySelector(`#run-${k.replace("/", "-")} .c-run > a`).focus(), keyOf(gone));
-  // A click event sent to the button, so that focus stays where the reader put it.
-  await run(reload.cdp, () => document.querySelector("#coverage button").click());
-  await oldestReached(reload.cdp);
-  assert.ok(!(await keysShown(reload.cdp)).includes(keyOf(gone)), "the row is gone");
-  assert.equal(await run(reload.cdp, () => document.activeElement === document.body), true, "focus did not move to another control");
-  assert.deepEqual(reload.problems, []);
-  // A reader typing in the filter keeps the field, the text and the caret while pages arrive.
-  const typing = await open(pages.paged, HISTORY, DESKTOP, { answer: (request) => (chainIndex(request.url) >= 1 ? json(chainPage(chainIndex(request.url))) : null), hold: true });
-  await run(typing.cdp, () => {
-    const q = document.getElementById("f-query");
-    q.focus();
-    q.value = "feature";
-    q.dispatchEvent(new Event("input", { bubbles: true }));
-    q.setSelectionRange(2, 5);
-  });
-  await run(typing.cdp, () => window.__release());
-  await oldestReached(typing.cdp);
-  assert.deepEqual(await run(typing.cdp, () => [document.activeElement.id, document.activeElement.value, document.activeElement.selectionStart, document.activeElement.selectionEnd]), ["f-query", "feature", 2, 5]);
-  assert.deepEqual(typing.problems, []);
-});
-
-test("a run opens with its links, jobs, evidence and command timing", async () => {
-  const { cdp, problems, logged, requests } = await open(pages.history);
-  const r = ALL[100];
-  const key = keyOf(r);
-  await press(cdp, `#rows tr.run[data-key="${key}"] .toggle`);
-  const detail = await run(cdp, (k) => {
-    const row = document.querySelector(`#rows tr.run[data-key="${k}"]`);
-    const panel = row.nextElementSibling;
-    return {
-      expanded: row.querySelector(".toggle").getAttribute("aria-expanded"),
-      detail: panel.classList.contains("detail"),
-      links: [...panel.querySelectorAll(".links a")].map((a) => [a.textContent, a.getAttribute("href"), a.getAttribute("download")]),
-      facts: Object.fromEntries([...panel.querySelectorAll(".facts dl > div")].map((d) => [d.querySelector("dt").textContent, d.querySelector("dd").textContent])),
-      commands: panel.querySelectorAll(".cmd-table tbody tr").length,
-      first: [...panel.querySelectorAll(".cmd-table tbody tr:first-child td")].map((td) => td.textContent),
-      focused: document.activeElement?.closest("tr")?.dataset.key,
-    };
-  }, key);
-  assert.equal(detail.expanded, "true");
-  assert.ok(detail.detail);
-  assert.equal(detail.focused, key, "focus stays on the row's control");
-  assert.deepEqual(detail.links.map(([, href]) => href), [
-    `/${REPO}/runs/${r.run.id}/attempts/1`,
-    `https://github.com/${REPO}/actions/runs/${r.run.id}/attempts/1`,
-    `https://github.com/${REPO}/commit/${r.run.head_sha}`,
-    ...(r.run.pr_number !== null ? [`https://github.com/${REPO}/pull/${r.run.pr_number}`] : []),
-    `/${REPO}/runs/${r.run.id}/attempts/1/data.json`,
-  ]);
-  assert.equal(detail.links[0][0], "Open this attempt's page");
-  // The run number in the row is the way to the attempt's own page.
-  assert.equal(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .c-run > a`).getAttribute("href"), key), `/${REPO}/runs/${r.run.id}/attempts/1`);
-  assert.equal(detail.links.at(-1)[2], `example-widgets-run-${r.run.id}-attempt-1.json`);
-  assert.equal(detail.facts["Read in full"], String(r.totals.tracked));
-  assert.equal(detail.facts["Exited early"], String(r.totals.exited_early));
-  assert.equal(detail.facts["Commands without both timings"], String(r.savings.unknown));
-  assert.equal(detail.commands, 12);
-  // The heaviest command comes first, with its own pair; a command without both timings says so.
-  const weight = (c) => Math.max(c.without_ms ?? 0, c.ms ?? 0, c.prior_ms ?? 0);
-  const heaviest = r.commands.slice().sort((a, b) => weight(b) - weight(a) || a.cmd.localeCompare(b.cmd))[0];
-  assert.equal(detail.first[0], heaviest.cmd.slice(0, 12));
-  assert.deepEqual(await run(cdp, (k) => [...document.querySelector(`#rows tr.run[data-key="${k}"]`).nextElementSibling.querySelectorAll(".cmd-table thead th")].map((th) => th.textContent), key),
-    ["Command digest", "Outcome", "Full", "Stooped", "Saved"]);
-  assert.ok(r.commands.some((c) => !Object.hasOwn(c, "without_ms")) && await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"]`).nextElementSibling.querySelector(".cmd-table").textContent.includes("not paired"), key));
-  // The run's own comparison sits above its facts, on its own scale.
-  const own = await run(cdp, (k) => [...document.querySelector(`#rows tr.run[data-key="${k}"]`).nextElementSibling.querySelectorAll(".cmp-facts .pval")].map((v) => Number(v.dataset.ms)), key);
-  assert.deepEqual(own, [r.comparison.without_ms, r.comparison.with_ms]);
-  await shot(cdp, "history-run-open");
-  // Without command detail, or with an empty list, the panel says which.
-  await press(cdp, `#rows tr.run[data-key="${keyOf(ALL[95])}"] .toggle`);
-  assert.match(await run(cdp, () => document.querySelector("tr.detail").textContent), /published command detail, and it listed no commands/);
-  await press(cdp, `#rows tr.run[data-key="${keyOf(ALL[96])}"] .toggle`);
-  assert.match(await run(cdp, () => document.querySelector("tr.detail").textContent), /Command detail was not published/);
-  // Selecting a bar in the per-run chart opens that run in the ledger.
-  const target = keyOf(ALL[110]);
-  await press(cdp, `#plot-runs .slot[data-key="${target}"]`);
-  assert.equal(await run(cdp, () => document.querySelector("tr.run.open")?.dataset.key), target);
-  assert.equal(await run(cdp, (k) => document.querySelector(`#plot-runs .slot[data-key="${k}"]`).classList.contains("sel"), target), true);
-  await clean(cdp, problems, logged, requests);
-});
-
-test("zero, unknown and unavailable stay distinct in the ledger", async () => {
-  const { cdp } = await open(pages.history);
-  const cell = (r, c) => run(cdp, (k, col) => document.querySelector(`#rows tr.run[data-key="${k}"] .${col}`).textContent, keyOf(r), c);
-  const saved = (r) => run(cdp, (k) => {
-    const c = document.querySelector(`#rows tr.run[data-key="${k}"] .c-saved`);
-    return [c.querySelector(".num, .na").textContent, c.querySelector(".gapnote")?.textContent ?? null];
-  }, keyOf(r));
-  // Commands without both timings are left out of Saved on their own: never added to it, never a skip.
-  assert.deepEqual(await saved(ALL[110]), ["0 s", "2 untimed, left out"]);
-  assert.deepEqual(await saved(ALL[105]), ["0 s", null]);
-  assert.equal(await cell(ALL[105], "c-saved"), "Saved 0 s");
-  // Untimed savings are not measured, not free; a record with no pairs is not paired, not zero.
-  assert.equal(await cell(ALL[110], "c-cost"), "Est. cost Not measured");
-  assert.match(await cell(ALL[110], "c-cmp"), /^Full .+, Stooped .+$/);
-  const older = PAGE1.find((r) => r.v === 1 && r.savings.realized_ms > 0);
-  assert.equal(await cell(older, "c-cmp"), "Older record");
-  assert.equal(await cell(older, "c-cost"), "Est. cost Not measured");
-  assert.equal(await cell(older, "c-saved"), "Saved Not measured");
-  assert.match(await cell(ALL[105], "c-gaps"), /No gaps|not fully read/);
-  assert.match(await cell(ALL[110], "c-gaps"), /2 untimed/);
-  assert.match(await cell(ALL[90], "c-source"), /Branch name not available/);
-  assert.match(await cell(ALL[115], "c-source"), /Pull request \(number not available\)/);
-  assert.match(await cell(ALL[85], "c-source"), /CI$/, "a missing name falls back to the workflow's known name");
-  // Unknown time is said to be left out, never counted as zero.
-  const why = await run(cdp, () => [...document.querySelectorAll(".tally > div")].find((d) => d.querySelector("dt").textContent === "Evidence gaps").querySelector(".why").textContent);
-  assert.match(why, /^\d+ untimed commands?, \d+ unverified and \d+ conflicting receipts; only that work is left out$/);
-  assert.equal(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .gapnote`).title, keyOf(ALL[110])),
-    "2 commands without both timings: their time is unknown and left out of Saved, and the rest of this run still counts.");
-  const method = await run(cdp, () => document.getElementById("method").textContent);
-  assert.match(method, /left out of every total rather than counted as zero, and only that time: the rest of its job and run still counts/);
-  assert.match(method, /successful command can lack a timing/);
-  assert.match(method, /missing price affects only the cost estimate/);
-  // No sentence or title presumes an untimed command was a skip.
-  const said = await run(cdp, () => `${document.getElementById("main").textContent} ${[...document.querySelectorAll("[title]")].map((n) => n.title).join(" ")}`);
-  assert.doesNotMatch(said, /skips? or omissions?|untimed skips?|skips? untimed/i);
-});
-
-test("the cost needs no input: there is no price field, and runs sort by their estimated cost", async () => {
-  const { cdp, problems, logged, requests } = await open(pages.history);
-  assert.equal(await run(cdp, () => document.querySelectorAll("#s-price, [id^='s-price']").length), 0);
-  assert.doesNotMatch(await run(cdp, () => document.getElementById("worth").textContent), /price per runner-minute/i);
-  // Most first: priced runs by dollars, then priced zeros, then runs with nothing priced.
-  await press(cdp, "#runs .sort[data-sort='cost']");
-  const worth = (r) => (isMeasured(r) && (r.cost.priced_ms > 0 || (r.savings.realized_ms === 0 && !r.savings.unknown)) ? r.cost.usd_micros : -1);
-  const shown = await keysShown(cdp);
-  const values = shown.map((k) => worth(PAGE1.find((r) => keyOf(r) === k)));
-  assert.deepEqual(values, values.slice().sort((a, b) => b - a));
-  assert.equal(await run(cdp, () => document.querySelector("#runs th.c-cost").getAttribute("aria-sort")), "descending");
-  const top = PAGE1.find((r) => keyOf(r) === shown[0]);
-  assert.equal(await microsOf(cdp, "#cost"), costMicros(PAGE1), "sorting changes no total");
-  assert.equal(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .c-cost .num`).textContent, shown[0]),
-    new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: top.cost.usd_micros < 1e6 ? 4 : 2 }).format(top.cost.usd_micros / 1e6));
-  // By Saved: most first, then older records with no Full and Stooped and runs with no paired command, last.
-  await press(cdp, "#runs .sort[data-sort='saved']");
-  const saves = (await keysShown(cdp)).map((k) => PAGE1.find((r) => keyOf(r) === k)).map((r) => (isMeasured(r) ? r.savings.realized_ms : -1));
-  assert.deepEqual(saves, saves.slice().sort((a, b) => b - a));
-  const unpricedRow = PAGE1.find((r) => r.v === 1 && r.savings.realized_ms > 0);
-  assert.equal(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .c-cost`).textContent, keyOf(unpricedRow)), "Est. cost Not measured");
-  // A partly priced run says how much of its time the figure covers, and draws that share.
-  const partRow = PAGE1.find((r) => r.comparison && r.cost.priced_ms > 0 && r.cost.unpriced_ms > 0);
-  const part = await run(cdp, (k) => {
-    const c = document.querySelector(`#rows tr.run[data-key="${k}"] .c-cost`);
-    return { said: c.querySelector(".vh").textContent, drawn: c.querySelector(".cov").style.getPropertyValue("--w") };
-  }, keyOf(partRow));
-  assert.match(part.said, /^ for [0-9<]+% of Saved$/);
-  assert.equal(parseFloat(part.drawn), (partRow.cost.priced_ms / partRow.savings.realized_ms) * 100);
-  await clean(cdp, problems, logged, requests);
-});
-
 test("energy and carbon need no input: measured Saved at two averages, apart from the shadow, storing nothing", async () => {
-  const { cdp, problems, logged, requests } = await open(pages.history);
+  const { cdp, live, problems, logged, requests } = await openLive("history");
   // Nothing to fill in: the section holds no control at all.
   assert.equal(await run(cdp, () => document.querySelectorAll("#worth input, #worth select, #worth textarea, #worth button, #s-watts, #s-grid, .field-error").length), 0);
   // The averages are named beside the figures, and their sources and arithmetic in the notes.
   const assumptions = await run(cdp, () => document.getElementById("assume").innerText);
   assert.match(assumptions, /2-vCPU.*half load.*5\.4\sW.*460\sg\sCO2e per kWh/);
-  const method = await run(cdp, () => document.getElementById("method").textContent);
+  const method = await textOf(cdp, "method");
   for (const part of ["Cloud Carbon Footprint", "1.185", "Ember's 2025", "458.29 g CO2e per kWh", "Our World in Data"]) {
     assert.ok(method.includes(part), part);
   }
-  // Every figure is Saved from measured records only: older records and untimed commands add nothing.
-  const ms = realized(PAGE1);
+  // Every figure is Saved from measured records only, over every run kept: older records and untimed commands add nothing.
+  const ms = realized(ALL);
   const kwh = kwhOf(ms);
   let s = await sumsOf(cdp);
   assert.deepEqual(Object.keys(s), ["Saved", "Energy", "Carbon", "Historical shadow estimate"]);
   assert.equal(s.Saved[0], `${hoursText(ms)}${NB}h`);
-  assert.match(s.Saved[1], new RegExp(` across ${measured(PAGE1).length} measured runs in view; left out: ${PAGE1.length - compared(PAGE1).length} older runs, ${untimedOf(PAGE1)} untimed commands$`));
+  assert.match(s.Saved[1], new RegExp(` across ${measured(ALL).length} measured runs in view; left out: ${ALL.length - compared(ALL).length} older runs, ${untimedOf(ALL)} untimed commands$`));
   assert.deepEqual(s.Energy, [kwhText(kwh), `${hoursText(ms)} h × 5.4 W ÷ 1,000`]);
   assert.deepEqual(s.Carbon, [co2Text(kwh * GRID_G), `${sig(kwh, 3)} kWh × 460 g CO2e/kWh`]);
   // Rounded, not wrong: the figure drawn is within two significant figures of the arithmetic.
   const drawn = Number(s.Energy[0].replace(`about${NB}`, "").replace(`${NB}kWh`, ""));
   assert.ok(kwh > 0.0001 && Math.abs(drawn - kwh) / kwh <= 0.05, `${s.Energy[0]} for ${kwh} kWh`);
   // The historical shadow estimate is figured the same way and kept apart.
-  const shadowKwh = kwhOf(projectedOf(PAGE1));
+  const shadowKwh = kwhOf(projectedOf(ALL));
   assert.deepEqual(s["Historical shadow estimate"], [`${kwhText(shadowKwh)} · ${co2Text(shadowKwh * GRID_G)}`,
-    `The same averages applied to ${hoursText(projectedOf(PAGE1))} h of historical shadow estimate. Not included above.`]);
+    `The same averages applied to ${hoursText(projectedOf(ALL))} h of historical shadow estimate. Not included above.`]);
   // Filters carry through.
   await setField(cdp, "#f-source", "merge_queue");
-  const queued = PAGE1.filter((r) => r.run.ref_kind === "merge_queue");
+  const queued = ALL.filter((r) => r.run.ref_kind === "merge_queue");
   s = await sumsOf(cdp);
   assert.ok(queued.length > 0 && realized(queued) !== ms);
   assert.deepEqual([s.Energy[0], s.Carbon[0]], [kwhText(kwhOf(realized(queued))), co2Text(kwhOf(realized(queued)) * GRID_G)]);
@@ -1807,28 +2417,113 @@ test("energy and carbon need no input: measured Saved at two averages, apart fro
   assert.deepEqual(await sumsOf(cdp), { Saved: [null, "No run attempts in view, so there is nothing to estimate."] });
   await setField(cdp, "#f-query", "");
   assert.equal(await run(cdp, () => window.localStorage.length + window.sessionStorage.length), 0);
-  await clean(cdp, problems, logged, requests);
+  await clean(cdp, problems, logged, requests, live.allowed);
   await shot(cdp, "history-worth");
   await shotOf(cdp, "worth-close-desktop", "#worth");
 });
 
+// The page opens on the falcon in the fog and ends on its branch, once it has gone: the same photograph, turned round
+// and closer. It is there to be looked at and for nothing else, so it may cost no words, no figures and no height.
+const isShown = (cdp) => run(cdp, () => (document.getElementById("perch")?.getClientRects().length ?? 0) > 0);
+// What lies over the picture: the figures anywhere on it, and any words on the branch itself, which runs from 33.5 to
+// 53 hundredths of the way across the photograph and from 28 to 55 down it, in from the edge of the page.
+const overPicture = (cdp) => run(cdp, () => {
+  const img = document.querySelector("#perch img");
+  const box = img.getBoundingClientRect();
+  const down = parseFloat(getComputedStyle(img).objectPosition.split(" ")[1]);
+  const branch = { left: box.right - 0.195 * img.naturalWidth, right: box.right, top: box.top + down + 0.28 * img.naturalHeight, bottom: box.top + down + 0.55 * img.naturalHeight };
+  const meets = (r, b) => r.width > 0 && r.height > 0 && r.right > b.left && r.left < b.right && r.bottom > b.top && r.top < b.bottom;
+  const figures = [...document.querySelectorAll("main :is(.num, .res, .amt, .big, td, .plot, .stack, .meter, .mini)")].filter((n) => !n.closest(".strip") && meets(n.getBoundingClientRect(), box)).map((n) => n.textContent.slice(0, 30));
+  const words = [];
+  const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while (walk.nextNode()) {
+    const at = walk.currentNode.parentElement;
+    if (!walk.currentNode.textContent.trim() || at.closest(".strip, .notes dl, script, style, .vh, .skip")) continue;
+    const r = document.createRange();
+    r.selectNodeContents(walk.currentNode);
+    if ([...r.getClientRects()].some((q) => meets(q, branch))) words.push(walk.currentNode.textContent.trim().slice(0, 30));
+  }
+  return { figures, words };
+});
+test("the page ends on its opening photograph, sent once, behind no figure and with no height of its own", async () => {
+  assert.equal(pages.history.html.split("data:image/webp").length, 2, "the photograph is in the page once");
+  const { cdp, live, problems, logged, requests } = await openLive("history");
+  await clean(cdp, problems, logged, requests);
+  const p = await run(cdp, () => {
+    const img = document.querySelector("#perch img");
+    const r = img.getBoundingClientRect();
+    const [x, y] = getComputedStyle(img).objectPosition.split(" ").map(parseFloat);
+    return {
+      same: img.src === document.querySelector(".band .plate img").src && img.currentSrc === img.src, quiet: [img.alt, img.parentElement.getAttribute("aria-hidden")],
+      top: r.top + scrollY, bottom: r.bottom + scrollY, right: r.right, area: r.width * r.height, spare: [-x, -y, img.naturalWidth + x - r.width, img.naturalHeight + y - r.height],
+      page: document.documentElement.scrollHeight, screen: [document.documentElement.clientWidth, document.documentElement.scrollWidth],
+    };
+  });
+  assert.equal(p.same, true, "the head's own photograph");
+  assert.deepEqual(p.quiet, ["", "true"], "nothing for a screen reader to read out");
+  // Below the first screen, inside the page, and enough of it to be seen: a twentieth of all the page below that
+  // screen. Its box is the part in view, with the photograph reaching every edge of it and none hidden past one.
+  assert.ok(p.top >= DESKTOP.height && Math.round(p.bottom) <= p.page && p.right <= p.screen[0] && p.screen[1] === p.screen[0], JSON.stringify(p));
+  assert.ok(p.area / (DESKTOP.width * (p.page - DESKTOP.height)) >= 0.05, `${p.area} of ${DESKTOP.width * (p.page - DESKTOP.height)}`);
+  assert.ok(p.spare.every((v) => v >= 0), `the photograph falls short of its box: ${p.spare}`);
+  await shotOf(cdp, "closing-worth", "#worth");
+  await run(cdp, () => window.scrollTo(0, document.documentElement.scrollHeight));
+  // The notes take the whole width when they are opened, so the picture gives way, and comes back when they close.
+  await press(cdp, "#how summary");
+  assert.equal(await isShown(cdp), false, "with the notes open");
+  await press(cdp, "#how summary");
+  assert.equal(await isShown(cdp), true);
+  // With no run in view there is nothing for it to stand beside. It is the same picture when the runs come back.
+  await setField(cdp, "#f-query", "no-such-branch");
+  assert.equal(await isShown(cdp), false, "with no run in view");
+  await press(cdp, "#f-clear");
+  await answered(cdp);
+  assert.deepEqual([await isShown(cdp), await run(cdp, () => document.querySelectorAll("#perch img").length)], [true, 1]);
+  await cdp.send("Emulation.setEmulatedMedia", { media: "print" });
+  assert.equal(await isShown(cdp), false, "on paper");
+  await clean(cdp, problems, logged, requests, live.allowed);
+  // Long reports and short ones, where it stands: no figure on it, no words on the branch, in wide faces too, and the
+  // page is exactly as tall as it is without it.
+  for (const name of ["history", "whereMixed", "noneMeasured", "emptyComparison", "tiny"]) for (const [width, wide] of [[1280, false], [1280, true], [1440, false], [1920, false]]) {
+    const at = await open(pages[name], HISTORY, { width, height: 900, mobile: false });
+    if (wide) await wideFaces(at.cdp);
+    const label = `${name} at ${width}${wide ? " in wide faces" : ""}`;
+    assert.equal(await isShown(at.cdp), true, label);
+    assert.deepEqual(await overPicture(at.cdp), { figures: [], words: [] }, label);
+    const heights = await run(at.cdp, () => {
+      const tall = () => document.documentElement.scrollHeight;
+      const withIt = tall();
+      document.getElementById("perch").remove();
+      return [withIt, tall()];
+    });
+    assert.equal(heights[0], heights[1], `${label}: the picture makes the page taller`);
+  }
+  // Nowhere else: on a screen where the words need the room, on one attempt's own page, and where there are no runs.
+  for (const [name, view] of [["history", { width: 1279, height: 900, mobile: false }], ["history", MOBILE], ["single", DESKTOP], ["empty", DESKTOP]]) {
+    const at = await open(pages[name], ADDRESS[name] ?? HISTORY, view);
+    assert.equal(await isShown(at.cdp), false, `${name} at ${view.width}`);
+  }
+  const dark = await open(pages.history, HISTORY, DESKTOP, { dark: true });
+  await run(dark.cdp, () => window.scrollTo(0, document.documentElement.scrollHeight));
+  await shot(dark.cdp, "closing-dark");
+});
+
 test("a run page is that attempt's own page, one step from every run", async () => {
-  const url = `${HISTORY}/runs/${SINGLE.run.id}/attempts/1`;
-  const { cdp, problems, logged, requests } = await open(pages.single, url);
+  const { cdp, problems, logged, requests } = await open(pages.single, ADDRESS.single);
   await clean(cdp, problems, logged, requests);
   assert.equal(await exactOf(cdp, "#saved"), SINGLE.savings.realized_ms);
-  assert.equal(await run(cdp, () => document.getElementById("saved-note").textContent), "Saved");
+  assert.equal(await textOf(cdp, "saved-note"), "Saved");
   // The attempt's own page leads with its own comparison.
-  assert.deepEqual([await msOf(cdp, "#cmp-full"), await msOf(cdp, "#cmp-stooped"), await msOf(cdp, "#saved")], [SINGLE.comparison.without_ms, SINGLE.comparison.with_ms, SINGLE.savings.realized_ms]);
+  assert.deepEqual([await msOf(cdp, "#cmp-full"), await msOf(cdp, "#cmp-ran"), await msOf(cdp, "#saved")], [SINGLE.comparison.without_ms, SINGLE.comparison.with_ms, SINGLE.savings.realized_ms]);
   assert.deepEqual(await run(cdp, () => ["overview", "where", "trend", "ledger", "worth"].map((id) => document.getElementById(id).hidden)), [true, true, true, true, true]);
   assert.equal(await run(cdp, () => document.getElementById("attempt").hidden), false);
-  assert.equal(await run(cdp, () => document.getElementById("title").textContent), `Run ${SINGLE.run.id}, attempt 1`);
+  assert.equal(await textOf(cdp, "title"), `Run ${SINGLE.run.id}, attempt 1`);
   assert.equal(await run(cdp, () => document.title), `Run ${SINGLE.run.id}, attempt 1 · ${REPO} · stoop reports`);
   // The way back: the strip's first link, and the breadcrumb.
   assert.deepEqual(await run(cdp, () => [document.getElementById("back").hidden, document.getElementById("back").getAttribute("href"), document.getElementById("back").textContent]), [false, `/${REPO}`, "All runs"]);
   assert.deepEqual(await run(cdp, () => [document.getElementById("crumb-repo").getAttribute("href"), document.querySelector("#crumb-run [aria-current='page']").textContent]), [`/${REPO}`, `Run ${SINGLE.run.id} · attempt 1`]);
-  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#section-links a")].map((a) => a.getAttribute("href"))), ["#attempt-summary", "#attempt-jobs", "#attempt-commands", "#method"]);
-  // Where it came from, and the ways into the history from here.
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#section-links a")].map((a) => a.getAttribute("href"))), ["#attempt-summary", "#attempt-jobs", "#attempt-commands", "#pricing", "#method"]);
+  // Where it came from, and the ways into the report from here.
   const facts = await run(cdp, () => Object.fromEntries([...document.querySelectorAll("#attempt .facts .origin dl > div")].map((d) => [d.querySelector("dt").textContent, d.querySelector("dd").textContent])));
   assert.equal(facts.Workflow, SINGLE.workflow);
   assert.equal(facts.Commit, SINGLE.run.head_sha.slice(0, 7));
@@ -1840,13 +2535,19 @@ test("a run page is that attempt's own page, one step from every run", async () 
   assert.ok(links.some(([text, href]) => text === "Runs of this workflow" && href === `/${REPO}#ledger?workflow=${SINGLE.run.workflow_id}`), JSON.stringify(links));
   assert.equal(await run(cdp, () => document.querySelectorAll(".cmd-table tbody tr").length), 1024);
   assert.match(await run(cdp, () => document.querySelector(".cmd-table").textContent), /Only the first 1,024 commands were published/);
-  assert.equal(await run(cdp, () => document.querySelector(".jobsbar").getAttribute("aria-label").startsWith("Read in full:")), true);
+  assert.equal(await run(cdp, () => document.querySelector(".jobsbar").getAttribute("aria-label").startsWith("Complete record:")), true);
+  // Its sections are in reach of the strip, again and again, without asking for anything.
+  for (let i = 0; i < 2; i += 1) {
+    await press(cdp, "#section-links a[href='#attempt-jobs']");
+    assert.ok(await run(cdp, () => document.querySelector("#attempt-jobs h3").getBoundingClientRect().top < 200));
+    await run(cdp, () => window.scrollTo(0, 0));
+  }
+  await clean(cdp, problems, logged, requests);
   await shot(cdp, "run-page");
 });
 
 test("a run page on a phone keeps the way back in reach", async () => {
-  const url = `${HISTORY}/runs/${SINGLE.run.id}/attempts/1`;
-  const { cdp, problems, logged, requests } = await open(pages.single, url, MOBILE);
+  const { cdp, problems, logged, requests } = await open(pages.single, ADDRESS.single, MOBILE);
   const o = await overflow(cdp);
   assert.ok(o.page <= o.vw, `the page scrolls sideways: ${o.page} > ${o.vw}`);
   assert.deepEqual(o.out, [], "elements leave the screen");
@@ -1862,25 +2563,51 @@ test("a run page on a phone keeps the way back in reach", async () => {
   await shot(cdp, "run-page-mobile");
 });
 
+test("an owner named like the service's own paths keeps the /github prefix in every link", async () => {
+  const { cdp, problems, logged, requests } = await open(pages.reserved, RESERVED);
+  await clean(cdp, problems, logged, requests);
+  const own = await run(cdp, () => [...document.querySelectorAll("a[href^='/']")].map((a) => a.getAttribute("href")));
+  assert.ok(own.length > 12, own.join(" "));
+  for (const href of own) assert.ok(href === `/github/${RESERVED_REPO}` || href.startsWith(`/github/${RESERVED_REPO}/`), href);
+  const r = SORTED[3];
+  assert.equal(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .c-run > a`).getAttribute("href"), keyOf(r)), `/github/${RESERVED_REPO}/runs/${r.run.id}/attempts/${r.run.attempt}`);
+  assert.ok(pages.reserved.html.includes(`<a href="/github/${RESERVED_REPO}/data.json">JSON</a>`), "the no-script link names the same path");
+  // Its questions go to the same path.
+  const live = service(SORTED.slice(0, 12), { repo: RESERVED_REPO });
+  const asking = await open(pages.reserved, RESERVED, DESKTOP, { answer: live.answer });
+  await setField(asking.cdp, "#f-source", "pull_request");
+  assert.equal(live.wire[0].url, `${RESERVED}/data.json?view=report&page=1&source=pull_request`);
+  assert.equal(await noticeOf(asking.cdp), null);
+  const one = await open(pages.reservedRun, ADDRESS.reservedRun);
+  assert.equal(await run(one.cdp, () => document.getElementById("back").getAttribute("href")), `/github/${RESERVED_REPO}`);
+  assert.equal(await run(one.cdp, () => document.getElementById("attempt").hidden), false);
+  assert.equal(await run(one.cdp, () => document.getElementById("saved").dataset.ms), isMeasured(r) ? String(r.savings.realized_ms) : "");
+  await clean(one.cdp, one.problems, one.logged, one.requests);
+});
+
 test("a private page signs out with its real origin and leaves nothing on screen", async () => {
   const posts = [];
+  const state = { refuse: true };
   const answer = (request) => {
-    if (request.url === `${ORIGIN}/auth/logout`) {
-      posts.push(request);
-      return { status: 303, headers: { location: "/" }, body: "" };
-    }
-    return null;
+    if (request.url !== `${ORIGIN}/auth/logout`) return null;
+    posts.push(request);
+    return state.refuse ? plain(503, "unavailable") : { status: 303, headers: { location: "/" }, body: "" };
   };
   const { cdp, problems, logged, requests } = await open(pages.private, HISTORY, DESKTOP, { answer });
   assert.equal(await run(cdp, () => document.querySelector(".mode").textContent), "Private report");
   assert.equal(await run(cdp, () => document.getElementById("signout").hidden), false);
+  // A sign-out that did not go through says so beside its button, and the report stays.
+  await press(cdp, "#signout");
+  await until(cdp, () => /Signing out did not work\. Try again\./.test(document.querySelector(".who").textContent));
+  assert.equal(await run(cdp, () => document.querySelectorAll("#rows tr.run").length), PRIVATE.length);
+  state.refuse = false;
   await press(cdp, "#signout");
   await until(cdp, () => /You are signed out/.test(document.getElementById("main").textContent));
-  assert.equal(await run(cdp, () => document.querySelector("#main a").getAttribute("href")), `/auth/login?return=${encodeURIComponent(`/${REPO}`)}`);
+  assert.equal(await run(cdp, () => document.querySelector("#main a").getAttribute("href")), `/auth/login?return=${encodeURIComponent(PATH)}`);
   assert.equal(await run(cdp, () => document.getElementById("sections")), null, "the strip goes with the report");
   assert.equal(await run(cdp, () => document.getElementById("stoop-data")), null, "the report's data leaves the page too");
-  assert.equal(posts.length, 1);
-  assert.equal(posts[0].method, "POST");
+  assert.equal(await run(cdp, () => document.querySelectorAll("img").length), 0, "and so do its pictures");
+  assert.deepEqual(posts.map((p) => p.method), ["POST", "POST"]);
   const origin = Object.entries(posts[0].headers).find(([k]) => k.toLowerCase() === "origin")?.[1];
   assert.ok(origin === undefined || origin === ORIGIN, `sign-out carried Origin ${origin}`);
   assert.equal(await run(cdp, () => document.querySelectorAll("#rows tr").length), 0);
@@ -1908,24 +2635,26 @@ test("a history with no shadow estimate shows no shadow label, key, column, line
   const old = await open(pages.history);
   await clean(old.cdp, old.problems, old.logged, old.requests);
   assert.equal(await run(old.cdp, () => document.querySelector("#runs th.c-shadow").hidden), false);
-  assert.match(await run(old.cdp, () => document.getElementById("tally").textContent), /Historical shadow estimate/);
-  assert.equal(await exactOf(old.cdp, "#saved"), realized(PAGE1), "the estimate stays out of the total");
+  assert.match(await textOf(old.cdp, "tally"), /Historical shadow estimate/);
+  assert.equal(await exactOf(old.cdp, "#saved"), realized(ALL), "the estimate stays out of the total");
 });
 
-test("older records with no Full and Stooped are left out and say so, never as zero", async () => {
-  const rows = FIXTURES.uncompared.rows;
+test("older records with no Full and Ran are left out and say so, never as zero", async () => {
+  const rows = ROWS.uncompared;
   const { cdp, problems, logged, requests } = await open(pages.uncompared);
   await clean(cdp, problems, logged, requests);
   assert.equal(await run(cdp, () => document.getElementById("compare").dataset.state), "none");
-  assert.equal(await run(cdp, () => document.getElementById("saved").textContent), "Not measured");
-  assert.equal(await run(cdp, () => document.getElementById("cmp-cover").textContent), `${rows.length} older runs left out`);
+  assert.equal(await textOf(cdp, "saved"), "Not measured");
+  assert.equal(await textOf(cdp, "cmp-cover"), `${rows.length} older runs left out`);
   assert.equal(await run(cdp, () => document.querySelectorAll("#compare .pair").length), 0);
-  assert.equal(await run(cdp, () => document.getElementById("cost").textContent), "Not measured");
-  assert.equal(await run(cdp, () => document.getElementById("cost-note").textContent), "no Full and Stooped timings in view");
+  assert.equal(await textOf(cdp, "cost"), "Not measured");
+  assert.equal(await textOf(cdp, "cost-note"), "no Full and Ran timings in view");
+  assert.equal(await run(cdp, () => document.getElementById("cost-how").hidden), true, "with no cost there is no sum to lead to");
+  assert.equal(await textOf(cdp, "pricing-sum"), "Not measured: these records carry no Full and Ran timings, so there is no Saved to price.");
   assert.equal(await run(cdp, () => document.querySelector(".tally [data-metric='left-runs']").textContent), String(rows.length));
   // With no measured Saved in view, energy and carbon are not estimated, never 0.
   const s = await sumsOf(cdp);
-  assert.deepEqual([s.Saved, s.Energy, s.Carbon], [[null, "Not measured: no Full and Stooped timings in view"],
+  assert.deepEqual([s.Saved, s.Energy, s.Carbon], [[null, "Not measured: no Full and Ran timings in view"],
     [null, "Not estimated: no measured Saved in view"], [null, "Not estimated: no measured Saved in view"]]);
   // Each older record keeps its own figure in its details, apart from the totals.
   await press(cdp, "#rows tr.run .toggle");
@@ -1934,46 +2663,45 @@ test("older records with no Full and Stooped are left out and say so, never as z
 });
 
 // A run whose comparison holds only commands without both timings (the reporter emits one when none has a pair)
-// has no Full and no Stooped to take a difference of. Its commands are counted, but it measured nothing, and
+// has no Full and no Ran to take a difference of. Its commands are counted, but it measured nothing, and
 // nothing is not zero: that is for a run whose paired commands all ran.
 test("runs with no command that has both timings are not measured: the totals, the cost and the energy say so, never zero, and their commands stay counted", async () => {
-  const rows = FIXTURES.noneMeasured.rows;
+  const rows = ROWS.noneMeasured;
   assert.ok(rows.length === 2 && rows.every((r) => r.comparison.matched === 0 && r.comparison.unmatched === 3 && r.comparison.without_ms === 0 && r.savings.realized_ms === 0 && r.cost.usd_micros === 0));
   const { cdp, problems, logged, requests } = await open(pages.noneMeasured);
   await clean(cdp, problems, logged, requests);
   // The headline has no figure, bars or meter, says why, and still counts every command that could not be paired.
   assert.deepEqual(await headlineOf(cdp), {
     state: "none", saved: "Not measured", word: true, ms: "", note: "no command in view has both timings", cover: "0 of 6 commands paired",
-    meter: false, bars: 0, cost: "Not measured", costNote: "no Full and Stooped timings in view",
+    meter: false, bars: 0, cost: "Not measured", costNote: "no Full and Ran timings in view",
   });
   const scope = await scopeOf(cdp);
   assert.ok(scope.endsWith(" 6 commands without both timings are left out of the totals."), scope);
   assert.doesNotMatch(scope, /the rest of each run|Gross:/);
   // The breakdown and the energy say the same, and the energy still names what was left out beside it.
   const tally = await tallyLines(cdp);
-  assert.deepEqual([tally.Saved, tally["Estimated cost saved"]], [["Not measured", "no Full and Stooped timings in view"], ["Not measured", "no Full and Stooped timings in view"]]);
-  assert.deepEqual(Object.keys(tally).filter((k) => ["Full", "Stooped", "Older runs", "Saved, not priced", "Jobs not launched", "Commands skipped"].includes(k)), []);
+  assert.deepEqual([tally.Saved, tally["Estimated cost saved"]], [["Not measured", "no Full and Ran timings in view"], ["Not measured", "no Full and Ran timings in view"]]);
+  assert.deepEqual(Object.keys(tally).filter((k) => ["Full", "Ran", "Older runs", "Saved, not priced", "Jobs not launched", "Commands stooped"].includes(k)), []);
   assert.equal(tally["Evidence gaps"][1], "6 untimed commands, 0 unverified and 0 conflicting receipts; only that work is left out");
   assert.deepEqual(await sumsOf(cdp), {
-    Saved: [null, "Not measured: no Full and Stooped timings in view; left out: 6 untimed commands"],
+    Saved: [null, "Not measured: no Full and Ran timings in view; left out: 6 untimed commands"],
     Energy: [null, "Not estimated: no measured Saved in view"],
     Carbon: [null, "Not estimated: no measured Saved in view"],
   });
   // Nothing above the runs reads as a measured zero.
-  assert.doesNotMatch(await run(cdp, () => ["top", "worth"].map((id) => document.getElementById(id).textContent).join(" ")), /\b0 s\b|\$0\.00|\b0\s*h\b|\b0\s*kWh\b|\b0\s*g\s*CO2e/);
+  assert.doesNotMatch(await run(cdp, () => ["top", "worth"].map((id) => document.getElementById(id).textContent).join(" ")), /\b0 s\b|\$0\.00(?!\d)|\b0\s*h\b|\b0\s*kWh\b|\b0\s*g\s*CO2e/);
   // Nor do the breakdowns or the daily chart: every line and every day says it is not measured, and the chart says
   // why it has no Saved to draw, while the attempts behind each line and day stay counted.
-  assert.equal(await run(cdp, () => document.getElementById("where-note").textContent),
-    "Not measured: no command in view has both timings, so no line has a Saved. Select a name to show only its runs.");
+  assert.equal(await textOf(cdp, "where-note"), "Not measured: no command in view has both timings, so no line has a Saved. Select a name to show only its runs.");
   for (const [id, name] of [["by-source", "Branches"], ["by-workflow", "CI"], ["by-branch", "main"]]) {
     assert.deepEqual(await splitOf(cdp, id), [[name, "2", "Not measured6 untimed, left out"]], id);
   }
   assert.equal(await run(cdp, () => document.querySelector("#plot-days .empty-plot")?.textContent), "Not measured: no command in view has both timings.");
   assert.equal(await run(cdp, () => document.querySelectorAll("#plot-days svg").length), 0, "no chart of zero");
-  assert.equal(await run(cdp, () => document.getElementById("readout-days").textContent), "");
+  assert.equal(await textOf(cdp, "readout-days"), "");
   assert.deepEqual(await daysOf(cdp), [["1 Dec 2026", "1", "Not measured", "Not measured"], ["2 Dec 2026", "1", "Not measured", "Not measured"]]);
-  assert.equal(await run(cdp, () => document.getElementById("readout-runs").textContent),
-    "2 run attempts in view, oldest on the left. None is measured, so each is a hollow mark at the base. Select a mark to open it in the run list.");
+  assert.equal(await textOf(cdp, "readout-runs"),
+    "The 2 runs on this page, left to right as listed: jobs above, Saved below. Job outcomes were not recorded for these runs. None is measured, so each has a hollow mark below. Select a column to open its row.");
   assert.doesNotMatch(await run(cdp, () => ["where", "plot-days", "table-days"].map((id) => document.getElementById(id).textContent).join(" ")), /\b0 s\b|\$0\.00|\b0%/);
   // Each run says the same for itself: no figure, no pair, no price, a hollow mark in the chart.
   for (const r of rows) {
@@ -1988,12 +2716,11 @@ test("runs with no command that has both timings are not measured: the totals, t
   assert.match(await run(cdp, () => document.querySelector("tr.detail .cmp-facts").textContent), /Not measured: no command in this attempt has both timings\./);
   await shot(cdp, "history-none-measured");
   // The run's own page says it of the attempt.
-  const mine = MIX.unpaired[0];
-  const one = await open(pages.windowOneUnmeasured, `${HISTORY}/runs/${mine.run.id}/attempts/1`);
+  const one = await open(pages.unmeasuredRun, ADDRESS.unmeasuredRun);
   await clean(one.cdp, one.problems, one.logged, one.requests);
   assert.deepEqual(await headlineOf(one.cdp), {
     state: "none", saved: "Not measured", word: true, ms: "", note: "no command in this attempt has both timings", cover: "0 of 3 commands paired",
-    meter: false, bars: 0, cost: "Not measured", costNote: "no Full and Stooped timings in view",
+    meter: false, bars: 0, cost: "Not measured", costNote: "no Full and Ran timings in view",
   });
   const own = await factsOf(one.cdp);
   assert.deepEqual([own.Saved, own["Estimated cost saved"]], [[["Total saved", "Not measured"]], [["Total", "Not measured"]]]);
@@ -2002,7 +2729,7 @@ test("runs with no command that has both timings are not measured: the totals, t
   await clean(older.cdp, older.problems, older.logged, older.requests);
   assert.deepEqual(await run(older.cdp, () => [document.getElementById("saved").textContent, document.getElementById("saved-note").textContent, document.getElementById("cmp-cover").textContent]),
     ["Not measured", "no command in view has both timings", "0 of 6 commands paired; 2 older runs left out"]);
-  assert.equal((await sumsOf(older.cdp)).Saved[1], "Not measured: no Full and Stooped timings in view; left out: 2 older runs, 6 untimed commands");
+  assert.equal((await sumsOf(older.cdp)).Saved[1], "Not measured: no Full and Ran timings in view; left out: 2 older runs, 6 untimed commands");
   assert.equal((await tallyLines(older.cdp))["Older runs"][0], "2");
 });
 
@@ -2015,58 +2742,61 @@ test("a measured zero is still zero, alone and beside a run with no paired comma
     state: "paired", saved: "0 s", word: false, ms: "0", note: "Saved, gross", cover: "1 of 1 command paired",
     meter: true, bars: 1, cost: "$0.00", costNote: "nothing saved in view",
   });
+  assert.equal(await textOf(alone.cdp, "pricing-sum"), "Every paired command ran, so there is no saving to price.");
   assert.deepEqual(await sumsOf(alone.cdp), {
     Saved: [`0${NB}h`, "0 s across 1 measured run in view"],
     Energy: [`0${NB}kWh`, "0 h × 5.4 W ÷ 1,000"],
     Carbon: [`0${NB}g${NB}CO2e`, "0 kWh × 460 g CO2e/kWh"],
   });
   assert.equal(await run(alone.cdp, () => document.querySelectorAll("#plot-runs .m-old").length), 0, "a measured zero draws no hollow mark");
-  assert.deepEqual(await rowOf(alone.cdp, keyOf(zero)), { pair: "Full 5.0 s, Stooped 5.0 s", cost: "Est. cost $0.00", saved: "0 s", figure: true, note: null });
+  assert.deepEqual(await rowOf(alone.cdp, keyOf(zero)), { pair: "Full 5.0 s, Ran 5.0 s", cost: "Est. cost $0.00", saved: "0 s", figure: true, note: null });
   await press(alone.cdp, `#rows tr.run[data-key="${keyOf(zero)}"] .toggle`);
   const facts = await factsOf(alone.cdp);
   assert.deepEqual([facts.Saved.at(-1), facts["Estimated cost saved"][0]], [["Total saved", "0 s"], ["Total", "$0.00"]]);
   // Beside a run with no paired command the zero is still 0 s, and that run is the one that is not measured.
-  const beside = await open(pages.zeroBeside);
+  const beside = await openLive("zeroBeside");
   await clean(beside.cdp, beside.problems, beside.logged, beside.requests);
   const head = await headlineOf(beside.cdp);
   assert.deepEqual([head.state, head.saved, head.word, head.ms, head.note, head.cover, head.meter], ["paired", "0 s", false, "0", "Saved, gross", "1 of 4 commands paired", true]);
   assert.deepEqual([head.cost, head.costNote], ["Not measured", "no measured saving to price"], "no saving to price, and commands left out, is not a price of $0.00");
+  assert.equal(await textOf(beside.cdp, "pricing-sum"), "No measured saving to price. 3 commands without both timings are left out.");
   assert.deepEqual(await sumsOf(beside.cdp), {
     Saved: [`0${NB}h`, "0 s across 1 measured run in view; left out: 3 untimed commands"],
     Energy: [`0${NB}kWh`, "0 h × 5.4 W ÷ 1,000"],
     Carbon: [`0${NB}g${NB}CO2e`, "0 kWh × 460 g CO2e/kWh"],
   });
-  assert.deepEqual(await rowOf(beside.cdp, keyOf(zero)), { pair: "Full 5.0 s, Stooped 5.0 s", cost: "Est. cost $0.00", saved: "0 s", figure: true, note: null });
+  assert.deepEqual(await rowOf(beside.cdp, keyOf(zero)), { pair: "Full 5.0 s, Ran 5.0 s", cost: "Est. cost $0.00", saved: "0 s", figure: true, note: null });
   assert.deepEqual(await rowOf(beside.cdp, keyOf(MIX.unpaired[0])), { pair: "Not paired", cost: "Est. cost Not measured", saved: "Not measured", figure: false, note: "3 untimed, left out" });
   assert.equal(await run(beside.cdp, () => document.querySelectorAll("#plot-runs .m-old").length), 1, "a hollow mark for the run that is not measured only");
-  // Sorted by Saved, the measured zero stays above the run that is not measured, either way round.
+  // Sorted by Saved, the measured zero is above the run that is not measured.
   await press(beside.cdp, "#runs .sort[data-sort='saved']");
+  await answered(beside.cdp);
   assert.deepEqual(await keysShown(beside.cdp), [keyOf(zero), keyOf(MIX.unpaired[0])]);
   await shot(beside.cdp, "history-zero-beside-unmeasured");
 });
 
 test("a comparison with nothing counted in it measures nothing either, and is never a price of $0.00", async () => {
-  const [r] = FIXTURES.emptyComparison.rows;
+  const [r] = ROWS.emptyComparison;
   assert.deepEqual(r.comparison, { without_ms: 0, with_ms: 0, matched: 0, unmatched: 0 });
   assert.equal(r.savings.unknown, 0, "no untimed command to make it not measured: the comparison alone says so");
   const { cdp, problems, logged, requests } = await open(pages.emptyComparison);
   await clean(cdp, problems, logged, requests);
   assert.deepEqual(await headlineOf(cdp), {
     state: "none", saved: "Not measured", word: true, ms: "", note: "no command in view has both timings", cover: "",
-    meter: false, bars: 0, cost: "Not measured", costNote: "no Full and Stooped timings in view",
+    meter: false, bars: 0, cost: "Not measured", costNote: "no Full and Ran timings in view",
   });
   assert.deepEqual(await rowOf(cdp, keyOf(r)), { pair: "Not paired", cost: "Est. cost Not measured", saved: "Not measured", figure: false, note: null });
   // The line for its workflow in the breakdown says the same, and so does the energy.
   assert.equal(await run(cdp, () => document.querySelector("#by-workflow .c-cost").textContent), "Not measured");
   assert.deepEqual(await sumsOf(cdp), {
-    Saved: [null, "Not measured: no Full and Stooped timings in view"],
+    Saved: [null, "Not measured: no Full and Ran timings in view"],
     Energy: [null, "Not estimated: no measured Saved in view"],
     Carbon: [null, "Not estimated: no measured Saved in view"],
   });
 });
 
 test("runs with no paired command beside measured ones add their commands to the pairing line, and nothing to the figures or the count of measured runs", async () => {
-  const rows = FIXTURES.windowMixed.rows;
+  const rows = ROWS.windowMixed;
   assert.deepEqual([rows.length, measured(rows).length, compared(rows).length], [7, 4, 6], "two attempts without a pair, one older record");
   const { cdp, problems, logged, requests } = await open(pages.windowMixed);
   await clean(cdp, problems, logged, requests);
@@ -2084,7 +2814,7 @@ test("a tiny priced estimate never reads as $0.00, and a zero estimate is never 
   const tiny = await open(pages.tiny);
   await clean(tiny.cdp, tiny.problems, tiny.logged, tiny.requests);
   assert.equal(TINY.cost.usd_micros, 10);
-  assert.equal(await run(tiny.cdp, () => document.getElementById("cost").textContent), "<$0.0001");
+  assert.equal(await textOf(tiny.cdp, "cost"), "<$0.0001");
   assert.equal(await run(tiny.cdp, () => document.querySelector("#rows tr.run .c-cost .num").textContent), "<$0.0001");
   // So are its energy and carbon: positive, below the smallest figure shown, and never 0.
   const s = await sumsOf(tiny.cdp);
@@ -2092,31 +2822,30 @@ test("a tiny priced estimate never reads as $0.00, and a zero estimate is never 
   assert.equal(s.Energy[1], "0.0000833 h × 5.4 W ÷ 1,000");
   const free = await open(pages.free);
   await clean(free.cdp, free.problems, free.logged, free.requests);
-  assert.equal(await run(free.cdp, () => document.getElementById("cost").textContent), "$0.00");
-  const note = await run(free.cdp, () => document.getElementById("cost-note").textContent);
-  assert.equal(note, "rounds to $0, a free rate or under a millionth");
-  assert.doesNotMatch(await run(free.cdp, () => document.getElementById("main").innerText), /free GitHub|nothing saved/i);
+  assert.equal(await textOf(free.cdp, "cost"), "$0.00");
+  assert.equal(await textOf(free.cdp, "cost-note"), "rounds to $0, a free rate or under a millionth");
+  // The rate sheet says which runners are free; nothing says this estimate is.
+  assert.doesNotMatch(await run(free.cdp, () => [...document.getElementById("main").children].filter((x) => !["pricing", "method"].includes(x.id)).map((x) => x.innerText).join(" ")), /free GitHub|nothing saved/i);
 });
 
 test("commands without both timings stay flagged as evidence gaps, never as a price problem or a whole run left out", async () => {
-  const { cdp, problems, logged, requests } = await open(pages.untimed);
+  const { cdp, live, problems, logged, requests } = await openLive("untimed");
   await clean(cdp, problems, logged, requests);
   const n = UNTIMED.length;
   const untimed = untimedOf(UNTIMED);
   assert.ok(UNTIMED.every((r) => r.comparison && r.cost.unpriced_ms === 0 && r.savings.unknown > 0 && r.totals.partial > 0));
   // Every run is still flagged, and named only for what is wrong with it.
-  assert.equal(await run(cdp, () => document.getElementById("attention").textContent), String(n));
-  assert.equal(await run(cdp, () => document.getElementById("attention-note").textContent), `of ${n} runs: evidence gaps`);
+  assert.equal(await textOf(cdp, "attention"), String(n));
+  assert.equal(await textOf(cdp, "attention-note"), `of ${n} runs: evidence gaps`);
   assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#attention-list li")].map((li) => li.textContent)), [`${n} runs with evidence gaps`]);
   // Every saved minute has a rate, so nothing above the strip mentions a price, and the statement says so.
-  assert.equal(await run(cdp, () => document.getElementById("cost-note").textContent), "an estimate at published rates, not a bill");
+  assert.equal(await textOf(cdp, "cost-note"), "an estimate at published rates, not a bill");
   assert.doesNotMatch(await run(cdp, () => document.getElementById("top").innerText), /pric/i);
   const tally = await run(cdp, () => Object.fromEntries([...document.querySelectorAll("#tally > div")].map((d) => [d.querySelector("dt").textContent, d.querySelector(".why").textContent])));
   assert.equal(tally["Saved, not priced"], "every saved minute has a rate");
   assert.equal(tally["Evidence gaps"], `${untimed} untimed commands, 0 unverified and 0 conflicting receipts; only that work is left out`);
-  // Commands, not skips, and only their own time is left out.
-  assert.match(await run(cdp, () => document.getElementById("scope").textContent),
-    new RegExp(` ${untimed} commands without both timings are left out of the totals; the rest of each run still counts\\.$`));
+  // Commands, whatever became of them, and only their own time is left out.
+  assert.match(await scopeOf(cdp), new RegExp(` ${untimed} commands without both timings are left out of the totals; the rest of each run still counts\\.$`));
   // Each run keeps its Saved and its price; its untimed commands and its partly read job stay two gaps.
   for (const r of UNTIMED) {
     const row = await run(cdp, (k) => {
@@ -2126,13 +2855,6 @@ test("commands without both timings stay flagged as evidence gaps, never as a pr
     assert.deepEqual([row.saved, row.note, row.gaps], [r.savings.realized_ms, `${r.savings.unknown} untimed, left out`, `${r.savings.unknown} untimed · 1 of ${r.totals.jobs} jobs not fully read`]);
     assert.match(row.cost, /^\$0\.0[0-9]+$/);
   }
-  // The evidence filter finds every one of them, and the price filter none.
-  await setField(cdp, "#f-gaps", true);
-  assert.deepEqual((await keysShown(cdp)).sort(), UNTIMED.map(keyOf).sort());
-  await setField(cdp, "#f-gaps", false);
-  await setField(cdp, "#f-unpriced", true);
-  assert.deepEqual(await keysShown(cdp), []);
-  await setField(cdp, "#f-unpriced", false);
   // 20 minutes of measured Saved: 1/3 h × 5.4 W is 1.8 Wh, and 0.0018 kWh × 460 g per kWh is 0.828 g.
   assert.deepEqual(await sumsOf(cdp), {
     Saved: [`0.3333${NB}h`, `20 m across ${n} measured runs in view; left out: ${untimed} untimed commands`],
@@ -2140,7 +2862,15 @@ test("commands without both timings stay flagged as evidence gaps, never as a pr
     Carbon: [`about${NB}0.83${NB}g${NB}CO2e`, "0.0018 kWh × 460 g CO2e/kWh"],
   });
   const said = await run(cdp, () => `${document.getElementById("main").textContent} ${[...document.querySelectorAll("[title]")].map((x) => x.title).join(" ")}`);
-  assert.doesNotMatch(said, /skips? or omissions?|untimed skips?|skips? untimed/i);
+  assert.doesNotMatch(said, /skips? or omissions?|untimed skips?|skips? untimed|untimed stooped/i);
+  // The evidence filter finds every one of them, and the price filter none.
+  await setField(cdp, "#f-gaps", true);
+  assert.deepEqual(await keysShown(cdp), UNTIMED.slice().sort(newest).map(keyOf));
+  await setField(cdp, "#f-gaps", false);
+  await setField(cdp, "#f-unpriced", true);
+  assert.deepEqual(await keysShown(cdp), []);
+  await setField(cdp, "#f-unpriced", false);
+  assert.deepEqual(live.asked(), ["page=1&gaps=1", "page=1", "page=1&unpriced=1", "page=1"]);
   await run(cdp, () => window.scrollTo(0, 0));
   await shot(cdp, "untimed-desktop");
   await shotOf(cdp, "untimed-close-desktop-top", "#top");
@@ -2160,18 +2890,11 @@ test("commands without both timings stay flagged as evidence gaps, never as a pr
 test("an empty history says so and draws nothing else", async () => {
   const { cdp, problems, logged, requests } = await open(pages.empty);
   await clean(cdp, problems, logged, requests);
-  assert.equal(await run(cdp, () => document.getElementById("scope").textContent), "No run attempts have been published for this repository in the last 90 days.");
-  assert.deepEqual(await run(cdp, () => ["figure", "filters", "statement", "overview", "where", "trend", "worth", "ledger", "attempt", "sections"].map((id) => document.getElementById(id).hidden)), [true, true, true, true, true, true, true, true, true, true]);
+  assert.equal(await scopeOf(cdp), "No run attempts have been published for this repository in the last 90 days.");
+  assert.deepEqual(await run(cdp, () => ["figure", "compare", "tiles", "filters", "statement", "overview", "where", "trend", "worth", "pricing", "ledger", "attempt", "sections", "window", "reading"].map((id) => [id, document.getElementById(id).hidden]).filter(([, hidden]) => !hidden)), []);
   assert.equal(await run(cdp, () => document.getElementById("nothing").hidden), false);
   assert.equal(await run(cdp, () => document.querySelector("#nothing a").getAttribute("href")), "https://stoop.build/docs/ci.html#ci-report-action");
   await shot(cdp, "empty");
-});
-
-test("a data island outside the record shape shows nothing but the refusal", async () => {
-  const broken = mirror(page([{ ...PAGE1[0], job_names: ["build"] }], null));
-  const { cdp, problems } = await open(broken);
-  assert.deepEqual(problems, []);
-  assert.equal(await run(cdp, () => document.getElementById("main").textContent), "This report's data did not match the expected format, so nothing is shown.");
 });
 
 for (const [name, view, dark, wide] of [
@@ -2179,38 +2902,153 @@ for (const [name, view, dark, wide] of [
   ["small-wide-faces", SMALL, false, true], ["mobile-wide-faces", MOBILE, true, true],
 ]) {
   test(`the ${name} layout keeps everything inside the screen and readable`, async () => {
-    const { cdp, problems, logged, requests } = await open(pages.history, HISTORY, view, { dark });
+    const { cdp, live, problems, logged, requests } = await openLive("history", { view, dark });
     if (wide) await wideFaces(cdp);
+    // A run with every kind of detail, opened, on the second page, so the pages, the filters and the details are all drawn.
+    await setField(cdp, "#f-query", String(ALL[100].run.id));
     await press(cdp, `#rows tr.run[data-key="${keyOf(ALL[100])}"] .toggle`);
-    const o = await overflow(cdp);
-    assert.ok(o.page <= o.vw, `the page scrolls sideways: ${o.page} > ${o.vw}; past the edge: ${o.out.join("; ") || "nothing outside the boxes that scroll on purpose"}`);
-    assert.deepEqual(o.out, [], "elements leave the screen");
-    const m = await run(cdp, () => {
-      const px = (el) => parseFloat(getComputedStyle(el).fontSize);
-      const small = [...document.querySelectorAll("main *, header *")].filter((el) => el.childElementCount === 0 && el.textContent.trim() && el.getClientRects().length && !el.closest("svg, .vh, thead, .skip")).map((el) => [px(el), el.className, el.textContent.slice(0, 20)]).filter(([size]) => size < 12);
-      const controls = [...document.querySelectorAll("button, select, input:not([type=checkbox])")].filter((el) => el.getClientRects().length && !el.closest("thead"));
-      const clipped = [...document.querySelectorAll("h1, .big, .amt, .res, .toggle, .lede, .scope, .covers, .window p, .why")].filter((el) => el.getClientRects().length && el.scrollWidth > el.clientWidth + 1).map((el) => el.className || el.tagName);
-      return {
-        body: px(document.body), small, clipped,
-        short: controls.map((el) => [el.id || el.className, Math.round(el.getBoundingClientRect().height)]).filter(([, hgt]) => hgt < 40),
-        grid: getComputedStyle(document.querySelector("#rows tr.run")).display,
-        charts: [...document.querySelectorAll(".chart")].map((c) => Math.round(c.getBoundingClientRect().top)),
-      };
-    });
-    assert.ok(m.body >= 16, `body text is ${m.body}px`);
-    assert.deepEqual(m.small, [], "text below 12px");
-    assert.deepEqual(m.clipped, [], "text cut off by its box");
-    if (view.mobile) {
-      assert.deepEqual(m.short, [], "controls shorter than 40px");
-      assert.equal(m.grid, "grid", "ledger rows set as statement lines");
-    } else {
-      assert.equal(m.charts[0], m.charts[1], "the two charts sit side by side");
-    }
-    await clean(cdp, problems, logged, requests);
+    const measure = async (label) => {
+      const o = await overflow(cdp);
+      assert.ok(o.page <= o.vw, `${label}: the page scrolls sideways: ${o.page} > ${o.vw}; past the edge: ${o.out.join("; ") || "nothing outside the boxes that scroll on purpose"}`);
+      assert.deepEqual(o.out, [], `${label}: elements leave the screen`);
+      const m = await run(cdp, () => {
+        const px = (el) => parseFloat(getComputedStyle(el).fontSize);
+        const small = [...document.querySelectorAll("main *, header *")].filter((el) => el.childElementCount === 0 && el.textContent.trim() && el.getClientRects().length && !el.closest("svg, .vh, thead, .skip")).map((el) => [px(el), el.className, el.textContent.slice(0, 20)]).filter(([size]) => size < 12);
+        const controls = [...document.querySelectorAll("button, select, input:not([type=checkbox]), .pager a")].filter((el) => el.getClientRects().length && !el.closest("thead"));
+        const clipped = [...document.querySelectorAll("h1, .big, .amt, .res, .toggle, .lede, .scope, .covers, .window p, .why, .pager, .jobs-key dt, .ledger-note, .calc")].filter((el) => el.getClientRects().length && el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).display !== "inline").map((el) => el.className || el.tagName);
+        return {
+          body: px(document.body), small, clipped,
+          short: controls.map((el) => [el.id || el.className, Math.round(el.getBoundingClientRect().height)]).filter(([, hgt]) => hgt < 40),
+          grid: getComputedStyle(document.querySelector("#rows tr.run")).display,
+          charts: [...document.querySelectorAll("#trend .chart")].map((c) => Math.round(c.getBoundingClientRect().top)),
+        };
+      });
+      assert.ok(m.body >= 16, `${label}: body text is ${m.body}px`);
+      assert.deepEqual(m.small, [], `${label}: text below 12px`);
+      assert.deepEqual(m.clipped, [], `${label}: text cut off by its box`);
+      if (view.mobile) {
+        assert.deepEqual(m.short, [], `${label}: controls shorter than 40px`);
+        assert.equal(m.grid, "grid", `${label}: runs set as statement lines`);
+      } else {
+        assert.equal(m.charts[0], m.charts[1], `${label}: the two charts sit side by side`);
+      }
+    };
+    await measure("a run opened");
+    await setField(cdp, "#f-query", "");
+    await go(cdp, "next");
+    // Its two steps are where a thumb reaches them on a phone, with the place between them, and every page elsewhere.
+    assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#pager .page-of, #pager ol")].map((n) => n.getClientRects().length > 0)), view.mobile ? [false, true] : [true, false]);
+    await measure("the second page");
+    await clean(cdp, problems, logged, requests, live.allowed);
+    await run(cdp, () => window.scrollTo(0, 0));
     await shot(cdp, `history-${name}`);
     await shotOf(cdp, `worth-close-${name}`, "#worth");
+    await shotOf(cdp, `cost-close-${name}`, "#pricing");
+    await shotOf(cdp, `runs-close-${name}`, "#ledger");
   });
 }
+
+// Between a phone and a full page. The run list has more columns than such a screen has room for, and how many fit
+// depends on the runs and on the faces, so nothing here names the width where it changes: it is a table exactly where a
+// table fits, and everywhere else each run is set on two lines under the same headings.
+const resize = async (cdp, width) => {
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+  // The list is fitted in the frame after the one that has the new width.
+  await settle(cdp);
+  await settle(cdp);
+};
+const listOf = (cdp) => run(cdp, () => {
+  const runs = document.getElementById("runs");
+  const vw = document.documentElement.clientWidth;
+  const shown = (row) => [...row.cells].filter((c) => !c.hidden).map((c) => {
+    const words = [];
+    const walk = document.createTreeWalker(c, NodeFilter.SHOW_TEXT);
+    while (walk.nextNode()) {
+      const at = walk.currentNode.parentElement;
+      if (!walk.currentNode.textContent.trim() || at.closest(".vh, .m-label")) continue;
+      const r = document.createRange();
+      r.selectNodeContents(walk.currentNode);
+      words.push(...[...r.getClientRects()].filter((b) => b.width > 1).map((b) => ({ said: `${c.className.split(" ")[0]} "${walk.currentNode.textContent.trim().slice(0, 20)}"`, left: b.left, right: b.right, top: b.top, bottom: b.bottom })));
+    }
+    return { key: c.className.split(" ")[0], box: c.getBoundingClientRect(), words };
+  });
+  const head = shown(runs.tHead.rows[0]);
+  const rows = [head, ...[...runs.querySelectorAll("#rows > tr.run")].map(shown)];
+  const faults = new Set();
+  for (const cells of rows) for (const c of cells) {
+    const over = head.find((h) => h.key === c.key).box;
+    if (Math.abs(over.left - c.box.left) > 1 || Math.abs(over.right - c.box.right) > 1) faults.add(`${c.key} is not under its heading`);
+    for (const w of c.words) {
+      if (w.left < -0.5 || w.right > vw + 0.5) faults.add(`${w.said} is off the screen`);
+      if (w.left < c.box.left - 1 || w.right > c.box.right + 1) faults.add(`${w.said} leaves its column`);
+      for (const d of cells) if (d !== c) for (const x of d.words) {
+        if (w.left < x.right - 0.5 && x.left < w.right - 0.5 && w.top < x.bottom - 0.5 && x.top < w.bottom - 0.5) faults.add(`${w.said} meets ${x.said}`);
+      }
+    }
+  }
+  const lines = getComputedStyle(runs.querySelector("#rows > tr.run")).display === "grid";
+  // What the table would take, measured the way the page measures it and put back at once.
+  const was = runs.className;
+  runs.classList.remove("tiers");
+  const fits = runs.getBoundingClientRect().right <= vw + 0.5;
+  runs.className = was;
+  return { lines, fits, headings: head.length, faults: [...faults].slice(0, 6) };
+});
+test("between a phone and a full page every part of a run stays on the screen under its heading, and nothing runs off the side", async () => {
+  const widths = [1280, 1260, 1024, 900, 820, 768, 761, 760];
+  // Every column there can be, in the page's faces and in wider ones; long names; and runs with a note under each figure.
+  // The first goes down through the widths and back up, as a reader drags a window, so each is reached from either side.
+  for (const [name, wide, steps] of [["history", false, [...widths, ...widths.toReversed()]], ["history", true, widths], ["longNames", true, widths], ["untimed", false, widths]]) {
+    const { cdp, problems, logged, requests } = await open(pages[name], HISTORY, { width: 1280, height: 900, mobile: false });
+    if (wide) await wideFaces(cdp);
+    for (const width of steps) {
+      await resize(cdp, width);
+      const label = `${name} at ${width}${wide ? " in wide faces" : ""}`;
+      const o = await overflow(cdp);
+      assert.ok(o.page <= o.vw, `${label}: the page scrolls sideways: ${o.page} > ${o.vw}; past the edge: ${o.out.join("; ")}`);
+      assert.deepEqual(o.out, [], `${label}: elements leave the screen`);
+      if (width <= 760) {
+        // The phone's own statement, whose headings are only for a screen reader.
+        assert.deepEqual(await run(cdp, () => [getComputedStyle(document.querySelector("#rows > tr.run")).display, getComputedStyle(document.querySelector("#runs thead")).position]), ["grid", "absolute"], label);
+        continue;
+      }
+      const list = await listOf(cdp);
+      assert.deepEqual(list.faults, [], label);
+      assert.equal(list.headings, name === "history" ? 9 : 8, `${label}: every column keeps its heading`);
+      assert.equal(list.lines, !list.fits, `${label}: a table ${list.fits ? "fits" : "does not fit"}, and the list is ${list.lines ? "on two lines" : "a table"}`);
+      if (width <= 900) assert.equal(list.lines, true, `${label}: no table of a run fits here`);
+    }
+    await clean(cdp, problems, logged, requests);
+  }
+  // A full page keeps its table, whatever the faces.
+  for (const wide of [false, true]) {
+    const { cdp } = await open(pages.history, HISTORY, DESKTOP);
+    if (wide) await wideFaces(cdp);
+    assert.equal((await listOf(cdp)).lines, false, "a table on a full page");
+  }
+  // The headings still put the list in order, the pages still turn, and a run still opens, across the whole width.
+  const { cdp, live, problems, logged, requests } = await openLive("history", { view: { width: 900, height: 900, mobile: false } });
+  await press(cdp, "#runs .sort[data-sort='saved']");
+  await answered(cdp);
+  assert.deepEqual(live.asked(), ["page=1&sort=saved"]);
+  assert.equal(await run(cdp, () => document.querySelector("#runs th.c-saved").getAttribute("aria-sort")), "descending");
+  await go(cdp, "next");
+  assert.deepEqual(live.asked(), ["page=1&sort=saved", "page=2&sort=saved"]);
+  await setField(cdp, "#f-query", String(ALL[100].run.id));
+  await press(cdp, `#rows tr.run[data-key="${keyOf(ALL[100])}"] .toggle`);
+  const opened = await run(cdp, () => {
+    const box = document.getElementById("ledger-list").getBoundingClientRect();
+    const panel = document.querySelector("#rows tr.detail > td").getBoundingClientRect();
+    return [Math.round(panel.left - box.left), Math.round(panel.right - box.right), document.querySelectorAll("#rows tr.detail .cmd-table").length];
+  });
+  assert.deepEqual(opened, [0, 0, 1], "the opened run has the whole width of the list");
+  const after = await listOf(cdp);
+  assert.deepEqual([after.lines, after.faults], [true, []]);
+  const o = await overflow(cdp);
+  assert.deepEqual([o.page, o.out], [o.vw, []], "an opened run pushes nothing off the screen");
+  await clean(cdp, problems, logged, requests, live.allowed);
+  await shotOf(cdp, "runs-close-tablet", "#ledger");
+});
 
 // ---------- the README badge, as a CI report read it
 // The badge's value in the page's words: the same steps and the same numbers, with the page's spacing and digit
@@ -2252,14 +3090,14 @@ test("the README badge reading says what the badge says, in the badge's own step
   const below = await open(pages.readingNegative);
   assert.deepEqual(await readingOf(below.cdp), { text: "no net saving", ms: "-300", title: "-300 ms" });
   // The gross figures beside it are the same as with no reading at all.
-  assert.equal(await exactOf(below.cdp, "#saved"), realized(FIXTURES.readingNegative.rows));
+  assert.equal(await exactOf(below.cdp, "#saved"), realized(ROWS.readingNegative));
   await shotOf(zero.cdp, "reading-zero", "#top");
 });
 
-test("the reading is the whole repository's newest, apart from the gross figures, whatever the filters", async () => {
-  const rows = FIXTURES.readingSaved.rows;
+test("the reading is the whole repository's newest, apart from the gross figures, whatever the filters or the page", async () => {
+  const rows = ROWS.readingSaved;
   assert.equal(rows.filter((r) => r.badge_snapshot).length, 1);
-  const { cdp, problems, logged, requests } = await open(pages.readingSaved);
+  const { cdp, live, problems, logged, requests } = await openLive("readingSaved");
   await clean(cdp, problems, logged, requests);
   const lines = ["README badge, read by a CI report on 20 Dec 2026, 11:58 UTC: 1 h 12 m saved, net, across 340 CI jobs from 21 Nov to 20 Dec 2026.", READING_SCOPE];
   assert.deepEqual(await readingLines(cdp), lines);
@@ -2268,13 +3106,13 @@ test("the reading is the whole repository's newest, apart from the gross figures
   // The gross figures are as they were, and the 30 day line stays gross: the reading under it says how it differs,
   // so the line no longer repeats that the badge is a different measurement.
   assert.equal(await exactOf(cdp, "#saved"), realized(rows));
-  assert.equal(await run(cdp, () => document.getElementById("saved-note").textContent), "Saved, gross");
+  assert.equal(await textOf(cdp, "saved-note"), "Saved, gross");
   assert.deepEqual(await windowLines(cdp), [`${WINDOW}55 s saved, gross, from 2 of 5 run attempts; 3 have no command with both timings and are left out. ${NO_FILTERS}`]);
   // Only the reading says net, and it names no run, link or handle of its own.
-  assert.match(await run(cdp, () => document.getElementById("reading").textContent), NET);
+  assert.match(await textOf(cdp, "reading"), NET);
   assert.doesNotMatch(await wordsOf(cdp, "#reading"), NET);
   assert.equal(await run(cdp, () => document.querySelectorAll("#reading a, #reading button, #reading [tabindex]").length), 0);
-  assert.doesNotMatch(await run(cdp, () => document.getElementById("reading").textContent), new RegExp(`${READ.run.id}|https?:|/`));
+  assert.doesNotMatch(await textOf(cdp, "reading"), new RegExp(`${READ.run.id}|https?:|/`));
   // The filters change the gross figures and never the reading, even when nothing matches them.
   await setField(cdp, "#f-source", "merge_queue");
   assert.deepEqual(await windowLines(cdp), [`${WINDOW}no run attempt matches the filters. Filters: Merge queue.`]);
@@ -2284,106 +3122,37 @@ test("the reading is the whole repository's newest, apart from the gross figures
   assert.ok(!(await keysShown(cdp)).includes(keyOf(READ)), "the attempt that carries the reading is filtered out");
   assert.deepEqual(await readingLines(cdp), lines);
   assert.equal(await msOf(cdp, "#reading-saved"), 4321000);
+  assert.equal(live.wire.length, 3);
   await shotOf(cdp, "reading-saved", "#top");
-  // Three readings on one page: the newest is shown alone, never added to the others.
+  // Three readings: the newest is shown alone, never added to the others.
   const three = await open(pages.readingNewest);
   assert.deepEqual(await readingLines(three.cdp), [
     "README badge, read by a CI report on 20 Dec 2026, 11:00 UTC: 2 h 5 m saved, net, across 412 CI jobs from 21 Nov to 20 Dec 2026.", READING_SCOPE,
   ]);
   assert.equal(await msOf(three.cdp, "#reading-saved"), 7559999);
+  // The newest is on a run the second page lists, and the first answer already has it.
+  const deep = await openLive("readingDeep");
+  const newer = READING_DEEP[22];
+  assert.ok(!(await keysShown(deep.cdp)).includes(keyOf(newer)), "its run is on the second page");
+  const found = ["README badge, read by a CI report on 20 Dec 2026, 11:50 UTC: 2 h 5 m saved, net, across 412 CI jobs from 21 Nov to 20 Dec 2026.", READING_SCOPE];
+  assert.deepEqual(await readingLines(deep.cdp), found);
+  assert.equal(deep.live.wire.length, 0);
+  await go(deep.cdp, "next");
+  assert.ok((await keysShown(deep.cdp)).includes(keyOf(newer)));
+  assert.deepEqual(await readingLines(deep.cdp), found);
   // A run's own page shows none, whatever its attempt carries.
-  const own = await open(pages.readingRun, `${HISTORY}/runs/${READ.run.id}/attempts/1`);
+  const own = await open(pages.readingRun, ADDRESS.readingRun);
   assert.equal(await run(own.cdp, () => document.getElementById("reading").hidden), true);
   assert.deepEqual(await readingLines(own.cdp), []);
   assert.doesNotMatch(await wordsOf(own.cdp), NET);
 });
 
-test("the newest reading wins across pages, whichever page carries it, and focus stays where it was", async () => {
-  const answer = (request) => (readingIndex(request.url) >= 1 ? json(readingPage(readingIndex(request.url))) : null);
-  const { cdp, problems, logged, requests } = await open(pages.readingPaged, HISTORY, DESKTOP, { answer, hold: true });
-  // The first page's reading is ten days old, so its 30 days end ten days ago, and an older page may hold a newer one.
-  assert.deepEqual(await readingLines(cdp), [
-    "README badge, read by a CI report on 10 Dec 2026, 12:00 UTC: 10 m saved, net, across 120 CI jobs from 11 Nov to 10 Dec 2026.",
-    `${READING_SCOPE} Older run attempts are not loaded yet, and they may hold a newer one.`,
-  ]);
-  await run(cdp, () => {
-    const a = document.querySelector("#by-source a.drill");
-    a.focus();
-    window.__was = a;
-  });
-  await run(cdp, () => window.__release());
-  await oldestReached(cdp);
-  await quiet();
-  // The second page's attempt started earlier and its report was read later: its reading is the newest, and it
-  // stays the newest once the last page brings an older one.
-  assert.deepEqual(await readingLines(cdp), [
-    "README badge, read by a CI report on 20 Dec 2026, 11:50 UTC: 2 h 5 m saved, net, across 412 CI jobs from 21 Nov to 20 Dec 2026.", READING_SCOPE,
-  ]);
-  assert.equal(await msOf(cdp, "#reading-saved"), 7559999, "the newest reading alone, never a sum");
-  assert.deepEqual(await windowLines(cdp), [`${WINDOW}1 m 10 s saved, gross, from 5 run attempts. ${NO_FILTERS}`]);
-  const now = await focusNow(cdp);
-  assert.deepEqual([now.tag, now.href, now.home, now.oldNodeStillDrawn], ["a", "#ledger?source=branch", "by-source", false], "focus stayed on the line it was on");
-  // One request at a time, for the two older pages and nothing else.
-  const flight = await flightOf(cdp);
-  assert.deepEqual([flight.asked, flight.most], [[`${PATH}/data.json?before=r1`, `${PATH}/data.json?before=r2`], 1]);
-  assert.equal(await run(cdp, () => document.querySelectorAll("#rows tr.run").length), 5);
-  await clean(cdp, problems, logged, requests);
-});
-
-test("an interrupted load keeps the reading it has, and says in plain words why a newer one may be missing", async () => {
-  const kept = "README badge, read by a CI report on 10 Dec 2026, 12:00 UTC: 10 m saved, net, across 120 CI jobs from 11 Nov to 10 Dec 2026.";
-  const newer = READING_CHAIN[1].find((r) => r.badge_snapshot);
-  const handled = { ...newer, badge_snapshot: { ...newer.badge_snapshot, handle: "h-private" } };
-  for (const [what, reply, caveat] of [
-    ["a server error", plain(503, "unavailable"), "Older run attempts did not load, and they may hold a newer one."],
-    ["a lost connection", null, "Older run attempts did not load, and they may hold a newer one."],
-    ["a newer reading outside the shape", json(page([handled], "r2")), "Older run attempts did not load, and they may hold a newer one."],
-    ["a lost sign-in", plain(401, "Unauthorized"), "Your session ended before older run attempts loaded, and they may hold a newer one."],
-    ["a refused cursor", plain(400, "Bad Request"), "The report could not continue to older run attempts, and they may hold a newer one."],
-  ]) {
-    const state = { fail: true };
-    const answer = (request) => {
-      const i = readingIndex(request.url);
-      if (i < 1) return null;
-      return i === 1 && state.fail ? reply : json(readingPage(i));
-    };
-    const { cdp, problems } = await open(pages.readingPaged, HISTORY, DESKTOP, { answer });
-    await until(cdp, (c) => document.getElementById("reading").textContent.endsWith(c), caveat);
-    assert.deepEqual(await readingLines(cdp), [kept, `${READING_SCOPE} ${caveat}`], what);
-    assert.equal(await msOf(cdp, "#reading-saved"), 600000, `${what}: the reading held stays`);
-    assert.doesNotMatch(await wordsOf(cdp), /h-private/, `${what}: nothing of the refused page is shown`);
-    assert.deepEqual(problems, [], what);
-    // A failure that may pass keeps the cursor, and the button that tries again brings the newer reading in.
-    if (what === "a server error") {
-      state.fail = false;
-      await press(cdp, "#coverage button");
-      await oldestReached(cdp);
-      await quiet();
-      assert.deepEqual(await readingLines(cdp), [
-        "README badge, read by a CI report on 20 Dec 2026, 11:50 UTC: 2 h 5 m saved, net, across 412 CI jobs from 21 Nov to 20 Dec 2026.", READING_SCOPE,
-      ]);
-    }
-  }
-  // Loading on its own stops after 25 older pages, and the reading says that is why one may be missing.
-  const endless = (request) => {
-    const m = /\/data\.json\?before=e([0-9]+)$/.exec(request.url);
-    return m ? json(endlessPage(Number(m[1]))) : null;
-  };
-  const capped = await open(pages.readingEndless, HISTORY, DESKTOP, { answer: endless });
-  await until(capped.cdp, () => /Loading stopped by itself after 25 older pages/.test(document.getElementById("reading").textContent));
-  assert.deepEqual(await readingLines(capped.cdp), [
-    "README badge, read by a CI report on 20 Dec 2026, 11:59 UTC: 2 m saved, net, across 340 CI jobs from 21 Nov to 20 Dec 2026.",
-    `${READING_SCOPE} Loading stopped by itself after 25 older pages, and the attempts not loaded may hold a newer one.`,
-  ]);
-  assert.deepEqual(capped.problems, []);
-});
-
 test("a badge reading outside the service's closed shape is refused, as the service refuses it", async () => {
-  // Every shape collector/internal/hosted/schema_test.go refuses, on an attempt that is otherwise sound: the page
-  // draws nothing but its refusal. A repeated key is not here: JSON.parse keeps the last one, so the page cannot
-  // see it, and the service refuses such a record before it is stored.
+  // Every shape collector/internal/hosted/schema_test.go refuses, on an attempt that is otherwise sound, and as the
+  // report's own newest reading: the page draws nothing but its refusal. A repeated key is not here: JSON.parse keeps
+  // the last one, so the page cannot see it, and the service refuses such a record before it is stored.
   const refused = {
-    null: null, array: [], "a number": 7,
+    array: [], "a number": 7,
     "missing time": { jobs: 1, net_saved_ms: 0 }, "missing jobs": { as_of: 1, net_saved_ms: 0 }, "missing figure": { as_of: 1, jobs: 1 },
     "null figure": { as_of: 1, jobs: 1, net_saved_ms: null }, "alternate case": { as_of: 1, Jobs: 1, net_saved_ms: 0 },
     "unknown field": { as_of: 1, jobs: 1, net_saved_ms: 0, handle: "private" }, "string time": { as_of: "1", jobs: 1, net_saved_ms: 0 },
@@ -2394,26 +3163,33 @@ test("a badge reading outside the service's closed shape is refused, as the serv
     "unsafe loss": { as_of: 1, jobs: 1, net_saved_ms: -9007199254740992 }, "least int64": { as_of: 1, jobs: 1, net_saved_ms: -9223372036854775808 },
   };
   const REFUSAL = "This report's data did not match the expected format, so nothing is shown.";
+  const good = report(MIX.paired);
   for (const [name, reading] of Object.entries(refused)) {
-    const { cdp, problems } = await open(mirror(windowPage({ ...MIX.paired[0], badge_snapshot: reading }, MIX.paired[1])));
-    assert.deepEqual(problems, [], name);
-    assert.equal(await run(cdp, () => document.getElementById("main").textContent), REFUSAL, name);
+    for (const [where, copy] of [
+      ["on an attempt", { ...good, rows: [{ ...good.rows[0], badge_snapshot: reading }, good.rows[1]] }], ["as the newest", { ...good, summary: { ...good.summary, badge_snapshot: reading } }],
+    ]) {
+      const { cdp, problems } = await open(mirror(copy));
+      assert.deepEqual(problems, [], `${name} ${where}`);
+      assert.equal(await textOf(cdp, "main"), REFUSAL, `${name} ${where}`);
+    }
   }
-  // A version 1 record never carries one.
-  const old = await open(mirror(windowPage({ ...MIX.older, badge_snapshot: { as_of: 1, jobs: 1, net_saved_ms: 0 } })));
-  assert.equal(await run(old.cdp, () => document.getElementById("main").textContent), REFUSAL);
+  // An attempt carries a reading or none, never an empty one, and a version 1 record never carries one.
+  for (const row of [{ ...good.rows[0], badge_snapshot: null }, { ...MIX.older, badge_snapshot: { as_of: 1, jobs: 1, net_saved_ms: 0 } }]) {
+    const { cdp } = await open(mirror({ ...good, rows: [row, good.rows[1]] }));
+    assert.equal(await textOf(cdp, "main"), REFUSAL);
+  }
   // The same attempts with a reading at the service's own bounds are drawn, so each refusal above is the shape's.
   for (const reading of [{ as_of: 1, jobs: 1, net_saved_ms: 0 }, { as_of: 253402300799, jobs: Number.MAX_SAFE_INTEGER, net_saved_ms: -Number.MAX_SAFE_INTEGER }]) {
-    const { cdp, problems } = await open(mirror(windowPage({ ...MIX.paired[0], badge_snapshot: reading }, MIX.paired[1])));
+    const { cdp, problems } = await open(mirror(report([{ ...MIX.paired[0], badge_snapshot: reading }, MIX.paired[1]])));
     assert.deepEqual(problems, []);
     assert.deepEqual(await readingOf(cdp), { text: "no net saving", ms: String(reading.net_saved_ms), title: `${fmtN(reading.net_saved_ms)} ms` });
   }
 });
 
 test("a breakdown line or a day whose runs measured nothing says so, beside lines and days that did", async () => {
-  const { cdp, problems, logged, requests } = await open(pages.whereMixed);
+  const { cdp, live, problems, logged, requests } = await openLive("whereMixed");
   await clean(cdp, problems, logged, requests);
-  assert.equal(await run(cdp, () => document.getElementById("where-note").textContent), "Select a name to show only its runs.");
+  assert.equal(await textOf(cdp, "where-note"), "Select a name to show only its runs.");
   // Lines with nothing measured say Not measured, keep their attempts counted, and sort below every measured line.
   const workflows = await splitOf(cdp, "by-workflow");
   assert.deepEqual(workflows.map((l) => l[0]), ["CI", "Release"]);
@@ -2423,6 +3199,8 @@ test("a breakdown line or a day whose runs measured nothing says so, beside line
   assert.deepEqual(sources.map((l) => l[0]), ["Branches", "Pull requests"]);
   assert.deepEqual(sources[1].slice(1), ["2", "Not measured6 untimed, left out"]);
   assert.deepEqual((await splitOf(cdp, "by-pr")).map((l) => l.slice(1)), [["2", "Not measured6 untimed, left out"]]);
+  assert.deepEqual(await splitOf(cdp, "by-branch"), [["main", "4", "$0.0018", "55 s 100%3 untimed, left out"]]);
+  assert.equal(await run(cdp, () => document.getElementById("branch-cover")), null, "every run here has a branch name");
   // Such a line has neither a cost nor a Saved, and says so once, in one cell under both; a measured line keeps both.
   assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#by-workflow tbody tr")].map((tr) => [...tr.children].map((c) => c.colSpan))), [[1, 1, 1, 1], [1, 1, 2]]);
   // A day with nothing measured, and the days before anything was, are not measured; a measured zero is 0 s.
@@ -2430,34 +3208,30 @@ test("a breakdown line or a day whose runs measured nothing says so, beside line
     ["23 Nov 2026", "1", "Not measured", "Not measured"], ["26 Nov 2026", "1", "22 s", "22 s"], ["28 Nov 2026", "1", "0 s", "22 s"],
     ["3 Dec 2026", "2", "Not measured", "22 s"], ["11 Dec 2026", "1", "33 s", "55 s"],
   ]);
-  assert.equal(await run(cdp, () => document.getElementById("readout-runs").textContent),
-    "6 run attempts in view, oldest on the left. A hollow mark at the base is a run not measured. Select a bar to open it in the run list.");
+  assert.equal(await textOf(cdp, "readout-runs"),
+    "The 6 runs on this page, left to right as listed: jobs above, Saved below. Job outcomes were not recorded for these runs. A hollow mark below is a run not measured. Select a column to open its row.");
   // The chart's readout says the same, at the days a reader points to.
-  const rows = FIXTURES.whereMixed.rows;
+  const rows = ROWS.whereMixed;
   const [lo] = dayRange(rows);
   const point = async (day) => (await hoverDay(cdp, rows, lo + day)).readout;
   assert.equal(await point(0), "By the end of 23 Nov 2026: nothing measured yet. That day: 1 run attempt, none measured.");
-  assert.equal(await point(5), "By the end of 28 Nov 2026: 22 s saved (0 s not launched, 22 s skipped). That day: 1 run attempt, 0 s saved.");
-  assert.equal(await point(10), "By the end of 3 Dec 2026: 22 s saved (0 s not launched, 22 s skipped). That day: 2 run attempts, none measured.");
-  // An opened run of the pull request says the same of its pull request.
-  await press(cdp, `#rows tr.run[data-key="${keyOf(WHERE.pr[0])}"] .toggle`);
-  assert.equal(await run(cdp, () => document.querySelector("tr.detail .related p").textContent),
-    "Pull request #901 has 2 run attempts loaded, none of them measured. Show only pull request #901");
-  // A pull request with some attempts measured says its Saved is theirs alone.
-  const prs = Map.groupBy(PAGE1.filter((r) => r.run.pr_number !== null), (r) => r.run.pr_number);
-  const partly = [...prs.values()].find((rows) => rows.length > 1 && measured(rows).length && measured(rows).length < rows.length);
-  assert.ok(partly, "the fixtures hold a pull request with some attempts measured and some not");
+  assert.equal(await point(5), "By the end of 28 Nov 2026: 22 s saved (22 s stooped, 0 s not launched). That day: 1 run attempt, 0 s saved.");
+  assert.equal(await point(10), "By the end of 3 Dec 2026: 22 s saved (22 s stooped, 0 s not launched). That day: 2 run attempts, none measured.");
+  // The lines a breakdown leaves out may have measured less or nothing, and it says so without telling them apart.
   const history = await open(pages.history);
-  await press(history.cdp, `#rows tr.run[data-key="${keyOf(partly[0])}"] .toggle`);
-  assert.match(await run(history.cdp, () => document.querySelector("tr.detail .related p").textContent),
-    new RegExp(`^Pull request #${partly[0].run.pr_number} has ${partly.length} run attempts loaded, .+ saved between the ${measured(partly).length} measured\\. `));
-  // The lines a breakdown leaves out say what they hold: here some measured less, and some measured nothing.
-  const shownPrs = (await splitOf(history.cdp, "by-pr")).map(([name]) => Number(name.match(/#(\d+)/)[1]));
-  const hiddenPrs = [...prs.keys()].filter((n) => !shownPrs.includes(n));
-  assert.ok(hiddenPrs.some((n) => !measured(prs.get(n)).length) && hiddenPrs.some((n) => measured(prs.get(n)).length), "both kinds are left out");
-  assert.equal(await run(history.cdp, () => document.querySelector("#by-pr .more-note").textContent), `${hiddenPrs.length} more in view, with less saved or none measured.`);
+  const pulls = new Set(ALL.filter((r) => r.run.pr_number !== null).map((r) => r.run.pr_number)).size;
+  assert.equal(await run(history.cdp, () => document.querySelector("#by-pr .more-note").textContent), `${pulls - 8} more in view, with less saved or none measured.`);
+  // A branch line counts every push GitHub gave that name for, and leads to them. The line under the breakdown says how
+  // many attempts in view it gave a name for at all.
+  const pushed = [...Map.groupBy(ALL.filter((r) => r.run.ref_kind === "branch" && r.branch), (r) => r.branch)].sort(([, a], [, b]) => realized(b) - realized(a)).slice(0, 8);
+  assert.ok(pushed.length > 0);
+  assert.deepEqual(await run(history.cdp, () => [...document.querySelectorAll("#by-branch tbody tr")].map((tr) => {
+    const a = tr.querySelector("a.drill");
+    return [a.textContent, a.getAttribute("href"), tr.children[1].textContent, Number(tr.querySelector("td:last-child .num").title.replace(/[^0-9]/g, ""))];
+  })), pushed.map(([name, runsOf]) => [name, `#ledger?${new URLSearchParams({ source: "branch", q: name })}`, String(runsOf.length), realized(runsOf)]));
+  assert.equal(await textOf(history.cdp, "branch-cover"), `GitHub gave a branch name for ${ALL.filter((r) => r.branch).length} of the 124 run attempts in view, so pushes without one are not on a line here.`);
   // On a 320 px screen with wide fallback faces, breakdowns with lines that measured nothing fit.
-  for (const name of ["whereMixed", "noneMeasured"]) {
+  for (const name of ["whereMixed", "noneMeasured", "outcomes", "unnamed"]) {
     const small = await open(pages[name], HISTORY, SMALL);
     await wideFaces(small.cdp);
     const o = await overflow(small.cdp);
@@ -2465,6 +3239,7 @@ test("a breakdown line or a day whose runs measured nothing says so, beside line
     assert.deepEqual(o.out, [], `${name}: elements leave the screen`);
     await shotOf(small.cdp, `where-small-${name}`, "#where");
   }
+  assert.equal(live.wire.length, 0);
   await shotOf(cdp, "where-mixed", "#where");
   await shotOf(cdp, "trend-mixed", "#trend");
 });
@@ -2476,14 +3251,18 @@ async function key(cdp, name) {
   await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: name, code: code[0], windowsVirtualKeyCode: code[1] });
   await settle(cdp);
 }
-// The daily figures, opened from the keyboard: the summary takes focus and Enter opens it.
-async function dailyFiguresByKeyboard(cdp) {
-  await run(cdp, () => document.querySelector("#chart-days details.data summary").focus());
-  assert.equal(await run(cdp, () => document.activeElement.matches("#chart-days details.data summary")), true, "the daily figures take focus");
+// A chart's figures, opened from the keyboard: the summary takes focus and Enter opens it.
+async function figuresByKeyboard(cdp, chart) {
+  const summary = `#${chart} details.data summary`;
+  await run(cdp, (s) => document.querySelector(s).focus(), summary);
+  assert.equal(await run(cdp, (s) => document.activeElement.matches(s), summary), true, "the figures take focus");
   await key(cdp, "Enter");
-  assert.equal(await run(cdp, () => document.querySelector("#chart-days details.data").open), true, "Enter opens the daily figures");
-  return daysOf(cdp);
+  assert.equal(await run(cdp, (c) => document.querySelector(`#${c} details.data`).open, chart), true, "Enter opens the figures");
 }
+const dailyFiguresByKeyboard = async (cdp) => {
+  await figuresByKeyboard(cdp, "chart-days");
+  return daysOf(cdp);
+};
 const near = (a, b) => Math.abs(a - b) <= 0.051;
 
 // Saved to date is drawn from the first day with a measured run: before it there is no Saved, which is not a Saved of
@@ -2492,11 +3271,11 @@ const near = (a, b) => Math.abs(a - b) <= 0.051;
 test("the daily chart draws Saved from the first measured day, keeps a shadow line of its own, and marks only what was measured", async () => {
   // Older records only, one of them holding a shadow estimate: the shadow line alone, no Saved shapes, no point where a
   // reader points, and a readout that says Saved is not measured.
-  const old = FIXTURES.uncompared.rows;
+  const old = ROWS.uncompared;
   assert.ok(old.every((r) => r.v === 1) && projectedOf(old) === 195340, "older records only, with a shadow estimate");
   const one = await open(pages.uncompared);
   await clean(one.cdp, one.problems, one.logged, one.requests);
-  const resting = "From 29 Nov to 29 Dec 2026: Saved is not measured, as these records carry no Full and Stooped timings. Historical shadow estimate 3 m 15 s, not added.";
+  const resting = "From 29 Nov to 29 Dec 2026: Saved is not measured, as these records carry no Full and Ran timings. Historical shadow estimate 3 m 15 s, not added.";
   let chart = await dayChart(one.cdp);
   assert.deepEqual([chart.note, chart.saved, chart.shadow.length, chart.readout, chart.role, chart.label], [null, {}, 1, resting, "img", `Saved to date, by UTC day. ${resting}`]);
   // The line starts on the first day at zero, as the records before the estimate hold none, and rises on its own day.
@@ -2516,15 +3295,17 @@ test("the daily chart draws Saved from the first measured day, keeps a shadow li
   // The pointer leaving puts the resting readout back.
   await leaveChart(one.cdp);
   assert.deepEqual(await run(one.cdp, () => ["guide", "dot"].map((c) => document.querySelector(`#plot-days .${c}`).getAttribute("visibility"))), ["hidden", "hidden"]);
-  assert.equal(await run(one.cdp, () => document.getElementById("readout-days").textContent), resting);
+  assert.equal(await textOf(one.cdp, "readout-days"), resting);
   // The keyboard reaches the same figures through the daily table: each day not measured, and the estimate on its day.
   const oldDays = await dailyFiguresByKeyboard(one.cdp);
   assert.equal(oldDays.length, old.length);
   assert.deepEqual(oldDays.filter((cells) => cells[2] !== "Not measured" || cells[3] !== "Not measured"), []);
   assert.deepEqual(oldDays.find(([day]) => day === "21 Dec 2026"), ["21 Dec 2026", "1", "Not measured", "Not measured", "3 m 15 s"]);
+  // And the jobs of each day the same way.
+  await figuresByKeyboard(one.cdp, "chart-jobs");
 
   // Three days before the first measured run: Saved starts at that day, from zero, and nothing is drawn before it.
-  const mixed = FIXTURES.whereMixed.rows;
+  const mixed = ROWS.whereMixed;
   const two = await open(pages.whereMixed);
   await clean(two.cdp, two.problems, two.logged, two.requests);
   chart = await dayChart(two.cdp);
@@ -2536,32 +3317,32 @@ test("the daily chart draws Saved from the first measured day, keeps a shadow li
     assert.ok(near(Math.min(...shape.map(([x]) => x)), dayX(chart, mixed, firstMeasured)), `${name} begins at the first measured day`);
     assert.ok(near(shape[0][0], dayX(chart, mixed, firstMeasured)) && near(shape[0][1], chart.base), `${name} begins from zero: ${shape[0]}`);
   }
-  assert.equal(chart.readout, "From 23 Nov to 11 Dec 2026: 55 s saved, 0 s in jobs not launched and 55 s in skipped commands.");
+  assert.equal(chart.readout, "From 23 Nov to 11 Dec 2026: 55 s saved, 55 s in stooped commands and 0 s in jobs not launched.");
   // Pointing before it: the guide, no point, and nothing measured yet, whether the day had attempts or none.
   for (const [day, words] of [[mlo, "That day: 1 run attempt, none measured."], [mlo + 1, "No run attempts that day."]]) {
     at = await hoverDay(two.cdp, mixed, day);
     assert.deepEqual([at.guide, at.dot], ["visible", "hidden"], `day ${day - mlo}`);
     assert.match(at.readout, new RegExp(`: nothing measured yet\\. ${escapeRe(words)}$`));
   }
-  // From it on, the point sits on Saved to date: on its first day, on a measured zero day, and on a day after it with
-  // nothing measured.
-  const post = chart.saved["a-post"];
+  // From it on, the point sits on Saved to date, the top of the two areas: on its first day, on a measured zero day,
+  // and on a day after it with nothing measured.
+  const top = chart.saved["a-planner"];
   for (const day of [firstMeasured, firstMeasured + 2, firstMeasured + 7]) {
     at = await hoverDay(two.cdp, mixed, day);
     const end = dayX(chart, mixed, day + 1);
     assert.deepEqual([at.guide, at.dot], ["visible", "visible"], `day ${day - mlo}`);
-    assert.ok(near(at.cx, end) && near(at.cy, yAt(post, end)) && at.cy < chart.base - 10, `day ${day - mlo}: the point ${at.cx},${at.cy} is on Saved to date`);
+    assert.ok(near(at.cx, end) && near(at.cy, yAt(top, end)) && at.cy < chart.base - 10, `day ${day - mlo}: the point ${at.cx},${at.cy} is on Saved to date`);
   }
   await shotOf(two.cdp, "trend-late-start", "#chart-days");
 
   // A measured zero is a point on the zero line, on its own day and on a later day with nothing measured.
-  const zeroRows = FIXTURES.zeroBeside.rows;
+  const zeroRows = ROWS.zeroBeside;
   const zero = await open(pages.zeroBeside);
   await clean(zero.cdp, zero.problems, zero.logged, zero.requests);
   chart = await dayChart(zero.cdp);
   const [zlo, zhi] = dayRange(zeroRows);
-  assert.equal(chart.readout, "From 28 Nov to 1 Dec 2026: 0 s saved, 0 s in jobs not launched and 0 s in skipped commands.");
-  for (const [day, words] of [[zlo, "0 s saved (0 s not launched, 0 s skipped). That day: 1 run attempt, 0 s saved."], [zhi, "0 s saved (0 s not launched, 0 s skipped). That day: 1 run attempt, none measured."]]) {
+  assert.equal(chart.readout, "From 28 Nov to 1 Dec 2026: 0 s saved, 0 s in stooped commands and 0 s in jobs not launched.");
+  for (const [day, words] of [[zlo, "0 s saved (0 s stooped, 0 s not launched). That day: 1 run attempt, 0 s saved."], [zhi, "0 s saved (0 s stooped, 0 s not launched). That day: 1 run attempt, none measured."]]) {
     at = await hoverDay(zero.cdp, zeroRows, day);
     assert.deepEqual([at.dot, at.cy], ["visible", chart.base], `day ${day - zlo}: a measured zero is on the zero line`);
     assert.ok(at.readout.endsWith(words), at.readout);
@@ -2583,10 +3364,18 @@ test("the daily chart draws Saved from the first measured day, keeps a shadow li
   assert.deepEqual([at.dot, at.readout], ["hidden", "By the end of 25 Dec 2026: nothing measured yet; historical shadow estimate 0 s. That day: 2 run attempts, none measured."]);
   await shotOf(three.cdp, "trend-late-start-shadow", "#chart-days");
 
-  // Measured from the first day, Saved is drawn from the first day, as it always was.
+  // Over the whole history the chart spans every day kept, not the days of the page: from its first measured day to its
+  // last, and to a Saved to date that is the headline's own.
   const history = await open(pages.history);
   chart = await dayChart(history.cdp);
-  for (const shape of Object.values(chart.saved)) assert.ok(near(Math.min(...shape.map(([x]) => x)), chart.hit.x));
+  const [first, last] = dayRange(ALL);
+  const begun = Math.min(...measured(ALL).map((r) => utcDay(r.run.started_at)));
+  for (const shape of Object.values(chart.saved)) {
+    assert.ok(near(Math.min(...shape.map(([x]) => x)), dayX(chart, ALL, begun)));
+    assert.ok(near(Math.max(...shape.map(([x]) => x)), dayX(chart, ALL, last + 1)));
+  }
+  assert.ok(begun <= first + 1 && last - first > 50);
+  assert.equal((await daysOf(history.cdp)).at(-1)[3], await textOf(history.cdp, "saved"));
 
   // On a 320 px screen with wide fallback faces the shadow line is drawn and its longer readout fits.
   const small = await open(pages.uncompared, HISTORY, SMALL);
@@ -2595,7 +3384,7 @@ test("the daily chart draws Saved from the first measured day, keeps a shadow li
   assert.deepEqual([chart.shadow.length, chart.saved, chart.readout], [1, {}, resting]);
   at = await hoverDay(small.cdp, old, shadowDay);
   assert.deepEqual([at.guide, at.dot], ["visible", "hidden"]);
-  assert.deepEqual(await spill(small.cdp, "#readout-days"), [], "the readout leaves its box");
+  assert.deepEqual(await spill(small.cdp, "#readout-days, #readout-jobs, #readout-runs"), [], "a readout leaves its box");
   const o = await overflow(small.cdp);
   assert.ok(o.page <= o.vw, `the page scrolls sideways: ${o.page} > ${o.vw}; ${o.out.join("; ")}`);
   assert.deepEqual(o.out, [], "elements leave the screen");
@@ -2604,7 +3393,7 @@ test("the daily chart draws Saved from the first measured day, keeps a shadow li
 });
 
 test("the reading and its reasons fit a 320 px screen", async () => {
-  for (const [name, dark] of [["readingPaged", false], ["readingSaved", false], ["readingPaged", true]]) {
+  for (const [name, dark] of [["readingDeep", false], ["readingSaved", false], ["readingDeep", true]]) {
     const { cdp, problems, logged, requests } = await open(pages[name], HISTORY, SMALL, { dark });
     await wideFaces(cdp);
     assert.equal((await readingLines(cdp)).length, 2, name);
@@ -2617,6 +3406,6 @@ test("the reading and its reasons fit a 320 px screen", async () => {
     await clean(cdp, problems, logged, requests);
     await shotOf(cdp, `reading-small-${name}${dark ? "-dark" : ""}`, "#top");
   }
-  const wide = await open(pages.readingPaged, HISTORY, DESKTOP, { dark: true });
+  const wide = await open(pages.readingDeep, HISTORY, DESKTOP, { dark: true });
   await shotOf(wide.cdp, "reading-desktop-dark", "#top");
 });

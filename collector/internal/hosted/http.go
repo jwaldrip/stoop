@@ -160,6 +160,8 @@ func (h *Handler) entry(w http.ResponseWriter, r *http.Request) {
 	reportentry.Serve(w, true)
 }
 
+var errPublicViewBudget = errors.New("anonymous report request budget exhausted")
+
 func (h *Handler) permitPublicView(id string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -212,7 +214,7 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rec, err := DecodeRun(raw)
-	if err != nil {
+	if err != nil || rec.Breakdown != nil && !rec.Breakdown.matchesVisibility(id.Visibility) {
 		fail(w, 400)
 		return
 	}
@@ -275,6 +277,26 @@ type historyData struct {
 	Next   *string      `json:"next"`
 }
 
+type reportView struct {
+	Schema    string        `json:"schema"`
+	Repo      string        `json:"repo"`
+	Mode      string        `json:"mode"`
+	Rows      []historyRow  `json:"rows"`
+	Page      int           `json:"page"`
+	Pages     int           `json:"pages"`
+	Offset    *int          `json:"offset,omitempty"`
+	Query     reportQuery   `json:"query"`
+	Summary   reportSummary `json:"summary"`
+	Unlabeled int           `json:"unlabeled"`
+}
+
+// A rerun shares its original branch and commit, but the workflow name
+// belongs to the particular attempt GitHub returned.
+type historyIdentity struct {
+	id  int64
+	sha string
+}
+
 func unauth(w http.ResponseWriter, r *http.Request, jsonRoute bool, path string) {
 	if jsonRoute {
 		fail(w, 401)
@@ -305,7 +327,7 @@ func (h *Handler) githubFailure(w http.ResponseWriter, r *http.Request, private,
 
 // Only fetch labels for this page. GitHub's run list contains the latest
 // attempt, so older attempts need their own bounded lookups.
-func (h *Handler) historyLabels(ctx context.Context, repo, token string, records []RunRecord, recent map[string]githubRun, public bool) (map[string]labels, error) {
+func (h *Handler) historyLabels(ctx context.Context, repo, token string, records []RunRecord, recent map[historyIdentity]githubRun, public bool) (map[string]labels, error) {
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	type result struct {
@@ -316,8 +338,8 @@ func (h *Handler) historyLabels(ctx context.Context, repo, token string, records
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 4)
 	for i, record := range records {
-		key := fmt.Sprintf("%d/%d", record.Run.ID, record.Run.Attempt)
-		if run, ok := recent[key]; ok && run.ID == record.Run.ID && run.Attempt == record.Run.Attempt && run.HeadSHA == record.Run.HeadSHA {
+		key := historyIdentity{record.Run.ID, record.Run.HeadSHA}
+		if run, ok := recent[key]; ok && run.Attempt == record.Run.Attempt {
 			results[i].run = run
 			continue
 		}
@@ -339,7 +361,9 @@ func (h *Handler) historyLabels(ctx context.Context, repo, token string, records
 	for i, record := range records {
 		result := results[i]
 		if result.err != nil {
-			if public && errors.Is(result.err, errGitHubTransient) {
+			// History already confirmed Actions access on this repository.
+			// A retained attempt can outlive the corresponding GitHub run.
+			if errors.Is(result.err, errGitHubNotFound) || public && errors.Is(result.err, errGitHubTransient) {
 				continue
 			}
 			return nil, result.err
@@ -350,6 +374,117 @@ func (h *Handler) historyLabels(ctx context.Context, repo, token string, records
 		}
 	}
 	return out, nil
+}
+
+// Only a text search needs older branch names. Walk GitHub's list until
+// every possible additional match is accounted for or the list ends. An
+// absent label counts as unknown, not a negative search result.
+func (h *Handler) searchBranches(ctx context.Context, repoID, token string, view *reportView, records []RunRecord, known map[historyIdentity]githubRun, next string) error {
+	search := newReportSearch(view.Query.Q)
+	// Keep every retained identity, including direct matches, but only
+	// continue paging for attempts whose inclusion depends on a branch.
+	wanted := make(map[historyIdentity]int)
+	pending := 0
+	for i := range records {
+		rec := &records[i]
+		key := historyIdentity{rec.Run.ID, rec.Run.HeadSHA}
+		needsBranch := view.Query.matchesFilters(rec) && !search.matches(&rec.Run, nil)
+		if run, ok := known[key]; ok {
+			if needsBranch && (run.Branch == nil || *run.Branch == "") {
+				view.Unlabeled++
+			}
+			continue
+		}
+		count := wanted[key]
+		if needsBranch {
+			count++
+			pending++
+		}
+		wanted[key] = count
+	}
+	seen := make(map[string]bool)
+	for pending != 0 && next != "" {
+		if seen[next] {
+			return errGitHubTransient
+		}
+		seen[next] = true
+		if view.Mode == "public" && !h.permitPublicView(repoID) {
+			return errPublicViewBudget
+		}
+		page, err := h.GitHub.History(ctx, view.Repo, repoID, token, next)
+		if err != nil {
+			return err
+		}
+		for _, run := range page.Runs {
+			key := historyIdentity{run.ID, run.HeadSHA}
+			if count, ok := wanted[key]; ok {
+				known[key] = run
+				delete(wanted, key)
+				pending -= count
+				if run.Branch == nil || *run.Branch == "" {
+					view.Unlabeled += count
+				}
+			}
+		}
+		next = page.Next
+	}
+	view.Unlabeled += pending
+	return nil
+}
+
+func (h *Handler) reportPage(ctx context.Context, repo Repository, token, before string, view *reportView, known map[historyIdentity]githubRun, next string) ([]RunRecord, error) {
+	generation, records, err := h.Store.Attempts(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	for i := range records {
+		if records[i].Mode != repo.Mode {
+			return nil, ErrNotFound
+		}
+	}
+	if before != "" {
+		// An old HTML bookmark names a position, not a page number. Let
+		// List validate the cursor and locate its first remaining attempt.
+		anchor, _, err := h.Store.List(ctx, repo, before, 1)
+		if err != nil {
+			return nil, err
+		}
+		rank := 0
+		for i := range records {
+			if len(anchor) == 0 || reportChrono(&records[i].Run, &anchor[0].Run) > 0 {
+				rank++
+			}
+		}
+		view.Query.Page = 1 + rank/reportPageSize
+		view.Offset = &rank
+	}
+	if view.Query.Q != "" {
+		if err := h.searchBranches(ctx, repo.ID, token, view, records, known, next); err != nil {
+			return nil, err
+		}
+	}
+	// Page-specific lookups below must not change the aggregate splits
+	// when paging through the same selection.
+	live := make(map[string]labels, min(len(records), len(known)))
+	for i := range records {
+		run := &records[i].Run
+		if g, ok := known[historyIdentity{run.ID, run.HeadSHA}]; ok {
+			if g.Attempt == run.Attempt {
+				live[reportLabelKey(run)] = labels{g.Branch, g.Name}
+			} else if view.Query.Q != "" {
+				live[reportLabelKey(run)] = labels{Branch: g.Branch}
+			}
+		}
+	}
+	var selected []RunRecord
+	view.Summary, selected, view.Page, view.Pages = summarize(records, live, view.Query, time.Now())
+	if view.Offset != nil {
+		// Start exactly after the saved cursor. End at the normal page
+		// boundary so the next numbered page neither skips nor repeats runs.
+		start := *view.Offset - (view.Page-1)*reportPageSize
+		selected = selected[start:]
+	}
+	return h.Store.Records(ctx, repo, generation, selected)
 }
 
 func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute) {
@@ -428,6 +563,7 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 	var records []RunRecord
 	var next string
 	var labelMap map[string]labels
+	var report *reportView
 	if id != 0 {
 		record, e := h.Store.Get(r.Context(), repo, id, attempt)
 		if e != nil {
@@ -456,32 +592,73 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 			labelMap = map[string]labels{fmt.Sprintf("%d/%d", id, attempt): {run.Branch, run.Name}}
 		}
 	} else {
-		recent, e := h.GitHub.History(r.Context(), name, token)
-		enrich := true
-		if e != nil {
-			if repo.Mode != "public" || !errors.Is(e, errGitHubTransient) {
-				h.githubFailure(w, r, repo.Mode == "private", isJSON, base, e)
-				return
-			}
-			enrich = false
+		// A signed session identifies the reader, but an Actions read
+		// authorizes them. Do not reveal enrollment through query errors.
+		first, e := h.GitHub.History(r.Context(), name, repo.ID, token, "")
+		enrich := e == nil
+		if !enrich && (repo.Mode != "public" || !errors.Is(e, errGitHubTransient)) {
+			h.githubFailure(w, r, repo.Mode == "private", isJSON, base, e)
+			return
 		}
-		before := r.URL.Query().Get("before")
-		if len(before) > 1024 {
+		params, e := url.ParseQuery(r.URL.RawQuery)
+		before := params.Get("before")
+		if e != nil || len(before) > 1024 {
 			fail(w, 400)
 			return
 		}
-		records, next, e = h.Store.List(r.Context(), repo, before, 20)
-		if e != nil {
-			if errors.Is(e, ErrInvalidCursor) {
+		if !isJSON || params.Has("view") {
+			queryRequest := r
+			if !isJSON && len(params) > 0 {
+				// Shared links may include unrelated tracking parameters.
+				// Keep the data API strict and validate recognized HTML filters.
+				for key := range params {
+					if !oneOf(key, "view", "before", "page", "source", "workflow", "gaps", "unpriced", "sort", "dir") {
+						delete(params, key)
+					}
+				}
+				if len(params) == 1 && len(params["before"]) == 1 && len(r.Header.Values("X-Stoop-Search")) == 0 {
+					delete(params, "before")
+				}
+				queryRequest = &http.Request{URL: &url.URL{RawQuery: params.Encode()}, Header: r.Header}
+			}
+			query, err := parseReportQuery(queryRequest)
+			if err != nil {
 				fail(w, 400)
-			} else if errors.Is(e, ErrNotFound) {
+				return
+			}
+			if !enrich && query.Q != "" {
+				fail(w, 503)
+				return
+			}
+			report = &reportView{Schema: "stoop.hosted.history/2", Repo: name, Mode: repo.Mode, Query: query}
+		}
+		recent := make(map[historyIdentity]githubRun, len(first.Runs))
+		for _, run := range first.Runs {
+			recent[historyIdentity{run.ID, run.HeadSHA}] = run
+		}
+		if report != nil {
+			records, e = h.reportPage(r.Context(), repo, token, before, report, recent, first.Next)
+		} else {
+			records, next, e = h.Store.List(r.Context(), repo, before, reportPageSize)
+		}
+		if e != nil {
+			switch {
+			case errors.Is(e, ErrInvalidCursor):
+				fail(w, 400)
+			case errors.Is(e, ErrNotFound):
 				fail(w, 404)
-			} else {
+			case errors.Is(e, ErrHistoryChanged):
+				fail(w, 409)
+			case errors.Is(e, errPublicViewBudget):
+				fail(w, 429)
+			case errors.Is(e, errUnauthorized), errors.Is(e, errDenied), errors.Is(e, errGitHubNotFound):
+				h.githubFailure(w, r, repo.Mode == "private", isJSON, base, e)
+			default:
 				fail(w, 503)
 			}
 			return
 		}
-		if enrich {
+		if enrich && len(records) != 0 {
 			labelMap, e = h.historyLabels(r.Context(), name, token, records, recent, repo.Mode == "public")
 			if e != nil {
 				h.githubFailure(w, r, repo.Mode == "private", isJSON, base, e)
@@ -489,17 +666,29 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 			}
 		}
 	}
-	data := historyData{Schema: "stoop.hosted.history/1", Repo: name, Mode: repo.Mode, Rows: make([]historyRow, 0, len(records))}
-	if next != "" {
-		data.Next = &next
-	}
-	for _, rec := range records {
+	rows := make([]historyRow, len(records))
+	for i, rec := range records {
 		if rec.Mode != repo.Mode {
 			fail(w, 404)
 			return
 		}
-		l := labelMap[fmt.Sprintf("%d/%d", rec.Run.ID, rec.Run.Attempt)]
-		data.Rows = append(data.Rows, historyRow{RunRecord: rec, Branch: l.Branch, Workflow: l.Workflow})
+		if isJSON && report == nil {
+			// Older clients validate the exact history/1 row shape.
+			rec.Breakdown = nil
+		}
+		l := labelMap[reportLabelKey(&rec.Run)]
+		rows[i] = historyRow{RunRecord: rec, Branch: l.Branch, Workflow: l.Workflow}
+	}
+	var data any
+	if report != nil {
+		report.Rows = rows
+		data = *report
+	} else {
+		legacy := historyData{Schema: "stoop.hosted.history/1", Repo: name, Mode: repo.Mode, Rows: rows}
+		if next != "" {
+			legacy.Next = &next
+		}
+		data = legacy
 	}
 	if isJSON {
 		w.Header().Set("Content-Type", "application/json")

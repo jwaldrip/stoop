@@ -237,12 +237,12 @@ fn markdown(text: &str) -> String {
 #[cfg(unix)]
 fn report(rows: &[Row], totals: &Totals) -> String {
     let mut text = format!(
-        "## stoop\n\nCommands: {}. Skipped: {}. Would skip: {}. Would skip but failed: {}. Ran: {}. Recorded: {}. Unrecorded: {}. Failed: {}. Untraced: {}. Plain: {}. Off: {}.\n\n",
+        "## stoop\n\nCommands: {}. Stooped: {}. Would stoop: {}. Would stoop but failed: {}. Ran: {}. Recorded: {}. Unrecorded: {}. Failed: {}. Untraced: {}. Plain: {}. Off: {}.\n\n",
         totals.commands, totals.skipped, totals.would_skip, totals.would_skip_failed, totals.ran,
         totals.recorded, totals.unrecorded, totals.failed, totals.untraced, totals.plain, totals.off
     );
     text.push_str(&format!(
-        "Shared skips: {}. Queued: {}. Published: {}. Publish failed: {}. Queue failed: {}. Unconfirmed: {}. Exited early: {}. Would exit early: {}. Contested: {}.\n\n",
+        "Stooped with a shared pass: {}. Queued: {}. Published: {}. Publish failed: {}. Queue failed: {}. Unconfirmed: {}. Exited early: {}. Would exit early: {}. Contested: {}.\n\n",
         totals.skipped_shared, totals.queued, totals.published, totals.publish_failed,
         totals.queue_failed, totals.unconfirmed, totals.exited_early, totals.would_exit_early, totals.contested
     ));
@@ -306,7 +306,12 @@ fn report(rows: &[Row], totals: &Totals) -> String {
     for row in rows {
         let line = format!(
             "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
-            markdown(&row.decision),
+            markdown(match row.decision.as_str() {
+                "skipped" => "stooped",
+                "would-skip" => "would stoop",
+                "would-skip-failed" => "would stoop but failed",
+                decision => decision,
+            }),
             row.status,
             markdown(&row.dir),
             markdown(&row.command),

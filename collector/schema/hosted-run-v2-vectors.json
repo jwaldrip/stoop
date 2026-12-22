@@ -1,0 +1,18 @@
+{
+  "v": 2,
+  "mode": "private",
+  "run": {"id": 123, "attempt": 2, "workflow_id": 44, "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "event": "pull_request", "ref_kind": "pull_request", "pr_number": 9, "started_at": 1767225600, "updated_at": 1767225660, "conclusion": "success"},
+  "totals": {"jobs": 6, "tracked": 3, "partial": 1, "unavailable": 0, "untracked": 1, "not_run": 1, "pending": 0, "commands": 4, "skipped": 2, "ran": 2, "exited_early": 0, "failed": 0, "command_ms": 1050, "lookup_ms": 5, "runner_ms": 6000},
+  "savings": {"realized_ms": 150039, "planner_ms": 60029, "post_launch_ms": 90010, "projected_ms": 6002, "overlap_commands": 0, "unknown": 1, "unverified": 0, "conflicts": 0},
+  "commands": null,
+  "truncated": false,
+  "cost": {"rates": "stoop-rates/2", "usd_micros": 11000, "priced_ms": 150038, "unpriced_ms": 1, "projected_usd_micros": 6200, "projected_priced_ms": 6000, "projected_unpriced_ms": 2},
+  "comparison": {"without_ms": 151089, "with_ms": 1050, "matched": 6, "unmatched": 1},
+  "breakdown": {
+    "jobs": {"full": 1, "stooped": 1, "mixed": 1, "not_launched": 2, "other": 2},
+    "classes": [
+      {"class": "github-linux-x64", "usd_micros_per_minute": 6000, "realized_ms": 90009, "usd_micros": 9000},
+      {"class": "namespace-linux-amd64-2x4", "usd_micros_per_minute": 2000, "realized_ms": 60029, "usd_micros": 2000}
+    ]
+  }
+}

@@ -106,7 +106,7 @@ fn offline_command_work_excludes_wrapper_and_rejects_invalid_pairs() {
     let dir = Scratch::new();
     let mut data = json!({
         "schema":"stoop.ci.report/1","repo":"example/project","runs":[{
-            "id":2,"attempt":1,"warnings":[],
+            "id":2,"attempt":1,"warnings":[],"visibility":"private",
             "plan":{"state":"active","jobs":[10],"warnings":[],"entries":[{
                 "job":"omitted","name":"Omitted","key":"job-omitted","decision":"skip","would_skip":true,
                 "log":"https://github.com/example/project/actions/runs/1/job/10",
@@ -114,7 +114,7 @@ fn offline_command_work_excludes_wrapper_and_rejects_invalid_pairs() {
             "jobs":[
                 {"id":10,"name":"Plan","family":"plan","conclusion":"success","coverage":"untracked","commands":[]},
                 {"id":11,"name":"CI","family":"ci","conclusion":"success","coverage":"complete",
-                 "runner_class":"github-linux-x64","totals":{"commands":5,"saved_ms":999999},
+                 "runner_class":"github-linux-x64","totals":{"commands":5,"skipped":2,"exited_early":2,"saved_ms":999999},
                  "commands":[
                     {"key":"run","decision":"run","without_ms":120,"with_ms":120},
                     {"key":"skip","decision":"skip","without_ms":60000,"with_ms":0},
@@ -148,7 +148,17 @@ fn offline_command_work_excludes_wrapper_and_rejects_invalid_pairs() {
     assert_eq!(result["savings"]["post_launch_ms"], 130000);
     assert_eq!(result["savings"]["realized_ms"], 135000);
     assert_eq!(result["savings"]["unknown"], 1);
+    assert_eq!(
+        result["outcomes"],
+        json!({"full":0,"stooped":0,"mixed":1,"not_launched":1,"other":1})
+    );
     let cost = &result["savings"]["cost"];
+    // The old planner stored a platform alias. Only the actual launched
+    // job has runner evidence here, even when both class strings match.
+    assert_eq!(cost["rates"], "stoop-rates/2");
+    assert_eq!(cost["priced_ms"], 130000);
+    assert_eq!(cost["unpriced_ms"], 5000);
+    assert_eq!(cost["usd_micros"], 13000);
     assert_eq!(
         cost["priced_ms"].as_u64().unwrap() + cost["unpriced_ms"].as_u64().unwrap(),
         135000

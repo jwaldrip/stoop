@@ -234,6 +234,182 @@ func TestDecodeRunV2WireAndStoredReadback(t *testing.T) {
 	}
 }
 
+func sampleBreakdown(t *testing.T) []byte {
+	t.Helper()
+	raw, err := os.ReadFile("../../schema/hosted-run-v2-vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func marshalBreakdownRun(t *testing.T, rec RunRecord) []byte {
+	t.Helper()
+	body, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func TestDecodeRunBreakdown(t *testing.T) {
+	for _, legacy := range [][]byte{sample(t), sampleV2(t)} {
+		if rec, err := DecodeRun(legacy); err != nil || rec.Breakdown != nil {
+			t.Fatalf("legacy record: %+v, %v", rec, err)
+		}
+	}
+	rec, err := DecodeRun(sampleBreakdown(t))
+	want := JobOutcomes{Full: 1, Stooped: 1, Mixed: 1, NotLaunched: 2, Other: 2}
+	if err != nil || rec.Breakdown == nil || rec.Breakdown.Jobs != want || len(rec.Breakdown.Classes) != 2 ||
+		rec.Breakdown.Classes[1] != (RateClass{Class: "namespace-linux-amd64-2x4", USDMicrosPerMinute: 2000, RealizedMS: 60029, USDMicros: 2000}) {
+		t.Fatalf("breakdown: %+v, %v", rec.Breakdown, err)
+	}
+	// Rounding the two fractional amounts together would give 11001.
+	if rec.Cost.USDMicros != 11000 || !rec.Breakdown.matchesVisibility("private") ||
+		rec.Breakdown.matchesVisibility("public") || !rec.Breakdown.matchesVisibility("internal") {
+		t.Fatal("wrong pricing or repository visibility")
+	}
+	for _, priced := range []bool{true, false} {
+		if !priced {
+			rec.Breakdown.Classes = []RateClass{}
+			rec.Cost.PricedMS, rec.Cost.USDMicros, rec.Cost.UnpricedMS = 0, 0, rec.Savings.RealizedMS
+		}
+		stored := string(marshalBreakdownRun(t, rec))
+		row := strings.Replace(stored, "{", `{"branch":null,"workflow":null,`, 1)
+		got, err := dashboardDecodeRow([]byte(row), rec.Mode)
+		if err != nil || got.Breakdown == nil || got.Breakdown.Jobs != want ||
+			len(got.Breakdown.Classes) != len(rec.Breakdown.Classes) || (!priced && got.Breakdown.Classes != nil) {
+			t.Fatalf("presenter (priced %t): %+v, %v", priced, got.Breakdown, err)
+		}
+	}
+}
+
+func TestDecodeRunBreakdownPublishedRates(t *testing.T) {
+	raw, err := os.ReadFile("../../schema/hosted-run-v2.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema struct {
+		Rates map[string]int64 `json:"stoop-rates/2"`
+	}
+	if err := json.Unmarshal(raw, &schema); err != nil || len(schema.Rates) != 9 {
+		t.Fatalf("published rates: %+v, %v", schema.Rates, err)
+	}
+	rec, err := DecodeRun(sampleBreakdown(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for class, listed := range schema.Rates {
+		for _, visibility := range []string{"private", "public"} {
+			rate := listed
+			github := strings.HasPrefix(class, "github-")
+			if visibility == "public" && github {
+				rate = 0
+			}
+			rec.Cost.USDMicros = rec.Cost.PricedMS * rate / 60000
+			rec.Breakdown.Classes = []RateClass{{Class: class, USDMicrosPerMinute: rate, RealizedMS: rec.Cost.PricedMS, USDMicros: rec.Cost.USDMicros}}
+			for _, mode := range []string{"private", "public"} {
+				rec.Mode = mode
+				got, err := DecodeRun(marshalBreakdownRun(t, rec))
+				if mode == "public" && visibility == "private" && github {
+					if err == nil {
+						t.Fatalf("public report accepted paid %s", class)
+					}
+					continue
+				}
+				if err != nil || got.Breakdown == nil || !got.Breakdown.matchesVisibility(visibility) {
+					t.Fatalf("%s on %s in %s mode: %v", class, visibility, mode, err)
+				}
+				if github && got.Breakdown.matchesVisibility("internal") != (visibility == "private") {
+					t.Fatalf("wrong internal pricing for %s", class)
+				}
+			}
+		}
+	}
+}
+
+func TestDecodeRunRejectsInvalidBreakdown(t *testing.T) {
+	raw := sampleBreakdown(t)
+	for name, mutate := range map[string]func(*RunRecord){
+		"historical rates":    func(r *RunRecord) { r.Cost.Rates = "stoop-rates/1" },
+		"unknown rates":       func(r *RunRecord) { r.Cost.Rates = "stoop-rates/3" },
+		"negative outcomes":   func(r *RunRecord) { r.Breakdown.Jobs.Full, r.Breakdown.Jobs.Other = -1, 4 },
+		"too many omissions":  func(r *RunRecord) { r.Breakdown.Jobs.NotLaunched = maxCount + 1 },
+		"untracked outcome":   func(r *RunRecord) { r.Totals.Tracked--; r.Totals.Partial++ },
+		"full without runs":   func(r *RunRecord) { r.Totals.Ran = 0 },
+		"not enough skips":    func(r *RunRecord) { r.Totals.Skipped = 1 },
+		"more than jobs":      func(r *RunRecord) { r.Breakdown.Jobs.Other = 4 },
+		"unexplained gap":     func(r *RunRecord) { r.Breakdown.Jobs.Other = 1 },
+		"planner without job": func(r *RunRecord) { r.Breakdown.Jobs.NotLaunched, r.Breakdown.Jobs.Other = 0, 3 },
+		"no classes":          func(r *RunRecord) { r.Breakdown.Classes = nil },
+		"free text class":     func(r *RunRecord) { r.Breakdown.Classes[0].Class = "customer-runner" },
+		"time sum":            func(r *RunRecord) { r.Breakdown.Classes[0].RealizedMS-- },
+		"amount sum":          func(r *RunRecord) { r.Cost.USDMicros++ },
+		"rounding":            func(r *RunRecord) { r.Breakdown.Classes[0].USDMicros++; r.Cost.USDMicros++ },
+		"missing omission": func(r *RunRecord) {
+			r.Breakdown.Jobs.NotLaunched = 0
+			r.Savings.PlannerMS, r.Savings.PostLaunchMS = 0, r.Savings.RealizedMS
+		},
+		"unsorted": func(r *RunRecord) {
+			rows := r.Breakdown.Classes
+			rows[0], rows[1] = rows[1], rows[0]
+		},
+		"repeated class": func(r *RunRecord) {
+			row := r.Breakdown.Classes[1]
+			row.RealizedMS, row.USDMicros = 30000, 1000
+			r.Breakdown.Classes[1].RealizedMS, r.Breakdown.Classes[1].USDMicros = 30029, 1000
+			r.Breakdown.Classes = append(r.Breakdown.Classes, row)
+		},
+		"zero time": func(r *RunRecord) {
+			r.Breakdown.Classes = append(r.Breakdown.Classes, RateClass{Class: "namespace-linux-amd64-8x16", USDMicrosPerMinute: 8000})
+		},
+		"wrong published rate": func(r *RunRecord) {
+			r.Breakdown.Classes[1].USDMicrosPerMinute, r.Breakdown.Classes[1].USDMicros = 4000, 4001
+			r.Cost.USDMicros = 13001
+		},
+		"mixed GitHub prices": func(r *RunRecord) {
+			r.Breakdown.Classes[1] = RateClass{Class: "github-macos", RealizedMS: 60029}
+			r.Cost.USDMicros = 9000
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var rec RunRecord
+			if err := json.Unmarshal(raw, &rec); err != nil {
+				t.Fatal(err)
+			}
+			mutate(&rec)
+			if _, err := DecodeRun(marshalBreakdownRun(t, rec)); err == nil {
+				t.Fatal("accepted invalid breakdown")
+			}
+		})
+	}
+	for name, change := range map[string][2]string{
+		"missing job field": {`"full": 1, `, ``},
+		"null job field":    {`"full": 1`, `"full": null`},
+		"duplicate field":   {`"mixed": 1`, `"mixed": 1, "mixed": 1`},
+		"job name":          {`"full": 1`, `"full": 1, "name": "private"`},
+		"runner label":      {`"class": "github-linux-x64"`, `"class": "github-linux-x64", "name": "private"`},
+		"fractional rate":   {`"usd_micros_per_minute": 6000`, `"usd_micros_per_minute": 6000.5`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := strings.Replace(string(raw), change[0], change[1], 1)
+			if _, err := DecodeRun([]byte(body)); err == nil {
+				t.Fatal("accepted malformed breakdown")
+			}
+		})
+	}
+	for _, original := range [][]byte{sample(t), sampleV2(t)} {
+		body := strings.Replace(string(original), "{", `{"breakdown":null,`, 1)
+		if _, err := DecodeRun([]byte(body)); err == nil {
+			t.Fatal("accepted null breakdown")
+		}
+	}
+	v1 := strings.Replace(string(sample(t)), "{", `{"breakdown":{"jobs":{"full":0,"stooped":0,"mixed":0,"not_launched":1,"other":2}},`, 1)
+	if _, err := DecodeRun([]byte(v1)); err == nil {
+		t.Fatal("v1 accepted a breakdown")
+	}
+}
+
 func TestDecodeRunBadgeSnapshot(t *testing.T) {
 	v1, v2 := sample(t), sampleV2(t)
 	for _, raw := range [][]byte{v1, v2} {

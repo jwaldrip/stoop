@@ -24,6 +24,26 @@ function example() {
         {key: 'compile/test', decision: 'skip', ms: null, lookup_ms: 3, prior_ms: 15}]}]}]};
   return {metadata, document};
 }
+function addBreakdown(run) {
+  run.visibility = 'private';
+  run.jobs.push(
+    {coverage: 'complete', seconds: 1, totals: {commands: 1, skipped: 0, exited_early: 0, command_ms: 1000}},
+    {coverage: 'complete', seconds: 3, totals: {commands: 1, skipped: 1, exited_early: 0, lookup_ms: 2}},
+    {coverage: 'not-run'}, {coverage: 'partial'}, {coverage: 'untracked'},
+  );
+  run.outcomes = {full: 1, stooped: 1, mixed: 1, not_launched: 2, other: 2, label: 'private-outcome'};
+  run.comparison = {without_ms: 151089, with_ms: 1050, matched: 6, unmatched: 1};
+  Object.assign(run.savings, {realized_ms: 150039, planner_ms: 60029, post_launch_ms: 90010, projected_ms: 6002, unknown: 1});
+  run.savings.cost = {
+    rates: 'stoop-rates/2', usd_micros: 11000, priced_ms: 150038, unpriced_ms: 1,
+    projected_usd_micros: 6200, projected_priced_ms: 6000, projected_unpriced_ms: 2,
+    classes: [
+      {class: 'github-linux-x64', name: 'private-label', usd_micros_per_minute: 6000, realized_ms: 90009, usd_micros: 9000, projected_ms: 0, projected_usd_micros: 0},
+      {class: 'github-macos', name: 'projection only', usd_micros_per_minute: 62000, realized_ms: 0, usd_micros: 0, projected_ms: 6000, projected_usd_micros: 6200},
+      {class: 'namespace-linux-amd64-2x4', name: 'private-group', usd_micros_per_minute: 2000, realized_ms: 60029, usd_micros: 2000, projected_ms: 0, projected_usd_micros: 0},
+    ],
+  };
+}
 function context({v2 = false, live = {visibility: 'private'}, mint, claim, publish} = {}) {
   const {metadata, document} = example();
   if (v2) document.runs[0].savings.cost = {...validCost};
@@ -82,7 +102,7 @@ test('v2 publishes only sanitized cost and matches the shared wire vector', asyn
   run.comparison = {without_ms: 75, with_ms: 50, matched: 3, unmatched: 0};
   Object.assign(run.jobs[0].commands[0], {without_ms: 50, with_ms: 50});
   Object.assign(run.jobs[0].commands[1], {without_ms: 15, with_ms: 0});
-  const args = {document, metadata, repoId: 77, mode: 'private', includeCommands: true};
+  const args = {document, metadata, repoId: 77, mode: 'private', repoVisibility: 'private', includeCommands: true};
   const record = hostedRecord(args);
   const vector = JSON.parse(await readFile(new URL('../../collector/internal/hosted/testdata/run-v2.json', import.meta.url), 'utf8'));
   assert.deepEqual(record, vector);
@@ -112,6 +132,107 @@ test('v2 publishes only sanitized cost and matches the shared wire vector', asyn
     delete entry.with_ms;
   }
   assert.equal(hostedRecord(args).v, 1);
+});
+
+test('the shared v2 breakdown includes measured classes only and no private labels', async () => {
+  const {metadata, document} = example();
+  const run = document.runs[0];
+  addBreakdown(run);
+  const args = {document, metadata, repoId: 77, mode: 'private', includeCommands: false};
+  const vector = JSON.parse(await readFile(new URL('../../collector/schema/hosted-run-v2-vectors.json', import.meta.url), 'utf8'));
+  assert.deepEqual(hostedRecord(args), vector);
+  const detailed = hostedRecord({...args, includeCommands: true});
+  assert.deepEqual(detailed.breakdown, vector.breakdown);
+  assert.doesNotMatch(JSON.stringify(detailed), /private-|DO-NOT-UPLOAD|projection only|github-macos|compile/);
+  // The CLI can list projection-only classes when no measured savings were priced.
+  const cost = run.savings.cost;
+  Object.assign(cost, {priced_ms: 0, unpriced_ms: run.savings.realized_ms, usd_micros: 0, classes: [cost.classes[1]]});
+  assert.deepEqual(hostedRecord(args).breakdown, {jobs: vector.breakdown.jobs});
+  delete cost.classes;
+  assert.deepEqual(hostedRecord(args).breakdown, {jobs: vector.breakdown.jobs});
+});
+
+test('the publisher checks the published rates for the repository, independent of report privacy', async () => {
+  const schema = JSON.parse(await readFile(new URL('../../collector/schema/hosted-run-v2.json', import.meta.url), 'utf8'));
+  const {metadata, document} = example();
+  const run = document.runs[0];
+  addBreakdown(run);
+  const cost = run.savings.cost;
+  const args = {document, metadata, repoId: 77, mode: 'private', includeCommands: false};
+  for (const id of schema.fields.breakdown.fields.classes.items.fields.class.values) {
+    for (const visibility of ['private', 'public']) {
+      run.visibility = visibility;
+      const rate = visibility === 'public' && id.startsWith('github-') ? 0 : schema['stoop-rates/2'][id];
+      cost.usd_micros = Math.floor(cost.priced_ms * rate / 60000);
+      cost.projected_usd_micros = Math.floor(cost.projected_priced_ms * rate / 60000);
+      const row = {class: id, usd_micros_per_minute: rate, realized_ms: cost.priced_ms, usd_micros: cost.usd_micros};
+      cost.classes = [{...row, projected_ms: cost.projected_priced_ms, projected_usd_micros: cost.projected_usd_micros}];
+      assert.deepEqual(hostedRecord({...args, mode: visibility}).breakdown.classes, [row]);
+      assert.deepEqual(hostedRecord(args).breakdown.classes, [row]);
+      cost.classes[0].usd_micros_per_minute++;
+      assert.throws(() => hostedRecord(args), /runner/);
+    }
+  }
+  run.visibility = 'private';
+  assert.throws(() => hostedRecord({...args, mode: 'public'}), /visibility/);
+});
+
+test('a private report can publish a public repository with zero GitHub prices', async () => {
+  const {args, document, seen} = context({live: {visibility: 'public', private: false}});
+  const run = document.runs[0];
+  addBreakdown(run);
+  run.visibility = 'public';
+  const cost = run.savings.cost;
+  cost.usd_micros = 2000;
+  cost.projected_usd_micros = 0;
+  for (const row of cost.classes.slice(0, 2)) Object.assign(row, {usd_micros_per_minute: 0, usd_micros: 0, projected_usd_micros: 0});
+  assert.equal(await publishHosted(args), true);
+  assert.deepEqual(seen.requests.map((r) => r.url), [reportsURL]);
+  const record = JSON.parse(seen.requests[0].body);
+  assert.equal(record.mode, 'private');
+  assert.deepEqual(record.breakdown.classes.map((r) => r.usd_micros_per_minute), [0, 2000]);
+});
+
+test('an internal repository uses the CLI private rates', async () => {
+  const {args, document, seen} = context({live: {visibility: 'internal', private: true}});
+  addBreakdown(document.runs[0]);
+  assert.equal(await publishHosted(args), true);
+  assert.deepEqual(seen.requests.map((r) => r.url), [reportsURL]);
+  assert.equal(JSON.parse(seen.requests[0].body).breakdown.classes[0].usd_micros_per_minute, 6000);
+});
+
+test('malformed outcomes or class evidence fail before minting or attempting a downgrade', async () => {
+  for (const mutate of [
+    (r) => { delete r.savings.cost; },
+    (_, cost) => { cost.rates = 'stoop-rates/1'; },
+    (r) => { r.outcomes = null; },
+    (r) => { delete r.outcomes.full; },
+    (r) => { r.outcomes.stooped = 0.5; },
+    (r) => { r.outcomes.not_launched = 1000001; },
+    (r) => { r.outcomes.other = 1; },
+    (r) => { r.outcomes.other = 4; },
+    (r) => { Object.assign(r.outcomes, {not_launched: 0, other: 3}); },
+    (r) => { r.jobs[0].coverage = 'partial'; },
+    (r) => { r.jobs[2].totals.skipped = 0; },
+    (_, cost) => { cost.classes = null; },
+    (_, cost) => { delete cost.classes; },
+    (_, cost) => { cost.classes[0].class = 'customer-label'; },
+    (_, cost) => { cost.classes.reverse(); },
+    (_, cost) => { cost.classes.splice(1, 0, {...cost.classes[0], realized_ms: 0, usd_micros: 0}); },
+    (_, cost) => { cost.classes[0].realized_ms--; },
+    (_, cost) => { cost.classes[0].usd_micros++; cost.usd_micros++; },
+    (_, cost) => { cost.usd_micros++; },
+    (_, cost) => { cost.classes[1].usd_micros = 1; },
+    (_, cost) => { Object.assign(cost.classes[0], {usd_micros_per_minute: 0, usd_micros: 0}); cost.usd_micros = 2000; },
+    (_, cost) => { Object.assign(cost.classes[2], {usd_micros_per_minute: 4000, usd_micros: 4001}); cost.usd_micros = 13001; },
+  ]) {
+    const {args, seen, document} = context();
+    const run = document.runs[0];
+    addBreakdown(run);
+    mutate(run, run.savings.cost);
+    await assert.rejects(publishHosted(args), undefined, String(mutate));
+    assert.deepEqual([seen.audience, seen.mints, seen.requests], [[], [], []]);
+  }
 });
 
 test('v2 accepts older cost-only records and rejects invalid comparison pairs', () => {
@@ -413,6 +534,37 @@ test('only an explicit 400 on a snapshot retries once with the original v2 body'
   const {args, seen} = context({v2: true, claim: () => Response.json({}), publish: () => ({status: 400})});
   await assert.rejects(publishHosted(args), /hosted publication failed/);
   assert.deepEqual(seen.requests.map((r) => r.url), [claimURL, reportsURL]);
+});
+
+test('a 400 removes breakdown first, keeping the original badge until a second explicit 400', async (t) => {
+  t.mock.method(Date, 'now', () => snapshot.as_of * 1000);
+  for (const statuses of [[204], [400, 204], [400, 400, 204], [400, 400, 400], [409], [400, 503]]) {
+    let attempt = 0;
+    const {args, seen, document} = context({publish: () => ({status: statuses[attempt++]})});
+    addBreakdown(document.runs[0]);
+    args.includeCommands = true;
+    if (statuses.at(-1) === 204) assert.equal(await publishHosted(args), true);
+    else await assert.rejects(publishHosted(args), /hosted publication failed/);
+    assert.equal(seen.mints.length, 1);
+    assert.deepEqual(seen.audience, [reportsURL]);
+    assert.deepEqual(seen.requests.map((r) => r.url), [claimURL, ...statuses.map(() => reportsURL)]);
+    const [, first, second, third] = seen.requests;
+    const {breakdown, badge_snapshot, ...base} = JSON.parse(first.body);
+    assert.equal(breakdown.jobs.mixed, 1);
+    assert.deepEqual(badge_snapshot, snapshot);
+    if (second) assert.deepEqual(JSON.parse(second.body), {...base, badge_snapshot: snapshot});
+    if (third) assert.deepEqual(JSON.parse(third.body), base);
+  }
+  let attempt = 0;
+  const {args, seen, document} = context({publish: () => ({status: ++attempt === 1 ? 400 : 204})});
+  args.env.STOOP_REPORT = 'off';
+  addBreakdown(document.runs[0]);
+  assert.equal(await publishHosted(args), true);
+  assert.deepEqual(seen.requests.map((r) => r.url), [reportsURL, reportsURL]);
+  const {breakdown, ...base} = JSON.parse(seen.requests[0].body);
+  assert.equal(breakdown.jobs.stooped, 1);
+  assert.equal(Object.hasOwn(base, 'badge_snapshot'), false);
+  assert.deepEqual(JSON.parse(seen.requests[1].body), base);
 });
 
 test('job metrics opt-outs skip the claim but preserve opted-in hosted history', async () => {

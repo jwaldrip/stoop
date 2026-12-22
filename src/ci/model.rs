@@ -39,6 +39,8 @@ pub(crate) struct Leg {
     #[serde(skip)]
     pub runner: String,
     #[serde(skip)]
+    pub declared_runner_class: Option<&'static str>,
+    #[serde(skip)]
     pub steps: Vec<String>,
     #[serde(skip)]
     pub identities: Vec<Option<String>>,
@@ -430,7 +432,11 @@ fn leg_model(context: &JobContext<'_>, value: Value) -> Result<Leg, String> {
     } else {
         scalar(&job["runs-on"], &value)?
     };
-    let platform = runner_platform(&runner, runners);
+    // A platform mapping selects a compatible execution environment. Price
+    // the declaration before replacing it with the platform's standard label.
+    let labels = runner_labels(&runner).unwrap_or_default();
+    let platform = runner_platform(&labels, runners);
+    let declared_runner_class = crate::report::price::classify(&labels, None, false);
     let mut commands = Vec::new();
     let mut unresolved = if context.inventory.planning && dynamic && input.is_none() {
         Some("matrix identity is missing".to_owned())
@@ -649,6 +655,7 @@ fn leg_model(context: &JobContext<'_>, value: Value) -> Result<Leg, String> {
             Some("linux/aarch64") => "ubuntu-24.04-arm".into(),
             _ => runner,
         },
+        declared_runner_class,
         steps: primary,
         identities,
         directories,
@@ -684,7 +691,7 @@ fn matrix_array<'a>(expression: &Value, leg: &'a Value) -> Option<&'a Value> {
     (count > 0 && result.is_array()).then_some(result)
 }
 
-pub(crate) fn runner_labels(runner: &str) -> Option<Vec<String>> {
+fn runner_labels(runner: &str) -> Option<Vec<String>> {
     if runner.starts_with('[') {
         serde_json::from_str(runner).ok()
     } else if runner.is_empty() {
@@ -694,26 +701,48 @@ pub(crate) fn runner_labels(runner: &str) -> Option<Vec<String>> {
     }
 }
 
-fn runner_platform(runner: &str, declared: &BTreeMap<String, String>) -> Option<String> {
-    let labels = runner_labels(runner)?;
-    if labels.is_empty() {
-        return None;
+fn runner_platform(labels: &[String], declared: &BTreeMap<String, String>) -> Option<String> {
+    // Namespace supplies a feature assignment alongside the pool, not a
+    // second platform. The pool still needs an explicit declaration. Keep
+    // both labels in the job key and in the dynamic matrix receipt.
+    if let [a, b] = labels {
+        let (pool, feature) = if a.starts_with("namespace-features:") {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        if let Some(setting) = feature.strip_prefix("namespace-features:") {
+            let (key, value) = setting.split_once('=')?;
+            let token = |s: &str| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            };
+            if !pool.starts_with("nscloud-")
+                || !pool.ends_with("-with-features")
+                || !token(key)
+                || !token(value)
+            {
+                return None;
+            }
+            return declared.get(pool).cloned();
+        }
     }
-    let mut platform: Option<String> = None;
+    let mut platform: Option<&str> = None;
     for label in labels {
         let p = match label.as_str() {
             "ubuntu-latest" | "ubuntu-22.04" | "ubuntu-24.04" | "ubuntu-26.04" => "linux/x86_64",
             "ubuntu-latest-arm" | "ubuntu-22.04-arm" | "ubuntu-24.04-arm" | "ubuntu-26.04-arm" => {
                 "linux/aarch64"
             }
-            _ => declared.get(&label)?.as_str(),
+            _ => declared.get(label)?.as_str(),
         };
-        if platform.as_deref().is_some_and(|previous| previous != p) {
+        if platform.is_some_and(|previous| previous != p) {
             return None;
         }
-        platform = Some(p.to_owned());
+        platform = Some(p);
     }
-    platform
+    platform.map(str::to_owned)
 }
 
 fn read_only(permissions: &Value) -> bool {
@@ -1618,6 +1647,7 @@ fn inventory_impl(context: &InventoryContext<'_>) -> Result<Vec<Entry>, String> 
                         dimension: None,
                         value,
                         runner: String::new(),
+                        declared_runner_class: None,
                         steps: Vec::new(),
                         identities: Vec::new(),
                         directories: Vec::new(),
@@ -1948,6 +1978,27 @@ jobs:
                 .reason
                 .is_some()
         );
+        let pool = "nscloud-ubuntu-24.04-amd64-4x8-with-features";
+        let feature = "namespace-features:container.host-pid-namespace=true";
+        let mapped = BTreeMap::from([(pool.to_owned(), "linux/x86_64".to_owned())]);
+        let mut matrix = values["include"][0].clone();
+        matrix["leg"]["runner"] = json!([pool, feature]);
+        let mut changed = matrix.clone();
+        changed["leg"]["runner"][1] =
+            json!("namespace-features:container.host-pid-namespace=false");
+        changed["leg"]["name"] = json!("changed");
+        let pairs = BTreeMap::from([("unit".to_owned(), json!({"include":[matrix, changed]}))]);
+        let jobs =
+            planning_inventory(&workflow, "planner", &pairs, None, &mapped, &neutral).unwrap();
+        let legs = &jobs.iter().find(|job| job.id == "unit").unwrap().legs;
+        assert_eq!(legs.len(), 2);
+        for leg in legs {
+            assert!(leg.unresolved.is_none(), "{:?}", leg.unresolved);
+            assert_eq!(leg.platform.as_deref(), Some("linux/x86_64"));
+            assert_eq!(leg.declared_runner_class, Some("namespace-linux-amd64-4x8"));
+        }
+        assert_ne!(legs[0].key, legs[1].key);
+        assert_ne!(legs[0].digest, legs[1].digest);
         let option_values = json!({"include":[
             {"leg":{"name":"options","runner":"pool-x","timeout":20,"shell":"ci-sandbox stoop sh --ignore .cache-file --max-age 2h {0}","setup":false,"run":"cargo test"}}
         ]});
@@ -2362,6 +2413,37 @@ jobs:
     }
 
     #[test]
+    fn feature_metadata_cannot_declare_a_runner_or_hide_an_unknown_label() {
+        let pool = "nscloud-ubuntu-24.04-amd64-4x8-with-features";
+        let feature = "namespace-features:container.host-pid-namespace=true";
+        let mut mappings = BTreeMap::new();
+        let pair = [feature.to_owned(), pool.to_owned()];
+        assert!(runner_platform(&pair, &mappings).is_none());
+        for label in [pool, "pool-x", "nscloud-ubuntu-24.04-amd64-4x8"] {
+            add_runner(&mut mappings, &format!("{label}=linux/x86_64")).unwrap();
+        }
+        assert_eq!(
+            runner_platform(&pair, &mappings).as_deref(),
+            Some("linux/x86_64")
+        );
+        for labels in [
+            vec![feature],
+            vec!["ubuntu-latest", feature],
+            vec!["pool-x", feature],
+            vec!["nscloud-ubuntu-24.04-amd64-4x8", feature],
+            vec![pool, "namespace-features:"],
+            vec![pool, "namespace-features:x="],
+            vec![pool, "namespace-features:=true"],
+            vec![pool, "namespace-features:x=y=z"],
+            vec![pool, "namespace-features:x=bad value"],
+            vec![pool, feature, "other"],
+        ] {
+            let labels = labels.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            assert!(runner_platform(&labels, &mappings).is_none(), "{labels:?}");
+        }
+    }
+
+    #[test]
     fn canonical_digests_and_runner_validation_are_stable() {
         assert_eq!(
             leg_digest(&json!({"z": 1, "a":{"z":2,"a":3}})),
@@ -2372,11 +2454,13 @@ jobs:
         assert!(add_runner(&mut runners, "pool.x=linux/aarch64").is_ok());
         assert!(add_runner(&mut runners, "pool.x=linux/aarch64").is_err());
         assert!(add_runner(&mut runners, "pool other=linux/aarch64").is_err());
+        let labels = runner_labels(r#"["pool.x","ubuntu-24.04-arm"]"#).unwrap();
         assert_eq!(
-            runner_platform(r#"["pool.x","ubuntu-24.04-arm"]"#, &runners).as_deref(),
+            runner_platform(&labels, &runners).as_deref(),
             Some("linux/aarch64")
         );
-        assert!(runner_platform(r#"["pool.x","ubuntu-latest"]"#, &runners).is_none());
+        let labels = runner_labels(r#"["pool.x","ubuntu-latest"]"#).unwrap();
+        assert!(runner_platform(&labels, &runners).is_none());
         assert!(setup_condition_false(
             &json!("${{ matrix.enabled }}"),
             &json!({"enabled": false})

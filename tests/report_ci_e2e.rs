@@ -47,7 +47,7 @@ case "$endpoint" in
     echo "$endpoint" >> "${0%/*}/fetched"
     case "$endpoint" in
       */30[12]/logs)
-        echo 'stoop: ci-plan-v1 {"what_if":false,"entry":{"job":"other","name":"Other","key":"job-other","decision":"skip","would_skip":true,"reason":"proved","log":"https://github.com/example/project/actions/runs/101/job/201","commands":[{"key":"omitted","ms":61}]}}' ;;
+        echo 'stoop: ci-plan-v1 {"what_if":false,"entry":{"job":"other","name":"Other","key":"job-other","decision":"skip","would_skip":true,"reason":"proved","log":"https://github.com/example/project/actions/runs/101/job/201","commands":[{"key":"omitted","ms":61}],"declared_runner_class":"namespace-linux-amd64-2x4"}}' ;;
       */31[12]/logs)
         echo 'stoop: skip cached: unchanged (8ms)'
         echo 'stoop: ci-time-v3 {"key":"cached","decision":"skip","full_ms":42,"work_ms":0}'
@@ -140,6 +140,14 @@ fn collect_two_attempts_with_log_gaps_and_planner_states() {
         .contains("interrupted"));
     assert_eq!(report["runs"][0]["comparison"]["unmatched"], 2);
     assert_eq!(report["runs"][0]["pending"], 1);
+    assert_eq!(
+        report["runs"][0]["outcomes"],
+        json!({"full":1,"stooped":0,"mixed":0,"not_launched":0,"other":5})
+    );
+    assert_eq!(
+        report["runs"][1]["outcomes"],
+        json!({"full":0,"stooped":1,"mixed":0,"not_launched":1,"other":0})
+    );
     assert_eq!(report["runs"][0]["conclusion"], "in_progress");
     assert_eq!(report["runs"][0]["github_pr"], 12);
     assert_eq!(report["runs"][0]["ref"], "feature");
@@ -188,10 +196,17 @@ fn rerun_credits_only_jobs_executed_in_this_attempt() {
             "started_at":"2024-01-01T00:02:00Z","completed_at":"2024-01-01T00:02:10Z"})
     };
     let mut jobs = [job(302, "Plan"), job(312, "Build"), job(320, "Retry")];
+    jobs[1]["labels"] = json!(["nscloud-ubuntu-26.04-amd64-8x16-with-features;job.priority=12"]);
+    jobs[1]["runner_name"] = json!("nsc-runner-example");
+    jobs[1]["runner_group_name"] = json!("Default");
+    jobs[2]["labels"] = json!(["nscloud-ubuntu-24.04-amd64-2x4"]);
+    jobs[2]["runner_name"] = json!("nsc-runner-example");
+    jobs[2]["runner_group_name"] = json!("Default");
     let (missing, _) = rerun(&jobs);
     assert_eq!(missing["savings"]["planner_ms"], 0);
     assert_eq!(missing["savings"]["unverified"], 1);
     assert_eq!(missing["plan"]["entries"], json!([]));
+    assert_eq!(missing["outcomes"]["not_launched"], 0);
 
     let mut eligible = jobs.to_vec();
     let mut other = job(330, "Other");
@@ -201,6 +216,26 @@ fn rerun_credits_only_jobs_executed_in_this_attempt() {
     assert_eq!(full["jobs"].as_array().unwrap().len(), 4);
     assert_eq!(full["savings"]["planner_ms"], 61);
     assert_eq!(full["savings"]["post_launch_ms"], 42);
+    assert_eq!(
+        full["outcomes"],
+        json!({"full":1,"stooped":1,"mixed":0,"not_launched":1,"other":1})
+    );
+    let cost = &full["savings"]["cost"];
+    assert_eq!(cost["rates"], "stoop-rates/2");
+    assert_eq!(cost["priced_ms"], 103);
+    assert_eq!(cost["usd_micros"], 7);
+    assert_eq!(cost["classes"][0]["class"], "namespace-linux-amd64-2x4");
+    assert_eq!(cost["classes"][0]["realized_ms"], 61);
+    assert_eq!(cost["classes"][1]["class"], "namespace-linux-amd64-8x16");
+    assert_eq!(cost["classes"][1]["realized_ms"], 42);
+    let build = &full["jobs"][1];
+    assert_eq!(build.get("runner_class"), Some(&Value::Null));
+    assert_eq!(build["observed_runner_class"], "namespace-linux-amd64-8x16");
+    let retry = &full["jobs"][2];
+    assert_eq!(retry["runner_class"], "namespace-linux-amd64-2x4");
+    assert!(retry.get("observed_runner_class").is_none());
+    assert!(!full.to_string().contains("nsc-runner-example"));
+    assert!(!full.to_string().contains("job.priority"));
     assert_eq!(
         full["comparison"],
         json!({"matched":3,"unmatched":0,"without_ms":120,"with_ms":17})
@@ -225,6 +260,10 @@ fn rerun_credits_only_jobs_executed_in_this_attempt() {
     let (ambiguous, _) = rerun(&uncertain);
     assert_eq!(ambiguous["savings"]["unverified"], 1);
     assert_eq!(ambiguous["savings"]["realized_ms"], 0);
+    assert_eq!(
+        ambiguous["outcomes"],
+        json!({"full":1,"stooped":0,"mixed":0,"not_launched":0,"other":2})
+    );
     assert_eq!(ambiguous["plan"]["entries"], json!([]));
     assert_eq!(ambiguous["comparison"]["matched"], 1);
     assert!(ambiguous["jobs"][0]["seconds"].is_null());
@@ -254,6 +293,10 @@ fn rerun_credits_only_jobs_executed_in_this_attempt() {
         assert_eq!(retry["plan"]["jobs"], json!([]));
         assert_eq!(retry["plan"]["entries"], json!([]));
         assert_eq!(retry["savings"]["realized_ms"], 0);
+        assert_eq!(
+            retry["outcomes"],
+            json!({"full":1,"stooped":0,"mixed":0,"not_launched":0,"other":0})
+        );
         assert_eq!(
             retry["comparison"],
             json!({"matched":1,"unmatched":0,"without_ms":17,"with_ms":17})

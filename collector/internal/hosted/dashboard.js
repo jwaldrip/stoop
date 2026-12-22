@@ -1,22 +1,24 @@
 "use strict";
-// stoop reports. The first page of history arrives in the page's own JSON island; older pages come
-// from the same path's data.json, loaded on their own one request at a time. Everything is drawn with
-// DOM and SVG nodes, never markup strings, and every page of data is checked against the closed record
-// shape before it is used. The page's fragment ("#ledger?source=merge_queue") holds the section in view
-// and the filters, so a drilldown is a link the browser's Back button undoes; the fragment never leaves
-// the browser.
+// stoop reports. The first answer arrives in the page's own JSON island: what all the kept run attempts add up to,
+// and one page of them. The service works out every total, filter, search, order and page. This script checks each
+// answer against its closed shape, holds one answer at a time and draws it. A choice the reader makes asks the same
+// path's data.json once, and the answer takes the place of what was drawn. Everything is drawn with DOM and SVG
+// nodes, never markup strings. The page's fragment ("#ledger?source=merge_queue&page=2") holds the section in view
+// and the choice, so a drilldown or a page of runs is a link the browser's Back button undoes. The fragment never
+// leaves the browser, and a search goes to the service in a header, never in an address.
 (() => {
-  const SCHEMA = "stoop.hosted.history/1";
-  const MAX_ROWS = 100;
+  // One run attempt's own page, and the report of a whole repository.
+  const RUN_SCHEMA = "stoop.hosted.history/1";
+  const REPORT_SCHEMA = "stoop.hosted.history/2";
+  // The service's own page size, and the most lines it sends of a breakdown (collector/internal/hosted/rollup.go).
+  const PAGE_SIZE = 20;
+  const TOP = 8;
   const MAX_MS = 4320000000000;
   const MAX_COUNT = 1000000;
   const MAX_ID = Number.MAX_SAFE_INTEGER;
-  const RUN_CHART_LIMIT = 200;
-  const TOP = 8;
   const HOUR_MS = 3600000;
+  const MINUTE_MS = 60000;
   const DAY = 86400;
-  // After the first page, older pages load on their own, one request at a time, up to this many of them.
-  const AUTO_PAGES = 25;
   // The README badge counts the 30 UTC dates that end today (computeBadge in collector/internal/totals).
   // The 30-day figure here uses those dates, applied to the day each attempt started.
   const WINDOW_DAYS = 30;
@@ -27,13 +29,18 @@
   const DECISIONS = ["run", "skip", "early", "unknown"];
   const ROW_KEYS = ["v", "mode", "run", "totals", "savings", "commands", "truncated", "branch", "workflow"];
   // Version 2 records add the runner cost the reporter estimated on the runner, from each job's own
-  // runner and the published rates (src/report/price.rs). Only totals arrive: no labels, groups or names.
+  // runner and the published rates (src/report/price.rs).
   const ROW_KEYS_V2 = [...ROW_KEYS, "cost"];
   const COST_KEYS = ["rates", "usd_micros", "priced_ms", "unpriced_ms", "projected_usd_micros", "projected_priced_ms", "projected_unpriced_ms"];
-  // Version 2 records may also carry Full (without_ms) and Stooped (with_ms) command work, summed over the
+  // Version 2 records may also carry Full (without_ms) and Ran (with_ms) command work, summed over the
   // commands that have both timings, and each published command may carry its own pair.
   const COMPARE_KEYS = ["without_ms", "with_ms", "matched", "unmatched"];
   const PAIR_KEYS = ["without_ms", "with_ms"];
+  // Version 2 records may also say what became of the run's jobs, and which runner size and published rate priced
+  // each part of its Saved (breakdown). A record without one was published before either was recorded.
+  const OUTCOMES = ["full", "mixed", "stooped", "not_launched", "other"];
+  const CLASS_KEYS = ["class", "usd_micros_per_minute", "realized_ms", "usd_micros"];
+  const BREAKDOWN_RATES = "stoop-rates/2";
   // Version 2 records may also carry the README badge as the CI job that published them read it
   // (badge_snapshot), in the service's closed shape (collector/internal/hosted/schema.go): when it was read, in
   // Unix seconds up to the last second of the year 9999; how many CI jobs it counted, at least one; and its
@@ -48,6 +55,21 @@
   const SAVING_TIMES = ["realized_ms", "planner_ms", "post_launch_ms", "projected_ms"];
   const SAVING_COUNTS = ["overlap_commands", "unknown", "unverified", "conflicts"];
   const COMMAND_KEYS = ["cmd", "decision", "ms", "lookup_ms", "prior_ms"];
+  // What a set of run attempts adds up to, one line of a breakdown, and the report around them, as the service
+  // totals them (reportTotals, reportGroup, reportSummary and reportView in collector/internal/hosted).
+  const SUM_NUMBERS = [...TOTAL_KEYS, "runs", "realized", "planner", "post", "projected", "overlap", "unknown", "unverified", "conflicts",
+    "usd", "priced", "unpriced", "pusd", "ppriced", "punpriced", "gappy", "unpricedRuns", "dark", "attention", "without", "with", "matched", "unmatched",
+    "measured", "unpairedRuns", "left", "jobs_recorded", "legacy_priced_ms", "legacy_usd_micros"];
+  const SUM_KEYS = [...SUM_NUMBERS, "first", "last", "outcomes", "classes"];
+  const GROUP_NUMBERS = ["runs", "realized", "planner", "projected", "unknown", "last", "queue", "usd", "priced", "measured"];
+  const SUMMARY_KEYS = ["today", "kept", "labeled", "sources", "workflows", "all", "last30", "days", "by_source", "by_workflow", "by_pr", "by_branch", "group_counts", "badge_snapshot"];
+  const REPORT_KEYS = ["schema", "repo", "mode", "rows", "page", "pages", "query", "summary", "unlabeled"];
+  // What a reader can choose: the service's own query, and which page of its answer.
+  const QUERY_KEYS = ["source", "workflow", "q", "gaps", "unpriced", "sort", "dir"];
+  const CHOICE_KEYS = [...QUERY_KEYS, "page"];
+  const FILTER_KEYS = ["source", "workflow", "q", "gaps", "unpriced"];
+  const SORTS = ["started", "cost", "saved"];
+  const MAX_SEARCH = 200;
   const REPO = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
   const SHA = /^[0-9a-f]{40}$/;
   const DIGEST = /^[0-9a-f]{32}$/;
@@ -66,27 +88,55 @@
   //   published by Our World in Data (ourworldindata.org/grapher/carbon-intensity-electricity), so 460.
   const ENERGY_W = 5.4;
   const GRID_G = 460;
+  // The runner sizes with a published rate, named as the reporter names them (src/report/price.rs), each with its
+  // rate for a private repository in millionths of a dollar a minute. Nothing is priced with these: they name a
+  // size, and check that a record's own amounts follow the sheet it says it was priced on.
+  const RUNNERS = {
+    "github-linux-arm64": { name: "GitHub-hosted Linux arm64", rate: 5000 },
+    "github-linux-slim": { name: "GitHub-hosted Linux slim", rate: 2000 },
+    "github-linux-x64": { name: "GitHub-hosted Linux x64", rate: 6000 },
+    "github-macos": { name: "GitHub-hosted macOS", rate: 62000 },
+    "github-windows-arm64": { name: "GitHub-hosted Windows arm64", rate: 10000 },
+    "github-windows-x64": { name: "GitHub-hosted Windows x64", rate: 10000 },
+    "namespace-linux-amd64-2x4": { name: "Namespace Linux amd64 2x4", size: "2 vCPU, 4 GB", rate: 2000 },
+    "namespace-linux-amd64-4x8": { name: "Namespace Linux amd64 4x8", size: "4 vCPU, 8 GB", rate: 4000 },
+    "namespace-linux-amd64-8x16": { name: "Namespace Linux amd64 8x16", size: "8 vCPU, 16 GB", rate: 8000 },
+  };
 
   const EVENT_TEXT = {
     push: "Push", pull_request: "Pull request", pull_request_target: "Pull request target", merge_group: "Merge group",
     schedule: "Schedule", workflow_dispatch: "Manual dispatch", other: "Other event",
   };
+  // GitHub's own conclusions keep GitHub's words: "skipped" here is a run GitHub skipped, never a Stoop decision.
   const RESULT_TEXT = {
     success: "Succeeded", failure: "Failed", cancelled: "Cancelled", timed_out: "Timed out", skipped: "Run skipped",
     neutral: "Neutral", action_required: "Action required", startup_failure: "Startup failure", other: "Other",
   };
-  const DECISION_TEXT = { run: "Ran", skip: "Skipped", early: "Exited early", unknown: "Unknown" };
+  const DECISION_TEXT = { run: "Ran", skip: "Stooped", early: "Exited early", unknown: "Unknown" };
+  // What became of a job, in the order every bar, chart and key names it: work that ran at the base, then what
+  // Stoop left out, then the rest.
+  const OUTCOME_TEXT = { full: "Ran in full", mixed: "Mixed", stooped: "Stooped", not_launched: "Not launched", other: "Other" };
+  const OUTCOME_SAID = { full: "ran in full", mixed: "mixed", stooped: "stooped", not_launched: "not launched", other: "other" };
   const SOURCES = [
     ["all", "All sources"], ["pull_request", "Pull requests"], ["merge_queue", "Merge queue"],
     ["branch", "Branches"], ["tag", "Tags"], ["other", "Other"],
   ];
-  const HISTORY_SECTIONS = [["overview", "Overview"], ["where", "Where"], ["trend", "Over time"], ["ledger", "Runs"], ["worth", "Energy"], ["method", "How it's counted"]];
-  const SINGLE_SECTIONS = [["attempt-summary", "Summary"], ["attempt-jobs", "Jobs and commands"], ["attempt-commands", "Command timing"], ["method", "How it's counted"]];
+  // The service puts a run with nothing measured, or nothing priced, below every other, so the least first begins there.
+  const ORDER_TEXT = {
+    "started desc": "newest first", "started asc": "oldest first",
+    "cost desc": "highest estimated cost first", "cost asc": "lowest estimated cost first, after runs with none",
+    "saved desc": "most saved first", "saved asc": "least saved first, after runs not measured",
+  };
+  const REPORT_SECTIONS = [["overview", "Overview"], ["where", "Where"], ["trend", "Over time"], ["ledger", "Runs"], ["pricing", "Cost"], ["worth", "Energy"], ["method", "How it's counted"]];
+  const SINGLE_SECTIONS = [["attempt-summary", "Summary"], ["attempt-jobs", "Jobs and commands"], ["attempt-commands", "Command timing"], ["pricing", "Cost"], ["method", "How it's counted"]];
 
   // ---------- the record shape ----------
   const isInt = (v, min, max) => Number.isSafeInteger(v) && v >= min && v <= max;
   const isObject = (o) => o !== null && typeof o === "object" && !Array.isArray(o);
   const exactly = (o, keys) => isObject(o) && Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k));
+  // The same data, in whatever order its keys were written.
+  const equal = (a, b) => (Array.isArray(a) ? Array.isArray(b) && a.length === b.length && a.every((v, i) => equal(v, b[i]))
+    : isObject(a) ? exactly(b, Object.keys(a)) && Object.keys(a).every((k) => equal(a[k], b[k])) : a === b);
   const isLabel = (v) => v === null || (typeof v === "string" && v.length <= 4096);
 
   // A cost holds whole numbers that split each saved time into priced and not priced, with no more
@@ -99,25 +149,63 @@
     return fits(c.usd_micros, c.priced_ms, c.unpriced_ms, s.realized_ms) && fits(c.projected_usd_micros, c.projected_priced_ms, c.projected_unpriced_ms, s.projected_ms);
   }
 
-  // Full (without_ms) is the command work a run would have done in full; Stooped (with_ms) is the work
+  // Full (without_ms) is the command work a run would have done in full; Ran (with_ms) is the work
   // that actually ran. Unpaired work is excluded from both sides, so a zero count holds zero on both;
-  // Stooped never exceeds Full, and Saved, the run's realized time, is exactly the difference.
+  // Ran never exceeds Full, and Saved, the run's realized time, is exactly the difference.
   function validComparison(c, s) {
     return exactly(c, COMPARE_KEYS) && isInt(c.without_ms, 0, MAX_MS) && isInt(c.with_ms, 0, MAX_MS) &&
       isInt(c.matched, 0, MAX_COUNT) && isInt(c.unmatched, 0, MAX_COUNT) && (c.matched > 0 || (c.without_ms === 0 && c.with_ms === 0)) &&
       c.with_ms <= c.without_ms && s.realized_ms === c.without_ms - c.with_ms;
   }
-  // One command's pair: a command that ran did the same work either way, a skip did none of it, and an
+  // One command's pair: a command that ran did the same work either way, a stooped one did none of it, and an
   // early exit did part of it.
   const validPair = (c) => (c.decision === "run" ? c.with_ms === c.without_ms : c.decision === "skip" ? c.with_ms === 0 : c.decision === "early" ? c.with_ms <= c.without_ms : false);
   // A reading is never null, never partial and never more than its three numbers.
   const validSnapshot = (b) => exactly(b, SNAPSHOT_KEYS) && isInt(b.as_of, 1, MAX_AS_OF) && isInt(b.jobs, 1, MAX_ID) && isInt(b.net_saved_ms, -MAX_ID, MAX_ID);
 
+  // A breakdown, by the service's own rules (validateBreakdown in collector/internal/hosted/schema.go). Its jobs
+  // fit the run's own job and command counts, an omission that also has a row at GitHub is counted once, and its
+  // runner sizes are named once each, in order. Each amount is its time at its rate, rounded down to a millionth of
+  // a dollar, and together they are the run's cost exactly.
+  const atRate = (ms, rate) => Number((BigInt(ms) * BigInt(rate)) / 60000n);
+  function validBreakdown(r) {
+    const b = r.breakdown;
+    const listed = isObject(b) && Object.hasOwn(b, "classes");
+    if (!exactly(b, listed ? ["jobs", "classes"] : ["jobs"]) || r.cost.rates !== BREAKDOWN_RATES) return false;
+    const j = b.jobs;
+    const t = r.totals;
+    if (!exactly(j, OUTCOMES) || !OUTCOMES.every((k) => isInt(j[k], 0, k === "not_launched" ? MAX_COUNT : t.jobs))) return false;
+    const judged = j.full + j.stooped + j.mixed;
+    const both = t.jobs - judged - j.other;
+    if (judged > t.tracked || j.full > t.ran || j.stooped + j.mixed > t.skipped + t.exited_early ||
+      both < 0 || both > Math.min(t.not_run, j.not_launched) || (r.savings.planner_ms > 0 && j.not_launched === 0)) return false;
+    const classes = listed ? b.classes : [];
+    if (!Array.isArray(classes)) return false;
+    let last = "";
+    let ms = 0;
+    let usd = 0;
+    const github = new Set();
+    for (const c of classes) {
+      if (!exactly(c, CLASS_KEYS) || typeof c.class !== "string" || !Object.hasOwn(RUNNERS, c.class) || c.class <= last) return false;
+      const hosted = c.class.startsWith("github-");
+      const rate = hosted && c.usd_micros_per_minute === 0 ? 0 : RUNNERS[c.class].rate;
+      if (c.usd_micros_per_minute !== rate || !isInt(c.realized_ms, 1, MAX_MS) || c.usd_micros !== atRate(c.realized_ms, rate)) return false;
+      if (hosted) github.add(rate > 0);
+      last = c.class;
+      ms += c.realized_ms;
+      usd += c.usd_micros;
+    }
+    // One run's GitHub-hosted runners share its repository's visibility, and a public report's are free.
+    if (github.size > 1 || (r.mode === "public" && github.has(true))) return false;
+    return ms === r.cost.priced_ms && usd === r.cost.usd_micros;
+  }
+
   function validRow(r, mode) {
     const v2 = isObject(r) && r.v === 2;
     const compared = v2 && Object.hasOwn(r, "comparison");
+    const broken = v2 && Object.hasOwn(r, "breakdown");
     const read = v2 && Object.hasOwn(r, "badge_snapshot");
-    const keys = v2 ? [...ROW_KEYS_V2, ...(compared ? ["comparison"] : []), ...(read ? ["badge_snapshot"] : [])] : ROW_KEYS;
+    const keys = v2 ? [...ROW_KEYS_V2, ...(compared ? ["comparison"] : []), ...(broken ? ["breakdown"] : []), ...(read ? ["badge_snapshot"] : [])] : ROW_KEYS;
     if (!exactly(r, keys) || (r.v !== 1 && !v2) || r.mode !== mode || typeof r.truncated !== "boolean" || !isLabel(r.branch) || !isLabel(r.workflow)) return false;
     const u = r.run;
     const t = r.totals;
@@ -133,6 +221,7 @@
     if (s.realized_ms !== s.planner_ms + s.post_launch_ms || (s.post_launch_ms > 0 && t.skipped + t.exited_early === 0)) return false;
     if (v2 && !validCost(r.cost, s)) return false;
     if (compared && !validComparison(r.comparison, s)) return false;
+    if (broken && !validBreakdown(r)) return false;
     if (read && !validSnapshot(r.badge_snapshot)) return false;
     if (r.commands === null) return !r.truncated;
     if (!Array.isArray(r.commands) || r.commands.length > 1024 || (r.truncated && r.commands.length !== 1024)) return false;
@@ -144,13 +233,64 @@
     });
   }
 
-  function validHistory(h, repo, mode) {
-    return exactly(h, ["schema", "repo", "mode", "rows", "next"]) && h.schema === SCHEMA &&
-      typeof h.repo === "string" && REPO.test(h.repo) && (repo === null || h.repo.toLowerCase() === repo.toLowerCase()) &&
-      (h.mode === "public" || h.mode === "private") && (mode === null || h.mode === mode) &&
-      Array.isArray(h.rows) && h.rows.length <= MAX_ROWS &&
-      (h.next === null || (typeof h.next === "string" && h.next.length > 0 && h.next.length <= 1024)) &&
-      h.rows.every((r) => validRow(r, h.mode));
+  // ---------- the report shape ----------
+  const isSum = (v) => isInt(v, 0, MAX_ID);
+  const isWorkflow = (w) => typeof w === "string" && (w === "all" || (/^[1-9][0-9]{0,15}$/.test(w) && Number(w) <= MAX_ID));
+  const isQuery = (q) => SOURCES.some(([v]) => v === q.source) && isWorkflow(q.workflow) && typeof q.q === "string" && q.q.length <= 2 * MAX_SEARCH &&
+    typeof q.gaps === "boolean" && typeof q.unpriced === "boolean" && SORTS.includes(q.sort) && (q.dir === "desc" || q.dir === "asc");
+  const isChoice = (c) => exactly(c, CHOICE_KEYS) && isQuery(c) && isInt(c.page, 1, MAX_ID);
+
+  // A total adds up, so nothing drawn from it can disagree with itself: every attempt is measured, unpaired or left
+  // out; Saved is Full minus Ran, the jobs not launched plus the commands stooped, and what was priced plus what was
+  // not; and the runner sizes and the older amounts with no size recorded come to the cost.
+  function validTotal(t) {
+    if (!exactly(t, SUM_KEYS) || !SUM_NUMBERS.every((k) => isSum(t[k]))) return false;
+    if (t.runs ? !isInt(t.first, 0, MAX_ID) || !isInt(t.last, t.first, MAX_ID) : t.first !== null || t.last !== null) return false;
+    if (t.measured + t.unpairedRuns + t.left !== t.runs || t.jobs_recorded > t.runs || t.attention > t.runs) return false;
+    if (t.planner + t.post !== t.realized || t.without - t.with !== t.realized || t.priced + t.unpriced !== t.realized) return false;
+    if (!exactly(t.outcomes, OUTCOMES) || !OUTCOMES.every((k) => isSum(t.outcomes[k])) || !Array.isArray(t.classes)) return false;
+    let ms = t.legacy_priced_ms;
+    let usd = t.legacy_usd_micros;
+    for (const c of t.classes) {
+      if (!exactly(c, CLASS_KEYS) || !Object.hasOwn(RUNNERS, c.class) || !isInt(c.usd_micros_per_minute, 0, 600000) || !isInt(c.realized_ms, 1, MAX_ID) || !isSum(c.usd_micros)) return false;
+      ms += c.realized_ms;
+      usd += c.usd_micros;
+    }
+    return ms === t.priced && usd === t.usd;
+  }
+  const validGroups = (list, full, isKey) => Array.isArray(list) && list.length <= TOP && isInt(full, list.length, MAX_ID) &&
+    list.every((g) => exactly(g, ["key", ...GROUP_NUMBERS]) && typeof g.key === "string" && isKey(g.key) && GROUP_NUMBERS.every((k) => isSum(g[k])) &&
+      g.planner <= g.realized && g.priced <= g.realized && g.measured <= g.runs && g.queue <= g.runs);
+  const isNumber = (k) => k !== "all" && isWorkflow(k);
+  function validSummary(s) {
+    if (!exactly(s, SUMMARY_KEYS) || !isSum(s.today) || !isSum(s.kept)) return false;
+    if (!isObject(s.sources) || !Object.entries(s.sources).every(([k, n]) => REFS.includes(k) && isSum(n))) return false;
+    if (!Array.isArray(s.workflows) || !s.workflows.every((w) => exactly(w, ["id", "name"]) && isInt(w.id, 1, MAX_ID) && isLabel(w.name))) return false;
+    if (!validTotal(s.all) || !validTotal(s.last30) || s.all.runs > s.kept || s.last30.runs > s.all.runs || !isInt(s.labeled, 0, s.all.runs)) return false;
+    // Only days some attempt in view started on, in order.
+    if (!Array.isArray(s.days) || !s.days.every((d, i) => exactly(d, ["day", "totals"]) && isInt(d.day, i ? s.days[i - 1].day + 1 : 0, MAX_ID) && validTotal(d.totals) && d.totals.runs > 0)) return false;
+    const n = s.group_counts;
+    return exactly(n, ["source", "workflow", "pr", "branch"]) && validGroups(s.by_source, n.source, (k) => REFS.includes(k)) && validGroups(s.by_workflow, n.workflow, isNumber) &&
+      validGroups(s.by_pr, n.pr, isNumber) && validGroups(s.by_branch, n.branch, (k) => k !== "" && isLabel(k)) && (s.badge_snapshot === null || validSnapshot(s.badge_snapshot));
+  }
+  const validHead = (h, schema, repo, mode) => h.schema === schema && typeof h.repo === "string" && REPO.test(h.repo) &&
+    (repo === null || h.repo.toLowerCase() === repo.toLowerCase()) && (h.mode === "public" || h.mode === "private") && (mode === null || h.mode === mode);
+  // A run attempt's own page holds that one record, and nothing follows it.
+  const validAttempt = (h, repo) => exactly(h, ["schema", "repo", "mode", "rows", "next"]) && validHead(h, RUN_SCHEMA, repo, null) &&
+    h.next === null && Array.isArray(h.rows) && h.rows.length === 1 && validRow(h.rows[0], h.mode);
+  // offset: only on the page an older link opens. That link names a place in the history, not a page, so its list
+  // starts there and runs to the end of the page that place is on.
+  // The pages hold every attempt in view and the list holds every one its page has, so "Runs 21 to 40 of 124" is
+  // never said of a list that is short.
+  function validReport(h, repo, mode) {
+    const placed = isObject(h) && Object.hasOwn(h, "offset");
+    if (!exactly(h, placed ? [...REPORT_KEYS, "offset"] : REPORT_KEYS) || !validHead(h, REPORT_SCHEMA, repo, mode)) return false;
+    if (!isSum(h.unlabeled) || !exactly(h.query, QUERY_KEYS) || !isQuery(h.query) || !validSummary(h.summary)) return false;
+    const { runs } = h.summary.all;
+    if (h.pages !== Math.max(1, Math.ceil(runs / PAGE_SIZE)) || !isInt(h.page, 1, h.pages)) return false;
+    if (placed && (!isInt(h.offset, 0, runs) || h.page !== Math.min(1 + Math.floor(h.offset / PAGE_SIZE), h.pages))) return false;
+    const start = placed ? h.offset : (h.page - 1) * PAGE_SIZE;
+    return Array.isArray(h.rows) && h.rows.length === Math.min(h.page * PAGE_SIZE, runs) - start && h.rows.every((r) => validRow(r, h.mode));
   }
 
   // ---------- words and numbers ----------
@@ -172,10 +312,14 @@
   }
   // Under a hundredth of an hour, three significant figures, so a positive time never reads as 0 h.
   const hoursOf = (ms) => (ms > 0 && ms < 36000 ? sig(ms / HOUR_MS, 3) : decimal(ms / HOUR_MS, 4));
+  // Minutes as a price multiplies them: four significant figures, or tenths once there are a hundred.
+  const minutesOf = (ms) => (ms < 100 * MINUTE_MS ? sig(ms / MINUTE_MS, 4) : decimal(ms / MINUTE_MS, 1));
   const usd = (v) => new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: v > 0 && v < 1 ? 4 : 2 }).format(v);
   // Millionths of a dollar, as dollars: cents from a dollar up, finer below so a small figure is not 0.
   // A positive estimate never shows as zero: under a hundredth of a cent reads as less than that.
   const money = (micros) => (micros > 0 && micros < 100 ? "<$0.0001" : usd(micros / 1e6));
+  // A published rate, as its source prints it: $0.002, $0.010.
+  const rateText = (micros) => (micros === 0 ? "$0" : new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 3, maximumFractionDigits: 6 }).format(micros / 1e6));
   const pct = (part, whole) => {
     if (whole <= 0) return null;
     const p = (Math.abs(part) / whole) * 100;
@@ -247,6 +391,11 @@
   const na = (text) => el("span", { class: "na", text });
   // The parts sit in a flex row; the spaces between them only matter to readers of the text.
   const spaced = (parts) => parts.flatMap((part, i) => (i ? [" ", part] : [part]));
+  // One bar in parts, each as wide as its share of top, in the order given. Any positive part leaves a sliver. The
+  // words beside a bar say the same, so the bar itself is hidden from assistive technology.
+  const stack = (parts, top, cls = "") => el("span", { class: `stack${cls ? ` ${cls}` : ""}`, "aria-hidden": "true" },
+    parts.filter(([, v]) => v > 0).map(([kind, v]) => el("span", { class: `k-${kind}`, vars: { "--w": `${top > 0 ? (v / top) * 100 : 0}%` } })));
+  const calm = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   // ---------- the page's data ----------
   const where = PAGE.exec(location.pathname.replace(/\/+$/, ""));
@@ -256,51 +405,62 @@
   } catch {
     first = null;
   }
-  if (!validHistory(first, where ? `${where[2]}/${where[3]}` : null, null)) {
+  const keyOf = (r) => `${r.run.id}/${r.run.attempt}`;
+  // A run attempt's page holds its one record; the report holds the totals and a page of runs. The path says which
+  // this is, or the data itself when the page is read from somewhere else, such as a saved copy.
+  const attemptPage = where ? where[4] !== undefined : first?.schema === RUN_SCHEMA;
+  const named = where ? `${where[2]}/${where[3]}` : null;
+  const sound = attemptPage ? validAttempt(first, named) && (!where || keyOf(first.rows[0]) === `${Number(where[4])}/${Number(where[5])}`) : validReport(first, named, null);
+  if (!sound) {
     const main = byId("main");
     main.replaceChildren(el("p", { class: "fatal", role: "alert", text: "This report's data did not match the expected format, so nothing is shown." }));
     return;
   }
   const repo = first.repo;
   const mode = first.mode;
-  // base: the history page's path exactly as the service served this page, prefix and case included.
+  // base: the report's path exactly as the service served this page, prefix and case included.
   const base = where ? `${where[1] ?? ""}/${where[2]}/${where[3]}` : null;
-  const single = where && where[4] !== undefined ? `${Number(where[4])}/${Number(where[5])}` : null;
   const slug = repo.replace("/", "-");
   const gh = (path) => `https://github.com/${repo}/${path}`;
   const pageOf = (u) => `${base}/runs/${u.id}/attempts/${u.attempt}`;
-  const store = new Map();
-  const keyOf = (r) => `${r.run.id}/${r.run.attempt}`;
-  let next = first.next;
-  // stale: the service refused the cursor for older history (400), so the rows held stay as they are
-  // until the reader starts again from the newest page.
-  let stale = false;
-  let loading = false;
-  let loadError = null;
-  // capped: loading on its own stopped at AUTO_PAGES pages with older ones left, and the page says so.
-  let capped = false;
+  // only: the one record of a run attempt's page, and single its key. view: the report as the service last answered,
+  // and the only thing drawn from; there is none on a run attempt's page.
+  const only = attemptPage ? first.rows[0] : null;
+  const single = only ? keyOf(only) : null;
+  let view = only ? null : first;
+  // asked: the choice whose answer is on its way. turn numbers the questions, so an answer to an earlier one is
+  // dropped whatever order they come back in, and stopper cancels it.
+  let asked = null;
+  let turn = 0;
+  let stopper = null;
+  // trouble: what went wrong with the last question. What was drawn stays, and the reader can ask again.
+  let trouble = null;
   let open = null;
-  let order = { key: "started", dir: -1 };
-  const blank = () => ({ source: "all", workflow: "all", query: "", gaps: false, unpriced: false });
-  const filter = blank();
-  let current = { rows: [], t: null };
+  let gone = false;
+  // typing: the search field holds words not searched for yet, so nothing drawn may replace them.
+  let typing = false;
+  // followed: the in-page link the reader last took, and landing the section an address or a link led to, so that
+  // focus and scroll can go there once the answer is drawn and everything above it has the height it will keep.
+  let followed = null;
+  let landing = "";
   // shadow: a run in view carries a shadow estimate. That planner setting is gone, so the estimate
   // is shown only for older records that hold one, apart from every total, and never offered.
   let shadow = false;
 
-  function add(rows) {
-    for (const r of rows) {
-      const k = keyOf(r);
-      const held = store.get(k);
-      if (!held || r.run.updated_at >= held.run.updated_at) store.set(k, r);
-    }
-  }
-  add(first.rows);
+  const blank = () => ({ source: "all", workflow: "all", q: "", gaps: false, unpriced: false, sort: "started", dir: "desc", page: 1 });
+  const same = (a, b) => CHOICE_KEYS.every((k) => a[k] === b[k]);
+  const sameFilters = (a, b) => FILTER_KEYS.every((k) => a[k] === b[k]);
+  const filtering = (c) => !sameFilters(c, blank());
+  // drawn: the choice the page shows. heading: the one it is on its way to, or shows already.
+  const drawn = () => ({ ...view.query, page: view.page });
+  const heading = () => asked ?? drawn();
+  // placed: an older link opened this list part way down a page, so it is not yet the whole of any page.
+  const placed = () => Object.hasOwn(view, "offset");
 
-  const chrono = (a, b) => a.run.started_at - b.run.started_at || a.run.attempt - b.run.attempt || a.run.id - b.run.id;
+  // ---------- one run attempt's own figures ----------
   const unread = (t) => t.partial + t.unavailable + t.pending;
   const hasGap = (r) => r.savings.unknown + r.savings.unverified + r.savings.conflicts + unread(r.totals) > 0;
-  // Compared: a version 2 record with its Full and Stooped comparison. Measured: a compared record whose
+  // Compared: a version 2 record with its Full and Ran comparison. Measured: a compared record whose
   // comparison holds at least one command with both timings. Only measured records add to the totals. A
   // version 1 record's older saved figure, or a record with no comparison, is left out of them and counted
   // as left out. A comparison that holds only commands without both timings measures nothing either, so
@@ -317,232 +477,388 @@
   const unpricedOf = (r) => costOf(r)?.unpriced_ms ?? 0;
   const usdOf = (r) => costOf(r)?.usd_micros ?? 0;
   const pairOf = (c) => (Object.hasOwn(c, "without_ms") ? c : null);
+  const classesOf = (r) => (measuredOf(r) ? r.breakdown?.classes ?? [] : []);
+  // One attempt in the shape the service totals a report in, so its own page draws with the same blocks.
+  function totalsOf(r) {
+    const s = r.savings;
+    const c = cmpOf(r);
+    const m = measuredOf(r);
+    const old = r.v === 2 ? r.cost : null;
+    const gap = hasGap(r);
+    const dark = savedOf(r) > 0 && pricedOf(r) === 0;
+    return {
+      ...r.totals, runs: 1, first: r.run.started_at, last: r.run.started_at,
+      measured: m ? 1 : 0, unpairedRuns: c && !m ? 1 : 0, left: c ? 0 : 1, matched: c?.matched ?? 0, unmatched: c?.unmatched ?? 0,
+      without: c?.without_ms ?? 0, with: c?.with_ms ?? 0, realized: savedOf(r), planner: c ? s.planner_ms : 0, post: c ? s.post_launch_ms : 0,
+      usd: usdOf(r), priced: pricedOf(r), unpriced: unpricedOf(r), unpricedRuns: unpricedOf(r) > 0 ? 1 : 0,
+      projected: s.projected_ms, pusd: old?.projected_usd_micros ?? 0, ppriced: old?.projected_priced_ms ?? 0, punpriced: old ? old.projected_unpriced_ms : s.projected_ms,
+      overlap: s.overlap_commands, unknown: s.unknown, unverified: s.unverified, conflicts: s.conflicts,
+      gappy: gap ? 1 : 0, dark: dark ? 1 : 0, attention: gap || dark ? 1 : 0,
+      jobs_recorded: r.breakdown ? 1 : 0, outcomes: r.breakdown?.jobs ?? { full: 0, mixed: 0, stooped: 0, not_launched: 0, other: 0 },
+      classes: classesOf(r), legacy_priced_ms: r.breakdown ? 0 : pricedOf(r), legacy_usd_micros: r.breakdown ? 0 : usdOf(r),
+    };
+  }
 
   function workflowNames() {
-    const names = new Map();
-    for (const r of [...store.values()].sort(chrono).reverse()) {
-      if (r.workflow !== null && !names.has(r.run.workflow_id)) names.set(r.run.workflow_id, r.workflow);
-    }
-    return names;
+    if (only) return new Map([[String(only.run.workflow_id), only.workflow]]);
+    return new Map(view.summary.workflows.map((w) => [String(w.id), w.name]));
   }
-  const workflowOf = (r, names) => r.workflow ?? names.get(r.run.workflow_id) ?? null;
+  const workflowOf = (r, names) => r.workflow ?? names.get(String(r.run.workflow_id)) ?? null;
 
-  function matches(r) {
-    if (filter.source !== "all" && r.run.ref_kind !== filter.source) return false;
-    if (filter.workflow !== "all" && String(r.run.workflow_id) !== filter.workflow) return false;
-    if (filter.gaps && !hasGap(r)) return false;
-    if (filter.unpriced && !unpricedOf(r)) return false;
-    const q = filter.query.trim().toLowerCase().replace(/^#/, "");
-    if (q === "") return true;
-    if (/^[0-9]+$/.test(q) && (String(r.run.pr_number) === q || String(r.run.id) === q)) return true;
-    if (/^[0-9a-f]{4,40}$/.test(q) && r.run.head_sha.startsWith(q)) return true;
-    return r.branch !== null && r.branch.toLowerCase().includes(q);
-  }
-  const filtering = () => filter.source !== "all" || filter.workflow !== "all" || filter.query.trim() !== "" || filter.gaps || filter.unpriced;
-  // The filters held now, in words. The strip names them, and so does every statement of what a total covers.
-  function filterWords() {
+  // ---------- the choice, in words ----------
+  // The filters of a choice. The strip names them, and so does every statement of what a total covers.
+  function filterWords(c) {
     const what = [];
-    if (filter.source !== "all") what.push(SOURCES.find(([v]) => v === filter.source)[1]);
-    if (filter.workflow !== "all") {
-      const name = workflowNames().get(Number(filter.workflow));
-      what.push(name === undefined ? `workflow ${filter.workflow}` : `workflow ${clip(name)}`);
+    if (c.source !== "all") what.push(SOURCES.find(([v]) => v === c.source)[1]);
+    if (c.workflow !== "all") {
+      const name = workflowNames().get(c.workflow) ?? null;
+      what.push(name === null ? `workflow ${c.workflow}` : `workflow ${clip(name)}`);
     }
-    if (filter.query.trim() !== "") what.push(`“${clip(filter.query.trim())}”`);
-    if (filter.gaps) what.push("with evidence gaps");
-    if (filter.unpriced) what.push("with time not priced");
+    if (c.q !== "") what.push(`“${clip(c.q)}”`);
+    if (c.gaps) what.push("with evidence gaps");
+    if (c.unpriced) what.push("with time not priced");
     return what;
   }
   // "Filters: Pull requests, workflow CI." or "No filters: all branches and workflows."
   function filterStatement() {
-    const words = filterWords();
+    const words = filterWords(view.query);
     return [el("b", { text: words.length ? "Filters:" : "No filters:" }), ` ${words.length ? `${words.join(", ")}.` : "all branches and workflows."}`];
   }
-
-  function sum(rows) {
-    const t = {
-      runs: rows.length, realized: 0, planner: 0, post: 0, projected: 0, overlap: 0, unknown: 0, unverified: 0, conflicts: 0, jobs: 0, first: null, last: null,
-      usd: 0, priced: 0, unpriced: 0, pusd: 0, ppriced: 0, punpriced: 0, gappy: 0, unpricedRuns: 0, dark: 0, attention: 0,
-      without: 0, with: 0, matched: 0, unmatched: 0, measured: 0, unpairedRuns: 0, left: 0,
-    };
-    for (const k of [...COUNTS, ...TIMES]) t[k] = 0;
-    for (const r of rows) {
-      const s = r.savings;
-      const c = cmpOf(r);
-      if (c) {
-        // The commands without both timings are counted in every compared run, so none hides them.
-        t.unmatched += c.unmatched;
-        if (c.matched > 0) {
-          t.measured += 1;
-          t.realized += s.realized_ms;
-          t.planner += s.planner_ms;
-          t.post += s.post_launch_ms;
-          t.without += c.without_ms;
-          t.with += c.with_ms;
-          t.matched += c.matched;
-          t.usd += r.cost.usd_micros;
-          t.priced += r.cost.priced_ms;
-          t.unpriced += r.cost.unpriced_ms;
-        } else t.unpairedRuns += 1;
-      } else t.left += 1;
-      // Historical shadow estimates stay apart: priced only where a version 2 record priced them.
-      t.projected += s.projected_ms;
-      t.pusd += r.v === 2 ? r.cost.projected_usd_micros : 0;
-      t.ppriced += r.v === 2 ? r.cost.projected_priced_ms : 0;
-      t.punpriced += r.v === 2 ? r.cost.projected_unpriced_ms : s.projected_ms;
-      t.overlap += s.overlap_commands;
-      t.unknown += s.unknown;
-      t.unverified += s.unverified;
-      t.conflicts += s.conflicts;
-      t.jobs += r.totals.jobs;
-      // Needs attention: evidence gaps, or saved time with no rate at all. A run partly priced (one
-      // self-hosted job, say) is routine and shows in the cost's coverage instead.
-      const gap = hasGap(r);
-      const dark = savedOf(r) > 0 && pricedOf(r) === 0;
-      if (gap) t.gappy += 1;
-      if (unpricedOf(r) > 0) t.unpricedRuns += 1;
-      if (dark) t.dark += 1;
-      if (gap || dark) t.attention += 1;
-      for (const k of [...COUNTS, ...TIMES]) t[k] += r.totals[k];
-      const at = r.run.started_at;
-      if (t.first === null || at < t.first) t.first = at;
-      if (t.last === null || at > t.last) t.last = at;
-    }
-    return t;
+  // Which runs of the ones in view this page lists: "Runs 21 to 40 of 124".
+  const startOf = () => view.offset ?? (view.page - 1) * PAGE_SIZE;
+  function rangeText() {
+    const n = view.rows.length;
+    const at = startOf() + 1;
+    return `${n === 1 ? `Run ${count(at)}` : `Runs ${count(at)} to ${count(at + n - 1)}`} of ${count(view.summary.all.runs)}`;
   }
 
-  // ---------- the fragment: which section, and which filters ----------
-  const isFilter = (f) => isObject(f) && SOURCES.some(([v]) => v === f.source) && (f.workflow === "all" || /^[0-9]{1,16}$/.test(f.workflow)) &&
-    typeof f.query === "string" && f.query.length <= 200 && typeof f.gaps === "boolean" && typeof f.unpriced === "boolean";
-  const sameFilter = (a, b) => a.source === b.source && a.workflow === b.workflow && a.query === b.query && a.gaps === b.gaps && a.unpriced === b.unpriced;
-  // "#ledger?source=merge_queue&q=%23107": the part before "?" names a section, the rest the filters.
-  // A fragment without "?" only moves to its section and leaves the filters as they are.
+  // ---------- the fragment: which section, and which choice ----------
+  // What a search can hold: up to 200 characters, with no control character and no lone half of a surrogate pair, as
+  // neither has a place in the header that carries it.
+  const tidy = (s) => s.slice(0, MAX_SEARCH).replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").replace(/[\ud800-\udfff]/gu, "").trim();
+  // "#ledger?source=merge_queue&q=%23107&page=2": the part before "?" names a section, the rest the whole choice, and
+  // anything not named is as the report opens. A fragment without "?" only moves to its section.
   function readHash() {
     const raw = location.hash.slice(1);
     const at = raw.indexOf("?");
     const section = at === -1 ? raw : raw.slice(0, at);
-    const out = { section: /^[a-z][a-z-]{0,31}$/.test(section) ? section : "", filter: null };
+    const out = { section: /^[a-z][a-z-]{0,31}$/.test(section) ? section : "", want: null };
     if (at === -1) return out;
     const params = new URLSearchParams(raw.slice(at + 1));
-    const f = blank();
+    const c = blank();
     const source = params.get("source");
-    if (SOURCES.some(([v]) => v === source)) f.source = source;
+    if (SOURCES.some(([v]) => v === source)) c.source = source;
     const workflow = params.get("workflow") ?? "";
-    if (/^[0-9]{1,16}$/.test(workflow)) f.workflow = workflow;
-    f.query = (params.get("q") ?? "").slice(0, 200);
-    f.gaps = params.get("gaps") === "1";
-    f.unpriced = params.get("unpriced") === "1";
-    out.filter = f;
+    if (isWorkflow(workflow)) c.workflow = workflow;
+    c.q = tidy(params.get("q") ?? "");
+    c.gaps = params.get("gaps") === "1";
+    c.unpriced = params.get("unpriced") === "1";
+    const sort = params.get("sort");
+    if (SORTS.includes(sort)) c.sort = sort;
+    if (params.get("dir") === "asc") c.dir = "asc";
+    const page = params.get("page") ?? "";
+    if (/^[1-9][0-9]{0,8}$/.test(page)) c.page = Number(page);
+    out.want = c;
     return out;
   }
-  function hashFor(section, f) {
+  function paramsOf(c) {
     const params = new URLSearchParams();
-    if (f.source !== "all") params.set("source", f.source);
-    if (f.workflow !== "all") params.set("workflow", f.workflow);
-    if (f.query.trim() !== "") params.set("q", f.query.trim());
-    if (f.gaps) params.set("gaps", "1");
-    if (f.unpriced) params.set("unpriced", "1");
-    const p = params.toString();
-    return `#${section}${p ? `?${p}` : ""}`;
+    if (c.source !== "all") params.set("source", c.source);
+    if (c.workflow !== "all") params.set("workflow", c.workflow);
+    if (c.q !== "") params.set("q", c.q);
+    if (c.gaps) params.set("gaps", "1");
+    if (c.unpriced) params.set("unpriced", "1");
+    if (c.sort !== "started") params.set("sort", c.sort);
+    if (c.dir !== "desc") params.set("dir", c.dir);
+    if (c.page > 1) params.set("page", String(c.page));
+    return params.toString();
   }
-  // Each history entry keeps the filters it was made with, so Back returns to them.
-  function keep(url) {
-    const state = { stoop: 1, filter: { ...filter } };
-    if (url === undefined) history.replaceState(state, "");
-    else history.replaceState(state, "", url);
+  // A link that asks for a choice always names one, so the report as it opens is "?page=1".
+  const linkTo = (section, c) => `#${section}?${paramsOf(c) || "page=1"}`;
+  // A link that only moves names the choice held, so the address can still be shared, and asks for nothing.
+  function placeOf(section) {
+    const held = single || placed() ? "" : paramsOf(heading());
+    return `#${section}${held ? `?${held}` : ""}`;
   }
-  // A link that shows only some of the runs: the filters held now, with these changed.
-  const drill = (change, ...label) => el("a", { class: "drill", href: hashFor("ledger", { ...filter, ...change }) }, ...label);
-  // The same, from a run page, into the history.
-  const fromHistory = (change) => `${base}${hashFor("ledger", { ...blank(), ...change })}`;
+  // A link that shows only some of the runs: the choice drawn, with these filters changed, from its first page. Its
+  // address follows the choice, so what it narrows to is kept beside it, to know the same line in another answer.
+  const drill = (change, ...label) => el("a", { class: "drill", href: linkTo("ledger", { ...drawn(), ...change, page: 1 }), data: { narrows: paramsOf({ ...blank(), ...change }) } }, ...label);
+  // The same, from a run page, into the report.
+  const fromReport = (change) => `${base}${linkTo("ledger", { ...blank(), ...change })}`;
+
+  // Each history entry keeps the choice it was made with, so Back and Forward return to it. here: the entry an older
+  // link opened part way down a page, which asks for nothing while that is still what is drawn.
+  const STATE = 2;
+  const entry = (want, here = false) => ({ stoop: STATE, want, here });
 
   // The strip's height, for the sections to stop below it.
   const measureStrip = () => {
-    const strip = byId("sections");
+    const strip = byId("strip");
     if (strip) document.documentElement.style.setProperty("--strip-h", `${Math.ceil(strip.getBoundingClientRect().height)}px`);
   };
   function show(id) {
     const target = byId(id);
     if (!target || target.closest("[hidden]")) return;
     measureStrip();
-    target.scrollIntoView({ block: "start", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+    target.scrollIntoView({ block: "start", behavior: calm() ? "auto" : "smooth" });
   }
-  // A link into the page makes a new entry with no state of its own: its fragment says what to show,
-  // and the page moves to its section. Back and Forward return to entries that kept their filters, and
-  // the browser puts the scroll back where the reader left it.
-  let gone = false;
+  // Moves to the section a link names. A step above the list is already where its runs will be, so it stays under the
+  // hand that took it: were the page to move, a second press there would land on the chart and open a run.
+  function lead(section) {
+    if (followed?.closest(".ledger-head") && followed.getAttribute("href") === location.hash) return;
+    show(section);
+  }
+  // A link into the page makes a new entry with no state of its own: its fragment says what to show, and the page
+  // moves to its section. Back and Forward return to entries that kept their choice, and the browser puts the scroll
+  // back where the reader left it.
   function arrive() {
     if (gone) return;
     const at = readHash();
-    const held = history.state?.stoop === 1 && isFilter(history.state.filter) ? history.state.filter : null;
-    const want = held ?? at.filter;
-    if (!single && want && !sameFilter(want, filter)) applyFilter(want);
-    keep();
-    if (!held && at.section) show(at.section);
+    const kept = history.state?.stoop === STATE ? history.state : null;
+    const want = kept && isChoice(kept.want) ? kept.want : at.want;
+    if (!kept) history.replaceState(entry(single ? null : want ?? heading(), !single && at.want === null && placed()), "");
+    if (!single && want && !(kept?.here && placed())) {
+      // Going somewhere else leaves behind what was typed and not searched for, and going back or forward leaves
+      // behind where the last link was leading.
+      if (!same(want, heading())) {
+        typing = false;
+        if (kept) {
+          followed = null;
+          landing = "";
+        }
+      }
+      ask(want);
+    }
+    if (!kept && at.section) {
+      lead(at.section);
+      landing = at.section;
+    }
+    // Only a question leads anywhere: a link that was already answered leaves focus and scroll where they are.
+    if (asked === null) {
+      followed = null;
+      landing = "";
+    }
   }
-  function applyFilter(f) {
-    Object.assign(filter, f);
-    renderFilterOptions();
-    byId("f-query").value = filter.query;
-    byId("f-gaps").checked = filter.gaps;
-    byId("f-unpriced").checked = filter.unpriced;
-    renderAll();
+
+  // ---------- asking the service ----------
+  // One question at a time, and one for each choice. A choice already drawn, or already on its way, asks nothing. A
+  // newer one takes the place of the one on its way, whose answer is dropped. Nothing is asked again by itself: a
+  // question that fails leaves everything as it was, says why, and waits for the reader.
+  async function ask(want) {
+    if (gone || !base || (asked !== null && same(want, asked))) return;
+    turn += 1;
+    stopper?.abort();
+    stopper = null;
+    asked = null;
+    if (same(want, drawn()) && !placed()) {
+      trouble = null;
+      say("");
+      showState();
+      return;
+    }
+    const mine = turn;
+    stopper = new AbortController();
+    asked = want;
+    if (trouble && !same(trouble.want, want)) trouble = null;
+    showState();
+    say(`Loading ${askedWords(want).toLowerCase()}.`);
+    const { answer, why, signin = false } = await fetchReport(want, stopper.signal);
+    // Signing out empties the page, and a newer question has taken this one's place, so there is nothing to draw.
+    if (gone || mine !== turn) return;
+    asked = null;
+    stopper = null;
+    if (answer) {
+      take(answer, want);
+      return;
+    }
+    // A search that did not go through stays in its field, for another try.
+    if (want.q !== view.query.q) typing = true;
+    trouble = { want, why, signin };
+    followed = null;
+    landing = "";
+    say("");
+    keepFocus(showState);
   }
-  // A filter set with the form: everything follows, and the address keeps it for sharing.
-  function changed() {
-    renderAll();
-    const section = readHash().section || "overview";
-    const hash = filtering() ? hashFor(section, filter) : location.hash ? `#${section}` : "";
-    keep(`${location.pathname}${location.search}${hash}`);
+
+  // Asks for one page of the report. Returns the answer, or why there is none, as the end of a sentence.
+  async function fetchReport(want, signal) {
+    const params = new URLSearchParams({ view: "report", page: String(want.page) });
+    if (want.source !== "all") params.set("source", want.source);
+    if (want.workflow !== "all") params.set("workflow", want.workflow);
+    if (want.gaps) params.set("gaps", "1");
+    if (want.unpriced) params.set("unpriced", "1");
+    if (want.sort !== "started") params.set("sort", want.sort);
+    if (want.dir !== "desc") params.set("dir", want.dir);
+    // A search can name a private branch, so it travels in a header and never in an address.
+    const headers = { accept: "application/json", ...(want.q === "" ? {} : { "x-stoop-search": encodeURIComponent(want.q) }) };
+    try {
+      const response = await fetch(`${base}/data.json?${params}`, { credentials: "same-origin", cache: "no-store", redirect: "error", headers, signal });
+      if (response.status === 401) return { why: "your session ended.", signin: true };
+      if (response.status === 400) return { why: "the service refused what was asked for." };
+      if (response.status === 404) return { why: "the server answered 404. The report may have been withdrawn, or your access to it may have ended." };
+      if (response.status === 409) return { why: "the report changed while it was being read." };
+      if (response.status === 429) return { why: "the server answered 429, too many requests for now. Wait a little, then try again." };
+      if (!response.ok) return { why: `the server answered ${response.status}.` };
+      const answer = await response.json().catch(() => null);
+      // The answer has to be to the question asked: the service clamps a page past the end, and changes nothing else.
+      if (validReport(answer, repo, mode) && !Object.hasOwn(answer, "offset") && QUERY_KEYS.every((k) => answer.query[k] === want[k])) return { answer };
+      return { why: "the answer did not match the expected format." };
+    } catch {
+      return { why: "the connection failed. Check it, then try again." };
+    }
+  }
+
+  // An answer is one reading of the whole report, so it replaces all of what was drawn. When only the runs differ,
+  // everything outside them already says what the answer says, and is left alone.
+  function take(answer, want) {
+    const still = sameFilters(answer.query, view.query) && answer.unlabeled === view.unlabeled && equal(answer.summary, view.summary);
+    // The link the reader took here, unless they have gone on to something else since.
+    const from = followed !== null && [followed, document.body, null].includes(document.activeElement) ? followed : null;
+    const to = still ? "" : landing;
+    followed = null;
+    landing = "";
+    view = answer;
+    trouble = null;
+    if (open !== null && !view.rows.some((r) => keyOf(r) === open)) open = null;
+    // The address names what is drawn: a page past the end is answered with the last one, and an older link's cursor
+    // or a filter in the address's own query has been answered and replaced.
+    const at = drawn();
+    if (!same(at, want) || location.search !== "") {
+      const hash = same(at, want) ? location.hash : linkTo(readHash().section || "ledger", at);
+      history.replaceState(entry(at), "", `${location.pathname}${hash}`);
+    }
+    keepFocus(() => {
+      if (still) drawRuns();
+      else drawAll();
+      showState();
+    });
+    // Focus follows a link the reader took to the runs: to the same step above the list, or to the line that says
+    // which runs these are.
+    const step = from?.dataset.go ? byId("pager").querySelector(`a[data-go="${from.dataset.go}"]`) : null;
+    if (from) (step ?? byId("ledger-note")).focus({ preventScroll: true });
+    if (to) show(to);
+    say(view.rows.length ? `${rangeText()}${filtering(view.query) ? `, filtered: ${filterWords(view.query).join(", ")}` : ""}.` : "No run attempt matches the filters.");
+  }
+
+  // A choice made with a control: a new history entry, so Back undoes it, and one question.
+  function pick(change, section = readHash().section || "overview") {
+    const want = { ...heading(), page: 1, ...change };
+    if (same(want, heading()) && !placed()) return;
+    const held = paramsOf(want);
+    const url = `${location.pathname}${held ? `#${section}?${held}` : location.hash || section !== "overview" ? `#${section}` : ""}`;
+    // A control leaves the reader where they are.
+    followed = null;
+    landing = "";
+    // Choosing again what failed goes over the entry it already has.
+    if (history.state?.stoop === STATE && isChoice(history.state.want) && same(history.state.want, want)) history.replaceState(entry(want), "", url);
+    else history.pushState(entry(want), "", url);
+    ask(want);
   }
   function clearFilters() {
-    Object.assign(filter, blank());
-    byId("f-source").value = "all";
-    byId("f-workflow").value = "all";
+    typing = false;
     byId("f-query").value = "";
-    byId("f-gaps").checked = false;
-    byId("f-unpriced").checked = false;
-    changed();
+    const { source, workflow, q, gaps, unpriced } = blank();
+    // Words typed and never searched for are only taken out of the field: nothing drawn came from them.
+    if (filtering(heading())) pick({ source, workflow, q, gaps, unpriced });
+    syncForm();
+  }
+
+  // ---------- what the page says while it waits, and when an answer does not come ----------
+  // Heard once by a screen reader, wherever the reader is on the page.
+  const say = (words) => { byId("said").textContent = words; };
+  const askedWords = (want) => (!sameFilters(want, view.query) ? "The report with those filters"
+    : want.sort !== view.query.sort || want.dir !== view.query.dir ? "The runs in that order" : `Page ${count(want.page)} of the runs`);
+  function renderNotice() {
+    const box = byId("notice");
+    box.hidden = trouble === null;
+    if (trouble === null) {
+      box.replaceChildren();
+      return;
+    }
+    const { want, why, signin } = trouble;
+    const again = asked !== null && same(asked, want);
+    // The button stays in place while it tries again, so focus stays on it.
+    const old = box.querySelector("button");
+    if (again && old) {
+      old.textContent = "Trying again…";
+      old.setAttribute("aria-disabled", "true");
+      return;
+    }
+    box.replaceChildren(
+      el("p", null, el("b", { text: `${askedWords(want)} could not be loaded:` }), ` ${why} What is shown is as it was.`),
+      signin ? el("a", { href: `/auth/login?return=${encodeURIComponent(location.pathname)}`, text: "Sign in again" })
+        : el("button", { type: "button", class: "quiet strong", on: { click: () => ask(want) } }, "Try again"));
+  }
+  // The search button stands out while the field holds words not searched for. The button that clears says when there
+  // is nothing to clear, and stays where focus can rest on it.
+  function markForm() {
+    const c = heading();
+    byId("f-search").classList.toggle("strong", typing && tidy(byId("f-query").value) !== c.q);
+    byId("f-clear").setAttribute("aria-disabled", String(!typing && !filtering(c)));
+  }
+  // The controls name the choice on its way, or the one drawn. Words typed and not searched for stay as they are.
+  function syncForm() {
+    const c = heading();
+    byId("f-source").value = c.source;
+    renderWorkflowChoice(c.workflow);
+    byId("f-gaps").checked = c.gaps;
+    byId("f-unpriced").checked = c.unpriced;
+    if (!typing) byId("f-query").value = c.q;
+    markForm();
+    for (const a of byId("section-links").querySelectorAll("a")) a.setAttribute("href", placeOf(a.dataset.section));
+    byId("cost-how").setAttribute("href", placeOf("pricing"));
+  }
+  // While an answer is on its way, what is drawn stays and is marked as waiting: the runs alone when only their page
+  // or order was asked for, and every figure when the filters were.
+  function showState() {
+    if (single) return;
+    const waiting = asked === null ? "" : sameFilters(asked, view.query) ? "runs" : "all";
+    if (waiting) byId("main").dataset.asking = waiting;
+    else delete byId("main").dataset.asking;
+    for (const id of ["top", "overview", "where", "trend", "pricing", "worth"]) byId(id).setAttribute("aria-busy", String(waiting === "all"));
+    byId("ledger").setAttribute("aria-busy", String(waiting !== ""));
+    syncForm();
+    renderNotice();
+    measureStrip();
   }
 
   // ---------- the head: what this page is about ----------
   function renderHeading() {
     const crumb = byId("crumb-repo");
-    if (!single) {
+    if (!only) {
       crumb.setAttribute("aria-current", "page");
       return;
     }
-    const [id, attempt] = single.split("/");
-    const name = `Run ${id}, attempt ${attempt}`;
+    const u = only.run;
+    const name = `Run ${u.id}, attempt ${u.attempt}`;
     document.title = `${name} · ${repo} · stoop reports`;
     byId("title").textContent = name;
     const run = byId("crumb-run");
     run.hidden = false;
-    run.replaceChildren(el("span", { "aria-current": "page", text: `Run ${id} · attempt ${attempt}` }));
+    run.replaceChildren(el("span", { "aria-current": "page", text: `Run ${u.id} · attempt ${u.attempt}` }));
     byId("lede").textContent = `One run attempt in ${repo}: its command work in full against the work that ran.`;
-    const r = store.get(single) ?? null;
-    if (!r) return;
-    const u = r.run;
-    const wf = workflowOf(r, workflowNames());
     const pr = u.pr_number !== null ? external(gh(`pull/${u.pr_number}`), `pull request #${u.pr_number}`) : null;
     let source;
     if (u.ref_kind === "pull_request") source = pr ? ["Pull request run for ", pr] : ["Pull request run, ", na("number not available")];
     else if (u.ref_kind === "merge_queue") source = pr ? ["Merge queue run for ", pr] : "Merge queue run";
-    else if (u.ref_kind === "branch") source = r.branch !== null ? ["Push to ", el("span", { class: "mono", text: clip(r.branch) })] : ["Push, ", na("branch name not available")];
-    else if (u.ref_kind === "tag") source = r.branch !== null ? ["Tag ", el("span", { class: "mono", text: clip(r.branch) })] : ["Tag, ", na("name not available")];
+    else if (u.ref_kind === "branch") source = only.branch !== null ? ["Push to ", el("span", { class: "mono", text: clip(only.branch) })] : ["Push, ", na("branch name not available")];
+    else if (u.ref_kind === "tag") source = only.branch !== null ? ["Tag ", el("span", { class: "mono", text: clip(only.branch) })] : ["Tag, ", na("name not available")];
     else source = EVENT_TEXT[u.event];
     const context = byId("context");
     context.hidden = false;
     context.replaceChildren(
       el("li", null, el("span", { class: `res-mark ${u.conclusion}`, text: RESULT_TEXT[u.conclusion] })),
       el("li", null, source),
-      el("li", null, wf !== null ? `Workflow ${clip(wf)}` : na(`workflow ${u.workflow_id}, name not available`)));
+      el("li", null, only.workflow !== null ? `Workflow ${clip(only.workflow)}` : na(`workflow ${u.workflow_id}, name not available`)));
   }
 
   // ---------- the band: the total and exactly what it covers ----------
+  const NO_MATCH = "no run attempt matches the filters";
   // The cost tile's qualifier. An estimate of zero cannot be told apart from a free rate, so it is
   // never called free; work with no measurement is never called nothing saved.
   function costNote(t) {
-    if (!t.measured) return "no Full and Stooped timings in view";
+    if (!t.runs) return NO_MATCH;
+    if (!t.measured) return "no Full and Ran timings in view";
     if (!t.realized) return t.unknown ? "no measured saving to price" : "nothing saved in view";
     if (!t.priced) return "no published rate for these runners";
     const part = t.unpriced ? `for ${share(t.priced, t.realized)} of Saved` : "";
@@ -561,52 +877,51 @@
       const what = single ? `${dur(t.unpriced)} of Saved not priced` : `${dur(t.unpriced)} not priced, in ${plural(t.unpricedRuns, "run")}`;
       items.push(single ? el("span", { text: what }) : drill({ unpriced: true }, what));
     }
-    if (!single && next !== null && !stale) items.push(el("span", { class: "soft", text: "Older runs not loaded yet" }));
     return items;
   }
   // A small bar for each UTC day in view: when Saved accrued, at a glance.
-  function renderSpark(rows, t) {
+  function renderSpark(days, t) {
     const host = byId("spark");
-    if (single || !t.measured) {
+    if (!days.length || !t.measured) {
       host.replaceChildren();
       return;
     }
-    const lo = dayOf(t.first);
-    const days = Math.min(90, dayOf(t.last) - lo + 1);
-    const start = dayOf(t.last) - days + 1;
-    const per = new Array(days).fill(0);
-    for (const r of rows) {
-      const d = dayOf(r.run.started_at) - start;
-      if (d >= 0) per[d] += savedOf(r);
-    }
-    const top = Math.max(1, ...per);
+    const hi = days[days.length - 1].day;
+    const n = Math.min(90, hi - days[0].day + 1);
+    const start = hi - n + 1;
+    const top = Math.max(1, ...days.map((d) => d.totals.realized));
     const W = 240;
     const H = 30;
-    const slot = W / days;
+    const slot = W / n;
     host.replaceChildren(sv("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none" },
-      per.map((v, i) => (v ? sv("rect", { x: (i * slot + slot * 0.12).toFixed(2), y: (H - Math.max(1.5, (v / top) * H)).toFixed(2), width: Math.max(0.8, slot * 0.76).toFixed(2), height: Math.max(1.5, (v / top) * H).toFixed(2) }) : null))));
+      days.filter((d) => d.day >= start && d.totals.realized > 0).map(({ day, totals }) => {
+        const h = Math.max(1.5, (totals.realized / top) * H);
+        return sv("rect", { x: ((day - start) * slot + slot * 0.12).toFixed(2), y: (H - h).toFixed(2), width: Math.max(0.8, slot * 0.76).toFixed(2), height: h.toFixed(2) });
+      })));
   }
-  // Two bars on one zero and one scale: Full, the command work in full, and Stooped, the work that ran.
-  // The dashed span past the end of Stooped is Saved.
-  function pairBars(full, stooped, { ids = {}, small = false } = {}) {
-    const top = Math.max(full, stooped, 1);
-    // A positive time always leaves a sliver, so a small Stooped figure is still drawn.
+  // Two bars on one zero and one scale: Full, the command work in full, and Ran, the work that ran. The dashed span
+  // past the end of Ran is Saved, and the line along its foot splits it into commands stooped and jobs not launched.
+  function pairBars(full, ran, planner, { ids = {}, small = false } = {}) {
+    const top = Math.max(full, ran, 1);
+    // A positive time always leaves a sliver, so a small Ran figure is still drawn.
     const w = (v) => `${v > 0 ? Math.max(0.6, (v / top) * 100) : 0}%`;
     const row = (cls, label, v, id, extra) => el("div", { class: `pr ${cls}` },
       el("span", { class: "pl", text: label }),
       el("span", { class: "pt", "aria-hidden": "true" }, el("span", { class: "pf", vars: { "--w": w(v) } }), extra),
       el("span", { class: "pval num", id: id ?? null, title: exact(v), data: { ms: v }, text: dur(v) }));
-    const gap = full > stooped ? el("span", { class: "gain", vars: { "--a": w(stooped), "--b": w(full) } }) : null;
+    const saved = full - ran;
+    const gap = saved > 0 ? el("span", { class: "gain", vars: { "--a": w(ran), "--b": w(full), "--split": `${((saved - planner) / saved) * 100}%` } }) : null;
     return el("div", { class: `pair${small ? " small" : ""}` },
       row("wo", "Full", full, ids.full, null),
-      row("wi", "Stooped", stooped, ids.stooped, gap));
+      row("wi", "Ran", ran, ids.ran, gap));
   }
   const ofFull = (saved, full) => (full > 0 ? `${pct(saved, full)} of Full` : "");
   const pairedText = (matched, unmatched) => `${count(matched)} of ${plural(matched + unmatched, "command")} paired`;
   // Why there is no Saved beside "Not measured": no command has both timings, or the records carry none.
   function notMeasuredNote(t) {
+    if (!t.runs) return NO_MATCH;
     if (t.unpairedRuns) return single ? "no command in this attempt has both timings" : "no command in view has both timings";
-    return t.left ? "these records carry no Full and Stooped timings" : "";
+    return "these records carry no Full and Ran timings";
   }
   // The pairing line. It stays when nothing is measured, so the commands without both timings are counted
   // and "0 of 6 commands paired" is never hidden behind "Not measured".
@@ -616,117 +931,130 @@
     if (t.left) parts.push(`${plural(t.left, single ? "older record" : "older run")} left out`);
     return parts.join("; ");
   }
-  // The rows the totals cover: how many attempts, when they started, the filters held, and how far back the
-  // pages were loaded. Reaching the oldest page is not a promise of every attempt: each page is read on its
-  // own, after the last sort key of the one before, so an attempt published while the pages load, or after
-  // this page opened, may be in none of them. The totals add up the attempts loaded and say no more.
-  function rowsCovered(rows, t) {
-    const all = store.size;
+  // What became of the jobs, counted one by one and never from time. Attempts published before outcomes were recorded
+  // have none to count: with some recorded the line says how many, and with none there is no bar and no zero.
+  const jobsIn = (o) => OUTCOMES.reduce((n, k) => n + o[k], 0);
+  function recordedText(t) {
+    if (single) return "";
+    return t.jobs_recorded === t.runs ? `Recorded in ${t.runs === 1 ? "the 1 run attempt" : `all ${count(t.runs)} run attempts`} in view.`
+      : `Recorded in ${count(t.jobs_recorded)} of ${plural(t.runs, "run attempt")}; the others carry no job outcomes and are not counted here.`;
+  }
+  const NO_OUTCOMES = "Not recorded: no run attempt in view carries job outcomes.";
+  function renderJobs(t) {
+    const total = jobsIn(t.outcomes);
+    const known = t.jobs_recorded > 0;
+    byId("jobs-n").textContent = known ? plural(total, "job") : "";
+    byId("jobs-bar").replaceChildren(...(known ? [stack(OUTCOMES.map((k) => [k, t.outcomes[k]]), total, "tall")] : []));
+    byId("jobs-key").replaceChildren(...(known ? OUTCOMES.map((k) => el("div", null,
+      el("dt", null, el("span", { class: `sw k-${k}`, "aria-hidden": "true" }), OUTCOME_TEXT[k]),
+      el("dd", { class: "num", data: { outcome: k }, text: count(t.outcomes[k]) }))) : []));
+    byId("jobs-cover").textContent = known ? recordedText(t) : !t.runs ? "No run attempt matches the filters." : single ? "Not recorded: this attempt carries no job outcomes." : NO_OUTCOMES;
+  }
+
+  // The rows the totals cover: how many attempts, when they started, the filters held, and how far they reach. An
+  // attempt published after the service answered is in none of them. A search also looks in branch names, which come
+  // from GitHub as the page is read, so an attempt GitHub gave no name for could not be searched.
+  function rowsCovered(t) {
+    const { kept } = view.summary;
     let lead;
-    if (!rows.length) lead = `No loaded run attempt matches the filters. ${plural(all, "run attempt")} ${all === 1 ? "is" : "are"} loaded.`;
-    else if (filtering()) lead = `${count(rows.length)} of ${plural(all, "loaded run attempt")} match the filters, started ${span(t.first, t.last)} (UTC).`;
-    else lead = `${plural(rows.length, "run attempt")} started ${span(t.first, t.last)} (UTC).`;
+    if (!t.runs) lead = `No run attempt matches the filters. ${plural(kept, "run attempt")} ${kept === 1 ? "is" : "are"} kept.`;
+    else if (filtering(view.query)) lead = `${count(t.runs)} of ${plural(kept, "run attempt")} match the filters, started ${span(t.first, t.last)} (UTC).`;
+    else lead = `${plural(t.runs, "run attempt")} started ${span(t.first, t.last)} (UTC).`;
     return [
       lead,
       filterStatement(),
-      [el("b", { text: "Coverage:" }), ` ${next === null ? "loaded to the oldest page; attempts published since this page opened may not be included." : "partial: older attempts not loaded."}`],
+      [el("b", { text: "Coverage:" }), view.unlabeled
+        ? ` partial for this search. ${plural(view.unlabeled, "run attempt")} could not be checked by branch name and may be missing here.`
+        : " the whole kept history when this page was read. Run attempts published since are not included."],
     ];
   }
   // The same statement above every block of totals, so none is read without it.
-  function renderCovers(rows, t) {
+  function renderCovers(t) {
     for (const host of document.querySelectorAll(".covers")) {
       host.replaceChildren();
-      if (!single && store.size > 0) kids(host, spaced(rowsCovered(rows, t)));
+      if (!single && view.summary.kept > 0) kids(host, spaced(rowsCovered(t)));
     }
   }
-  // The last 30 UTC dates, the dates the README badge counts, applied to the day each attempt started. It is
-  // drawn only once the oldest page was reached: before that the page holds some of those dates and cannot
-  // say which. Even then it adds up only the attempts loaded. Only an attempt with a command that has both
-  // timings adds to the figure, and the line says how many did and how many were left out, under which filters.
-  // A window where none did is not measured: it never reads 0. A measured zero (every paired command ran) does.
-  function renderWindow(rows) {
+  // The last 30 UTC dates, the dates the README badge counts, applied to the day each attempt started, as the service
+  // counted them on its own clock. Only an attempt with a command that has both timings adds to the figure, and the
+  // line says how many did and how many were left out, under which filters. A window where none did is not measured:
+  // it never reads 0. A measured zero (every paired command ran) does.
+  function renderWindow() {
     const box = byId("window");
-    box.hidden = Boolean(single) || store.size === 0 || next !== null;
+    box.hidden = Boolean(single) || view.summary.kept === 0;
     if (box.hidden) {
       box.replaceChildren();
       return;
     }
-    const today = dayOf(Math.floor(Date.now() / 1000));
-    const startDay = today - (WINDOW_DAYS - 1);
-    const inside = rows.filter((r) => {
-      const d = dayOf(r.run.started_at);
-      return d >= startDay && d <= today;
-    });
-    const paired = inside.filter((r) => measuredOf(r) !== null);
-    const left = inside.length - paired.length;
+    const { today, last30: t, badge_snapshot: reading } = view.summary;
+    const left = t.runs - t.measured;
     let what;
-    if (!inside.length) what = filtering() ? "no run attempt matches the filters." : "no run attempts started.";
-    else if (!paired.length) what = `not measured, as no command in the ${plural(inside.length, "run attempt")} has both timings.`;
+    if (!t.runs) what = filtering(view.query) ? `${NO_MATCH}.` : "no run attempts started.";
+    else if (!t.measured) what = `not measured, as no command in the ${plural(t.runs, "run attempt")} has both timings.`;
     else {
-      const saved = sum(paired).realized;
-      const basis = left ? `${count(paired.length)} of ${plural(inside.length, "run attempt")}` : plural(paired.length, "run attempt");
+      const basis = left ? `${count(t.measured)} of ${plural(t.runs, "run attempt")}` : plural(t.measured, "run attempt");
       const out = left ? `; ${left === 1 ? "1 has" : `${count(left)} have`} no command with both timings and ${left === 1 ? "is" : "are"} left out` : "";
-      what = [el("span", { id: "window-saved", class: "num", title: exact(saved), data: { ms: saved }, text: dur(saved) }), ` saved, gross, from ${basis}${out}.`];
+      what = [el("span", { id: "window-saved", class: "num", title: exact(t.realized), data: { ms: t.realized }, text: dur(t.realized) }), ` saved, gross, from ${basis}${out}.`];
     }
-    // With a badge reading loaded, the line under this one shows its figure and says how it differs.
+    // With a badge reading, the line under this one shows its figure and says how it differs.
     box.replaceChildren(...[
-      el("p", null, el("b", { text: `Last ${WINDOW_DAYS} UTC days` }), `, ${span(startDay * DAY, today * DAY)}: `, what, " ", filterStatement()),
-      newestReading() === null
+      el("p", null, el("b", { text: `Last ${WINDOW_DAYS} UTC days` }), `, ${span((today - (WINDOW_DAYS - 1)) * DAY, today * DAY)}: `, what, " ", filterStatement()),
+      reading === null
         ? el("p", { id: "badge-note", text: "The README badge is a different measurement: saved time after Stoop's own overhead is taken off, from Stoop Metrics, over CI jobs only." })
         : null,
     ].filter(Boolean));
   }
-  function renderBand(t, rows) {
-    const all = store.size;
-    const shown = single ? rows.length > 0 : all > 0;
+  function renderBand(t, days) {
+    const shown = Boolean(only) || view.summary.kept > 0;
     byId("tiles").hidden = !shown;
     byId("compare").hidden = !shown;
     byId("figure").hidden = !shown;
-    const box = byId("compare");
-    box.dataset.state = t.measured ? "paired" : "none";
-    byId("compare-bars").replaceChildren(...(t.measured ? [pairBars(t.without, t.with, { ids: { full: "cmp-full", stooped: "cmp-stooped" } })] : []));
+    byId("compare").dataset.state = t.measured ? "paired" : "none";
+    byId("compare-bars").replaceChildren(...(t.measured ? [pairBars(t.without, t.with, t.planner, { ids: { full: "cmp-full", ran: "cmp-ran" } })] : []));
     const saved = byId("saved");
     saved.textContent = t.measured ? dur(t.realized) : "Not measured";
     saved.classList.toggle("word", !t.measured);
-    saved.title = t.measured ? `${exact(t.realized)}: Full minus Stooped` : "";
+    saved.title = t.measured ? `${exact(t.realized)}: Full minus Ran` : "";
     saved.dataset.ms = t.measured ? String(t.realized) : "";
     byId("saved-note").textContent = t.measured ? (single ? "Saved" : "Saved, gross") : notMeasuredNote(t);
     byId("cmp-pct").textContent = t.measured ? ofFull(t.realized, t.without) : "";
     byId("cmp-cover").textContent = coverText(t);
     byId("cmp-meter").hidden = !t.measured;
     byId("cmp-meter").style.setProperty("--w", `${t.matched + t.unmatched > 0 ? (t.matched / (t.matched + t.unmatched)) * 100 : 0}%`);
+    renderJobs(t);
     const cost = byId("cost");
     cost.textContent = costWord(t);
     cost.classList.toggle("word", !t.priced && (t.realized > 0 || t.unknown > 0 || !t.measured));
     cost.title = t.priced ? `${microsText(t.usd)} for ${exact(t.priced)} of priced time` : t.unpriced ? `${exact(t.unpriced)} not priced` : "";
     cost.dataset.micros = String(t.usd);
     byId("cost-note").textContent = costNote(t);
+    byId("cost-how").hidden = !t.priced;
     byId("cost-meter").style.setProperty("--w", `${t.realized > 0 ? (t.priced / t.realized) * 100 : 0}%`);
     byId("cost-meter").title = t.realized > 0 ? `Priced: ${share(t.priced, t.realized) ?? "0%"} of Saved` : "";
-    const items = attentionItems(t);
-    const flagged = single ? (t.gappy || t.dark ? 1 : 0) : t.attention;
-    byId("attention").textContent = single ? (flagged ? "Check" : "Clear") : count(flagged);
-    byId("attention").classList.toggle("word", Boolean(single));
-    byId("attention").classList.toggle("calm", flagged === 0);
+    const flagged = t.attention;
+    const figure = byId("attention");
+    figure.textContent = single ? (flagged ? "Check" : "Clear") : t.runs ? count(flagged) : "No runs";
+    figure.classList.toggle("word", Boolean(single) || !t.runs);
+    figure.classList.toggle("calm", flagged === 0);
     // Only the causes present are named: runs with evidence gaps and every minute priced are never said
     // to lack a price.
     const causes = t.gappy && t.dark ? `${count(t.gappy)} with evidence gaps, ${count(t.dark)} with no price` : t.gappy ? "evidence gaps" : "Saved with no price";
     byId("attention-note").textContent = single
       ? (flagged ? (t.gappy && t.dark ? "evidence gaps, and no runner priced" : t.gappy ? "evidence gaps" : "no runner priced") : t.unpricedRuns ? "timed and matched; some of Saved not priced" : "timed, matched and priced throughout")
-      : flagged ? `of ${plural(t.runs, "run")}: ${causes}` : t.unpricedRuns ? "no gaps; some of Saved not priced" : "every run in view timed, matched and priced";
-    byId("attention-list").replaceChildren(...items.map((item) => el("li", null, item)));
-    renderSpark(rows, t);
+      : !t.runs ? NO_MATCH : flagged ? `of ${plural(t.runs, "run")}: ${causes}` : t.unpricedRuns ? "no gaps; some of Saved not priced" : "every run in view timed, matched and priced";
+    byId("attention-list").replaceChildren(...attentionItems(t).map((item) => el("li", null, item)));
+    renderSpark(days, t);
     let parts;
-    if (single) parts = [rows.length ? `Started ${stamp(rows[0].run.started_at, true)} UTC, last updated ${stamp(rows[0].run.updated_at, true)} UTC.` : "This run attempt is not in the data."];
-    else if (all === 0) parts = ["No run attempts have been published for this repository in the last 90 days."];
+    if (only) parts = [`Started ${stamp(only.run.started_at, true)} UTC, last updated ${stamp(only.run.updated_at, true)} UTC.`];
+    else if (!shown) parts = ["No run attempts have been published for this repository in the last 90 days."];
     else {
       // Saved is gross: Stoop's own time is left on, not taken off.
-      parts = rowsCovered(rows, t);
+      parts = rowsCovered(t);
       if (t.measured) parts.push([el("b", { text: "Gross:" }), " Stoop's own checking, restoring and replay time is not taken off."]);
     }
-    // A command without both timings may have run, been skipped, or sat in a job the planner left out.
+    // A command without both timings may have run, been stooped, or sat in a job the planner left out.
     // Only its own time is unknown, so only it is left out.
-    if (rows.length && t.unknown) {
+    if (t.unknown) {
       // With nothing measured there is no rest of a run to count.
       const rest = t.measured ? `; the rest of ${t.unknown === 1 ? "its run" : "each run"} still counts` : "";
       parts.push(t.unknown === 1
@@ -742,22 +1070,8 @@
   // A version 2 record may carry the README badge as the CI job that published it read it from Stoop Metrics: the
   // whole repository's CI jobs over the 30 UTC days that end on the day it was read, net of Stoop's own overhead.
   // Readings overlap one another, so they are never added together, and the filters never apply to one: the band
-  // shows the newest reading any loaded attempt carries, in the badge's own steps. With no reading loaded it shows
-  // nothing at all, never a zero, and nothing else on the page calls a figure net.
-  function newestReading() {
-    let best = null;
-    let from = null;
-    for (const r of store.values()) {
-      const b = r.badge_snapshot;
-      if (b === undefined) continue;
-      // Two attempts that carry a reading of the same second: the later attempt's, whatever order the pages came in.
-      if (best === null || b.as_of > best.as_of || (b.as_of === best.as_of && chrono(r, from) > 0)) {
-        best = b;
-        from = r;
-      }
-    }
-    return best;
-  }
+  // shows the newest reading any kept attempt carries, as the service picked it, in the badge's own steps. With no
+  // reading it shows nothing at all, never a zero, and nothing else on the page calls a figure net.
   // The badge's steps (collector/badge/render.go), so the page and the badge say the same: no net saving at or
   // below zero, under a minute below 60 s, and above that whole minutes, rounded down. Whole-number steps keep the
   // rounding exact across the safe range.
@@ -769,19 +1083,9 @@
     const h = (minutes - m) / 60;
     return `${[h ? `${count(h)} h` : null, m ? `${m} m` : null].filter(Boolean).join(" ")} saved, net`;
   }
-  // An attempt not loaded may carry a newer reading, so until the oldest page is in the line says so, and why.
-  function readingCaveat() {
-    if (next === null && !stale) return null;
-    if (stale) return "The report could not continue to older run attempts, and they may hold a newer one.";
-    if (loadError === "signin") return "Your session ended before older run attempts loaded, and they may hold a newer one.";
-    if (loadError !== null) return "Older run attempts did not load, and they may hold a newer one.";
-    if (capped) return `Loading stopped by itself after ${AUTO_PAGES} older pages, and the attempts not loaded may hold a newer one.`;
-    return "Older run attempts are not loaded yet, and they may hold a newer one.";
-  }
   function renderReading() {
     const box = byId("reading");
-    if (!box) return;
-    const b = single ? null : newestReading();
+    const b = only ? null : view.summary.badge_snapshot;
     box.hidden = b === null;
     if (b === null) {
       box.replaceChildren();
@@ -789,19 +1093,19 @@
     }
     const ms = b.net_saved_ms;
     const day = dayOf(b.as_of);
-    const caveat = readingCaveat();
     box.replaceChildren(
       el("p", null, el("b", { text: "README badge" }), `, read by a CI report on ${stamp(b.as_of, true)} UTC: `,
         el("span", { id: "reading-saved", class: "num", title: exact(ms), data: { ms }, text: readingFigure(ms) }),
         `, across ${plural(b.jobs, "CI job")} ${span((day - (WINDOW_DAYS - 1)) * DAY, day * DAY)}.`),
-      el("p", null, el("b", { text: "Net:" }), ` Stoop's own overhead is taken off, and the badge covers the whole repository, so the filters do not apply. This is the newest reading in the loaded run attempts.${caveat ? ` ${caveat}` : ""}`));
+      el("p", null, el("b", { text: "Net:" }), " Stoop's own overhead is taken off, and the badge covers the whole repository, so the filters do not apply. This is the newest reading in the kept run attempts."));
   }
 
   // ---------- the strip: the sections, and the filters when there are any ----------
   const seen = new Map();
   let shownSections = "";
   function mark() {
-    const links = [...byId("section-links").querySelectorAll("a")];
+    // An observer can report once more after signing out has emptied the page.
+    const links = [...(byId("section-links")?.querySelectorAll("a") ?? [])];
     const now = links.find((a) => seen.get(a.dataset.section)) ?? null;
     for (const a of links) {
       if (a === now) a.setAttribute("aria-current", "true");
@@ -813,7 +1117,7 @@
     mark();
   }, { rootMargin: "-20% 0px -70% 0px" });
   function renderSections() {
-    const list = (single ? SINGLE_SECTIONS : HISTORY_SECTIONS).filter(([id]) => {
+    const list = (single ? SINGLE_SECTIONS : REPORT_SECTIONS).filter(([id]) => {
       const section = byId(id);
       return section !== null && section.closest("[hidden]") === null;
     });
@@ -822,43 +1126,44 @@
     const key = list.map(([id]) => id).join(" ");
     if (key !== shownSections) {
       shownSections = key;
-      byId("section-links").replaceChildren(...list.map(([id, label]) => el("li", null, el("a", { data: { section: id }, text: label }))));
+      byId("section-links").replaceChildren(...list.map(([id, label]) => el("li", null, el("a", { data: { section: id }, href: placeOf(id), text: label }))));
       for (const [id] of list) spy.observe(byId(id));
     }
-    // Moving between sections keeps the filters in the address, so it can still be shared.
-    for (const a of byId("section-links").querySelectorAll("a")) a.setAttribute("href", single ? `#${a.dataset.section}` : hashFor(a.dataset.section, filter));
     mark();
   }
-  function renderFiltered(rows) {
+  function renderFiltered(t) {
     const box = byId("filtered");
-    box.hidden = Boolean(single) || store.size === 0 || !filtering();
+    box.hidden = Boolean(single) || view.summary.kept === 0 || !filtering(view.query);
     if (box.hidden) {
       box.replaceChildren();
       return;
     }
-    const what = filterWords();
     box.replaceChildren(
-      el("p", null, el("b", { text: "Filtered" }), `: ${what.join(", ")}. ${count(rows.length)} of ${plural(store.size, "loaded run attempt")}.`),
+      el("p", null, el("b", { text: "Filtered" }), `: ${filterWords(view.query).join(", ")}. ${count(t.runs)} of ${plural(view.summary.kept, "run attempt")}${view.unlabeled ? ", a partial branch search" : ""}.`),
       el("button", { type: "button", class: "quiet", on: { click: clearFilters } }, "Clear filters"));
   }
 
   // ---------- filters ----------
+  // What there is to choose from is the whole kept history, whatever the filters.
   function renderFilterOptions() {
-    const rows = [...store.values()];
-    const source = byId("f-source");
-    source.replaceChildren(...SOURCES.map(([value, label]) => {
-      const n = value === "all" ? rows.length : rows.filter((r) => r.run.ref_kind === value).length;
-      return el("option", { value, text: `${label} (${count(n)})` });
-    }));
-    source.value = filter.source;
-    const names = workflowNames();
-    const ids = [...new Set(rows.map((r) => r.run.workflow_id))];
-    const labelOf = (id) => names.get(id) ?? `Workflow ${id} (name not available)`;
-    ids.sort((a, b) => labelOf(a).localeCompare(labelOf(b), "en") || a - b);
-    const workflow = byId("f-workflow");
-    workflow.replaceChildren(el("option", { value: "all", text: "All workflows" }), ...ids.map((id) => el("option", { value: String(id), text: clip(labelOf(id)) })));
-    workflow.value = ids.some((id) => String(id) === filter.workflow) ? filter.workflow : "all";
-    filter.workflow = workflow.value;
+    const { kept, sources, workflows } = view.summary;
+    byId("f-source").replaceChildren(...SOURCES.map(([value, label]) => el("option", { value, text: `${label} (${count(value === "all" ? kept : sources[value] ?? 0)})` })));
+    byId("f-workflow").replaceChildren(el("option", { value: "all", text: "All workflows" }),
+      ...workflows.map((w) => el("option", { value: String(w.id), text: w.name === null ? `Workflow ${w.id} (name not available)` : clip(w.name) })));
+  }
+  // A link can name a workflow with no kept run. The choice still shows it, as nothing else would say what was asked.
+  function renderWorkflowChoice(id) {
+    const field = byId("f-workflow");
+    field.querySelector("[data-gone]")?.remove();
+    if (![...field.options].some((o) => o.value === id)) field.append(el("option", { value: id, data: { gone: "" }, text: `Workflow ${id} (no kept runs)` }));
+    field.value = id;
+  }
+  function renderCoverage() {
+    const { kept } = view.summary;
+    byId("coverage").replaceChildren(...spaced([
+      `${plural(kept, "run attempt")} kept, from up to 90 days. The service totals, filters, searches and orders all of them, and lists ${PAGE_SIZE} to a page.`,
+      base ? el("a", { href: `${base}/data.json`, download: `${slug}-history.json`, text: "Newest runs as JSON" }) : null,
+    ].filter(Boolean)));
   }
 
   // ---------- the statement ----------
@@ -876,24 +1181,24 @@
       tally.replaceChildren();
       return;
     }
-    const split = t.realized > 0 ? (t.planner / t.realized) * 100 : 0;
     const gaps = t.unknown + t.unverified + t.conflicts;
     const others = [
       [t.partial, "partly read"], [t.unavailable, "with no readable record"], [t.untracked, "not run by Stoop"],
       [t.not_run, "that did not run"], [t.pending, "still running when reported"],
     ].filter(([n]) => n > 0).map(([n, what]) => `${count(n)} ${what}`);
-    const cmdParts = [`${count(t.skipped)} skipped`, `${count(t.ran)} ran${t.failed ? ` (${count(t.failed)} failed)` : ""}`];
+    const cmdParts = [`${count(t.skipped)} stooped`, `${count(t.ran)} ran${t.failed ? ` (${count(t.failed)} failed)` : ""}`];
     if (t.exited_early) cmdParts.push(`${count(t.exited_early)} exited early`);
     const pricedShare = t.realized > 0 ? (t.priced / t.realized) * 100 : 0;
     tally.replaceChildren(...[
       t.measured ? line("Full", dur(t.without), "command work in full", { class: "cmp", title: exact(t.without), data: { metric: "full-ms" } }) : null,
-      t.measured ? line("Stooped", dur(t.with), "command work that ran", { class: "cmp", title: exact(t.with), data: { metric: "stooped-ms" } }) : null,
+      t.measured ? line("Ran", dur(t.with), "command work that ran", { class: "cmp", title: exact(t.with), data: { metric: "ran-ms" } }) : null,
       t.measured
-        ? line("Saved", dur(t.realized), t.realized === 0 && t.unknown ? "no measured saving" : ofFull(t.realized, t.without), { class: "total", title: exact(t.realized), vars: { "--split": `${split}%` }, data: { metric: "saved-ms" } })
-        : line("Saved", "Not measured", "no Full and Stooped timings in view", { class: "total", data: { metric: "saved-ms" } }),
-      t.measured ? line("Jobs not launched", dur(t.planner), "part of Saved", { title: exact(t.planner) }) : null,
-      t.measured ? line("Commands skipped", dur(t.post), "part of Saved", { title: exact(t.post) }) : null,
-      t.left ? line("Older runs", count(t.left), "no Full and Stooped timings; left out", { class: "flag", data: { metric: "left-runs" } }) : null,
+        ? line("Saved", dur(t.realized), t.realized === 0 && t.unknown ? "no measured saving" : ofFull(t.realized, t.without),
+          { class: "total", title: exact(t.realized), vars: { "--split": `${t.realized > 0 ? (t.post / t.realized) * 100 : 0}%` }, data: { metric: "saved-ms" } })
+        : line("Saved", "Not measured", "no Full and Ran timings in view", { class: "total", data: { metric: "saved-ms" } }),
+      t.measured ? line("Commands stooped", dur(t.post), "part of Saved", { title: exact(t.post), data: { metric: "stooped-ms" } }) : null,
+      t.measured ? line("Jobs not launched", dur(t.planner), "part of Saved", { title: exact(t.planner), data: { metric: "not-launched-ms" } }) : null,
+      t.left ? line("Older runs", count(t.left), "no Full and Ran timings; left out", { class: "flag", data: { metric: "left-runs" } }) : null,
       line("Estimated cost saved", costWord(t), costNote(t),
         { class: "cost", title: microsText(t.usd), vars: { "--priced": `${pricedShare}%` }, data: { metric: "cost-usd-micros", micros: t.usd } }),
       t.measured ? line("Saved, not priced", dur(t.unpriced), t.unpriced ? "no published rate for these runners" : "every saved minute has a rate",
@@ -902,169 +1207,16 @@
         { class: "muted", title: exact(t.projected), data: { metric: "shadow-priced-ms", priced: t.ppriced } }) : null,
       line("Evidence gaps", count(gaps), gaps ? `${plural(t.unknown, "untimed command")}, ${count(t.unverified)} unverified and ${count(t.conflicts)} conflicting receipts; only that work is left out` : "every command and receipt read was timed and matched",
         { class: gaps ? "flag" : null }),
-      line("Jobs read in full", `${count(t.tracked)} of ${count(t.jobs)}`, others.length ? `also ${others.slice(0, 2).join(", ")}` : `recorded job time ${dur(t.runner_ms)}`),
+      line("Complete job records", `${count(t.tracked)} of ${count(t.jobs)}`, others.length ? `also ${others.slice(0, 2).join(", ")}` : `recorded job time ${dur(t.runner_ms)}`),
       line("Commands", count(t.commands), `${cmdParts.join(", ")}; lookups ${dur(t.lookup_ms)}`),
     ].filter(Boolean));
   }
 
-  function loadControls() {
-    if (single) return [];
-    const parts = [];
-    const button = (label, action) => el("button", { type: "button", class: "quiet strong", disabled: loading || null, on: { click: action } }, label);
-    const problem = loadError && loadError !== "signin" ? el("span", { role: "status", text: loadError }) : null;
-    parts.push(`${plural(store.size, "run attempt")} loaded, newest first.`);
-    if (stale) {
-      parts.push("The report can no longer continue from where this page left off, so that page of older runs was not added and the totals above are as they were. Reloading replaces what is held with the newest runs, from which older pages load again.");
-      parts.push(problem);
-      if (base) parts.push(button(loading ? "Loading the newest runs…" : "Reload from the newest runs", reloadAndLoad));
-    } else if (next === null) {
-      parts.push("All pages are loaded, back to the oldest (reports keep 90 days). Attempts published since this page opened may not be included.");
-      parts.push(problem);
-    } else {
-      parts.push("Older attempts are not loaded yet, and no total includes them.");
-      if (capped) parts.push(`Loading on its own stopped after ${AUTO_PAGES} older pages.`);
-      parts.push(problem);
-      if (base) parts.push(button(loading ? "Loading older runs…" : problem ? "Try again" : "Load older runs", autoLoad));
-    }
-    if (loadError === "signin") {
-      parts.push(el("span", { role: "status" }, "Your session ended. ", el("a", { href: `/auth/login?return=${encodeURIComponent(location.pathname)}`, text: "Sign in again" })));
-    }
-    if (base) parts.push(el("a", { href: `${base}/data.json`, download: `${slug}-history.json`, text: "Newest page as JSON" }));
-    return parts.filter(Boolean);
-  }
-  function renderCoverage() {
-    keepFocus(() => {
-      byId("coverage").replaceChildren(...spaced(loadControls()));
-      byId("more").replaceChildren(...spaced(loadControls()));
-    });
-    // The badge reading says whether older attempts are loaded, so it follows the same loading state.
-    renderReading();
-  }
-
-  // One page of history from the service. Returns the page, or "refused" for a 400, or null with
-  // loadError saying what went wrong; what: the runs being asked for, as the messages name them.
-  async function fetchPage(url, what) {
-    try {
-      const response = await fetch(url, { credentials: "same-origin", cache: "no-store", redirect: "error", headers: { accept: "application/json" } });
-      if (response.status === 401) {
-        loadError = "signin";
-        return null;
-      }
-      if (response.status === 400) return "refused";
-      if (!response.ok) {
-        loadError = `The ${what} could not be loaded: the server answered ${response.status}.`;
-        return null;
-      }
-      const page = await response.json().catch(() => null);
-      if (validHistory(page, repo, mode)) return page;
-      loadError = `The ${what} did not match the expected format, so they were not added.`;
-    } catch {
-      loadError = `The ${what} could not be loaded. Check the connection and try again.`;
-    }
-    return null;
-  }
-
-  // Older pages are added to what is held. A refused cursor adds nothing and leaves every total as it
-  // was; a failure that may pass keeps the cursor for another try.
-  async function loadOlder() {
-    if (!base || next === null || stale || loading) return;
-    loading = true;
-    loadError = null;
-    renderCoverage();
-    const page = await fetchPage(`${base}/data.json?before=${encodeURIComponent(next)}`, "older runs");
-    loading = false;
-    // Signing out emptied the page while this was in flight, so there is nothing left to draw on.
-    if (gone) return;
-    if (page === "refused") stale = true;
-    else if (page) {
-      add(page.rows);
-      next = page.next;
-      renderFilterOptions();
-    }
-    renderAll();
-  }
-
-  // Older pages load on their own, one request at a time, through loadOlder. The last page, a refused
-  // cursor, a lost sign-in, any failure or AUTO_PAGES pages ends it, and nothing retries by itself: a stop
-  // leaves the button where it was, and the reader asks again with it, which starts this over.
-  async function autoLoad() {
-    capped = false;
-    for (let n = 0; n < AUTO_PAGES; n += 1) {
-      if (gone || next === null || stale || loading) return;
-      await loadOlder();
-      if (loadError !== null) return;
-    }
-    if (!gone && next !== null && !stale) {
-      capped = true;
-      renderCoverage();
-    }
-  }
-
-  // The reader asked for the newest runs again, so older ones follow on their own, as they did the first time.
-  async function reloadAndLoad() {
-    await reloadNewest();
-    await autoLoad();
-  }
-
-  // Starting again replaces everything held with the newest page, so no total mixes what was read
-  // before the cursor went stale with what is read now.
-  async function reloadNewest() {
-    if (!base || loading) return;
-    loading = true;
-    loadError = null;
-    renderCoverage();
-    const page = await fetchPage(`${base}/data.json`, "newest runs");
-    loading = false;
-    if (gone) return;
-    if (page === "refused") loadError = "The newest runs could not be loaded: the server answered 400.";
-    else if (page) {
-      store.clear();
-      add(page.rows);
-      next = page.next;
-      stale = false;
-      if (open !== null && !store.has(open)) open = null;
-      renderFilterOptions();
-    }
-    renderAll();
-  }
-
   // ---------- where the time was saved ----------
-  function tallyOf(rows) {
-    const g = { runs: 0, realized: 0, planner: 0, projected: 0, unknown: 0, last: 0, queue: 0, usd: 0, priced: 0, measured: 0 };
-    for (const r of rows) {
-      g.runs += 1;
-      g.realized += savedOf(r);
-      g.usd += usdOf(r);
-      g.priced += pricedOf(r);
-      if (measuredOf(r)) {
-        g.measured += 1;
-        g.planner += r.savings.planner_ms;
-      }
-      g.projected += r.savings.projected_ms;
-      g.unknown += r.savings.unknown;
-      g.last = Math.max(g.last, r.run.started_at);
-      if (r.run.ref_kind === "merge_queue") g.queue += 1;
-    }
-    return g;
-  }
-  function groupBy(rows, keyFn) {
-    const groups = new Map();
-    for (const r of rows) {
-      const k = keyFn(r);
-      if (k === undefined) continue;
-      if (!groups.has(k)) groups.set(k, []);
-      groups.get(k).push(r);
-    }
-    // A line with nothing measured sorts below every measured one, a measured zero included.
-    const saved = (g) => (g.measured ? g.realized : -1);
-    return [...groups.entries()].map(([key, list]) => ({ key, ...tallyOf(list) }))
-      .sort((a, b) => saved(b) - saved(a) || b.runs - a.runs || b.last - a.last);
-  }
   // One breakdown: each line a way into the runs behind it, its share of Saved in view, and
   // any shadow estimate beside it, never added. A line whose runs measured nothing says so, never 0 s.
-  function splitTable(caption, head, groups, total, label) {
-    const shown = groups.slice(0, TOP);
-    const max = shown.reduce((m, g) => Math.max(m, g.realized), 0);
+  function splitTable(caption, head, groups, full, total, label) {
+    const max = groups.reduce((m, g) => Math.max(m, g.realized), 0);
     const table = el("table", { class: "split-table" },
       el("caption", { text: caption }),
       el("thead", null, el("tr", null,
@@ -1072,7 +1224,7 @@
         el("th", { scope: "col", class: "n", text: "Attempts" }),
         el("th", { scope: "col", class: "n", text: "Est. cost" }),
         el("th", { scope: "col", class: "n", text: "Saved" }))),
-      el("tbody", null, shown.map((g) => {
+      el("tbody", null, groups.map((g) => {
         const notes = [
           g.projected ? el("span", { class: "sub shadowed", title: `Historical shadow estimate, ${exact(g.projected)}: not added to Saved.` }, "historical shadow ", el("span", { class: "dur", text: dur(g.projected) })) : null,
           g.unknown ? el("span", { class: "sub", title: `Left out of Saved: ${plural(g.unknown, "command")} without both timings.${g.measured ? " The rest of these runs still counts." : ""}`, text: `${count(g.unknown)} untimed, left out` }) : null,
@@ -1083,7 +1235,7 @@
           return el("tr", null,
             el("th", { scope: "row" }, label(g)),
             el("td", { class: "n num", text: count(g.runs) }),
-            el("td", { class: "n c-cost", colspan: 2 }, el("span", { class: "na", title: "No Full and Stooped timings: left out of the totals", text: "Not measured" }), notes));
+            el("td", { class: "n c-cost", colspan: 2 }, el("span", { class: "na", title: "No Full and Ran timings: left out of the totals", text: "Not measured" }), notes));
         }
         const part = share(g.realized, total);
         return el("tr", null,
@@ -1093,55 +1245,61 @@
           el("td", { class: "n" },
             el("span", { class: "num", title: exact(g.realized), text: dur(g.realized) }),
             part ? el("span", { class: "share", text: ` ${part}` }) : null,
-            el("span", { class: `mini${g.realized ? "" : " zero"}`, "aria-hidden": "true", vars: { "--w": `${max > 0 ? (g.realized / max) * 100 : 0}%`, "--split": `${g.realized > 0 ? (g.planner / g.realized) * 100 : 0}%` } }),
+            el("span", { class: `mini${g.realized ? "" : " zero"}`, "aria-hidden": "true", vars: { "--w": `${max > 0 ? (g.realized / max) * 100 : 0}%`, "--split": `${g.realized > 0 ? ((g.realized - g.planner) / g.realized) * 100 : 0}%` } }),
             notes));
       })));
-    // The lines left out sort below those shown: measured ones saved less, and the rest measured nothing.
-    const rest = groups.slice(TOP);
-    const none = rest.filter((g) => !g.measured).length;
-    const more = none === rest.length ? "none of them measured" : none ? "with less saved or none measured" : "with less saved";
-    return [table, rest.length ? el("p", { class: "more-note", text: `${count(rest.length)} more in view, ${more}.` }) : null];
+    // The service sends the first lines only. The rest sort below them: measured ones saved no more, and then those
+    // that measured nothing.
+    const rest = full - groups.length;
+    return [table, rest > 0 ? el("p", { class: "more-note", text: `${count(rest)} more in view, with less saved or none measured.` }) : null];
   }
-  function renderWhere(rows, t) {
+  function renderWhere(t) {
     const section = byId("where");
-    section.hidden = Boolean(single) || store.size === 0;
+    section.hidden = Boolean(single) || view.summary.kept === 0;
     if (section.hidden) return;
+    const s = view.summary;
     const names = workflowNames();
-    byId("where-note").textContent = rows.length
+    byId("where-note").textContent = t.runs
       ? `${t.measured ? "" : `Not measured: ${notMeasuredNote(t)}, so no line has a Saved. `}Select a name to show only its runs.${shadow ? " Shadow estimates are never added." : ""}`
-      : "No loaded run attempt matches the filters, so there is nothing to split.";
-    const fill = (id, parts) => byId(id).replaceChildren(...[parts].flat().filter(Boolean));
-    if (!rows.length) {
-      for (const id of ["by-source", "by-workflow", "by-pr", "by-branch"]) fill(id, []);
-      return;
-    }
+      : "No run attempt matches the filters, so there is nothing to split.";
+    const fill = (id, parts) => byId(id).replaceChildren(...[parts].flat(Infinity).filter(Boolean));
     const sourceText = Object.fromEntries(SOURCES);
-    fill("by-source", splitTable("By source", "Source", groupBy(rows, (r) => r.run.ref_kind), t.realized,
-      (g) => drill({ source: g.key }, sourceText[g.key])));
-    fill("by-workflow", splitTable("By workflow", "Workflow", groupBy(rows, (r) => r.run.workflow_id), t.realized,
+    fill("by-source", s.by_source.length ? splitTable("By source", "Source", s.by_source, s.group_counts.source, t.realized,
+      (g) => drill({ source: g.key }, sourceText[g.key])) : []);
+    fill("by-workflow", s.by_workflow.length ? splitTable("By workflow", "Workflow", s.by_workflow, s.group_counts.workflow, t.realized,
       (g) => {
         const name = names.get(g.key) ?? null;
-        return drill({ workflow: String(g.key) }, name !== null ? clip(name) : na(`Workflow ${g.key}, name not available`));
-      }));
-    const prs = groupBy(rows.filter((r) => r.run.pr_number !== null), (r) => r.run.pr_number);
-    fill("by-pr", prs.length ? splitTable("Pull requests, with their merge queue runs", "Pull request", prs, t.realized, (g) => [
-      drill({ query: `#${g.key}` }, `#${g.key}`), " ", external(gh(`pull/${g.key}`), el("span", { class: "vh", text: `Pull request #${g.key} on GitHub` })),
+        return drill({ workflow: g.key }, name !== null ? clip(name) : na(`Workflow ${g.key}, name not available`));
+      }) : []);
+    fill("by-pr", s.by_pr.length ? splitTable("Pull requests, with their merge queue runs", "Pull request", s.by_pr, s.group_counts.pr, t.realized, (g) => [
+      drill({ q: `#${g.key}` }, `#${g.key}`), " ", external(gh(`pull/${g.key}`), el("span", { class: "vh", text: `Pull request #${g.key} on GitHub` })),
       el("span", { class: "sub", text: g.queue ? `${plural(g.runs - g.queue, "pull request run")}, ${plural(g.queue, "merge queue run")}` : plural(g.runs, "pull request run") }),
     ]) : []);
-    const pushes = groupBy(rows.filter((r) => r.run.ref_kind === "branch"), (r) => r.branch ?? "");
-    fill("by-branch", pushes.length ? splitTable("Branches, from pushes", "Branch", pushes, t.realized,
-      (g) => (g.key === "" ? na("Branch name not available") : drill({ source: "branch", query: g.key }, el("span", { class: "mono", text: clip(g.key) })))) : []);
+    // Branch names are read from GitHub with the page and never kept, so this breakdown reaches only the attempts
+    // GitHub still named one for, and says how many that is.
+    const pushes = s.by_source.some((g) => g.key === "branch");
+    const reach = s.labeled === t.runs ? "" : `GitHub gave a branch name for ${count(s.labeled)} of the ${plural(t.runs, "run attempt")} in view, so pushes without one are not on a line here.`;
+    fill("by-branch", s.by_branch.length ? [
+      splitTable("Branches, from pushes", "Branch", s.by_branch, s.group_counts.branch, t.realized, (g) => drill({ source: "branch", q: g.key }, el("span", { class: "mono", text: clip(g.key) }))),
+      reach ? el("p", { class: "more-note", id: "branch-cover", text: reach }) : null,
+    ] : pushes ? el("p", { class: "more-note", id: "branch-cover", text: "Branches, from pushes: GitHub gave no branch name for the pushes in view, so they cannot be split by branch." }) : []);
   }
 
   // ---------- charts ----------
   const STEPS = [1e3, 2e3, 5e3, 1e4, 15e3, 3e4, 6e4, 12e4, 3e5, 6e5, 9e5, 18e5, 36e5, 72e5, 108e5, 216e5, 432e5, 864e5];
-  function scale(max) {
-    let step = STEPS.find((s) => max / s <= 4);
+  // A scale of round steps, at most this many of them: of time, or of things counted one by one.
+  function timeScale(max, lines = 4) {
+    let step = STEPS.find((s) => max / s <= lines);
     if (step === undefined) {
       step = 864e5;
-      while (max / step > 4) step *= 2;
+      while (max / step > lines) step *= 2;
     }
-    return { step, top: Math.max(step, Math.ceil(max / step) * step) };
+    return { step, top: Math.max(step, Math.ceil(max / step) * step), text: axisText };
+  }
+  function countScale(max, lines = 4) {
+    let step = 1;
+    for (let k = 1; max / step > lines; k += 1) step = [1, 2, 5][k % 3] * 10 ** Math.floor(k / 3);
+    return { step, top: Math.max(step, Math.ceil(max / step) * step), text: count };
   }
   function axisText(ms) {
     if (ms === 0) return "0";
@@ -1149,120 +1307,184 @@
     if (ms < 36e5) return `${ms / 6e4} m`;
     return `${count(ms / 36e5)} h`;
   }
-  function frame(host) {
+  // The plane a chart draws on, inside its host: x0 to x1 across, y0 at the top and y1 at the base.
+  function frame(host, height = null) {
     const width = Math.max(240, Math.floor(host.clientWidth));
-    return { width, height: width < 520 ? 210 : 250, left: 46, right: 12, top: 12, bottom: 28 };
+    const h = height ?? (width < 520 ? 210 : 250);
+    return { width, height: h, x0: 46, x1: width - 12, y0: 12, y1: h - 28 };
   }
-  function grid(g, f, top) {
-    const { step } = scale(top);
-    const y = (v) => f.top + (1 - v / top) * (f.height - f.top - f.bottom);
+  // The lines and labels of a scale. Returns where a value sits.
+  function grid(g, f, { step, top, text }) {
+    const y = (v) => f.y1 - (v / top) * (f.y1 - f.y0);
     const nodes = [];
-    for (let v = 0; v <= top + 1; v += step) {
-      nodes.push(sv("line", { class: v === 0 ? "base" : "axis", x1: f.left, x2: f.width - f.right, y1: y(v), y2: y(v) }));
-      nodes.push(sv("text", { class: "tick", x: f.left - 8, y: y(v) + 4, "text-anchor": "end", text: axisText(v) }));
+    for (let v = 0; v <= top + step / 2; v += step) {
+      nodes.push(sv("line", { class: v === 0 ? "base" : "axis", x1: f.x0, x2: f.x1, y1: y(v), y2: y(v) }));
+      nodes.push(sv("text", { class: "tick", x: f.x0 - 8, y: y(v) + 4, "text-anchor": "end", text: text(v) }));
     }
     kids(g, nodes);
     return y;
   }
+  // Mixed jobs are drawn as what they are: the colour of jobs that ran, crossed by the colour of stooped ones.
+  const mixing = (id) => sv("defs", null, sv("pattern", { id, width: 5, height: 5, patternUnits: "userSpaceOnUse", patternTransform: "rotate(45)" },
+    sv("rect", { class: "p-ran", width: 5, height: 5 }), sv("rect", { class: "p-stooped", width: 2.2, height: 5 })));
+  // One column of jobs by outcome, from the base up in the order of the key. Each part keeps a hair of ground above
+  // it, so neighbours never run together.
+  function jobColumn(o, x, w, y, mix) {
+    const parts = [];
+    let under = 0;
+    for (const k of OUTCOMES) {
+      const n = o[k];
+      if (!n) continue;
+      const foot = y(under);
+      const head = y(under + n);
+      const h = foot - head;
+      // An outline needs room for itself, so a narrow or a short part is a plain fill.
+      const roomy = w >= 6 && h >= 3;
+      const inset = roomy && (k === "full" || k === "other") ? 0.5 : 0;
+      parts.push(sv("rect", {
+        class: `k-${k}${roomy ? "" : " thin"}`, x: (x + inset).toFixed(2), y: (head + (h > 3 ? 1 : 0) + inset).toFixed(2),
+        width: Math.max(0.6, w - 2 * inset).toFixed(2), height: Math.max(0.6, h - (h > 3 ? 1 : 0) - 2 * inset).toFixed(2), fill: k === "mixed" ? `url(#${mix})` : null,
+      }));
+      under += n;
+    }
+    return parts;
+  }
+  // "5 ran in full, 3 stooped and 4 not launched", with only the outcomes there were.
+  function outcomeWords(o) {
+    const parts = OUTCOMES.filter((k) => o[k] > 0).map((k) => `${count(o[k])} ${OUTCOME_SAID[k]}`);
+    return parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : parts[0] ?? "none counted";
+  }
+  const NOTHING = "No run attempts in view.";
+  function emptyPlot(host, text) {
+    host.replaceChildren(el("p", { class: "empty-plot", text }));
+  }
 
-  function renderDays(rows, t) {
+  // ---------- over time ----------
+  const capital = (s) => `${s[0].toUpperCase()}${s.slice(1)}`;
+  // Under the base: each day when there is room, or else the first, the middle and the last.
+  function dayLabels(g, f, lo, hi, x, every) {
+    if (every) {
+      for (let d = lo; d <= hi; d += 1) kids(g, sv("text", { class: "tick", x: x(d + 0.5), y: f.height - 8, "text-anchor": "middle", text: dayText(d, false) }));
+      return;
+    }
+    const labels = [[lo, "start"], [hi + 1, "end"]];
+    if (hi - lo >= 6) labels.splice(1, 0, [Math.round((lo + hi + 1) / 2), "middle"]);
+    for (const [d, anchor] of labels) kids(g, sv("text", { class: "tick", x: x(d), y: f.height - 8, "text-anchor": anchor, text: dayText(anchor === "end" ? d - 1 : d, false) }));
+  }
+
+  // Jobs by day: each job counted once, whatever time it took. A day whose attempts carry no outcomes has a hollow
+  // mark and no column, and one where only some do has both, so neither reads as a day without jobs.
+  function renderJobDays(days, t) {
+    const host = byId("plot-jobs");
+    const readout = byId("readout-jobs");
+    readout.textContent = "";
+    byId("table-jobs").replaceChildren(...(days.length ? [
+      el("thead", null, el("tr", null, ["Day (UTC)", "Run attempts", ...OUTCOMES.map((k) => OUTCOME_TEXT[k])].map((h) => el("th", { scope: "col", text: h })))),
+      el("tbody", null, days.map(({ day, totals: d }) => el("tr", null,
+        el("td", { text: dayText(day, true) }),
+        el("td", { class: "num", text: d.jobs_recorded > 0 && d.jobs_recorded < d.runs ? `${count(d.jobs_recorded)} of ${count(d.runs)} recorded` : count(d.runs) }),
+        d.jobs_recorded ? OUTCOMES.map((k) => el("td", { class: "num", text: count(d.outcomes[k]) })) : el("td", { colspan: OUTCOMES.length }, na("Not recorded"))))),
+    ] : []));
+    if (!days.length) return emptyPlot(host, NOTHING);
+    if (!t.jobs_recorded) return emptyPlot(host, NO_OUTCOMES);
+    const f = frame(host);
+    const lo = days[0].day;
+    const hi = days[days.length - 1].day;
+    const slot = (f.x1 - f.x0) / (hi - lo + 1);
+    const w = Math.min(46, Math.max(1, slot > 8 ? slot * 0.7 : slot > 3 ? slot - 1 : slot));
+    const x = (d) => f.x0 + (d - lo) * slot;
+    const g = sv("g", null, mixing("mix-days"));
+    const y = grid(g, f, countScale(Math.max(1, ...days.map((d) => jobsIn(d.totals.outcomes)))));
+    const partial = t.jobs_recorded < t.runs;
+    const resting = `${capital(span(t.first, t.last))}: ${plural(jobsIn(t.outcomes), "job")}, ${outcomeWords(t.outcomes)}.${partial ? " A hollow mark under a day means some of its run attempts carry no job outcomes." : ""}`;
+    readout.textContent = resting;
+    for (const { day, totals: d } of days) {
+      const at = x(day) + (slot - w) / 2;
+      const all = d.jobs_recorded === d.runs;
+      const said = `${dayText(day, true)}: ${d.jobs_recorded
+        ? `${plural(jobsIn(d.outcomes), "job")} in ${all ? plural(d.runs, "run attempt") : `the ${count(d.jobs_recorded)} of ${plural(d.runs, "run attempt")} that recorded them`}, ${outcomeWords(d.outcomes)}`
+        : `${plural(d.runs, "run attempt")}, with no job outcomes recorded`}.`;
+      const column = sv("g", { class: "day", data: { day } },
+        sv("rect", { class: "hit", x: x(day), y: f.y0, width: slot, height: f.y1 - f.y0 + 9 }),
+        jobColumn(d.outcomes, at, w, y, "mix-days"),
+        all ? null : sv("rect", { class: "m-none", x: at, y: f.y1 + 3, width: w, height: 4 }));
+      for (const type of ["pointerenter", "pointerdown"]) column.addEventListener(type, () => { readout.textContent = said; });
+      column.addEventListener("pointerleave", () => { readout.textContent = resting; });
+      kids(g, column);
+    }
+    dayLabels(g, f, lo, hi, x, slot >= 52);
+    host.replaceChildren(sv("svg", {
+      viewBox: `0 0 ${f.width} ${f.height}`, width: f.width, height: f.height, role: "img",
+      "aria-label": `Jobs by UTC day, by outcome. ${resting}`,
+    }, g));
+  }
+
+  // Saved to date, by day: command time, with the commands stooped at the base and the jobs not launched above them.
+  function renderDays(days, t) {
     const host = byId("plot-days");
     const readout = byId("readout-days");
     const table = byId("table-days");
-    const f = frame(host);
-    if (!rows.length) {
-      host.replaceChildren(el("p", { class: "empty-plot", text: "No run attempts in view." }));
-      readout.textContent = "";
+    readout.textContent = "";
+    if (!days.length) {
       table.replaceChildren();
-      return;
+      return emptyPlot(host, NOTHING);
     }
-    // Each day counts its measured runs too: a day, or the days to date, with none measured is not measured,
-    // never 0 s.
-    const byDay = new Map();
-    for (const r of rows) {
-      const d = dayOf(r.run.started_at);
-      const e = byDay.get(d) ?? { runs: 0, measured: 0, planner: 0, post: 0, projected: 0 };
-      e.runs += 1;
-      if (measuredOf(r)) {
-        e.measured += 1;
-        e.planner += r.savings.planner_ms;
-        e.post += r.savings.post_launch_ms;
-      }
-      e.projected += r.savings.projected_ms;
-      byDay.set(d, e);
+    const lo = days[0].day;
+    const hi = days[days.length - 1].day;
+    // The running totals at the start and the end of each day some attempt started on: level between them. Each day
+    // counts its measured runs too: a day, or the days to date, with none measured is not measured, never 0 s.
+    const points = [{ at: lo, planner: 0, post: 0, shadow: 0, measured: 0, day: null }];
+    for (const { day, totals: d } of days) {
+      const last = points[points.length - 1];
+      if (day > last.at) points.push({ ...last, at: day, day: null });
+      points.push({ at: day + 1, planner: last.planner + d.planner, post: last.post + d.post, shadow: last.shadow + d.projected, measured: last.measured + d.measured, day, totals: d });
     }
-    const lo = dayOf(t.first);
-    const hi = dayOf(t.last);
-    const points = [{ d: lo, planner: 0, post: 0, shadow: 0, measured: 0, day: null }];
-    let cp = 0;
-    let cq = 0;
-    let cs = 0;
-    let cm = 0;
-    for (let d = lo; d <= hi; d += 1) {
-      const e = byDay.get(d) ?? null;
-      if (e) {
-        cp += e.planner;
-        cq += e.post;
-        cs += e.projected;
-        cm += e.measured;
-      }
-      points.push({ d: d + 1, planner: cp, post: cq, shadow: cs, measured: cm, day: e, at: d });
-    }
+    const held = points.filter((p) => p.day !== null);
     const unmeasured = () => el("span", { class: "na", text: "Not measured" });
     table.replaceChildren(
       el("thead", null, el("tr", null, ["Day (UTC)", "Run attempts", "Saved that day", "Saved to date", shadow ? "Historical shadow that day" : null].filter(Boolean).map((h) => el("th", { scope: "col", text: h })))),
-      el("tbody", null, points.filter((p) => p.day).map((p) => el("tr", null,
-        el("td", { text: dayText(p.at, true) }),
-        el("td", { class: "num", text: count(p.day.runs) }),
-        el("td", { class: "num" }, p.day.measured ? dur(p.day.planner + p.day.post) : unmeasured()),
+      el("tbody", null, held.map((p) => el("tr", null,
+        el("td", { text: dayText(p.day, true) }),
+        el("td", { class: "num", text: count(p.totals.runs) }),
+        el("td", { class: "num" }, p.totals.measured ? dur(p.totals.realized) : unmeasured()),
         el("td", { class: "num" }, p.measured ? dur(p.planner + p.post) : unmeasured()),
-        shadow ? el("td", { class: "num", text: dur(p.day.projected) }) : null))));
+        shadow ? el("td", { class: "num", text: dur(p.totals.projected) }) : null))));
     // With no run in view measured there is no Saved to draw. A historical shadow estimate is a series of its own, kept
     // apart from Saved, so older records that hold one still draw it; with neither, the chart says why it is empty.
-    if (!t.measured && !shadow) {
-      host.replaceChildren(el("p", { class: "empty-plot", text: `Not measured: ${notMeasuredNote(t)}.` }));
-      readout.textContent = "";
-      return;
-    }
-    const top = scale(Math.max(cp + cq, cs, 1)).top;
+    if (!t.measured && !shadow) return emptyPlot(host, `Not measured: ${notMeasuredNote(t)}.`);
+    const end = points[points.length - 1];
+    const f = frame(host);
     const g = sv("g");
-    const y = grid(g, f, top);
-    const x = (d) => f.left + ((d - lo) / (hi + 1 - lo)) * (f.width - f.left - f.right);
+    const y = grid(g, f, timeScale(Math.max(end.planner + end.post, end.shadow, 1)));
+    const x = (d) => f.x0 + ((d - lo) / (hi + 1 - lo)) * (f.x1 - f.x0);
     // Saved begins where measuring did, at the start of the first day with a measured run. The days before it have no
     // Saved to draw, which is not a Saved of zero; a measured zero after it is drawn as zero.
-    const first = points.findIndex((p) => p.measured > 0);
-    const saved = first === -1 ? [] : points.slice(first - 1);
+    const begun = points.findIndex((p) => p.measured > 0);
+    const saved = begun === -1 ? [] : points.slice(begun - 1);
     const area = (lower, upper, cls) => {
-      const up = saved.map((p) => `${x(p.d).toFixed(1)},${y(upper(p)).toFixed(1)}`);
-      const down = saved.slice().reverse().map((p) => `${x(p.d).toFixed(1)},${y(lower(p)).toFixed(1)}`);
+      const up = saved.map((p) => `${x(p.at).toFixed(1)},${y(upper(p)).toFixed(1)}`);
+      const down = saved.slice().reverse().map((p) => `${x(p.at).toFixed(1)},${y(lower(p)).toFixed(1)}`);
       return sv("polygon", { class: cls, points: [...up, ...down].join(" ") });
     };
     kids(g, [
-      saved.length ? area(() => 0, (p) => p.planner, "a-planner") : null,
-      saved.length ? area((p) => p.planner, (p) => p.planner + p.post, "a-post") : null,
-      shadow ? sv("polyline", { class: "l-shadow", points: points.map((p) => `${x(p.d).toFixed(1)},${y(p.shadow).toFixed(1)}`).join(" ") }) : null,
+      saved.length ? area(() => 0, (p) => p.post, "a-post") : null,
+      saved.length ? area((p) => p.post, (p) => p.planner + p.post, "a-planner") : null,
+      shadow ? sv("polyline", { class: "l-shadow", points: points.map((p) => `${x(p.at).toFixed(1)},${y(p.shadow).toFixed(1)}`).join(" ") }) : null,
     ]);
-    const labels = [[lo, "start"], [hi + 1, "end"]];
-    if (hi - lo >= 6) labels.splice(1, 0, [Math.round((lo + hi + 1) / 2), "middle"]);
-    for (const [d, anchor] of labels) {
-      const shown = anchor === "end" ? d - 1 : d;
-      kids(g, sv("text", { class: "tick", x: x(d), y: f.height - 8, "text-anchor": anchor, text: dayText(shown, false) }));
-    }
-    const guide = sv("line", { class: "guide", y1: f.top, y2: f.height - f.bottom, visibility: "hidden" });
+    dayLabels(g, f, lo, hi, x, false);
+    const guide = sv("line", { class: "guide", y1: f.y0, y2: f.y1, visibility: "hidden" });
     const dot = sv("circle", { class: "dot", r: 3.5, visibility: "hidden" });
-    const end = points[points.length - 1];
-    const when = span(t.first, t.last);
     const total = t.measured
-      ? `${dur(end.planner + end.post)} saved, ${dur(end.planner)} in jobs not launched and ${dur(end.post)} in skipped commands.`
+      ? `${dur(end.planner + end.post)} saved, ${dur(end.post)} in stooped commands and ${dur(end.planner)} in jobs not launched.`
       : `Saved is not measured, as ${notMeasuredNote(t)}.`;
-    const resting = `${when[0].toUpperCase()}${when.slice(1)}: ${total}${shadow ? ` Historical shadow estimate ${dur(end.shadow)}, not added.` : ""}`;
+    const resting = `${capital(span(t.first, t.last))}: ${total}${shadow ? ` Historical shadow estimate ${dur(end.shadow)}, not added.` : ""}`;
     readout.textContent = resting;
-    const hit = sv("rect", { class: "hit", x: f.left, y: f.top, width: f.width - f.left - f.right, height: f.height - f.top - f.bottom });
-    const show = (event) => {
+    const hit = sv("rect", { class: "hit", x: f.x0, y: f.y0, width: f.x1 - f.x0, height: f.y1 - f.y0 });
+    const point = (event) => {
       const box = svg.getBoundingClientRect();
       const px = ((event.clientX - box.left) / box.width) * f.width;
-      const d = Math.min(hi, Math.max(lo, Math.floor(lo + ((px - f.left) / (f.width - f.left - f.right)) * (hi + 1 - lo))));
-      const p = points.find((q) => q.at === d);
+      const d = Math.min(hi, Math.max(lo, Math.floor(lo + ((px - f.x0) / (f.x1 - f.x0)) * (hi + 1 - lo))));
+      const p = held.findLast((q) => q.day <= d);
       guide.setAttribute("x1", x(d + 1));
       guide.setAttribute("x2", x(d + 1));
       guide.setAttribute("visibility", "visible");
@@ -1271,12 +1493,12 @@
       dot.setAttribute("cx", x(d + 1));
       dot.setAttribute("cy", y(p.planner + p.post));
       dot.setAttribute("visibility", p.measured ? "visible" : "hidden");
-      const that = !p.day ? "No run attempts that day." : `That day: ${plural(p.day.runs, "run attempt")}, ${p.day.measured ? `${dur(p.day.planner + p.day.post)} saved` : "none measured"}.`;
-      const toDate = p.measured ? `${dur(p.planner + p.post)} saved (${dur(p.planner)} not launched, ${dur(p.post)} skipped)` : "nothing measured yet";
+      const that = p.day !== d ? "No run attempts that day." : `That day: ${plural(p.totals.runs, "run attempt")}, ${p.totals.measured ? `${dur(p.totals.realized)} saved` : "none measured"}.`;
+      const toDate = p.measured ? `${dur(p.planner + p.post)} saved (${dur(p.post)} stooped, ${dur(p.planner)} not launched)` : "nothing measured yet";
       readout.textContent = `By the end of ${dayText(d, true)}: ${toDate}${shadow ? `; historical shadow estimate ${dur(p.shadow)}` : ""}. ${that}`;
     };
-    hit.addEventListener("pointermove", show);
-    hit.addEventListener("pointerdown", show);
+    hit.addEventListener("pointermove", point);
+    hit.addEventListener("pointerdown", point);
     hit.addEventListener("pointerleave", () => {
       guide.setAttribute("visibility", "hidden");
       dot.setAttribute("visibility", "hidden");
@@ -1290,83 +1512,60 @@
     host.replaceChildren(svg);
   }
 
-  function runSummary(r) {
-    const u = r.run;
-    const s = r.savings;
-    const ref = u.pr_number !== null ? ` · PR #${u.pr_number}` : r.branch !== null ? ` · ${clip(r.branch)}` : "";
-    const untimed = s.unknown ? `; ${plural(s.unknown, "command")} without both timings, left out` : "";
-    const c = cmpOf(r);
-    if (!c) return `${stamp(u.started_at, true)} UTC · run ${u.id}, attempt ${u.attempt}${ref}: an older record with no Full and Stooped timings, left out of the totals.`;
-    if (!c.matched) return `${stamp(u.started_at, true)} UTC · run ${u.id}, attempt ${u.attempt}${ref}: not measured, as no command has both timings; left out of the totals.`;
-    const priced = pricedOf(r) > 0 ? `, est. ${money(usdOf(r))}` : s.realized_ms ? ", not priced" : "";
-    return `${stamp(u.started_at, true)} UTC · run ${u.id}, attempt ${u.attempt}${ref}: Full ${dur(c.without_ms)}, Stooped ${dur(c.with_ms)}, Saved ${dur(s.realized_ms)}${priced} (${dur(s.planner_ms)} not launched, ${dur(s.post_launch_ms)} skipped)${s.projected_ms ? `; historical shadow ${dur(s.projected_ms)}` : ""}${untimed}.`;
-  }
-
-  function renderRuns(rows) {
-    const host = byId("plot-runs");
-    const readout = byId("readout-runs");
-    if (!rows.length) {
-      host.replaceChildren(el("p", { class: "empty-plot", text: "No run attempts in view." }));
-      readout.textContent = "";
-      return;
-    }
-    const list = rows.slice().sort(chrono);
-    const shown = list.slice(-RUN_CHART_LIMIT);
-    const f = frame(host);
-    const top = scale(Math.max(1, ...shown.map((r) => Math.max(savedOf(r), r.savings.projected_ms)))).top;
-    const g = sv("g");
-    const y = grid(g, f, top);
-    const plotW = f.width - f.left - f.right;
-    const slot = plotW / shown.length;
-    const bar = Math.max(1, slot > 8 ? slot * 0.68 : slot > 3 ? slot - 1 : slot);
-    const baseY = y(0);
-    // A hollow mark at the base is a run with nothing measured, and the readout says so whenever one is drawn.
-    const hollow = shown.filter((r) => !measuredOf(r)).length;
-    const none = hollow === shown.length;
-    const marks = none ? " None is measured, so each is a hollow mark at the base." : hollow ? " A hollow mark at the base is a run not measured." : "";
-    const lead = list.length > shown.length ? `The latest ${count(shown.length)} of ${plural(list.length, "run attempt")} in view` : `${plural(list.length, "run attempt")} in view`;
-    const resting = `${lead}, oldest on the left.${marks} Select ${none ? "a mark" : "a bar"} to open it in the run list.`;
-    readout.textContent = resting;
-    shown.forEach((r, i) => {
-      const s = r.savings;
-      const k = keyOf(r);
-      const x0 = f.left + i * slot;
-      const bx = x0 + (slot - bar) / 2;
-      const old = !measuredOf(r);
-      const hp = old ? 0 : baseY - y(s.planner_ms);
-      const hq = old ? 0 : baseY - y(s.post_launch_ms);
-      const parts = [sv("rect", { class: "hit", x: x0, y: f.top, width: slot, height: f.height - f.top - f.bottom })];
-      if (hp > 0) parts.push(sv("rect", { class: "a-planner", x: bx, y: baseY - hp, width: bar, height: hp }));
-      if (hq > 0) parts.push(sv("rect", { class: "a-post", x: bx, y: baseY - hp - hq, width: bar, height: hq }));
-      if (s.projected_ms > 0) parts.push(sv("rect", { class: "b-shadow", x: bx, y: y(s.projected_ms), width: bar, height: baseY - y(s.projected_ms) }));
-      // A run with no Full and Stooped timings, an older record or one with no command that has both
-      // timings, draws as a hollow mark at the base: a measured zero draws nothing.
-      if (old) parts.push(sv("rect", { class: "m-old", x: bx, y: baseY - 3, width: bar, height: 3 }));
-      if (hasGap(r)) parts.push(sv("circle", { class: "m-gap", cx: x0 + slot / 2, cy: baseY + 6, r: Math.max(1.2, Math.min(3, slot / 3)) }));
-      const slotG = sv("g", { class: `slot${k === open ? " sel" : ""}`, data: { key: k } }, parts);
-      slotG.addEventListener("pointerenter", () => { readout.textContent = runSummary(r); });
-      slotG.addEventListener("pointerleave", () => { readout.textContent = resting; });
-      slotG.addEventListener("click", () => choose(k, { scroll: true }));
-      kids(g, slotG);
-    });
-    const lo = shown[0].run.started_at;
-    const hi = shown[shown.length - 1].run.started_at;
-    kids(g, [
-      sv("text", { class: "tick", x: f.left, y: f.height - 6, "text-anchor": "start", text: dayText(dayOf(lo), false) }),
-      sv("text", { class: "tick", x: f.width - f.right, y: f.height - 6, "text-anchor": "end", text: dayText(dayOf(hi), false) }),
-    ]);
-    host.replaceChildren(sv("svg", {
-      viewBox: `0 0 ${f.width} ${f.height}`, width: f.width, height: f.height, role: "img",
-      "aria-label": `Saved per run attempt, ${resting} Every bar is also a row in the run list.`,
-    }, g));
-  }
-
-  function renderCharts(rows, t) {
+  function renderTrend(t) {
     const section = byId("trend");
-    section.hidden = Boolean(single) || store.size === 0;
+    section.hidden = Boolean(single) || view.summary.kept === 0;
     if (section.hidden) return;
-    renderDays(rows, t);
-    renderRuns(rows);
+    renderJobDays(view.summary.days, t);
+    renderDays(view.summary.days, t);
+  }
+
+  // ---------- how the cost adds up ----------
+  // Each runner size that priced some of Saved, with its time, its published rate and what they come to. Amounts
+  // priced before a record named its runner sizes stay whole on a line of their own, with no size guessed for them,
+  // and time no rate covers is listed and never priced.
+  function renderPricing(t) {
+    const section = byId("pricing");
+    section.hidden = !only && view.summary.kept === 0;
+    if (section.hidden) return;
+    const host = byId("pricing-sum");
+    const none = (text) => host.replaceChildren(el("p", { class: "soft", text }));
+    if (!t.runs) return none("No run attempt matches the filters, so there is nothing to price.");
+    if (!t.measured) return none(`Not measured: ${notMeasuredNote(t)}, so there is no Saved to price.`);
+    if (!t.realized) return none(t.unknown ? `No measured saving to price. ${plural(t.unknown, "command")} without both timings ${t.unknown === 1 ? "is" : "are"} left out.` : "Every paired command ran, so there is no saving to price.");
+    const row = (name, note, ms, how, amount, cls = null) => el("tr", { class: cls },
+      el("th", { scope: "row" }, name, note ? el("span", { class: "sub", text: note }) : null),
+      el("td", { class: "n" }, el("span", { class: "num", title: exact(ms), text: dur(ms) }),
+        el("span", { class: "mini", "aria-hidden": "true", vars: { "--w": `${(ms / t.realized) * 100}%`, "--split": "0%" } })),
+      el("td", { class: "n calc" }, how),
+      el("td", { class: "n" }, amount));
+    const priced = (micros) => el("span", { class: "num", title: microsText(micros), data: { micros }, text: money(micros) });
+    const lines = [
+      ...t.classes.map((c) => {
+        const { name, size = null } = RUNNERS[c.class];
+        const free = c.usd_micros_per_minute === 0;
+        return row(name, free ? "free for public repositories" : [size, c.class.startsWith("namespace-") ? "prepaid rate" : null].filter(Boolean).join(", "),
+          c.realized_ms, `${minutesOf(c.realized_ms)} min × ${rateText(c.usd_micros_per_minute)}`, priced(c.usd_micros), "size");
+      }),
+      t.legacy_priced_ms ? row("Runner size not recorded", single ? "priced when this attempt was published" : "older run attempts, priced when they were published",
+        t.legacy_priced_ms, "size and rate not kept", priced(t.legacy_usd_micros), "legacy") : null,
+      t.unpriced ? row("No published rate", "self-hosted, larger or unrecognised runners", t.unpriced, "not priced", na("Not priced"), "unpriced") : null,
+    ];
+    host.replaceChildren();
+    kids(host, [el("table", { class: "split-table sum-table" },
+      el("caption", { text: single ? "Saved in this attempt, by runner size" : "Saved in view, by runner size" }),
+      el("thead", null, el("tr", null,
+        el("th", { scope: "col", text: "Runner" }),
+        el("th", { scope: "col", class: "n", text: "Saved" }),
+        el("th", { scope: "col", class: "n", text: "Minutes × rate" }),
+        el("th", { scope: "col", class: "n", text: "Est. cost" }))),
+      el("tbody", null, lines),
+      el("tfoot", null, el("tr", null,
+        el("th", { scope: "row", text: "Total" }),
+        el("td", { class: "n num", title: exact(t.realized), text: dur(t.realized) }),
+        el("td", { class: "n" }),
+        el("td", { class: "n num", title: microsText(t.usd), data: { metric: "sum-usd-micros", micros: t.usd }, text: costWord(t) })))),
+    t.classes.length ? el("p", { class: "more-note", text: `${single ? "Each" : "Each run attempt's"} amount is rounded down to a millionth of a dollar for each runner size${single ? "" : " before they are added up"}, so a line can come to a little less than its minutes times its rate.` }) : null]);
   }
 
   // ---------- energy and carbon, from measured Saved and two averages ----------
@@ -1377,11 +1576,12 @@
       el("dd", null, result === null ? null : el("span", { class: "res", text: result }), el("span", { class: result === null ? "none" : formula ? "how formula" : "how", text: how })));
   }
   const kwhOf = (ms) => ((ms / HOUR_MS) * ENERGY_W) / 1000;
-  // Only measured Saved is figured, so the totals above and these move together with the filters and
-  // every page loaded. Older runs and commands without both timings add nothing, and say so.
+  // Only measured Saved is figured, so the totals above and these move together with the filters.
+  // Older runs and commands without both timings add nothing, and say so.
   function renderWorth(t) {
     const section = byId("worth");
-    section.hidden = Boolean(single) || store.size === 0;
+    section.hidden = Boolean(single) || view.summary.kept === 0;
+    renderPerch(!section.hidden && t.runs > 0);
     if (section.hidden) return;
     const sums = byId("sums");
     if (!t.runs) {
@@ -1402,7 +1602,7 @@
       // Runs whose commands could not be paired measured nothing, and the commands left without both timings
       // are still named beside it, as they are when other runs were measured. Never 0 h, 0 kWh or 0 g.
       lines.push(
-        sumLine("Saved", null, `Not measured: no Full and Stooped timings in view${t.unpairedRuns ? leftOut : ""}`),
+        sumLine("Saved", null, `Not measured: no Full and Ran timings in view${t.unpairedRuns ? leftOut : ""}`),
         sumLine("Energy", null, "Not estimated: no measured Saved in view"),
         sumLine("Carbon", null, "Not estimated: no measured Saved in view"));
     }
@@ -1412,6 +1612,107 @@
         `The same averages applied to ${hoursOf(t.projected)} h of historical shadow estimate. Not included above.`, { cls: "aside" }));
     }
     sums.replaceChildren(...lines);
+  }
+
+  // ---------- the end of the page ----------
+  // The page opens on the falcon in the fog and ends on its perch, once it has gone: the same photograph, turned round
+  // and closer. The photograph comes once, with the head, and is shown here from there. sizes is how wide the whole of
+  // it is drawn, so the picture's own box is the part in view, with none of it hidden past an edge.
+  function renderPerch(shown) {
+    const perch = byId("perch");
+    perch.hidden = !shown;
+    if (!shown || perch.firstChild) return;
+    const { src } = document.querySelector(".band .plate img");
+    perch.append(el("img", { sizes: "120rem", srcset: `${src} 800w`, src, alt: "", width: 800, height: 533 }));
+  }
+
+  // ---------- the runs this page lists, drawn ----------
+  function runSummary(r) {
+    const u = r.run;
+    const s = r.savings;
+    const ref = u.pr_number !== null ? ` · PR #${u.pr_number}` : r.branch !== null ? ` · ${clip(r.branch)}` : "";
+    const head = `${stamp(u.started_at, true)} UTC · run ${u.id}, attempt ${u.attempt}${ref}`;
+    const jobs = r.breakdown ? ` ${plural(jobsIn(r.breakdown.jobs), "job")}, ${outcomeWords(r.breakdown.jobs)}.` : " Job outcomes not recorded.";
+    const untimed = s.unknown ? `; ${plural(s.unknown, "command")} without both timings, left out` : "";
+    const c = cmpOf(r);
+    if (!c) return `${head}: an older record with no Full and Ran timings, left out of the totals.${jobs}`;
+    if (!c.matched) return `${head}: not measured, as no command has both timings; left out of the totals.${jobs}`;
+    const priced = pricedOf(r) > 0 ? `, est. ${money(usdOf(r))}` : s.realized_ms ? ", not priced" : "";
+    return `${head}: Full ${dur(c.without_ms)}, Ran ${dur(c.with_ms)}, Saved ${dur(s.realized_ms)}${priced} (${dur(s.post_launch_ms)} stooped, ${dur(s.planner_ms)} not launched)${s.projected_ms ? `; historical shadow ${dur(s.projected_ms)}` : ""}${untimed}.${jobs}`;
+  }
+  // One column for each run the list holds, left to right as the list runs from top to bottom: its jobs above,
+  // counted, and its Saved below, in command time, each on a scale of its own. A column opens its run's row.
+  function renderRuns() {
+    const host = byId("plot-runs");
+    const readout = byId("readout-runs");
+    const { rows } = view;
+    byId("chart-runs").hidden = rows.length === 0;
+    if (!rows.length) {
+      host.replaceChildren();
+      readout.textContent = "";
+      return;
+    }
+    const f = frame(host, 236);
+    const jobs = { ...f, y0: 24, y1: 92 };
+    const time = { ...f, y0: 128, y1: 206 };
+    const g = sv("g", null, mixing("mix-runs"));
+    const told = rows.filter((r) => r.breakdown).length;
+    const hollow = rows.filter((r) => !measuredOf(r)).length;
+    const yj = told ? grid(g, jobs, countScale(Math.max(1, ...rows.map((r) => (r.breakdown ? jobsIn(r.breakdown.jobs) : 0))), 2)) : null;
+    const yt = grid(g, time, timeScale(Math.max(1, ...rows.map((r) => Math.max(savedOf(r), r.savings.projected_ms))), 2));
+    kids(g, [
+      sv("text", { class: "tick lead", x: f.x0, y: jobs.y0 - 9, text: "Jobs" }),
+      sv("text", { class: "tick lead", x: f.x0, y: time.y0 - 9, text: "Saved" }),
+      // Words drawn in a chart cannot wrap, so these are few, and the line under it says them in full.
+      told ? null : sv("text", { class: "tick", x: f.x0, y: (jobs.y0 + jobs.y1) / 2, text: "Not recorded" }),
+    ]);
+    // A short page keeps its columns the size of a full one's, near enough, and starts at the same side.
+    const slot = (f.x1 - f.x0) / Math.max(rows.length, 12);
+    const w = Math.min(46, Math.max(1, slot * 0.68));
+    const n = rows.length;
+    const notes = [
+      !told ? `Job outcomes were not recorded for ${n === 1 ? "this run" : "these runs"}.` : told < n ? "A hollow mark above is a run with no job outcomes." : null,
+      hollow === n ? "None is measured, so each has a hollow mark below." : hollow ? "A hollow mark below is a run not measured." : null,
+    ].filter(Boolean);
+    const resting = `${n === 1 ? "The one run on this page" : `The ${count(n)} runs on this page, left to right as listed`}: jobs above, Saved below. ${notes.map((s) => `${s} `).join("")}Select a column to open its row.`;
+    readout.textContent = resting;
+    rows.forEach((r, i) => {
+      const s = r.savings;
+      const k = keyOf(r);
+      const x0 = f.x0 + i * slot;
+      const x = x0 + (slot - w) / 2;
+      const old = !measuredOf(r);
+      const foot = yt(0);
+      const post = old ? 0 : foot - yt(s.post_launch_ms);
+      const both = old ? 0 : foot - yt(s.realized_ms);
+      const parts = [
+        sv("rect", { class: "hit", x: x0, y: 10, width: slot, height: f.y1 - 2 }),
+        r.breakdown ? jobColumn(r.breakdown.jobs, x, w, yj, "mix-runs") : told ? sv("rect", { class: "m-none", x, y: jobs.y1 - 4, width: w, height: 4 }) : null,
+        post > 0 ? sv("rect", { class: "a-post", x, y: foot - post, width: w, height: post }) : null,
+        both > post ? sv("rect", { class: "a-planner", x, y: foot - both, width: w, height: both - post }) : null,
+        s.projected_ms > 0 ? sv("rect", { class: "b-shadow", x, y: yt(s.projected_ms), width: w, height: foot - yt(s.projected_ms) }) : null,
+        // A run with no Full and Ran timings, an older record or one with no command that has both
+        // timings, draws as a hollow mark at the base: a measured zero draws nothing.
+        old ? sv("rect", { class: "m-old", x, y: foot - 3, width: w, height: 3 }) : null,
+        hasGap(r) ? sv("circle", { class: "m-gap", cx: x0 + slot / 2, cy: foot + 7, r: Math.max(1.2, Math.min(3, slot / 3)) }) : null,
+      ];
+      const column = sv("g", { class: `slot${k === open ? " sel" : ""}`, data: { key: k } }, parts);
+      column.addEventListener("pointerenter", () => { readout.textContent = runSummary(r); });
+      column.addEventListener("pointerleave", () => { readout.textContent = resting; });
+      column.addEventListener("click", () => choose(k, { scroll: true }));
+      kids(g, column);
+    });
+    const dated = view.query.sort === "started";
+    const place = (r, side) => (dated ? dayText(dayOf(r.run.started_at), false) : side);
+    const first = place(rows[0], "first listed");
+    const last = place(rows[n - 1], "last listed");
+    kids(g, sv("text", { class: "tick", x: f.x0, y: f.height - 6, "text-anchor": "start", text: first }));
+    // The far end is named only where both names fit beside each other, at up to 6.7 px a character.
+    if (n > 3 && (first.length + last.length + 2) * 6.7 <= n * slot) kids(g, sv("text", { class: "tick", x: f.x0 + n * slot, y: f.height - 6, "text-anchor": "end", text: last }));
+    host.replaceChildren(sv("svg", {
+      viewBox: `0 0 ${f.width} ${f.height}`, width: f.width, height: f.height, role: "img",
+      "aria-label": `Jobs and Saved for each run listed. ${resting} Every column is also a row in the list.`,
+    }, g));
   }
 
   // ---------- one run attempt: in the run list, and on its own page ----------
@@ -1435,7 +1736,7 @@
   // when nothing measured was saved and some commands lack both timings. A zero estimate is never called free.
   const costOfRun = (r) => ({ usd: usdOf(r), priced: pricedOf(r), realized: savedOf(r), unknown: r.savings.unknown, measured: measuredOf(r) ? 1 : 0 });
   function costFigure({ usd: usdMicros, priced, realized, unknown, measured }) {
-    if (!measured) return el("span", { class: "na", title: "No Full and Stooped timings: left out of the totals", text: "Not measured" });
+    if (!measured) return el("span", { class: "na", title: "No Full and Ran timings: left out of the totals", text: "Not measured" });
     if (realized === 0) {
       return unknown
         ? el("span", { class: "na", title: `${plural(unknown, "command")} without both timings: no measured saving to price`, text: "Not measured" })
@@ -1449,15 +1750,15 @@
       part ? el("span", { class: "cov", "aria-hidden": "true", vars: { "--w": `${(priced / realized) * 100}%` } }) : null,
     ];
   }
-  // A run's Full and Stooped bars, on the scale of the largest run in view.
+  // A run's command work on the scale of the largest run listed: the whole bar is Full, its pale part is what ran,
+  // and the rest is what was stooped and what was never launched.
   function compareCell(r, max) {
     const c = cmpOf(r);
-    if (!c || !c.matched) return el("span", { class: "na", title: c ? "No command in this attempt has both timings" : "An older record: no Full and Stooped timings", text: c ? "Not paired" : "Older record" });
-    const w = (v) => `${max > 0 && v > 0 ? Math.max(0.6, (v / max) * 100) : 0}%`;
-    return el("span", { class: "duo", title: `Full ${dur(c.without_ms)}, Stooped ${dur(c.with_ms)}; ${pairedText(c.matched, c.unmatched)}` },
-      el("span", { class: "vh", text: `Full ${dur(c.without_ms)}, Stooped ${dur(c.with_ms)}` }),
-      el("span", { class: "duo-wo", "aria-hidden": "true", vars: { "--w": w(c.without_ms) } }),
-      el("span", { class: "duo-wi", "aria-hidden": "true", vars: { "--w": w(c.with_ms) } }));
+    if (!c || !c.matched) return el("span", { class: "na", title: c ? "No command in this attempt has both timings" : "An older record: no Full and Ran timings", text: c ? "Not paired" : "Older record" });
+    const words = `Full ${dur(c.without_ms)}, Ran ${dur(c.with_ms)}`;
+    return el("span", { class: "duo", title: `${words}; ${pairedText(c.matched, c.unmatched)}` },
+      el("span", { class: "vh", text: words }),
+      stack([["full", c.with_ms], ["stooped", r.savings.post_launch_ms], ["not_launched", r.savings.planner_ms]], max));
   }
   function gapsCell(r) {
     const s = r.savings;
@@ -1494,7 +1795,7 @@
       el("td", { class: "c-saved" },
         el("span", { class: "m-label", text: "Saved " }),
         measuredOf(r)
-          ? el("span", { class: "num", title: `${exact(s.realized_ms)}: ${dur(s.planner_ms)} in jobs not launched, ${dur(s.post_launch_ms)} in skipped commands`, text: dur(s.realized_ms) })
+          ? el("span", { class: "num", title: `${exact(s.realized_ms)}: ${dur(s.post_launch_ms)} in stooped commands, ${dur(s.planner_ms)} in jobs not launched`, text: dur(s.realized_ms) })
           : el("span", { class: "na", title: cmpOf(r) ? "No command in this attempt has both timings: left out of the totals" : "An older record: its own figure is shown in its details and left out of the totals", text: "Not measured" }),
         s.unknown ? el("span", { class: "gapnote", title: `${plural(s.unknown, "command")} without both timings: ${s.unknown === 1 ? "its" : "their"} time is unknown and left out of Saved, and the rest of this run still counts.`, text: `${count(s.unknown)} untimed, left out` }) : null),
       shadow ? el("td", { class: "c-shadow" }, el("span", { class: "m-label", text: "Historical shadow " }), el("span", { class: s.projected_ms ? "num" : "num soft", title: exact(s.projected_ms), text: dur(s.projected_ms) })) : null,
@@ -1510,37 +1811,40 @@
     const old = !cmpOf(r);
     const aside = [
       s.projected_ms ? ["Historical shadow estimate, not added", dur(s.projected_ms), "aside"] : null,
-      s.projected_ms || s.overlap_commands ? ["Counted once, as skips", count(s.overlap_commands)] : null,
+      s.projected_ms || s.overlap_commands ? ["Counted once, as stooped", count(s.overlap_commands)] : null,
     ];
     // Nothing paired: Saved is not measured, so no zero stands in for it. A measured zero shows 0 s.
-    if (!old && !measuredOf(r)) return facts("Saved", [["Total saved", el("span", { class: "na", text: "Not measured" }), "sum"], ...aside].filter(Boolean));
+    if (!old && !measuredOf(r)) return facts("Saved", [["Total saved", na("Not measured"), "sum"], ...aside].filter(Boolean));
     return facts(old ? "Older measure, not counted" : "Saved", [
+      ["Commands stooped", dur(s.post_launch_ms)],
       ["Jobs not launched", dur(s.planner_ms)],
-      ["Commands skipped", dur(s.post_launch_ms)],
       [old ? "Older figure" : "Total saved", dur(s.realized_ms), old ? "aside" : "sum"],
       ...aside,
     ].filter(Boolean), old ? "old" : null);
   }
+  // The cost of one attempt, with a line for each runner size that priced it when its record names them.
   function costFacts(r) {
     const c = r.v === 2 ? r.cost : null;
     const s = r.savings;
     return facts("Estimated cost saved", [
       ["Total", costFigure(costOfRun(r)), "sum"],
+      ...classesOf(r).map((x) => [RUNNERS[x.class].name, `${money(x.usd_micros)} for ${dur(x.realized_ms)}`]),
+      pricedOf(r) && !r.breakdown ? ["Runner sizes", na("not recorded")] : null,
       measuredOf(r) ? ["Priced time", dur(pricedOf(r))] : null,
       measuredOf(r) ? ["Saved, not priced", dur(unpricedOf(r))] : null,
       s.projected_ms ? ["Historical shadow, priced", c && c.projected_priced_ms ? `${money(c.projected_usd_micros)} for ${dur(c.projected_priced_ms)}` : "not priced", "aside"] : null,
       s.projected_ms ? ["Historical shadow, not priced", dur(c ? c.projected_unpriced_ms : s.projected_ms), "aside"] : null,
     ].filter(Boolean));
   }
-  // Full and Stooped for one attempt: the two bars and what they cover.
+  // Full and Ran for one attempt: the two bars and what they cover.
   function compareFacts(r) {
     const c = cmpOf(r);
-    const box = el("section", { class: "cmp-facts" }, el("h4", { text: "Full and Stooped" }));
+    const box = el("section", { class: "cmp-facts" }, el("h4", { text: "Full and Ran" }));
     if (!c || !c.matched) {
-      box.append(el("p", { class: "soft", text: c ? "Not measured: no command in this attempt has both timings." : "Not measured: an older record with no Full and Stooped timings." }));
+      box.append(el("p", { class: "soft", text: c ? "Not measured: no command in this attempt has both timings." : "Not measured: an older record with no Full and Ran timings." }));
       return box;
     }
-    box.append(pairBars(c.without_ms, c.with_ms, { small: true }),
+    box.append(pairBars(c.without_ms, c.with_ms, r.savings.planner_ms, { small: true }),
       el("p", { class: "cmp-line" }, el("b", { text: `Saved ${dur(r.savings.realized_ms)}` }), ` ${ofFull(r.savings.realized_ms, c.without_ms)}. ${pairedText(c.matched, c.unmatched)}.`));
     return box;
   }
@@ -1551,16 +1855,24 @@
       ["Conflicting receipts", count(s.conflicts)],
     ]);
   }
+  // What became of this attempt's jobs, each counted once. A record without it says so, never five zeros.
+  function outcomeFacts(r) {
+    const o = r.breakdown?.jobs ?? null;
+    if (!o) return el("section", null, el("h4", { text: "Jobs by outcome" }), el("p", { class: "soft", text: "Not recorded: this attempt was published without job outcomes." }));
+    const total = jobsIn(o);
+    return el("section", null, el("h4", { text: `Jobs by outcome (${count(total)})` }), stack(OUTCOMES.map((k) => [k, o[k]]), total, "line"),
+      el("dl", null, OUTCOMES.map((k) => el("div", null, el("dt", null, el("span", { class: `sw k-${k}`, "aria-hidden": "true" }), OUTCOME_TEXT[k]), el("dd", { text: count(o[k]) })))));
+  }
   function jobsFacts(t) {
-    const kinds = [["tracked", "Read in full"], ["partial", "Partly read"], ["unavailable", "No readable record"], ["untracked", "Not run by Stoop"], ["not_run", "Did not run"], ["pending", "Still running when reported"]];
+    const kinds = [["tracked", "Complete record"], ["partial", "Partly read"], ["unavailable", "No readable record"], ["untracked", "Not run by Stoop"], ["not_run", "Did not run"], ["pending", "Still running when reported"]];
     const bar = el("div", { class: "jobsbar", role: "img", "aria-label": kinds.map(([k, label]) => `${label}: ${count(t[k])}`).join(", ") },
       kinds.filter(([k]) => t[k] > 0).map(([k]) => el("span", { class: `j-${k}`, vars: { "flex-grow": String(t[k]) } })));
-    return el("section", null, el("h4", { text: `Jobs (${count(t.jobs)})` }), bar,
+    return el("section", null, el("h4", { text: `Job records (${count(t.jobs)})` }), bar,
       el("dl", null, kinds.map(([k, label]) => el("div", null, el("dt", { text: label }), el("dd", { text: count(t[k]) })))));
   }
   function commandFacts(t) {
     return facts(`Commands (${count(t.commands)})`, [
-      ["Skipped", count(t.skipped)],
+      ["Stooped", count(t.skipped)],
       ["Ran", count(t.ran)],
       ["Exited early", count(t.exited_early)],
       ["Failed", count(t.failed)],
@@ -1600,9 +1912,8 @@
     const list = r.commands.slice().sort((a, b) => weight(b) - weight(a) || a.cmd.localeCompare(b.cmd));
     const time = (v) => (v === null ? el("span", { class: "soft", text: "not recorded" }) : el("span", { title: exact(v), text: dur(v) }));
     const top = paired ? Math.max(1, ...list.filter(pairOf).map((c) => c.without_ms)) : 1;
-    const w = (v) => `${v > 0 ? Math.max(0.6, (v / top) * 100) : 0}%`;
     // With pairs, each command shows the same three figures as the totals; without, what was recorded.
-    const head = paired ? ["Command digest", "Outcome", "Full", "Stooped", "Saved"] : ["Command digest", "Outcome", "Ran for", "Lookup", "Recorded duration"];
+    const head = paired ? ["Command digest", "Outcome", "Full", "Ran", "Saved"] : ["Command digest", "Outcome", "Ran for", "Lookup", "Recorded duration"];
     const cells = (c) => {
       if (!paired) return [el("td", { class: "num" }, time(c.ms)), el("td", { class: "num" }, time(c.lookup_ms)), el("td", { class: "num" }, time(c.prior_ms))];
       const p = pairOf(c);
@@ -1612,13 +1923,12 @@
         el("td", { class: "num" }, time(p.with_ms)),
         el("td", { class: "num diff" },
           el("span", { title: exact(p.without_ms - p.with_ms), text: dur(p.without_ms - p.with_ms) }),
-          el("span", { class: "duo-wo", "aria-hidden": "true", vars: { "--w": w(p.without_ms) } }),
-          el("span", { class: "duo-wi", "aria-hidden": "true", vars: { "--w": w(p.with_ms) } })),
+          stack([["full", p.with_ms], ["stooped", p.without_ms - p.with_ms]], top)),
       ];
     };
     return el("div", { class: "cmd-table" },
       el(heading, { text: `Command timing (${plural(r.commands.length, "command")})` }),
-      el("p", { class: "cmd-note", text: `Digests only; names never reach the report.${paired ? " A command that ran did the same work either way, so its Full and Stooped match. Unpaired commands are left out of both." : " A skipped command's recorded duration is its last run."}${r.truncated ? " Only the first 1,024 commands were published." : ""}` }),
+      el("p", { class: "cmd-note", text: `Digests only; names never reach the report.${paired ? " A command that ran did the same work either way, so its Full and Ran match. Unpaired commands are left out of both." : " A stooped command's recorded duration is its last run."}${r.truncated ? " Only the first 1,024 commands were published." : ""}` }),
       el("div", { class: "scroll" }, el("table", { class: paired ? "paired" : null },
         el("thead", null, el("tr", null, head.map((h) => el("th", { scope: "col", text: h })))),
         el("tbody", null, list.map((c) => el("tr", null,
@@ -1634,31 +1944,20 @@
       external(gh(`commit/${u.head_sha}`), "Commit ", el("span", { class: "mono", text: u.head_sha.slice(0, 7) })),
       u.pr_number !== null ? external(gh(`pull/${u.pr_number}`), `Pull request #${u.pr_number}`) : null,
       base ? el("a", { href: `${pageOf(u)}/data.json`, download: `${slug}-run-${u.id}-attempt-${u.attempt}.json`, text: "This attempt as JSON" }) : null,
-      onPage && base && u.pr_number !== null ? el("a", { href: fromHistory({ query: `#${u.pr_number}` }), text: `Runs for pull request #${u.pr_number}` }) : null,
-      onPage && base ? el("a", { href: fromHistory({ workflow: String(u.workflow_id) }), text: "Runs of this workflow" }) : null,
+      onPage && base && u.pr_number !== null ? el("a", { href: fromReport({ q: `#${u.pr_number}` }), text: `Runs for pull request #${u.pr_number}` }) : null,
+      onPage && base ? el("a", { href: fromReport({ workflow: String(u.workflow_id) }), text: "Runs of this workflow" }) : null,
     ].filter(Boolean);
   }
-  // What else is loaded beside an attempt: the run's other attempts, and the rest of its pull
-  // request, merge queue runs included.
+  // The rest of what an attempt belongs to. The other runs may be on any page, so each is a question for the
+  // service across everything kept, with no other filter held.
   function related(r) {
+    if (!base) return null;
     const u = r.run;
-    const held = [...store.values()];
-    const parts = [];
-    const others = held.filter((x) => x.run.id === u.id && x.run.attempt !== u.attempt).sort((a, b) => a.run.attempt - b.run.attempt);
-    if (others.length && base) {
-      parts.push(el("p", null, `Also loaded from run ${u.id}: `, spaced(others.map((x) => el("a", { href: pageOf(x.run), text: `attempt ${x.run.attempt}` }))), "."));
-    }
-    if (u.pr_number !== null) {
-      const g = tallyOf(held.filter((x) => x.run.pr_number === u.pr_number));
-      // Saved covers only the measured attempts, and with none measured there is no Saved to state.
-      const saved = !g.measured ? "none of them measured" : g.measured < g.runs ? `${dur(g.realized)} saved between the ${count(g.measured)} measured` : `${dur(g.realized)} saved between them`;
-      parts.push(g.runs > 1
-        ? el("p", null,
-          `Pull request #${u.pr_number} has ${plural(g.runs, "run attempt")} loaded${g.queue ? `, ${count(g.queue)} of them in the merge queue` : ""}, ${saved}. `,
-          drill({ query: `#${u.pr_number}` }, `Show only pull request #${u.pr_number}`))
-        : el("p", { text: `This is the only run attempt loaded for pull request #${u.pr_number}.` }));
-    }
-    return parts.length ? el("div", { class: "related" }, el("h4", { text: "Related runs loaded" }), parts) : null;
+    const across = (change, text) => el("a", { class: "drill", href: linkTo("ledger", { ...blank(), ...change }), text });
+    return el("div", { class: "related" }, el("h4", { text: "Related runs" }), el("p", null, spaced([
+      u.pr_number !== null ? across({ q: `#${u.pr_number}` }, `Every kept run of pull request #${u.pr_number}, merge queue included`) : null,
+      across({ q: String(u.id) }, `Every kept attempt of run ${u.id}`),
+    ].filter(Boolean))));
   }
   function detailFor(r) {
     const u = r.run;
@@ -1668,157 +1967,261 @@
       el("p", { class: "when", text: `${RESULT_TEXT[u.conclusion]} · ${EVENT_TEXT[u.event]} · started ${stamp(u.started_at, true)} UTC · last updated ${stamp(u.updated_at, true)} UTC` }),
       el("ul", { class: "links" }, attemptLinks(r, false).map((a) => el("li", null, a))),
       compareFacts(r),
-      el("div", { class: "facts" }, avoidedFacts(r), costFacts(r), evidenceFacts(r.savings), jobsFacts(r.totals), commandFacts(r.totals)),
+      el("div", { class: "facts" }, avoidedFacts(r), outcomeFacts(r), costFacts(r), evidenceFacts(r.savings), jobsFacts(r.totals), commandFacts(r.totals)),
       related(r),
       commandTable(r, "h4"));
     return el("tr", { class: "detail", id: `${rowId(k)}-detail` }, el("td", { colspan: shadow ? "9" : "8" }, panel));
   }
   function renderAttempt() {
-    const section = byId("attempt");
-    const r = single ? store.get(single) ?? null : null;
-    section.hidden = r === null;
-    const body = byId("attempt-body");
-    if (r === null || body.childElementCount) return;
-    body.replaceChildren(
+    byId("attempt").hidden = only === null;
+    if (!only) return;
+    const r = only;
+    byId("attempt-body").replaceChildren(
       el("div", { class: "block", id: "attempt-summary" },
         el("h3", { text: "Summary" }),
         el("ul", { class: "links" }, attemptLinks(r, true).map((a) => el("li", null, a))),
         el("div", { class: "facts" }, avoidedFacts(r), costFacts(r), evidenceFacts(r.savings), contextFacts(r))),
       el("div", { class: "block", id: "attempt-jobs" },
         el("h3", { text: "Jobs and commands" }),
-        el("div", { class: "facts" }, jobsFacts(r.totals), commandFacts(r.totals))),
+        el("div", { class: "facts" }, outcomeFacts(r), jobsFacts(r.totals), commandFacts(r.totals))),
       el("div", { class: "block", id: "attempt-commands" }, commandTable(r, "h3")));
   }
 
-  function sorter(a, b) {
-    // Older records and runs with no paired command, with no Saved of their own in the totals, sort below every
-    // measured one, a measured zero included.
-    const saved = (r) => (measuredOf(r) ? r.savings.realized_ms : -1);
-    if (order.key === "saved") return order.dir * (saved(a) - saved(b)) || -chrono(a, b);
-    // Not priced sorts below a priced zero, so "most first" never leads with an unknown.
-    const worth = (r) => (pricedOf(r) > 0 || (measuredOf(r) && r.savings.realized_ms === 0 && !r.savings.unknown) ? usdOf(r) : -1);
-    if (order.key === "cost") return order.dir * (worth(a) - worth(b)) || -chrono(a, b);
-    return order.dir * chrono(a, b);
+  // ---------- the run list: one page of it, as the service ordered it ----------
+  // The list is a table while its columns fit the screen. Where they do not, it keeps their headings and sets each run
+  // on two lines under them, so no figure is out of sight to the side. What fits depends on the runs, and on the
+  // reader's faces and text size, so it is measured here and not guessed from the width of the screen.
+  function fitRuns() {
+    const runs = byId("runs");
+    const box = byId("ledger-list");
+    // As a table the list is shorter. Its box keeps its height while it is measured, since a browser may pull a reader
+    // near the end of a page back up as soon as the page is shorter.
+    box.style.minHeight = `${box.offsetHeight}px`;
+    runs.classList.remove("tiers");
+    runs.classList.toggle("tiers", runs.getBoundingClientRect().right > document.documentElement.clientWidth + 0.5);
+    box.style.minHeight = "";
   }
-  function renderLedger(rows) {
+  function renderLedger() {
     const section = byId("ledger");
-    section.hidden = Boolean(single) || store.size === 0;
+    section.hidden = Boolean(single) || view.summary.kept === 0;
     if (section.hidden) return;
+    const { rows, query, unlabeled } = view;
     const names = workflowNames();
-    const sorted = rows.slice().sort(sorter);
-    const max = sorted.reduce((m, r) => Math.max(m, cmpOf(r)?.without_ms ?? 0), 0);
+    const max = rows.reduce((m, r) => Math.max(m, cmpOf(r)?.without_ms ?? 0), 0);
     const frag = document.createDocumentFragment();
-    for (const r of sorted) {
+    for (const r of rows) {
       frag.append(rowFor(r, max, names));
       if (keyOf(r) === open) frag.append(detailFor(r));
     }
     byId("rows").replaceChildren(frag);
+    byId("ledger-list").hidden = rows.length === 0;
+    if (rows.length) fitRuns();
     for (const th of document.querySelectorAll("#runs th")) {
       const button = th.querySelector(".sort");
       if (!button) continue;
-      th.setAttribute("aria-sort", button.dataset.sort === order.key ? (order.dir < 0 ? "descending" : "ascending") : "none");
+      th.setAttribute("aria-sort", button.dataset.sort === query.sort ? (query.dir === "desc" ? "descending" : "ascending") : "none");
     }
+    // Nothing listed: no attempt matches, or an older link pointed past the oldest one still kept.
+    const past = rows.length === 0 && view.summary.all.runs > 0;
     const empty = byId("empty");
     empty.hidden = rows.length > 0;
-    empty.replaceChildren(...(rows.length ? [] : [
-      el("p", null, "No loaded run attempt matches the filters.", next !== null && !stale ? " Older attempts are kept but not loaded yet, so they were not searched." : ""),
+    empty.replaceChildren(...(rows.length ? [] : past ? [
+      el("p", { text: "This is the end of the kept history: the link that opened this page points past the oldest run attempt." }),
+      el("a", { class: "drill", href: linkTo("ledger", { ...drawn(), page: 1 }), text: "Show the newest runs" }),
+    ] : [
+      el("p", { text: "No run attempt matches the filters." }),
       el("button", { type: "button", class: "quiet", on: { click: clearFilters } }, "Clear filters"),
     ]));
-    byId("ledger-note").textContent = `${plural(rows.length, "run attempt")}${filtering() ? ` of ${count(store.size)} loaded` : ""}. Open a row for its jobs, commands and cost.`;
+    const partial = byId("partial");
+    partial.hidden = unlabeled === 0;
+    partial.replaceChildren(...(unlabeled ? [el("b", { text: "Partial branch search." }),
+      ` A search also looks in branch names, which GitHub gives the page as it is read. It gave none for ${plural(unlabeled, "run attempt")}, so ${unlabeled === 1 ? "it" : "any of them"} may match and not be listed or counted here. ${unlabeled === 1 ? "Its report is" : "Their reports are"} kept, and count again when the search is cleared.`] : []));
+    const note = byId("ledger-note");
+    note.textContent = rows.length ? `${rangeText()}, ${ORDER_TEXT[`${query.sort} ${query.dir}`]}. Open a row for its jobs, commands and cost.`
+      : past ? `None of the ${count(view.summary.all.runs)} run attempts in view is listed here.` : "No runs to list.";
+    // The runs above an older link's place are on the same page, which no step leads to when it is the only one.
+    if (rows.length && startOf() > (view.page - 1) * PAGE_SIZE) {
+      kids(note, [` The link that opened this report starts the list part way down page ${count(view.page)}. `,
+        el("a", { class: "drill", href: linkTo("ledger", drawn()), text: "Show the whole page" })]);
+    }
+  }
+
+  // The pages of the run list, above it and below it. Each step is a link that names its page, so it opens in a new
+  // tab and Back undoes it, and it asks the service for that page alone.
+  function pagesShown(page, pages) {
+    const near = new Set([1, page - 1, page, page + 1, pages]);
+    if (pages <= 7) for (let p = 1; p <= pages; p += 1) near.add(p);
+    return [...near].filter((p) => p >= 1 && p <= pages).sort((a, b) => a - b);
+  }
+  function renderPager() {
+    const { page, pages } = view;
+    const to = (p) => linkTo("ledger", { ...drawn(), page: p });
+    const step = (go, label, p) => (p >= 1 && p <= pages
+      ? el("a", { class: "step", href: to(p), rel: go === "next" ? "next" : "prev", data: { go }, text: label })
+      : el("span", { class: "step off", text: label }));
+    for (const id of ["pager", "pager-end"]) {
+      const host = byId(id);
+      host.hidden = pages < 2;
+      if (host.hidden) {
+        host.replaceChildren();
+        continue;
+      }
+      let last = 0;
+      const items = pagesShown(page, pages).flatMap((p) => {
+        const gap = p > last + 1 ? [el("li", { class: "skip-pages", "aria-hidden": "true", text: "…" })] : [];
+        last = p;
+        // An older link lists part of its page, so the page's own number is still a way to the whole of it.
+        const here = p === page;
+        const name = [el("span", { class: "vh", text: "Page " }), count(p)];
+        return [...gap, el("li", null, here && !placed() ? el("span", { class: "page", "aria-current": "page" }, name)
+          : el("a", { class: "page", href: to(p), "aria-current": here ? "page" : null, data: { go: `page-${p}` } }, name))];
+      });
+      host.replaceChildren(step("previous", "Previous", page - 1), el("ol", null, items), el("span", { class: "page-of", text: `Page ${count(page)} of ${count(pages)}` }), step("next", "Next", page + 1));
+    }
   }
 
   function choose(k, { focus = null, scroll = false } = {}) {
     open = k;
-    renderLedger(current.rows);
+    renderLedger();
     for (const g of document.querySelectorAll("#plot-runs .slot")) g.classList.toggle("sel", g.dataset.key === k);
     const target = focus ?? k;
     if (target === null) return;
     const row = byId(rowId(target));
     if (!row) return;
-    if (scroll) row.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+    if (scroll) row.scrollIntoView({ block: "center", behavior: calm() ? "auto" : "smooth" });
     row.querySelector(".toggle")?.focus({ preventScroll: true });
   }
 
   // ---------- keyboard focus across a redraw ----------
-  // A page of older runs redraws the report behind a reader who may be on one of its links or buttons, and the
-  // nodes drawn again are new ones. The control that had focus is found again inside the nearest block that
-  // keeps its id (a row, a run's details, a breakdown, the strip): by its kind, its address and its class, and
-  // its place among the controls that look the same. A control that is no longer drawn leaves focus where the
-  // browser puts it, and one that is not redrawn is never touched.
-  const lookOf = (node) => `${node.localName}|${node.getAttribute("href") ?? ""}|${node.getAttribute("class") ?? ""}`;
+  // An answer redraws the report behind a reader who may be on one of its links or buttons, and the nodes drawn
+  // again are new ones. The control that had focus is found again inside the nearest block that keeps its id (a row,
+  // a breakdown, the strip): by the step it takes through the pages, by the filter it adds, or by its kind, its
+  // address and its class, and by its place among the controls that look the same. A control in the run list or the
+  // strip that is no longer drawn hands focus to the line that names the runs listed, or to the section in view,
+  // never to another control that happens to sit there. A control that is not redrawn is never touched.
+  const lookOf = (node) => (node.dataset.go ? `go|${node.dataset.go}` : node.dataset.narrows ? `narrows|${node.dataset.narrows}`
+    : `${node.localName}|${node.getAttribute("href") ?? ""}|${node.getAttribute("class") ?? ""}`);
   const alike = (home, node) => [...home.querySelectorAll(node.localName)].filter((x) => lookOf(x) === lookOf(node));
+  const isDrawn = (node) => node.isConnected && node.getClientRects().length > 0;
   let redrawing = false;
   function keepFocus(draw) {
     if (redrawing) return draw();
     const at = document.activeElement;
-    const home = at && !at.id && byId("main")?.contains(at) ? at.parentElement.closest("[id]") : null;
-    const held = home ? { at, home: home.id, nth: alike(home, at).indexOf(at) } : null;
+    const inside = at !== null && at !== document.body && byId("main").contains(at);
+    const home = inside && !at.id ? at.parentElement.closest("[id]") : null;
+    const nth = home ? alike(home, at).indexOf(at) : -1;
+    const area = inside ? at.closest("#strip, #ledger")?.id ?? null : null;
     redrawing = true;
     try {
       draw();
     } finally {
       redrawing = false;
     }
-    if (!held || held.at.isConnected) return;
-    const now = byId(held.home);
-    if (now) alike(now, held.at)[held.nth]?.focus({ preventScroll: true });
+    if (!inside || isDrawn(at)) return;
+    const now = home ? byId(home.id) : null;
+    const twin = now ? alike(now, at)[nth] ?? null : null;
+    const links = byId("section-links");
+    const rest = area === "strip" ? links.querySelector('a[aria-current="true"]') ?? links.querySelector("a") : area === "ledger" ? byId("ledger-note") : null;
+    (twin && isDrawn(twin) ? twin : rest)?.focus({ preventScroll: true });
   }
 
   // ---------- everything ----------
-  function renderAll() {
-    keepFocus(drawAll);
+  // The runs are drawn apart from the figures over them, so a change of page or order touches nothing else.
+  function drawRuns() {
+    renderLedger();
+    renderPager();
+    renderRuns();
   }
   function drawAll() {
-    const rows = [...store.values()].filter(matches);
-    const t = sum(rows);
-    current = { rows, t };
+    const t = only ? totalsOf(only) : view.summary.all;
+    const has = Boolean(only) || view.summary.kept > 0;
     shadow = t.projected > 0;
     for (const node of document.querySelectorAll("[data-shadow]")) node.hidden = !shadow;
     byId("runs").classList.toggle("with-shadow", shadow);
-    const has = store.size > 0;
-    byId("nothing").hidden = Boolean(single) || has || next !== null;
-    byId("overview").hidden = Boolean(single) || (!has && next === null);
-    byId("filters").hidden = !has || Boolean(single);
-    byId("f-clear").disabled = !filtering();
+    byId("nothing").hidden = has;
+    byId("overview").hidden = Boolean(only) || !has;
     byId("statement").hidden = !has;
-    renderBand(t, rows);
-    renderWindow(rows);
-    renderCovers(rows, t);
-    renderTally(t);
-    renderCoverage();
-    renderFiltered(rows);
-    renderWhere(rows, t);
-    renderCharts(rows, t);
-    renderWorth(t);
-    renderLedger(rows);
+    // A copy of the page read from somewhere else has no service to ask.
+    byId("filters").hidden = Boolean(only) || !has || !base;
+    renderBand(t, only ? [] : view.summary.days);
+    renderWindow();
+    renderReading();
+    renderCovers(t);
+    if (!only) {
+      renderFilterOptions();
+      renderCoverage();
+      renderTally(t);
+    }
+    renderFiltered(t);
+    renderWhere(t);
+    renderTrend(t);
     renderAttempt();
+    renderPricing(t);
+    renderWorth(t);
+    if (only) byId("ledger").hidden = true;
+    else drawRuns();
     renderSections();
   }
 
-  const form = byId("filters");
-  form.addEventListener("submit", (event) => event.preventDefault());
-  form.addEventListener("reset", (event) => {
-    event.preventDefault();
-    clearFilters();
-  });
-  byId("f-source").addEventListener("change", (event) => { filter.source = event.target.value; changed(); });
-  byId("f-workflow").addEventListener("change", (event) => { filter.workflow = event.target.value; changed(); });
-  byId("f-query").addEventListener("input", (event) => { filter.query = event.target.value.slice(0, 200); changed(); });
-  byId("f-gaps").addEventListener("change", (event) => { filter.gaps = event.target.checked; changed(); });
-  byId("f-unpriced").addEventListener("change", (event) => { filter.unpriced = event.target.checked; changed(); });
-  for (const button of document.querySelectorAll("#runs .sort")) {
-    button.addEventListener("click", () => {
-      const key = button.dataset.sort;
-      order = { key, dir: order.key === key ? -order.dir : -1 };
-      renderLedger(current.rows);
+  if (!single) {
+    const field = byId("f-query");
+    const search = () => {
+      typing = false;
+      pick({ q: tidy(field.value) });
+      syncForm();
+    };
+    const form = byId("filters");
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      search();
+    });
+    form.addEventListener("reset", (event) => {
+      event.preventDefault();
+      clearFilters();
+    });
+    // Typing asks for nothing: a search is asked for with Enter or its button, or taken off with the field's own cross.
+    field.addEventListener("input", () => {
+      typing = true;
+      markForm();
+    });
+    field.addEventListener("search", () => {
+      if (field.value === "" && heading().q !== "") search();
+    });
+    byId("f-source").addEventListener("change", (event) => pick({ source: event.target.value }));
+    byId("f-workflow").addEventListener("change", (event) => pick({ workflow: event.target.value }));
+    byId("f-gaps").addEventListener("change", (event) => pick({ gaps: event.target.checked }));
+    byId("f-unpriced").addEventListener("change", (event) => pick({ unpriced: event.target.checked }));
+    for (const button of document.querySelectorAll("#runs .sort")) {
+      button.addEventListener("click", () => {
+        const { sort, dir } = heading();
+        const key = button.dataset.sort;
+        pick({ sort: key, dir: key === sort && dir === "desc" ? "asc" : "desc" }, "ledger");
+      });
+    }
+    // A link into the page is followed by the browser, which makes the history entry, and arrive answers it. One to
+    // the address already held makes neither, so it is followed here: it asks again after a failure, and moves.
+    byId("main").addEventListener("click", (event) => {
+      const link = event.target instanceof Element ? event.target.closest('a[href^="#"]') : null;
+      if (!link || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      followed = link.matches(".drill, .pager a") ? link : null;
+      if (link.getAttribute("href") !== location.hash) return;
+      event.preventDefault();
+      const at = readHash();
+      if (at.want) ask(at.want);
+      if (at.section) lead(at.section);
+      landing = asked === null ? "" : at.section;
+      if (asked === null) followed = null;
     });
   }
 
   if (mode === "private" && base) {
     const out = byId("signout");
+    const failed = el("span", { class: "soft", role: "status" });
+    out.after(failed);
     out.hidden = false;
     out.addEventListener("click", async () => {
       out.disabled = true;
+      failed.textContent = "";
       let done = false;
       try {
         const response = await fetch("/auth/logout", { method: "POST", credentials: "same-origin", referrerPolicy: "same-origin", redirect: "manual", cache: "no-store" });
@@ -1828,48 +2231,64 @@
       }
       if (done) {
         gone = true;
+        stopper?.abort();
         watch.disconnect();
         spy.disconnect();
         fit.disconnect();
-        store.clear();
+        list.disconnect();
+        view = null;
+        // The address can hold a search, so it goes with the report.
+        history.replaceState(null, "", location.pathname);
         byId("stoop-data")?.remove();
+        byId("perch").remove();
         byId("main").replaceChildren(el("p", { class: "fatal notice", role: "status" }, "You are signed out, and this page no longer holds the report. ",
           el("a", { href: `/auth/login?return=${encodeURIComponent(location.pathname)}`, text: "Sign in again" })));
         out.hidden = true;
         return;
       }
       out.disabled = false;
-      byId("coverage").append(el("span", { role: "status", text: "Signing out did not work. Try again." }));
+      failed.textContent = "Signing out did not work. Try again.";
     });
   }
 
   const fit = new ResizeObserver(measureStrip);
-  fit.observe(byId("sections"));
+  fit.observe(byId("strip"));
 
-  let width = 0;
-  const watch = new ResizeObserver(() => {
-    const host = byId("plot-days");
-    if (!host || byId("trend")?.hidden) return;
-    const w = host.clientWidth;
-    if (w === width) return;
-    width = w;
-    renderCharts(current.rows, current.t);
+  // Charts are drawn to the width they have, so a change of width draws them again.
+  const widths = { "plot-jobs": 0, "plot-runs": 0 };
+  const measureCharts = () => Object.keys(widths).filter((id) => {
+    const was = widths[id];
+    widths[id] = byId(id)?.clientWidth ?? 0;
+    return widths[id] > 0 && widths[id] !== was;
   });
-  watch.observe(byId("plot-days"));
+  const watch = new ResizeObserver(() => {
+    if (gone || single) return;
+    const changed = measureCharts();
+    if (changed.includes("plot-jobs")) renderTrend(view.summary.all);
+    if (changed.includes("plot-runs")) renderRuns();
+  });
 
+  // The run list is fitted again when the room for it, or what it needs, is another size. The room is the screen's, not
+  // the list's own box, which keeps its width while the margins beside it shrink. Fitting can change both sizes itself,
+  // so it waits for the next frame, and settles there: fitted twice, it comes out the same.
+  const list = new ResizeObserver(() => requestAnimationFrame(() => {
+    if (!gone && !byId("ledger-list").closest("[hidden]")) fitRuns();
+  }));
+
+  // The first answer came with the page, so nothing is asked for unless the address names a choice of its own.
   const start = readHash();
-  if (start.filter && !single) Object.assign(filter, start.filter);
   renderHeading();
-  renderFilterOptions();
-  byId("f-query").value = filter.query;
-  byId("f-gaps").checked = filter.gaps;
-  byId("f-unpriced").checked = filter.unpriced;
-  renderAll();
-  width = byId("plot-days").clientWidth;
-  keep();
+  drawAll();
+  showState();
+  measureCharts();
+  for (const id of Object.keys(widths)) watch.observe(byId(id));
+  for (const id of ["main", "runs"]) list.observe(byId(id));
+  history.replaceState(entry(single ? null : start.want ?? drawn(), !single && start.want === null && placed()), "");
   window.addEventListener("popstate", arrive);
   window.addEventListener("hashchange", arrive);
   if (start.section) requestAnimationFrame(() => show(start.section));
-  // The first page is drawn. Older ones follow on their own.
-  if (!single && base) autoLoad();
+  if (!single && start.want) {
+    ask(start.want);
+    landing = asked === null ? "" : start.section;
+  }
 })();

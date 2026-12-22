@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Every fixture here is invented: no real organisation, repository, run or commit.
@@ -307,80 +308,65 @@ func TestDashboardSourcesStayInsideTheirPolicy(t *testing.T) {
 	}
 }
 
-// The page loads older pages on its own, which is bounded by what its script can do at all: history
-// comes only through the one request helper, nothing waits and tries again, and nothing navigates, so a
-// refused or limited request stops the loading and only the reader's own button asks again. Go cannot run
-// the script, so these pin its source; site/test/hosted-dashboard.browser.test.mjs drives the same rules
-// in a browser, with a refused cursor, a 429, a lost sign-in and the page cap.
-func TestDashboardLoadsOlderPagesOnlyWithinItsBounds(t *testing.T) {
-	js, _ := dashboardFiles.ReadFile("dashboard.js")
-	src := string(js)
-	if !strings.Contains(src, "const AUTO_PAGES = 25;") {
-		t.Error("loading older pages on its own is not capped at 25 pages")
+func reportFixtureView(records []historyRow, repo, mode string, q reportQuery, now time.Time) reportView {
+	live := make(map[string]labels, len(records))
+	runs := make([]RunRecord, len(records))
+	for i, r := range records {
+		runs[i] = r.RunRecord
+		live[fmt.Sprintf("%d/%d", r.Run.ID, r.Run.Attempt)] = labels{r.Branch, r.Workflow}
 	}
-	for _, banned := range []string{"setTimeout(", "setInterval(", "location.assign", "location.replace", "location.href", "window.location", "document.location", "window.open("} {
-		if strings.Contains(src, banned) {
-			t.Errorf("script uses %s: loading must not retry by itself or send the reader anywhere", banned)
-		}
+	v := reportView{Schema: "stoop.hosted.history/2", Repo: repo, Mode: mode, Query: q}
+	var page []RunRecord
+	v.Summary, page, v.Page, v.Pages = summarize(runs, live, q, now)
+	v.Rows = make([]historyRow, len(page))
+	for i, r := range page {
+		label := live[fmt.Sprintf("%d/%d", r.Run.ID, r.Run.Attempt)]
+		v.Rows[i] = historyRow{RunRecord: r, Branch: label.Branch, Workflow: label.Workflow}
 	}
-	// One request for history pages (fetchPage, behind loadOlder and reloadNewest) and one for signing out.
-	if n := strings.Count(src, "await fetch("); n != 2 {
-		t.Errorf("script has %d fetch calls, want 2: another would be a request path that skips the loading rules", n)
-	}
+	return v
 }
 
-// Every total says which rows it covers, and the facts it states live in more than one place: the page's
-// own words must name the same numbers as the constants that make them true.
-func TestDashboardStatesWhatItsTotalsCover(t *testing.T) {
-	js, _ := dashboardFiles.ReadFile("dashboard.js")
-	page, _ := dashboardFiles.ReadFile("dashboard.html")
-	src, doc := string(js), string(page)
-	for _, want := range []string{
-		"all branches and workflows.", "loaded to the oldest page; attempts published since this page opened may not be included.",
-		"partial: older attempts not loaded.", "Saved, gross", "Last ${WINDOW_DAYS} UTC days", "is a different measurement",
-		"not measured, as no command in the", "no command with both timings and ",
-		"no command in view has both timings", "no command in this attempt has both timings",
+func TestDashboardServesTotalsBeforeAnyPageRequest(t *testing.T) {
+	rows := make([]historyRow, 41)
+	for i := range rows {
+		rows[i] = historyRow{RunRecord: dashboardTestRecord(int64(1000+i), "public"), Branch: new("public</script><b>")}
+	}
+	now := time.Unix(rows[0].Run.StartedAt, 0)
+	query := reportQuery{Source: "all", Workflow: "all", Sort: "started", Dir: "desc", Page: 1}
+	first := reportFixtureView(rows, "example/ci", "public", query, now)
+	query.Page = 3
+	last := reportFixtureView(rows, "example/ci", "public", query, now)
+	for _, data := range []reportView{first, last} {
+		_, page := dashboardRender(t, data)
+		_, _, island := dashboardInline(t, page)
+		var got reportView
+		if err := json.Unmarshal([]byte(island), &got); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(island, "</script>") || got.Summary.All.Runs != len(rows) ||
+			got.Summary.All.Commands != 410 || got.Summary.All.Measured != 0 ||
+			got.Summary.All.Left != 41 || !reflect.DeepEqual(got.Summary, first.Summary) {
+			t.Fatal("wrong full-history totals or unsafe label in initial response")
+		}
+		if got.Pages != 3 || got.Page != data.Page || !reflect.DeepEqual(got.Rows, data.Rows) {
+			t.Fatal("the response did not preserve the selected page")
+		}
+	}
+	if len(first.Rows) != 20 || len(last.Rows) != 1 || last.Rows[0].Run.ID != 1000 {
+		t.Fatal("expected disjoint first and last pages")
+	}
+	for _, change := range []func(*reportView){
+		func(v *reportView) { v.Page = 0 },
+		func(v *reportView) { v.Rows = append(v.Rows, last.Rows...) },
+		func(v *reportView) { v.Summary.All.Realized++ },
+		func(v *reportView) { v.Mode = "private" },
 	} {
-		if !strings.Contains(src, want) {
-			t.Errorf("script no longer says %q", want)
+		bad := first
+		change(&bad)
+		w := &dashboardWatch{}
+		if Dashboard(w, bad) == nil || w.wrote || len(w.header) != 0 {
+			t.Fatal("invalid aggregate or page reached the reader")
 		}
-	}
-	// A run with no paired command is not measured, and the notes say it shows that instead of 0 s.
-	if !strings.Contains(doc, "is not measured, and shows Not measured instead of 0 s") {
-		t.Error("the page's notes do not say a run with no paired command is not measured")
-	}
-	pages := regexp.MustCompile(`const AUTO_PAGES = ([0-9]+);`).FindStringSubmatch(src)
-	days := regexp.MustCompile(`const WINDOW_DAYS = ([0-9]+);`).FindStringSubmatch(src)
-	if pages == nil || days == nil {
-		t.Fatal("script does not name AUTO_PAGES and WINDOW_DAYS")
-	}
-	if !strings.Contains(doc, "after "+pages[1]+" older pages") {
-		t.Errorf("the page's notes do not say it stops after %s older pages", pages[1])
-	}
-	if !strings.Contains(doc, "<dt>Last "+days[1]+" UTC days</dt>") {
-		t.Errorf("the page's notes do not describe the last %s UTC days", days[1])
-	}
-}
-
-// Reaching the oldest page is not a promise that every attempt is loaded. Each history page is read on its
-// own, after the last sort key of the one before it, and an attempt published while the pages load (or after
-// the first page was drawn) can be in none of them, so a null cursor ends the list without ending the doubt.
-// Nothing the page says may call the totals complete or claim every attempt, and the caveat stays beside the
-// claim it limits, in the script's statements and in the notes.
-func TestDashboardNeverClaimsEveryAttemptIsLoaded(t *testing.T) {
-	js, _ := dashboardFiles.ReadFile("dashboard.js")
-	page, _ := dashboardFiles.ReadFile("dashboard.html")
-	claim := regexp.MustCompile(`(?i)every attempt the report keeps|Coverage: complete|complete, every|holds every attempt|until it holds every|is every attempt|says whether that is every`)
-	for name, b := range map[string][]byte{"dashboard.js": js, "dashboard.html": page} {
-		if m := claim.Find(b); m != nil {
-			t.Errorf("%s still claims completeness: %q", name, m)
-		}
-	}
-	if n := strings.Count(strings.ToLower(string(js)), "attempts published since this page opened may not be included"); n != 2 {
-		t.Errorf("script states the caveat %d times, want 2 (the coverage statement and the loading note)", n)
-	}
-	if !strings.Contains(string(page), "may be missing even when the oldest page was reached") {
-		t.Error("the page's notes do not say an attempt can be missing after the oldest page was reached")
 	}
 }
 
@@ -574,8 +560,41 @@ func TestDashboardRenderFixtures(t *testing.T) {
 	if dir == "" {
 		t.Skip("STOOP_DASHBOARD_FIXTURES is not set")
 	}
+	sets, err := filepath.Glob(filepath.Join(dir, "*.records.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range sets {
+		var set struct {
+			Now   int64        `json:"now"`
+			Repo  string       `json:"repo"`
+			Mode  string       `json:"mode"`
+			Rows  []historyRow `json:"rows"`
+			Query struct {
+				reportQuery
+				Page int `json:"page"`
+			} `json:"query"`
+		}
+		raw, err := os.ReadFile(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(raw, &set); err != nil {
+			t.Fatal(err)
+		}
+		q := set.Query.reportQuery
+		q.Page = set.Query.Page
+		view := reportFixtureView(set.Rows, set.Repo, set.Mode, q, time.Unix(set.Now, 0))
+		body, err := json.Marshal(view)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(strings.TrimSuffix(input, ".records.json")+".view.json", body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	inputs, err := filepath.Glob(filepath.Join(dir, "*.input.json"))
-	if err != nil || len(inputs) == 0 {
+	if err != nil || len(inputs)+len(sets) == 0 {
 		t.Fatalf("no fixtures in %s: %v", dir, err)
 	}
 	for _, input := range inputs {
@@ -583,8 +602,24 @@ func TestDashboardRenderFixtures(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		var meta struct {
+			Schema string `json:"schema"`
+		}
+		if err := json.Unmarshal(raw, &meta); err != nil {
+			t.Fatal(err)
+		}
+		var data any = json.RawMessage(raw)
+		if meta.Schema == "stoop.hosted.history/2" {
+			var view reportView
+			decoder := json.NewDecoder(bytes.NewReader(raw))
+			decoder.DisallowUnknownFields()
+			if err := decoder.Decode(&view); err != nil {
+				t.Fatalf("%s: %v", input, err)
+			}
+			data = view
+		}
 		rec := httptest.NewRecorder()
-		if err := Dashboard(rec, json.RawMessage(raw)); err != nil {
+		if err := Dashboard(rec, data); err != nil {
 			t.Fatalf("%s: %v", input, err)
 		}
 		name := strings.TrimSuffix(input, ".input.json")

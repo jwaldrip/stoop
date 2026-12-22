@@ -21,7 +21,29 @@ type RunRecord struct {
 	Truncated     bool           `json:"truncated" firestore:"truncated"`
 	Cost          *Cost          `json:"cost,omitempty" firestore:"cost,omitempty"`
 	Comparison    *Comparison    `json:"comparison,omitempty" firestore:"comparison,omitempty"`
+	Breakdown     *Breakdown     `json:"breakdown,omitempty" firestore:"breakdown,omitempty"`
 	BadgeSnapshot *BadgeSnapshot `json:"badge_snapshot,omitempty" firestore:"badge_snapshot,omitempty"`
+}
+
+// Breakdown is absent when the publisher did not record job outcomes.
+type Breakdown struct {
+	Jobs    JobOutcomes `json:"jobs" firestore:"jobs"`
+	Classes []RateClass `json:"classes,omitempty" firestore:"classes,omitempty"`
+}
+
+type JobOutcomes struct {
+	Full        int64 `json:"full" firestore:"full"`
+	Stooped     int64 `json:"stooped" firestore:"stooped"`
+	Mixed       int64 `json:"mixed" firestore:"mixed"`
+	NotLaunched int64 `json:"not_launched" firestore:"not_launched"`
+	Other       int64 `json:"other" firestore:"other"`
+}
+
+type RateClass struct {
+	Class              string `json:"class" firestore:"class"`
+	USDMicrosPerMinute int64  `json:"usd_micros_per_minute" firestore:"usd_micros_per_minute"`
+	RealizedMS         int64  `json:"realized_ms" firestore:"realized_ms"`
+	USDMicros          int64  `json:"usd_micros" firestore:"usd_micros"`
 }
 
 // BadgeSnapshot records the repository badge observed by the publisher.
@@ -120,6 +142,17 @@ var (
 	sha40    = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	digest32 = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	ratesID  = regexp.MustCompile(`^stoop-rates/[1-9][0-9]{0,5}$`)
+	ratesV2  = map[string]int64{
+		"github-linux-x64":           6000,
+		"github-linux-arm64":         5000,
+		"github-linux-slim":          2000,
+		"github-windows-x64":         10000,
+		"github-windows-arm64":       10000,
+		"github-macos":               62000,
+		"namespace-linux-amd64-2x4":  2000,
+		"namespace-linux-amd64-4x8":  4000,
+		"namespace-linux-amd64-8x16": 8000,
+	}
 )
 
 // parseValue rejects duplicate object keys at every depth before decoding.
@@ -239,6 +272,75 @@ func oneOf(value string, allowed ...string) bool {
 }
 func bounded(value, max int64) bool { return value >= 0 && value <= max }
 
+// A private report may describe a public repository. All standard GitHub
+// runners in one attempt must use the same repository visibility.
+func (b *Breakdown) matchesVisibility(visibility string) bool {
+	if b == nil {
+		return true
+	}
+	if visibility == "internal" {
+		visibility = "private"
+	}
+	for _, row := range b.Classes {
+		if strings.HasPrefix(row.Class, "github-") {
+			want := "private"
+			if row.USDMicrosPerMinute == 0 {
+				want = "public"
+			}
+			if visibility != want {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (rec *RunRecord) validateBreakdown() error {
+	b := rec.Breakdown
+	if b == nil {
+		return nil
+	}
+	if rec.Cost.Rates != "stoop-rates/2" {
+		return fmt.Errorf("invalid breakdown rate schedule")
+	}
+	j, t := b.Jobs, &rec.Totals
+	if !bounded(j.Full, t.Jobs) || !bounded(j.Stooped, t.Jobs) || !bounded(j.Mixed, t.Jobs) ||
+		!bounded(j.Other, t.Jobs) || !bounded(j.NotLaunched, maxCount) {
+		return fmt.Errorf("invalid job outcomes")
+	}
+	classified := j.Full + j.Stooped + j.Mixed
+	// An omission may also have a not-run GitHub row. Count that job once.
+	overlap := t.Jobs - classified - j.Other
+	if classified > t.Tracked || j.Full > t.Ran || j.Stooped+j.Mixed > t.Skipped+t.ExitedEarly ||
+		!bounded(overlap, min(t.NotRun, j.NotLaunched)) || (rec.Savings.PlannerMS > 0 && j.NotLaunched == 0) {
+		return fmt.Errorf("inconsistent job outcomes")
+	}
+	if !b.matchesVisibility(rec.Mode) && (rec.Mode == "public" || !b.matchesVisibility("public")) {
+		return fmt.Errorf("inconsistent runner visibility")
+	}
+	var previous string
+	var ms, micros int64
+	for _, row := range b.Classes {
+		rate, known := ratesV2[row.Class]
+		if row.USDMicrosPerMinute == 0 && strings.HasPrefix(row.Class, "github-") {
+			rate = 0
+		}
+		// At most nine distinct rates, each at most 62000. Bounds before
+		// multiplication keep the per-class floor and both sums in int64.
+		if !known || row.Class <= previous || row.USDMicrosPerMinute != rate ||
+			row.RealizedMS <= 0 || row.RealizedMS > maxMilliseconds || row.USDMicros != row.RealizedMS*rate/60000 {
+			return fmt.Errorf("invalid runner class")
+		}
+		previous = row.Class
+		ms += row.RealizedMS
+		micros += row.USDMicros
+	}
+	if ms != rec.Cost.PricedMS || micros != rec.Cost.USDMicros {
+		return fmt.Errorf("inconsistent runner costs")
+	}
+	return nil
+}
+
 // DecodeRun rejects unknown, missing and duplicate fields, unsanitized strings,
 // non-integral numbers, and inconsistent counters.
 func DecodeRun(raw []byte) (RunRecord, error) {
@@ -336,6 +438,9 @@ func DecodeRun(raw []byte) (RunRecord, error) {
 			c.USDMicros > c.PricedMS*10 || c.ProjectedUSDMicros > c.ProjectedPricedMS*10 {
 			return RunRecord{}, fmt.Errorf("invalid cost")
 		}
+	}
+	if err := rec.validateBreakdown(); err != nil {
+		return RunRecord{}, err
 	}
 	if c := rec.Comparison; c != nil {
 		if !bounded(c.WithoutMS, maxMilliseconds) || !bounded(c.WithMS, maxMilliseconds) ||

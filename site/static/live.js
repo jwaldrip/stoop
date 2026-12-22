@@ -54,9 +54,9 @@
       && t.jobs <= w.jobs && t.checks <= w.checks && t.saved_ms <= w.saved_ms && t.overhead_ms <= w.overhead_ms
       && (t.jobs > 0 ? t.jobs <= t.checks : t.checks === 0 && t.saved_ms === 0 && t.overhead_ms === 0 && t.baseline_ms === 0);
   };
-  // Full and Stooped cover only the timed jobs that also reported the command work that ran. The
+  // Full and Ran cover only the timed jobs that also reported the command work that ran. The
   // collector sends them alongside the timings, never alone; an older one sends no such group. A
-  // group that is sent fits inside the timings, Stooped never exceeds Full, and with no jobs it
+  // group that is sent fits inside the timings, Ran never exceeds Full, and with no jobs it
   // holds nothing.
   const working = (w) => {
     const k = w.work;
@@ -95,7 +95,7 @@
     return `${count.format(Math.floor(ms / 3_600_000))}${THIN}h`;
   }
   const many = (n, word) => `${count.format(n)} ${word}${n === 1 ? "" : "s"}`;
-  // Saved as a share of Full, in tenths of a percent, from the same jobs' sums. Stooped never
+  // Saved as a share of Full, in tenths of a percent, from the same jobs' sums. Ran never
   // exceeds Full, so the share runs from 0 to 1000. It rounds down, so a saving is never
   // overstated, and BigInt keeps 1000 times a large sum exact.
   const share = (k) => (1000n * BigInt(k.baseline_ms - k.work_ms)) / BigInt(k.baseline_ms);
@@ -132,16 +132,16 @@
 
   const LABEL = { last_30_days: "Last 30 days", since_launch: "Since launch" };
 
-  // Full against Stooped, from the jobs that reported both: the share of Full saved, then the three
-  // figures on one zero and one scale, so Saved sits under the part of Full that Stooped left. The
+  // Full against Ran, from the jobs that reported both: the share of Full saved, then the three
+  // figures on one zero and one scale, so Saved sits under the part of Full that Ran left. The
   // lead's data-compare names what it shows. Without such jobs, or with no command work in them,
   // it says why, and no other figure stands in for the share.
   function compare(w) {
     const k = w.work;
     const unmeasured = (kind, text) => ({ kind, parts: [el("p", { class: "live-state unmeasured" }, text)] });
-    if (k === undefined) return unmeasured("missing", "Full and Stooped timings are not available for this period.");
+    if (k === undefined) return unmeasured("missing", "Full and Ran timings are not available for this period.");
     const covered = `${count.format(k.jobs)} of ${many(w.jobs, "job")}`;
-    if (k.jobs === 0) return unmeasured("none", `Full and Stooped timings are not available for this period: ${covered} had complete timings.`);
+    if (k.jobs === 0) return unmeasured("none", `Full and Ran timings are not available for this period: ${covered} had complete timings.`);
     if (k.baseline_ms === 0) return unmeasured("zero", `There is no command work to compare for this period: the ${covered} with complete timings recorded none.`);
     const x = share(k);
     const number = tenths(x);
@@ -157,13 +157,13 @@
         el("p", { class: "rate-of" }, `Saved, as a share of Full, across ${covered} with complete timings.`),
         el("dl", { class: "pair" },
           row("full", "Full", k.baseline_ms, 1000),
-          row("stooped", "Stooped", k.work_ms, Number(1000n - x)),
+          row("stooped", "Ran", k.work_ms, Number(1000n - x)),
           row("saved", "Saved", k.baseline_ms - k.work_ms, Number(x))),
       ],
     };
   }
 
-  // One period: Full against Stooped, the counts of checks, then the ledger of what the checks read.
+  // One period: Full against Ran, the counts of checks, then the ledger of what the checks read.
   function view(name, w) {
     if (quiet(w)) {
       return el("div", { class: "view", "data-period": name },
@@ -173,11 +173,11 @@
     const row = (label, value, why) => el("div", null, el("dt", null, label), el("dd", null, value), why ? el("p", { class: "why" }, why) : null);
     const ledger = el("dl", { class: "ledger" },
       name === "last_30_days" ? row("Repositories", count.format(w.projects), "That reported during these days, including their first day.") : null,
-      row("Inputs checked", count.format(w.inputs_checked), "A skip compares its recorded inputs before the command runs."),
-      row("Longest unchanged", duration(w.longest_unchanged_s * 1000), "The age of the oldest proof a skip used."));
+      row("Inputs checked", count.format(w.inputs_checked), "Stoop checks recorded inputs before reusing a result."),
+      row("Longest unchanged", duration(w.longest_unchanged_s * 1000), "The age of the oldest result Stoop reused."));
     const { kind, parts } = compare(w);
     const lead = el("div", { class: "lead", "data-compare": kind }, ...parts,
-      el("p", { class: "counts" }, `${many(w.checks, "check")} in ${many(w.jobs, "job")}: ${count.format(w.skipped)} skipped and ${count.format(ran)} ran, ${span(w)}.`));
+      el("p", { class: "counts" }, `${many(w.checks, "check")} in ${many(w.jobs, "job")}: ${count.format(w.skipped)} stooped and ${count.format(ran)} ran, ${span(w)}.`));
     return el("div", { class: "view", "data-period": name }, lead, ledger);
   }
 
@@ -237,7 +237,7 @@
       line.replaceChildren(el("b"), document.createTextNode(""), el("a", { href: "#totals" }, "See the totals"));
     }
     line.firstChild.textContent = `${count.format(w.skipped)} of ${many(w.checks, "check")}`;
-    line.childNodes[1].textContent = ` skipped across ${many(w.jobs, "job")} in the last 30 days. `;
+    line.childNodes[1].textContent = ` stooped across ${many(w.jobs, "job")} in the last 30 days. `;
     line.hidden = false;
   }
 

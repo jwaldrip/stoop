@@ -19,10 +19,10 @@ function duration(ms) {
 
 function comparisonLines(pair) {
   if (!pair?.matched) {
-    return [`Full / Stooped / Saved: no paired command timings available.${pair?.unmatched ? ` Missing pairs: ${pair.unmatched}.` : ''}`, ''];
+    return [`Full / Ran / Saved: no paired command timings available.${pair?.unmatched ? ` Missing pairs: ${pair.unmatched}.` : ''}`, ''];
   }
   return [
-    '| Full (estimate) | Stooped | Saved |',
+    '| Full (estimate) | Ran | Saved |',
     '| ---: | ---: | ---: |',
     `| ${duration(pair.without_ms)} | ${duration(pair.with_ms)} | ${duration(pair.without_ms - pair.with_ms)} |`, '',
     `Command work for ${pair.matched} ${pair.matched === 1 ? 'command' : 'commands'} with both timings.` +
@@ -70,9 +70,9 @@ export function summaryFor(document, repo, runId, attempt, artifactId, artifactR
     '<details><summary>Jobs and evidence</summary>', '',
     `Jobs: ${run.jobs.length} total, ${coverage.complete} complete, ${coverage.partial} partial, ${coverage.unavailable} unavailable, ${coverage.untracked} untracked, ${coverage['not-run']} not run.`,
     ...(run.pending ? [`${run.pending} ${run.pending === 1 ? 'job' : 'jobs'} still running${isCurrentRun ? ', including this one' : ''}.`] : []),
-    `Observed commands${missingTotals ? ' (incomplete counts)' : ''}: ${totals.commands} total, ${totals.ran} ran, ${totals.skipped} skipped, ${totals.recorded} recorded, ${totals.failed} failed.`,
+    `Observed commands${missingTotals ? ' (incomplete counts)' : ''}: ${totals.commands} total, ${totals.ran} ran, ${totals.skipped} stooped, ${totals.recorded} recorded, ${totals.failed} failed.`,
     ...(savings.projected_ms ? [`Historical projection: ${duration(savings.projected_ms)}. Excluded from savings.`] : []),
-    ...(totals.would_skip ? [`Historical skip predictions: ${totals.would_skip}.`] : []),
+    ...(totals.would_skip ? [`Commands that would have stooped in shadow mode: ${totals.would_skip}.`] : []),
     `Unknown durations: ${savings.unknown}; unverified: ${savings.unverified}; conflicts: ${savings.conflicts}; overlapping commands: ${savings.overlap_commands}.`,
     '', '</details>', '',
   ];
