@@ -295,8 +295,25 @@ fn timed_out_lookup_records_the_plain_failure_in_the_job_ledger() {
         serde_json::from_str(ledger.lines().last().unwrap()).unwrap()
     };
     recorded(&invoke("run", false));
+    // Keep the recording but start a fresh job's counters. The only
+    // executions this job sees are fallbacks after a lookup deadline.
     let state = work.base.join("stoop/metrics-job-v1.json");
-    let before = fs::read(&state).unwrap();
+    let timing = work.base.join("stoop/metrics-job-v1-timing.json");
+    fs::remove_file(&state).unwrap();
+    fs::remove_file(&timing).unwrap();
+    let check_job = |expected: u64| {
+        let job: serde_json::Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+        let counters = &job["counters"];
+        assert_eq!(counters["checks"], expected);
+        assert_eq!(counters["skipped"], 0);
+        assert_eq!(counters["saved_ms"], 0);
+        assert!(counters["overhead_ms"].as_u64().unwrap() > 0);
+        let times: serde_json::Value = serde_json::from_slice(&fs::read(&timing).unwrap()).unwrap();
+        assert_eq!(times["report"], job["report"]);
+        assert_eq!(times["checks"], expected);
+        assert!(times["work_ms"].is_u64());
+        assert_eq!(times["work_ms"], times["baseline_ms"]);
+    };
     fs::write(work.root.join("probe-hang"), b"yes").unwrap();
 
     let explain = invoke("explain", false);
@@ -304,11 +321,13 @@ fn timed_out_lookup_records_the_plain_failure_in_the_job_ledger() {
     assert!(err(&explain).contains("would run it plainly"));
     assert!(explain.stdout.is_empty());
     assert!(!err(&explain).contains("stoop: ci-time-"));
+    assert!(!state.exists());
     let quiet = invoke("run", true);
     assert_eq!(quiet.stdout, b"ran");
     assert_eq!(last_row()["reason"], "lookup timed out");
     assert!(!err(&quiet).contains("stoop: ci-time-"));
     assert!(!err(&quiet).contains("stoop: lookup for deadline"));
+    check_job(1);
 
     let success = invoke("run", false);
     assert!(success.status.success(), "{}", err(&success));
@@ -317,6 +336,7 @@ fn timed_out_lookup_records_the_plain_failure_in_the_job_ledger() {
     assert_eq!(row["decision"], "untraced");
     assert_eq!(row["reason"], "lookup timed out");
     check_deadline_clocks(&success, &row);
+    check_job(2);
 
     fs::write(work.root.join("fail"), b"yes").unwrap();
     let started = Instant::now();
@@ -324,7 +344,7 @@ fn timed_out_lookup_records_the_plain_failure_in_the_job_ledger() {
     timed_out(&output, started.elapsed());
     let row = last_row();
     check_deadline_clocks(&output, &row);
-    assert_eq!(fs::read(&state).unwrap(), before);
+    check_job(3);
     assert_eq!(row["key"], "deadline");
     assert_eq!(row["decision"], "failed");
     assert_eq!(row["status"], 37);

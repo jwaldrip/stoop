@@ -119,30 +119,19 @@ pub(crate) fn settle(outcome: &Outcome, started: Instant, quiet: bool) -> Option
     let spent = elapsed_ms(started);
     let contribution = settle_at(outcome, spent, (!quiet).then(std::io::stderr));
     if !quiet && crate::run::env_switch("GITHUB_ACTIONS", true) {
-        write_ci_timing(std::io::stderr(), outcome, spent, contribution);
+        write_ci_timing(std::io::stderr(), outcome, contribution);
     }
     contribution
 }
 
-fn write_ci_timing(
-    mut log: impl Write,
-    outcome: &Outcome,
-    spent: u64,
-    contribution: Option<Contribution>,
-) {
-    let plain_ms = outcome
-        .report
-        .unmeasured_command_ms
-        .filter(|&ms| ms <= spent);
+fn write_ci_timing(mut log: impl Write, outcome: &Outcome, contribution: Option<Contribution>) {
     let decision = match (outcome.report.decision, outcome.measure) {
         (Some(Decision::Skipped), Measure::Skip { .. }) => "skip",
         (Some(Decision::ExitedEarly), Measure::Skip { .. }) => "early",
         (Some(_), Measure::Ran { .. }) => "run",
-        (Some(_), Measure::None) if plain_ms.is_some() => "run",
         _ => return,
     };
-    // v1 uses the ledger clock. v3 measures only the command, even when a
-    // lookup deadline left the invocation outside the metrics counters.
+    // v1 uses the ledger clock. v3 shares the command clock with the counters.
     if decision == "run" {
         let timing = serde_json::json!({
             "key": crate::run::safe(&outcome.key),
@@ -150,14 +139,13 @@ fn write_ci_timing(
         });
         let _ = writeln!(log, "stoop: ci-time-v1 {timing}");
     }
-    if let Some(work_ms) = contribution.and_then(|c| c.work_ms).or(plain_ms) {
-        write_command_timing(
-            log,
-            &outcome.key,
-            decision,
-            contribution.and_then(|c| c.baseline_ms).or(plain_ms),
-            work_ms,
-        );
+    if let Some(Contribution {
+        baseline_ms,
+        work_ms: Some(work_ms),
+        ..
+    }) = contribution
+    {
+        write_command_timing(log, &outcome.key, decision, baseline_ms, work_ms);
     }
 }
 
@@ -690,7 +678,7 @@ mod tests {
     }
 
     #[test]
-    fn plain_deadline_logs_bounded_command_work_without_a_contribution() {
+    fn a_plain_run_reports_the_same_work_as_the_badge_and_charges_overhead_once() {
         let mut outcome = Outcome {
             status: 0,
             key: "unit".into(),
@@ -698,15 +686,17 @@ mod tests {
             report: Report {
                 decision: Some(Decision::Untraced),
                 command_ms: 12,
-                unmeasured_command_ms: Some(13),
                 ..Report::default()
             },
-            measure: Measure::None,
+            measure: Measure::Ran { command_ms: 13 },
         };
         let mut log = Vec::new();
-        let contribution = settle_at(&outcome, 30_013, Some(&mut log));
-        assert!(contribution.is_none());
-        write_ci_timing(&mut log, &outcome, 30_013, contribution);
+        let contribution = settle_at(&outcome, 30_013, Some(&mut log)).unwrap();
+        assert_eq!(contribution.counters.checks, 1);
+        assert_eq!(contribution.counters.skipped, 0);
+        assert_eq!(contribution.counters.saved_ms, 0);
+        assert_eq!(contribution.counters.overhead_ms, 30_000);
+        write_ci_timing(&mut log, &outcome, Some(contribution));
         assert_eq!(
             String::from_utf8(log).unwrap(),
             concat!(
@@ -714,17 +704,14 @@ mod tests {
                 "stoop: ci-time-v3 {\"key\":\"unit\",\"decision\":\"run\",\"full_ms\":13,\"work_ms\":13}\n"
             )
         );
-        for (decision, ms) in [
-            (Some(Decision::Untraced), None),
-            (Some(Decision::Untraced), Some(14)),
-            (None, Some(13)),
-        ] {
-            outcome.report.decision = decision;
-            outcome.report.unmeasured_command_ms = ms;
-            let mut log = Vec::new();
-            write_ci_timing(&mut log, &outcome, 13, None);
-            assert!(log.is_empty());
-        }
+        let mut log = Vec::new();
+        let invalid = settle_at(&outcome, 12, None::<std::io::Sink>);
+        write_ci_timing(&mut log, &outcome, invalid);
+        assert!(!String::from_utf8(log).unwrap().contains("ci-time-v3"));
+        outcome.measure = Measure::None;
+        let mut log = Vec::new();
+        write_ci_timing(&mut log, &outcome, None);
+        assert!(log.is_empty());
     }
 
     #[test]

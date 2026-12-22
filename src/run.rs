@@ -2024,8 +2024,6 @@ pub(crate) struct Report {
     pub(crate) full: bool,
     pub(crate) lookup_ms: u64,
     pub(crate) command_ms: u64,
-    /// A plain execution before comparison. Only the CI log uses this clock.
-    pub(crate) unmeasured_command_ms: Option<u64>,
     pub(crate) dropped: usize,
     pub(crate) reason: String,
     pub(crate) reason_code: &'static str,
@@ -2771,8 +2769,12 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     } else {
         set_launch_state(LaunchState::Idle);
     }
-    // A failed relay preflight still runs the command, before comparison.
-    if measure_allowed && (runtime.compared || always || runtime.pass_unauthenticated) {
+    // A failed preflight or expired lookup can launch the command before
+    // comparison. Count its actual work and lookup overhead, never a hit.
+    let plain_timeout = runtime.lookup_timed_out && runtime.launched && !explain;
+    if measure_allowed
+        && (runtime.compared || always || runtime.pass_unauthenticated || plain_timeout)
+    {
         outcome.measure = if explain && !caller_skips {
             Measure::Overhead
         } else {
@@ -2787,13 +2789,6 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
                 _ => Measure::None,
             }
         };
-    } else if measure_allowed && !explain && runtime.launched && runtime.lookup_timed_out {
-        // A whole-lookup deadline precedes comparison. Keep it out of the metrics counters.
-        runtime.report.unmeasured_command_ms = Some(
-            runtime
-                .command_duration_ms
-                .unwrap_or(runtime.report.command_ms),
-        );
     }
     outcome.report = runtime.report;
     outcome
