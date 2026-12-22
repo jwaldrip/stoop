@@ -106,15 +106,34 @@ const commandsOf = (report, index, pred) => report.runs[index].jobs.flatMap((j) 
 
 test("the template carries each token once and writes no markup from data", () => {
   const source = readFileSync(TEMPLATE, "utf8");
-  assert.deepEqual(source.match(/__STOOP_[A-Z]*__/g).sort(), ["__STOOP_DATA__", "__STOOP_LOGO__", "__STOOP_MONO__", "__STOOP_PHOTO__", "__STOOP_SANS__"]);
-  assert.equal(source.split("__STOOP_").length - 1, 5, "no other __STOOP_ text, which the CLI would read as a token");
+  assert.deepEqual(source.match(/__STOOP_[A-Z]*__/g).sort(), ["__STOOP_DATA__", "__STOOP_ICON__", "__STOOP_LOGO__", "__STOOP_MONO__", "__STOOP_PHOTO__", "__STOOP_SANS__"]);
+  assert.equal(source.split("__STOOP_").length - 1, 6, "no other __STOOP_ text, which the CLI would read as a token");
   assert.match(source, /<div id="stoop-data" hidden>__STOOP_DATA__<\/div>/);
   assert.doesNotMatch(source, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function/);
   assert.doesNotMatch(source, /[\u2013\u2014]/, "no en or em dash");
   const addresses = new Set(source.match(/https?:\/\/[^\s"'`)<\\]+/g));
   for (const address of addresses) assert.ok(address.startsWith("https://github.com/") || address === "http://www.w3.org/2000/svg" || PRICE_LISTS.includes(address), address);
   const { used } = renderReport(singleReport());
-  assert.deepEqual(used.sort(), ["DATA", "LOGO", "MONO", "PHOTO", "SANS"]);
+  assert.deepEqual(used.sort(), ["DATA", "ICON", "LOGO", "MONO", "PHOTO", "SANS"]);
+});
+
+test("the tab icon is stoop's own 32 by 32 PNG, carried whole in the file and asked of nobody", async () => {
+  const { cdp, problems, logged, requests } = await open(renderReport(publicReport()).html);
+  // Decoded by the page itself, so its content policy has allowed the image.
+  const { href, ...icon } = await cdp.evaluate(`(async () => {
+    const [link, ...others] = document.querySelectorAll("link");
+    const img = new Image();
+    img.src = link.href;
+    await img.decode();
+    return { href: link.href, rel: link.rel, type: link.type, sizes: link.sizes.value, others: others.length, width: img.naturalWidth, height: img.naturalHeight };
+  })()`);
+  assert.deepEqual(icon, { rel: "icon", type: "image/png", sizes: "32x32", others: 0, width: 32, height: 32 });
+  const [head, body] = href.split(",");
+  assert.equal(head, "data:image/png;base64");
+  assert.ok(Buffer.from(body, "base64").equals(readFileSync(new URL("../../assets/favicon-32.png", import.meta.url))), "the bytes are assets/favicon-32.png");
+  assert.deepEqual(requests.map((r) => r.url), [PAGE], "the page asked for nothing but itself");
+  assert.deepEqual([problems, logged], [[], []]);
+  cdp.close();
 });
 
 test("a reader that loads embedded scripts as blobs preserves the report and its filters", async () => {
@@ -428,26 +447,31 @@ test("a savings record splits time saved, keeps the shadow projection apart and 
 });
 
 // The estimate on the page, read back: each run's figure and coverage, its class rows, and the
-// glance strip's answer per run. The expected figures are worked out in support/report.mjs.
+// glance strip's answer per run. The expected figures are worked out in support/report.mjs. A run with
+// time on Namespace has a second figure and a fourth number on each of those rows, both at overage; a
+// run without any has neither key, so an exact match also says nothing was repriced.
 // Text as a sighted reader gets it: screen-reader copies left out, spacing collapsed.
 const SEEN = "(el) => { const c = el.cloneNode(true); for (const s of c.querySelectorAll('.sr')) s.remove(); return c.textContent.replace(/\\s+/g, ' ').trim(); }";
 const costsOf = (cdp) => cdp.evaluate(`(() => { const seen = ${SEEN}; return [...document.querySelectorAll("#costs .cost-num")].map((n) => ({
   value: n.dataset.value,
   shown: seen(n.querySelector(".big")),
+  ...Object.fromEntries([...n.querySelectorAll('[data-metric="cost-overage-usd-micros"]')].map((o) => ["overage", o.dataset.value])),
+  ...Object.fromEntries([...n.querySelectorAll(".prepaid")].map((p) => ["prepaid", seen(p)])),
   state: n.querySelector(".ev").dataset.state,
   unpriced: n.querySelector('[data-metric="unpriced-ms"]').dataset.value,
-  classes: [...n.querySelectorAll(".cls li:not(.cls-sum)")].map((li) => li.dataset.class + " " + li.dataset.value + " " + li.dataset.ms),
+  classes: [...n.querySelectorAll(".cls li:not(.cls-sum)")].map((li) => ["class", "value", "ms", "overage"].filter((k) => k in li.dataset).map((k) => li.dataset[k]).join(" ")),
 })); })()`);
 const glanceOf = (cdp) => cdp.evaluate(`(() => { const seen = ${SEEN}; return Object.fromEntries([...document.querySelectorAll("#glance [data-glance]")]
-  .map((r) => [r.dataset.glance + ":" + (r.dataset.run ?? "-"), { value: r.dataset.value, text: seen(r.querySelector(".gl-v")) }])); })()`);
+  .map((r) => [r.dataset.glance + ":" + (r.dataset.run ?? "-"), { value: r.dataset.value, text: seen(r.querySelector(".gl-v")), ...Object.fromEntries([...r.querySelectorAll(".prepaid")].map((p) => ["prepaid", seen(p)])) }])); })()`);
 
 test("a priced report shows each attempt's estimated runner cost, its classes and its unpriced time first", async () => {
   for (const view of [DESKTOP, MOBILE]) {
     const { cdp, problems } = await open(renderReport(pricedReport()).html, view);
-    // PR run: 620 on Linux x64 plus 3,466 on Namespace 4x8, 61,000 ms on a self-hosted runner unpriced.
-    // Queue run: 15,774 on Linux x64, nothing unpriced. Zero-time classes are not drawn.
+    // PR run: 620 on Linux x64 plus Namespace 4x8, 5,200 at overage and 3,466 prepaid, and 61,000 ms on a
+    // self-hosted runner unpriced. Queue run: 15,774 on Linux x64, nothing unpriced and nothing on
+    // Namespace, so one figure. Zero-time classes are not drawn.
     assert.deepEqual(await costsOf(cdp), [
-      { value: "4086", shown: "$0.004", state: "partial", unpriced: "61000", classes: ["github-linux-x64 620 6200", "namespace-linux-amd64-4x8 3466 52000", "not-priced unknown 61000"] },
+      { value: "4086", overage: "5820", shown: "$0.006 with Namespace at overage rates", prepaid: "$0.004 with Namespace at prepaid rates", state: "partial", unpriced: "61000", classes: ["github-linux-x64 620 6200", "namespace-linux-amd64-4x8 3466 52000 5200", "not-priced unknown 61000"] },
       { value: "15774", shown: "$0.016", state: "observed", unpriced: "0", classes: ["github-linux-x64 15774 157740"] },
     ]);
     const glance = await glanceOf(cdp);
@@ -456,7 +480,7 @@ test("a priced report shows each attempt's estimated runner cost, its classes an
       // No paired command times in this file: not compared, never a zero difference.
       "compare:0": { value: "not-in-report", text: "Not compared" },
       "compare:1": { value: "not-in-report", text: "Not compared" },
-      "cost:0": { value: "4086", text: "$0.004" },
+      "cost:0": { value: "4086", text: "$0.006 with Namespace at overage rates", prepaid: "$0.004 with Namespace at prepaid rates" },
       "cost:1": { value: "15774", text: "$0.016" },
       "attention:-": { value: String(flags.bad), text: `${flags.bad} problems` },
     });
@@ -486,6 +510,8 @@ test("a priced report shows each attempt's estimated runner cost, its classes an
     await click(cdp, '[data-plan="all"]');
     assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#planner tr.planrow")].map((r) => `${r.dataset.key} ${r.querySelector(".runner").dataset.runner}`).sort()),
       ["leg-1 not-priced", "leg-5 namespace-linux-amd64-4x8", "leg-6 not-priced", "leg-b github-linux-x64", "leg-e not-priced", "leg-r not-priced"]);
+    assert.deepEqual(await seenOf(cdp, '#planner [data-runner^="namespace-"], #planner [data-runner^="github-"]'),
+      ["Namespace Linux amd64 4x8, $0.006 a minute in overage, $0.004 prepaid", "GitHub-hosted Linux x64, $0.006 a minute"]);
     assert.equal(await run(cdp, () => /ubuntu-|nscloud|macos-|windows-|runs-on/i.test(document.getElementById("top").textContent + document.getElementById("main").textContent)), false);
     const m = await run(cdp, measure);
     assert.ok(m.scrollWidth <= m.vw && !m.offenders.length && !m.clipped.length && !m.contrast.length, `${view.width}: ${JSON.stringify(m)}`);
@@ -590,7 +616,7 @@ test("an early exit saves only the work it did not do, a job's coverage counts i
     return [Number(g.dataset.value), ms(".cc:nth-child(1)") + ms(".cc:nth-child(2)")];
   }));
   assert.deepEqual(tie, [[58434, 58434], [157740, 157740]]);
-  assert.deepEqual((await costsOf(cdp)).map((c) => [c.value, c.unpriced, c.classes]), [["4109", "0", ["github-linux-x64 643 6434", "namespace-linux-amd64-4x8 3466 52000"]], ["15774", "0", ["github-linux-x64 15774 157740"]]]);
+  assert.deepEqual((await costsOf(cdp)).map((c) => [c.value, c.unpriced, c.classes]), [["4109", "0", ["github-linux-x64 643 6434", "namespace-linux-amd64-4x8 3466 52000 5200"]], ["15774", "0", ["github-linux-x64 15774 157740"]]]);
   assert.deepEqual(problems, []);
   cdp.close();
 });
@@ -646,7 +672,7 @@ test("small paid estimates stay visible, free needs rate evidence, and missing s
   };
   // 620 millionths of a dollar on GitHub Linux x64 reads as $0.00062, never $0.00.
   const priced = await read(pricedReport());
-  assert.deepEqual(priced.classes, ["$0.00062", "$0.003", "no estimate", "$0.016"]);
+  assert.deepEqual(priced.classes, ["$0.00062", "overage $0.005 prepaid $0.003", "no estimate", "$0.016"]);
   // 5 ms on a paid runner floors to zero millionths: under one millionth, priced, and not free.
   const tiny = await read(one(costOf([classRow("github-linux-x64", 6000, 5)], 5, 0), { realized_ms: 5, planner_ms: 0, post_launch_ms: 5 }));
   assert.deepEqual(tiny, { glance: { value: "0", text: "under $0.000001" }, qual: "Estimate at published prices, not a bill.", big: "under $0.000001", state: "Every saving priced", classes: ["under $0.000001"] });
@@ -660,9 +686,10 @@ test("small paid estimates stay visible, free needs rate evidence, and missing s
 
 test("a public repository's standard runners read as free, an older report as not priced, and an unknown class as not priced", async () => {
   const pub = await open(renderReport(publicReport()).html, MOBILE);
-  assert.deepEqual(await costsOf(pub.cdp), [{ value: "3466", shown: "$0.003", state: "partial", unpriced: "61000", classes: ["github-linux-x64 0 6200", "namespace-linux-amd64-4x8 3466 52000", "not-priced unknown 61000"] }]);
+  // 52,000 ms at $0.006 is 5,200 to the millionth. One and a half times the rounded 3,466 would be 5,199.
+  assert.deepEqual(await costsOf(pub.cdp), [{ value: "3466", overage: "5200", shown: "$0.005 with Namespace at overage rates", prepaid: "$0.003 with Namespace at prepaid rates", state: "partial", unpriced: "61000", classes: ["github-linux-x64 0 6200", "namespace-linux-amd64-4x8 3466 52000 5200", "not-priced unknown 61000"] }]);
   assert.deepEqual(await pub.cdp.evaluate(`(() => { const seen = ${SEEN}; return [...document.querySelectorAll("#costs .cls li:not(.cls-sum)")].map((li) => seen(li.querySelector(".cls-v")) + " / " + seen(li.querySelector(".cls-m")).replace(/^.*?(?: at | on |, )/, "")); })()`),
-    ["$0.00 / free in public repositories", "$0.003 / $0.004 a minute", "no estimate / runners with no known price"]);
+    ["$0.00 / free in public repositories", "overage $0.005 prepaid $0.003 / $0.006 a minute in overage, $0.004 prepaid", "no estimate / runners with no known price"]);
   pub.cdp.close();
 
   // A file written before stoop priced runner time: every run says not priced, and no estimate appears.
@@ -696,6 +723,8 @@ const RATES = {
   "github-linux-arm64": 5000, "github-linux-slim": 2000, "github-linux-x64": 6000, "github-macos": 62000, "github-windows-arm64": 10000, "github-windows-x64": 10000,
   "namespace-linux-amd64-2x4": 2000, "namespace-linux-amd64-4x8": 4000, "namespace-linux-amd64-8x16": 8000,
 };
+// Namespace's price for the same sizes past a plan's included minutes, which only the page holds.
+const OVERAGE = { "namespace-linux-amd64-2x4": 3000, "namespace-linux-amd64-4x8": 6000, "namespace-linux-amd64-8x16": 12000 };
 
 test("the estimate shows each runner size's published rate and its arithmetic, and cites where the rates come from", async () => {
   // One run that saved time on every size stoop prices. Each amount is worked out again here, from the
@@ -710,16 +739,23 @@ test("the estimate shows each runner size's published rate and its arithmetic, a
   report.runs[0].visibility = "private";
   Object.assign(report.runs[0].savings, { realized_ms: saved, planner_ms: 0, post_launch_ms: saved, cost: costOf(ids.map((id) => classRow(id, RATES[id], times[id])), saved, 0) });
   Object.assign(report.runs[0].jobs[0], { runner_class: null, observed_runner_class: "namespace-linux-amd64-8x16" });
-  const micros = ids.map((id) => (BigInt(times[id]) * BigInt(RATES[id])) / 60000n);
+  const micros = (id, rate) => (BigInt(times[id]) * BigInt(rate)) / 60000n;
   const dollars = (u) => `$${u / 1000000n}.${String(u % 1000000n).padStart(6, "0")}`;
+  const working = (id, rate) => `${times[id].toLocaleString("en-US")} ms \u00d7 $${(rate / 1e6).toFixed(3)} \u00f7 60,000 = ${dollars(micros(id, rate))}`;
+  const total = (rateOf) => dollars(ids.reduce((a, id) => a + micros(id, rateOf(id)), 0n));
   for (const view of [DESKTOP, MOBILE]) {
     const { cdp, problems } = await open(renderReport(report).html, view);
+    // One line for a size with one price, and two for a Namespace size, overage first.
     const sums = await seenOf(cdp, "#costs .cls-x");
-    assert.deepEqual(sums, ids.map((id, i) => `${times[id].toLocaleString("en-US")} ms \u00d7 $${(RATES[id] / 1e6).toFixed(3)} \u00f7 60,000 = ${dollars(micros[i])}`));
-    // Two of them by hand, so a slip in the line above cannot agree with one on the page.
+    assert.deepEqual(sums, ids.flatMap((id) => (OVERAGE[id] ? [working(id, OVERAGE[id]), working(id, RATES[id])] : [working(id, RATES[id])])));
+    // Some of them by hand, so a slip in the line above cannot agree with one on the page.
     assert.equal(sums[2], "157,740 ms \u00d7 $0.006 \u00f7 60,000 = $0.015774");
     assert.equal(sums[3], "12,345,678 ms \u00d7 $0.062 \u00f7 60,000 = $12.757200");
-    assert.deepEqual(await seenOf(cdp, "#costs .cls-sum .cls-v"), [dollars(micros.reduce((a, u) => a + u, 0n))]);
+    assert.deepEqual(sums.slice(6, 8), ["621,400 ms \u00d7 $0.003 \u00f7 60,000 = $0.031070", "621,400 ms \u00d7 $0.002 \u00f7 60,000 = $0.020713"]);
+    assert.deepEqual(await seenOf(cdp, "#costs .cls-sum .cls-n, #costs .cls-sum .cls-v"), ["Added up, Namespace at overage", total((id) => OVERAGE[id] ?? RATES[id]), "Added up, Namespace at prepaid", total((id) => RATES[id])]);
+    // Each bar is as long as the amount its row leads with, on one scale: the macOS row is the longest.
+    const bars = await run(cdp, () => [...document.querySelectorAll("#costs .cls li[data-rate]")].map((li) => [Number(li.dataset.overage ?? li.dataset.value), (li.querySelector(".sb-in")?.getBoundingClientRect().width ?? 0) / li.querySelector(".sb").getBoundingClientRect().width]));
+    for (const [u, ratio] of bars) assert.ok(Math.abs(ratio - (u ? Math.max(0.01, u / 12757200) : 0)) < 0.002, `${view.width}: ${u} is drawn to scale (${ratio})`);
     // A Namespace class names its size, which is spelled out beside it.
     const size = { "namespace-linux-amd64-2x4": " / 2 vCPU, 4 GB of memory", "namespace-linux-amd64-4x8": " / 4 vCPU, 8 GB of memory", "namespace-linux-amd64-8x16": " / 8 vCPU, 16 GB of memory" };
     assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#costs .cls li[data-rate] .cls-n")].map((n) => [...n.childNodes].map((c) => c.textContent).join(" / "))), ids.map((id) => PRICED[id] + (size[id] ?? "")));
@@ -732,10 +768,10 @@ test("the estimate shows each runner size's published rate and its arithmetic, a
     for (const said of [
       /Saved time \(Full minus Ran\) in milliseconds, times its published price a minute, divided by the 60,000 milliseconds in a minute/,
       /list price for private repositories\. Its standard runners are free in public ones/,
-      /overage, which Namespace prices at 1\.5 times prepaid/,
-      /always uses prepaid, the lower of the two/,
+      /Linux unit-minute at \$0\.0015 in overage and \$0\.001 prepaid/,
+      /cannot tell which Namespace rate applied, so it shows both\. Once a plan\u2019s included minutes are used, read the overage estimate/,
       /estimate, not a bill/,
-      /Private discounts, included minutes and rounding each job up to a whole minute are not applied/,
+      /The estimate excludes discounts, included minutes and each provider\u2019s minimum charges and rounding rules/,
     ]) assert.match(how.text, said);
     const m = await run(cdp, measure);
     assert.ok(m.scrollWidth <= m.vw && !m.offenders.length && !m.clipped.length && !m.contrast.length, `${view.width}: ${JSON.stringify(m)}`);
@@ -747,6 +783,60 @@ test("the estimate shows each runner size's published rate and its arithmetic, a
   assert.deepEqual(await seenOf(compared.cdp, '#costs [data-metric="cost-unpaired"]'), ["11 commands had no Full and Ran times, so they add nothing to this estimate.", "1 command had no Full and Ran times, so it adds nothing to this estimate."]);
   assert.deepEqual(compared.problems, []);
   compared.cdp.close();
+});
+
+test("Namespace time leads with overage, each size rounded down on its own, and a cost from an older rate table is not repriced", async () => {
+  const report = (times, { projected = {}, rates } = {}) => {
+    const ids = [...new Set([...Object.keys(times), ...Object.keys(projected)])].sort();
+    const [saved, would] = [times, projected].map((t) => Object.values(t).reduce((a, ms) => a + ms, 0));
+    return withRun(publicReport(), 0, (r) => {
+      r.visibility = "private";
+      Object.assign(r.savings, { realized_ms: saved, planner_ms: 0, post_launch_ms: saved, projected_ms: would, cost: costOf(ids.map((id) => classRow(id, RATES[id], times[id] ?? 0, projected[id] ?? 0)), saved, would, rates) });
+    });
+  };
+  // 50, 5 and 4 ms cost 2.5, 0.5 and 0.8 millionths at overage and 1.67, 0.33 and 0.53 prepaid. Rounded
+  // down one by one they add up to 2 and 1. Rounding the sum would give 3, and 1.5 times prepaid 1.
+  for (const view of [DESKTOP, MOBILE]) {
+    const small = await open(renderReport(report({ "namespace-linux-amd64-2x4": 50, "namespace-linux-amd64-4x8": 5, "namespace-linux-amd64-8x16": 4 })).html, view);
+    assert.deepEqual(await costsOf(small.cdp), [{
+      value: "1", overage: "2", shown: "$0.000002 with Namespace at overage rates", prepaid: "$0.000001 with Namespace at prepaid rates", state: "observed", unpriced: "0",
+      classes: ["namespace-linux-amd64-2x4 1 50 2", "namespace-linux-amd64-4x8 0 5 0", "namespace-linux-amd64-8x16 0 4 0"],
+    }]);
+    assert.deepEqual((await seenOf(small.cdp, "#costs .cls li[data-rate] .cls-v")).slice(1), Array(2).fill("overage under $0.000001 prepaid under $0.000001"), "a paid amount under a millionth is not zero");
+    // Overage comes first and larger wherever the two stand together, and a label that wraps stays with its own figure.
+    const placed = await run(small.cdp, () => [...document.querySelectorAll("#glance .prepaid, #costs .prepaid")].map((p) => {
+      const lead = p.previousElementSibling;
+      const size = (e) => parseFloat(getComputedStyle(e.querySelector("data")).fontSize);
+      const gap = (a, b) => b.getBoundingClientRect().top - a.getBoundingClientRect().bottom;
+      const label = lead.querySelector(".u");
+      return { first: gap(lead, p) > 0, larger: size(lead) > size(p), own: gap(lead.querySelector("data"), label) < gap(label, p) };
+    }));
+    assert.deepEqual(placed, Array(2).fill({ first: true, larger: true, own: true }), `${view.width}`);
+    const m = await run(small.cdp, measure);
+    assert.ok(m.scrollWidth <= m.vw && !m.offenders.length && !m.clipped.length && !m.contrast.length, `${view.width}: ${JSON.stringify(m)}`);
+    assert.deepEqual(small.problems, []);
+    small.cdp.close();
+  }
+
+  // A shadow projection on Namespace has both rates too, from its own time. The estimate it is never
+  // added to saved time on GitHub only, so that one stays a single figure.
+  const shadow = await open(renderReport(report({ "github-linux-x64": 60000 }, { projected: { "namespace-linux-amd64-8x16": 300000 } })).html);
+  assert.deepEqual((await costsOf(shadow.cdp)).map(({ value, shown, overage, prepaid }) => ({ value, shown, overage, prepaid })), [{ value: "6000", shown: "$0.006", overage: undefined, prepaid: undefined }]);
+  assert.deepEqual(await seenOf(shadow.cdp, '[data-metric="projected-usd-micros"]'), ["Would avoid, from shadow decisions, estimated: $0.060 with Namespace at overage rates, $0.040 at prepaid rates, on 5 m 00 s priced, 0 s not priced. Never added to the estimate."]);
+  assert.equal(await run(shadow.cdp, () => document.querySelector('[data-metric="projected-usd-micros"]').dataset.value), "40000", "the recorded projection is unchanged");
+  assert.deepEqual(shadow.problems, []);
+  shadow.cdp.close();
+
+  // Rate table 1 with time on a Namespace runner: the recorded 4,066 stands, named as prepaid, and
+  // nothing on the page is at overage.
+  const older = await open(renderReport(report({ "github-linux-x64": 58200, "namespace-linux-amd64-4x8": 61000 }, { rates: "stoop-rates/1" })).html);
+  assert.deepEqual(await costsOf(older.cdp), [{ value: "9886", shown: "$0.010", state: "observed", unpriced: "0", classes: ["github-linux-x64 5820 58200", "namespace-linux-amd64-4x8 4066 61000"] }]);
+  assert.deepEqual((await glanceOf(older.cdp))["cost:0"], { value: "9886", text: "$0.010" });
+  assert.deepEqual(await seenOf(older.cdp, '#glance [data-glance="cost"] .gl-q'), ["Estimate at published prices, not a bill. Namespace at prepaid rates, as recorded."]);
+  assert.deepEqual(await seenOf(older.cdp, '#costs [data-metric="cost-recorded-prepaid"]'), ["Namespace time here is at prepaid rates, as recorded with an earlier rate table, and has no overage figure."]);
+  assert.deepEqual(await seenOf(older.cdp, "#costs .cls-sum"), ["Added up$0.009886"]);
+  assert.deepEqual(older.problems, []);
+  older.cdp.close();
 });
 
 test("an older cost stands as recorded and says what it assumed, and an unknown price is not a fault in the file", async () => {

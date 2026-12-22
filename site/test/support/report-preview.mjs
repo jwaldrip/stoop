@@ -495,7 +495,9 @@ function host(D, reportBackend) {
     }
     const data = `${D.base}/data.json`;
     if (u.startsWith(`${data}?`)) {
-      const { status, body } = services[modeOf()].answer(u.slice(data.length), init.headers?.["x-stoop-search"] ?? null);
+      const { status, body } = services[modeOf()].answer(
+        u.slice(data.length), init.headers?.["x-stoop-search"] ?? null, init.headers?.["x-stoop-rates"] ?? null,
+      );
       return Promise.resolve(new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } }));
     }
     return Promise.reject(new TypeError("This preview has no network."));

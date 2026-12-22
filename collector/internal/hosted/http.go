@@ -658,6 +658,9 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 				fail(w, 400)
 				return
 			}
+			if !isJSON {
+				query.Overage = true
+			}
 			if !enrich && query.Q != "" {
 				fail(w, 503)
 				return

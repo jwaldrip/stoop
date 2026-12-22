@@ -45,6 +45,8 @@ const file = (name) => readFileSync(join(HOSTED, name));
 const sha = (s) => `sha256-${createHash("sha256").update(s).digest("base64")}`;
 const escapeHTML = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&#34;", "'": "&#39;" })[c]);
 const embed = (json) => json.replace(/[<>&\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+// The tab icon every report page carries: the site's own, as reportentry.IconData spells it.
+const ICON = `data:image/png;base64,${readFileSync(join(ROOT, "assets", "favicon-32.png")).toString("base64")}`;
 function inlineLogo(svg) {
   return svg
     .replace(/<\?xml[^>]*>/, "")
@@ -65,6 +67,7 @@ function mirror(history) {
   const tokens = {
     STYLE: css,
     SCRIPT: js,
+    ICON,
     LOGO: inlineLogo(file("dashboard-logo.svg").toString("utf8")),
     FOG: file("dashboard-fog.webp").toString("base64"),
     REPO: escapeHTML(history.repo),
@@ -175,6 +178,8 @@ const RATES = {
   "github-linux-arm64": 5000, "github-linux-slim": 2000, "github-linux-x64": 6000, "github-macos": 62000, "github-windows-arm64": 10000, "github-windows-x64": 10000,
   "namespace-linux-amd64-2x4": 2000, "namespace-linux-amd64-4x8": 4000, "namespace-linux-amd64-8x16": 8000,
 };
+// The same sizes past the minutes a Namespace plan includes. Records are published at the prepaid rates above.
+const OVERAGE = { "namespace-linux-amd64-2x4": 3000, "namespace-linux-amd64-4x8": 6000, "namespace-linux-amd64-8x16": 12000 };
 // Saved priced by runner size: each size's share of it, or null for all the others leave, at its rate, rounded down to
 // a millionth of a dollar. What the shares leave over has no published rate.
 function sizesOf(savings, shares, mode) {
@@ -482,6 +487,11 @@ const PRICED = [
   [{ "namespace-linux-amd64-2x4": null }, 744000], [{ "github-linux-x64": 0.5, "namespace-linux-amd64-8x16": null }, 3600000], [null, 600000], [{}, 120000],
   [{ "namespace-linux-amd64-2x4": null }, 45001],
 ].map(([sizes, saved], i) => edge(7950000001 + i, inWindow(5 + i), saved, { mode: "private", ...(sizes ? { sizes, price: undefined } : { price: { share: 1, rate: 4000 } }) }));
+// The same with none of it on Namespace: two of GitHub's sizes, which have one rate for a private repository.
+const GITHUB = [["github-linux-x64", 1200000], ["github-linux-arm64", 480000]]
+  .map(([size, saved], i) => edge(7960000001 + i, inWindow(8 + i), saved, { mode: "private", sizes: { [size]: null }, price: undefined }));
+// Two runs of 50 ms each on one Namespace size. Each is worth 1 and 2 millionths of a dollar once it is rounded down.
+const FLOORS = [0, 1].map((i) => edge(7970000001 + i, inWindow(9 + i), 50, { sizes: { "namespace-linux-amd64-2x4": null }, price: undefined }));
 
 // ---------- the reports: one answer of the service for each set of runs, as the page's own data island carries it
 const report = (rows, choice = {}, { repo = REPO, mode = "public" } = {}) => reportBackend({ repo, mode, rows, now: NOW_S }).view(choice);
@@ -524,6 +534,8 @@ const ROWS = {
   emptyComparison: [emptyRun(7700000001, inWindow(3))],
   // The breakdown changes order with a filter.
   flip: FLIP,
+  // Amounts too small to add before they are rounded.
+  floors: FLOORS,
   // Long names in the filters.
   longNames: [namedRun(7500000001, inWindow(4), 12000, 505, LONG, LONG), namedRun(7500000002, inWindow(9), 15000, 505, LONG, LONG), namedRun(7500000003, inWindow(6), 9000, 101, "CI", "main")],
   // A badge reading beside attempts that carry none, an older record among them.
@@ -542,6 +554,7 @@ const FIXTURES = {
   ...Object.fromEntries(Object.entries(ROWS).map(([name, rows]) => [name, report(rows)])),
   private: report(PRIVATE, {}, { mode: "private" }),
   priced: report(PRICED, {}, { mode: "private" }),
+  github: report(GITHUB, {}, { mode: "private" }),
   reserved: report(SORTED.slice(0, 12), {}, { repo: RESERVED_REPO }),
   // The page an address's own query opens: filtered, and part way through the list.
   queried: report(ALL, { source: "pull_request", page: 2 }),
@@ -566,7 +579,7 @@ const ADDRESS = {
   queried: `${HISTORY}?source=pull_request&page=2`, placed: `${HISTORY}?before=c2-older`, pastEnd: `${HISTORY}?before=c9-older`, placedOnly: `${HISTORY}?before=c1-older`,
 };
 // Questions put to the mock service and to the Go rollup alike: every filter, order, search and page, on their own and
-// together, over runs of every kind.
+// together, over runs of every kind. Each is asked twice, by a reader that wants overage and by one from before it.
 const QUESTIONS = Object.fromEntries([
   ["all", ALL, {}], ["page", ALL, { page: 3 }], ["last", ALL, { page: 7 }], ["past", ALL, { page: 99 }], ["source", ALL, { source: "merge_queue" }], ["workflow", ALL, { workflow: "303" }],
   ["gaps", ALL, { gaps: true }], ["unpriced", ALL, { unpriced: true }], ["cost", ALL, { sort: "cost" }], ["cheapest", ALL, { sort: "cost", dir: "asc", page: 2 }],
@@ -574,11 +587,22 @@ const QUESTIONS = Object.fromEntries([
   ["run", ALL, { q: String(ALL[40].run.id) }], ["commit", ALL, { q: ALL[41].run.head_sha.slice(0, 9).toUpperCase() }], ["branch", ALL, { q: "  Feature/Widget-1 " }], ["nothing", ALL, { q: "no-such-branch" }],
   ["together", ALL, { source: "pull_request", workflow: "101", gaps: true, q: "widget", sort: "saved", dir: "asc" }], ["unnamed", UNNAMED, { q: "main" }], ["none", [], {}],
   ["edges", EDGES, {}], ["mixed", ROWS.windowMixed, {}], ["where", ROWS.whereMixed, {}], ["readings", READING_DEEP, { page: 2 }], ["outcomes", OUTCOME_ROWS, {}], ["priced", PRICED, {}, "private"],
-].map(([name, rows, choice, mode = "public"]) => [`ask-${name}`, { now: NOW_S, repo: REPO, mode, rows, query: { source: "all", workflow: "all", q: "", gaps: false, unpriced: false, sort: "started", dir: "desc", page: 1, ...choice } }]));
+  ["priciest", PRICED, { sort: "cost" }, "private"], ["github", GITHUB, { sort: "cost" }, "private"], ["floors", FLOORS, {}],
+].flatMap(([name, rows, choice, mode = "public"]) => [true, false].map((overage) => [`ask-${name}${overage ? "" : "-before"}`, {
+  now: NOW_S, repo: REPO, mode, rows, query: { source: "all", workflow: "all", q: "", gaps: false, unpriced: false, sort: "started", dir: "desc", page: 1, ...choice, overage },
+}])));
 const keyOf = (r) => `${r.run.id}/${r.run.attempt}`;
 // Saved counts only measured records, version 2 with Full and Ran; older records are left out.
 const realized = (rows) => rows.reduce((a, r) => a + (r.comparison ? r.savings.realized_ms : 0), 0);
 const costMicros = (rows) => rows.reduce((a, r) => a + (r.comparison ? r.cost.usd_micros : 0), 0);
+// One attempt at overage rates, or null when it has no Namespace size: its published cost, with each of those sizes at
+// its overage rate instead, rounded down on its own. An amount with no size recorded stays as it is.
+function overageOf(r) {
+  const sizes = isMeasured(r) ? (r.breakdown?.classes ?? []).filter((c) => OVERAGE[c.class]) : [];
+  return sizes.length ? sizes.reduce((a, c) => a - c.usd_micros + Number((BigInt(c.realized_ms) * BigInt(OVERAGE[c.class])) / 60000n), r.cost.usd_micros) : null;
+}
+const overMicros = (rows) => rows.reduce((a, r) => a + (overageOf(r) ?? costMicros([r])), 0);
+const legacyMicros = (rows) => costMicros(rows.filter((r) => isMeasured(r) && !r.breakdown));
 const unpricedMs = (rows) => rows.reduce((a, r) => a + (r.comparison ? r.cost.unpriced_ms : 0), 0);
 const fmtN = (n) => new Intl.NumberFormat("en-US").format(n);
 const compared = (rows) => rows.filter((r) => r.comparison);
@@ -665,18 +689,21 @@ const probe = ({ hold = false, deaf = false } = {}) => `(() => {
 })()`;
 
 // The service behind a page: every question is answered by the mock backend over these runs, and kept as it went over
-// the wire. reply, when given, may answer one itself: with a status and body, or null to lose the connection.
-function service(rows, { repo = REPO, mode = "public", reply = null } = {}) {
+// the wire. reply, when given, may answer one itself: with a status and body, or null to lose the connection. older: a
+// service from before overage, which takes no notice of the header that asks for it.
+function service(rows, { repo = REPO, mode = "public", reply = null, older = false } = {}) {
   const at = `${ORIGIN}${reportPath(repo)}/data.json`;
   const backend = reportBackend({ repo, mode, rows, now: NOW_S });
   const wire = [];
   const answer = (request) => {
     if (!request.url.startsWith(`${at}?`)) return null;
-    const search = Object.entries(request.headers).find(([name]) => name.toLowerCase() === "x-stoop-search")?.[1] ?? null;
-    wire.push({ method: request.method, url: request.url, search });
+    const header = (key) => Object.entries(request.headers).find(([name]) => name.toLowerCase() === key)?.[1] ?? null;
+    const search = header("x-stoop-search");
+    const rates = header("x-stoop-rates");
+    wire.push({ method: request.method, url: request.url, search, rates });
     const own = reply?.(wire.length, wire[wire.length - 1]);
     if (own !== undefined) return own;
-    const { status, body } = backend.answer(new URL(request.url).search, search);
+    const { status, body } = backend.answer(new URL(request.url).search, search, older ? null : rates);
     return { status, headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
   };
   // Each question in short, in the order asked: "page=1&source=branch", and a search after it.
@@ -715,8 +742,8 @@ async function open({ html, csp }, url = HISTORY, view = DESKTOP, { dark = false
   return { cdp, problems, logged, requests };
 }
 // A page with the service behind it, over the runs its own first answer was made from.
-const openLive = async (name, { url = ADDRESS[name] ?? HISTORY, view = DESKTOP, rows = ROWS[name], reply = null, ...opts } = {}) => {
-  const live = service(rows, { reply });
+const openLive = async (name, { url = ADDRESS[name] ?? HISTORY, view = DESKTOP, rows = ROWS[name], reply = null, older = false, mode = "public", ...opts } = {}) => {
+  const live = service(rows, { reply, older, mode });
   return { live, ...(await open(pages[name], url, view, { answer: live.answer, ...opts })) };
 };
 // Nothing is on its way: the last question was answered, or failed.
@@ -901,6 +928,23 @@ const wordsOf = (cdp, outside = null) => run(cdp, (s) => {
   for (const el of document.querySelectorAll("[title], [aria-label], [alt]")) if (keep(el)) out.push(el.getAttribute("title") ?? "", el.getAttribute("aria-label") ?? "", el.getAttribute("alt") ?? "");
   return out.join(" ");
 }, outside);
+// Cost cells as drawn: each figure behind the name of its rate with its exact amount, in order, or one alone with no
+// rate named, and the mark of an amount kept as it was published. costsIn is what a run's cell should hold.
+const costsOf = (cdp, selector) => run(cdp, (s) => [...document.querySelectorAll(s)].map((td) => [
+  [...td.querySelectorAll(".over, .pre")].map((n) => [n.querySelector(".at").textContent, Number(n.dataset.micros)]),
+  td.querySelector(":scope > .num")?.title.match(/^([0-9,]+) millionths/)?.[1].replaceAll(",", "") ?? null, td.querySelector(".kept")?.textContent ?? null,
+]), selector);
+const costsIn = (r) => {
+  const over = overageOf(r);
+  const priced = isMeasured(r) && r.cost.priced_ms > 0;
+  return [over === null ? [] : [["overage", over], ["prepaid", r.cost.usd_micros]], over === null && priced ? String(r.cost.usd_micros) : null, over === null && priced && !r.breakdown ? "as published" : null];
+};
+// The estimate as the head draws it: each figure shown, in order, with the rate named beside it, its exact amount, and
+// whether it is the big one.
+const tileOf = (cdp) => run(cdp, () => [...document.querySelectorAll("#cost-tile .figure")].filter((p) => p.getClientRects().length).map((p) => {
+  const n = p.querySelector("[data-micros]");
+  return [[...p.children].filter((c) => c.getClientRects().length).map((c) => c.textContent), Number(n.dataset.micros), n.classList.contains("big")];
+}));
 // A breakdown's lines as drawn: the name, then each cell's words.
 const splitOf = (cdp, id) => run(cdp, (i) => [...document.querySelectorAll(`#${i} tbody tr`)].map((tr) => [tr.querySelector("th").textContent, ...[...tr.querySelectorAll("td")].map((td) => td.textContent)]), id);
 // The daily figures as drawn: each day with its attempts, its Saved and its Saved to date.
@@ -985,9 +1029,10 @@ test("the Go presenter and the mirror this test falls back on make the same page
 
 test("the mock service these tests ask answers every question as the Go rollup does", { skip: !rendered && "no Go toolchain here can build the collector offline" }, () => {
   assert.deepEqual(Object.keys(rendered.views).sort(), Object.keys(QUESTIONS).sort());
-  for (const [name, { repo, mode, rows, query }] of Object.entries(QUESTIONS)) {
+  for (const [name, { repo, mode, rows, query: { overage, ...query } }] of Object.entries(QUESTIONS)) {
     // The Go side of this comparison is not asked which branch names it lacked, so it counts none.
-    assert.deepEqual(rendered.views[name], { ...reportBackend({ repo, mode, rows, now: NOW_S }).view(query), unlabeled: 0 }, name);
+    assert.deepEqual(rendered.views[name], { ...reportBackend({ repo, mode, rows, now: NOW_S }).view(query, overage), unlabeled: 0 }, name);
+    assert.equal(Object.hasOwn(rendered.views[name].summary.all, "overage"), overage && rendered.views[name].summary.all.classes.some((c) => OVERAGE[c.class]), `${name}: overage only where it was asked for, and where there is Namespace time`);
   }
 });
 
@@ -1013,7 +1058,10 @@ test("the first answer draws the whole report, and the page asks for nothing", a
   assert.equal(await microsOf(cdp, ".tally [data-metric='cost-usd-micros']"), costMicros(ALL));
   assert.equal(await exactOf(cdp, ".tally [data-metric='unpriced-ms']"), unpricedMs(ALL));
   assert.match(await textOf(cdp, "cost"), /^\$[0-9,]+\.[0-9]{2,4}$/);
-  assert.match(await textOf(cdp, "cost-note"), /^for [0-9]+% of Saved; the rest is not priced$/);
+  assert.match(await textOf(cdp, "cost-note"), /^for [0-9]+% of Saved; the rest is not priced\. Both include \$[0-9]+\.[0-9]{2} with no runner size recorded, kept as published\.$/);
+  // The same with Namespace at overage rates stands before it, with nothing asked for and no choice made.
+  assert.ok(overMicros(ALL) > costMicros(ALL) && legacyMicros(ALL) > 0);
+  for (const at of ["#cost-overage", ".tally [data-metric='cost-overage-usd-micros']", "#pricing-overage"]) assert.equal(await microsOf(cdp, at), overMicros(ALL), at);
   // Needs attention: evidence gaps, or saved time with no rate at all; partly priced runs are routine.
   assert.equal(await textOf(cdp, "attention"), String(ALL.filter((r) => gappy(r) || dark(r)).length));
   assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#attention-list a")].map((a) => a.getAttribute("href"))), ["#ledger?gaps=1", "#ledger?unpriced=1"]);
@@ -1075,9 +1123,11 @@ test("a page of runs is one question whose answer takes the place of the last, a
   const still = async (label) => {
     assert.deepEqual(await run(cdp, () => [window.__drawn.every((n) => n.isConnected), window.__drawn.map((n) => n.textContent).join("|") === window.__words]), [true, true], `${label}: nothing outside the runs changed`);
     assert.equal(await exactOf(cdp, "#saved"), realized(ALL), label);
+    assert.deepEqual([await microsOf(cdp, "#cost-overage"), await microsOf(cdp, "#cost")], [overMicros(ALL), costMicros(ALL)], label);
   };
   const listed = async (n, label) => {
     assert.deepEqual(await keysShown(cdp), paged(SORTED, n).map(keyOf), `${label}: page ${n} and nothing else`);
+    assert.deepEqual(await costsOf(cdp, "#rows tr.run .c-cost"), paged(SORTED, n).map(costsIn), `${label}: each run's own cost, at both rates where it has Namespace time`);
     assert.equal(await run(cdp, () => document.querySelectorAll("#plot-runs .slot").length), paged(SORTED, n).length, `${label}: its chart`);
     const from = (n - 1) * PAGE + 1;
     assert.match(await textOf(cdp, "ledger-note"), new RegExp(`^Runs ${from} to ${from + paged(SORTED, n).length - 1} of 124, newest first\\.`), label);
@@ -1113,6 +1163,7 @@ test("a page of runs is one question whose answer takes the place of the last, a
   assert.deepEqual(live.asked(), ["page=2", "page=7", "page=6", "page=7", "page=6", "page=7", "page=2", "page=1"]);
   assert.equal((await flightOf(cdp)).most, 1, "never two questions at once");
   assert.deepEqual([...new Set(live.wire.map((w) => w.method))], ["GET"]);
+  assert.deepEqual([...new Set(live.wire.map((w) => w.rates))], ["overage"], "every question asks for overage, in a header and never in its address");
   await clean(cdp, problems, logged, requests, live.allowed);
 });
 
@@ -1140,11 +1191,17 @@ test("a run published while the report is open is counted by the next answer, in
 test("each filter is one question for the service, and its answer changes every figure and the list together", async () => {
   const { cdp, live, problems, logged, requests } = await openLive("history");
   const questions = [];
+  const kinds = new Set();
   const expect = async (rows, question) => {
     questions.push(question);
     assert.deepEqual(live.asked(), questions);
     assert.equal(await run(cdp, () => document.getElementById("saved").dataset.ms), measured(rows).length ? String(realized(rows)) : "", `${question}: figure`);
     assert.equal(await microsOf(cdp, ".tally [data-metric='cost-usd-micros']"), costMicros(rows), `${question}: cost`);
+    // Overage goes with the Namespace time in view: a choice that leaves none has the published estimate alone.
+    const over = rows.some((r) => overageOf(r) !== null);
+    kinds.add(over);
+    assert.deepEqual((await tileOf(cdp)).map(([, micros]) => micros), over ? [overMicros(rows), costMicros(rows)] : [costMicros(rows)], `${question}: the estimates`);
+    for (const at of [".tally [data-metric='cost-overage-usd-micros']", "#pricing-overage"]) assert.equal((await microsOf(cdp, at)) ?? null, over ? overMicros(rows) : null, `${question}: ${at}`);
     assert.deepEqual(await keysShown(cdp), paged(rows).map(keyOf), `${question}: the first page of the ones that match, across everything kept`);
     assert.equal(await run(cdp, () => document.querySelectorAll("#plot-runs .slot").length), Math.min(PAGE, rows.length), `${question}: chart`);
     assert.match(await scopeOf(cdp), rows.length === ALL.length ? /^124 run attempts started / : new RegExp(`^${rows.length} of 124 run attempts match the filters, started `), question);
@@ -1182,6 +1239,7 @@ test("each filter is one question for the service, and its answer changes every 
   await press(cdp, "#f-clear");
   await answered(cdp);
   await expect(SORTED, "page=1");
+  assert.equal(kinds.size, 2, "the choices left views with Namespace time and one without");
   // Back undoes one choice at a time, whichever control made it.
   const back = async (source, page) => {
     await run(cdp, () => history.back());
@@ -1310,14 +1368,17 @@ test("a search GitHub cannot fully answer lists what it knows, and says how many
 test("the list is put in order by the service, by cost, by Saved and by date, either way round", async () => {
   const { cdp, live, problems, logged, requests } = await openLive("history");
   assert.equal(await run(cdp, () => document.querySelectorAll("#s-price, [id^='s-price']").length), 0, "the cost needs no input");
-  // Unknown is never in with the zeros: a run with nothing measured, or nothing priced, is below every other.
-  const worth = (r) => (isMeasured(r) && (r.cost.priced_ms > 0 || (r.savings.realized_ms === 0 && !r.savings.unknown)) ? r.cost.usd_micros : -1);
+  // Unknown is never in with the zeros: a run with nothing measured, or nothing priced, is below every other. The rest
+  // go by the figure that leads, the overage one, which is not the order their published amounts are in.
+  const published = (r) => (isMeasured(r) && (r.cost.priced_ms > 0 || (r.savings.realized_ms === 0 && !r.savings.unknown)) ? r.cost.usd_micros : -1);
+  const worth = (r) => overageOf(r) ?? published(r);
   const saved = (r) => (isMeasured(r) ? r.savings.realized_ms : -1);
   const by = (value, way) => SORTED.slice().sort((a, b) => way * (value(a) - value(b)) || newest(a, b));
+  for (const n of [1, 2]) assert.notDeepEqual(paged(by(worth, -1), n).map(keyOf), paged(by(published, -1), n).map(keyOf), `page ${n} tells the two orders apart`);
   const sorted = (col) => run(cdp, (c) => [...document.querySelectorAll("#runs th")].filter((th) => th.hasAttribute("aria-sort")).map((th) => [th.className, th.getAttribute("aria-sort")]).filter(([, v]) => v !== "none").concat([[c, document.getElementById("ledger-note").textContent]]), col);
   for (const [key, question, rows, col, way, words] of [
-    ["cost", "page=1&sort=cost", by(worth, -1), "c-cost", "descending", "highest estimated cost first"],
-    ["cost", "page=1&sort=cost&dir=asc", by(worth, 1), "c-cost", "ascending", "lowest estimated cost first, after runs with none"],
+    ["cost", "page=1&sort=cost", by(worth, -1), "c-cost", "descending", "highest estimated cost at overage rates first"],
+    ["cost", "page=1&sort=cost&dir=asc", by(worth, 1), "c-cost", "ascending", "lowest estimated cost at overage rates first, after runs with none"],
     ["saved", "page=1&sort=saved", by(saved, -1), "c-saved", "descending", "most saved first"],
     ["saved", "page=1&sort=saved&dir=asc", by(saved, 1), "c-saved", "ascending", "least saved first, after runs not measured"],
     ["started", "page=1", SORTED, "c-when", "descending", "newest first"],
@@ -1330,7 +1391,7 @@ test("the list is put in order by the service, by cost, by Saved and by date, ei
     const [head, note] = await sorted(col);
     assert.deepEqual(head, [col, way], question);
     assert.ok(note[1].startsWith(`Runs 1 to 20 of 124, ${words}. `), note[1]);
-    assert.equal(await microsOf(cdp, "#cost"), costMicros(ALL), "order changes no total");
+    assert.deepEqual([await microsOf(cdp, "#cost-overage"), await microsOf(cdp, "#cost")], [overMicros(ALL), costMicros(ALL)], "order changes no total");
     assert.equal(await run(cdp, () => document.activeElement.dataset.sort), key, "focus stays on the heading");
   }
   assert.equal(live.wire.length, 6);
@@ -1338,6 +1399,13 @@ test("the list is put in order by the service, by cost, by Saved and by date, ei
   await go(cdp, "next");
   assert.equal(live.asked().at(-1), "page=2&dir=asc");
   assert.deepEqual(await keysShown(cdp), paged(SORTED.slice().reverse(), 2).map(keyOf));
+  // So is the cost's, from the last run of one page to the first of the next.
+  await press(cdp, "#runs .sort[data-sort='cost']");
+  await answered(cdp);
+  await go(cdp, "next");
+  assert.deepEqual(live.asked().slice(-2), ["page=1&sort=cost", "page=2&sort=cost"]);
+  assert.deepEqual(await keysShown(cdp), paged(by(worth, -1), 2).map(keyOf));
+  assert.deepEqual(await costsOf(cdp, "#rows tr.run .c-cost"), paged(by(worth, -1), 2).map(costsIn));
   await clean(cdp, problems, logged, requests, live.allowed);
 });
 
@@ -2043,30 +2111,57 @@ test("a report with no job outcomes says so in every place that would draw them"
   assert.equal(await textOf(one.cdp, "jobs-cover"), "Not recorded: this attempt carries no job outcomes.");
 });
 
-// The cost's own sum as drawn: each line's name and note, its time, how it was made and what it came to, then the total.
-const sumTable = (cdp) => run(cdp, () => ({
-  lines: [...document.querySelectorAll("#pricing-sum tbody tr")].map((tr) => [tr.querySelector("th").firstChild.textContent, tr.querySelector("th .sub")?.textContent ?? null, ...[...tr.querySelectorAll("td")].map((td) => td.textContent)]),
-  total: [...document.querySelectorAll("#pricing-sum tfoot td")].map((td) => td.textContent),
-  micros: Number(document.querySelector("#pricing-sum tfoot [data-micros]")?.dataset.micros ?? NaN),
-  ms: [...document.querySelectorAll("#pricing-sum tbody tr td:nth-child(2) .num")].map((n) => Number(n.title.replace(/[^0-9]/g, ""))),
-}));
+// The cost's own sum as drawn: its columns, then each line's name and note, its time, and what it came to with how that
+// was made, then the total. Every cell is the words a reader sees in it, one line of them after another.
+const sumTable = (cdp) => run(cdp, () => {
+  const words = (el) => el.innerText.split("\n").map((s) => s.trim()).filter(Boolean).join(" | ");
+  const micros = (metric) => Number(document.querySelector(`#pricing-sum tfoot [data-metric='${metric}']`)?.dataset.micros ?? NaN);
+  return {
+    heads: [...document.querySelectorAll("#pricing-sum thead th")].map((th) => th.textContent),
+    lines: [...document.querySelectorAll("#pricing-sum tbody tr")].map((tr) => [tr.querySelector("th").firstChild.textContent, tr.querySelector("th .sub")?.textContent ?? null, ...[...tr.querySelectorAll("td")].map(words)]),
+    total: [...document.querySelectorAll("#pricing-sum tfoot td")].map(words),
+    micros: micros("sum-usd-micros"), overage: micros("sum-overage-usd-micros"),
+    columns: ["overage", "prepaid"].map((rate) => [...document.querySelectorAll(`#pricing-sum tbody .at-${rate} .num`)].reduce((a, n) => a + Number(n.dataset.micros), 0)),
+    ms: [...document.querySelectorAll("#pricing-sum tbody tr td:nth-child(2) .num")].map((n) => Number(n.title.replace(/[^0-9]/g, ""))),
+  };
+});
+// What each block says of the cost, for a report with one estimate: no rate is named anywhere outside the notes and
+// the published rate sheet, which are the same for every report.
+const RATE_WORDS = /\boverage\b|\bprepaid\b|as published/i;
+const saidOfRates = (cdp) => run(cdp, () => {
+  const shown = [...document.getElementById("main").children].filter((s) => s.id !== "method").map((s) => {
+    const sheet = s.querySelector(".sheet");
+    sheet?.setAttribute("hidden", "");
+    const words = `${s.innerText} ${[...s.querySelectorAll("[title]")].map((n) => n.title).join(" ")}`;
+    sheet?.removeAttribute("hidden");
+    return words;
+  });
+  return shown.join(" ");
+});
+const GITHUB_NOTE = "self-hosted, larger or unrecognised runners";
 
 test("the cost adds up by runner size, at rates it names and links to, with nothing guessed for older runs", async () => {
   const { cdp, problems, logged, requests } = await open(pages.priced);
   await clean(cdp, problems, logged, requests);
+  // Each size at both of Namespace's rates, with the minutes and the rate that made each amount. What is the same at
+  // both, GitHub's runners and an amount with no size recorded, is in both columns, so each adds up to its own total.
   const sum = await sumTable(cdp);
+  assert.deepEqual(sum.heads, ["Runner", "Saved", "With Namespace at overage rates", "With Namespace at prepaid rates"]);
   assert.deepEqual(sum.lines, [
-    ["GitHub-hosted Linux x64", null, "30 m", "30 min × $0.006", "$0.18"],
-    ["Namespace Linux amd64 2x4", "2 vCPU, 4 GB, prepaid rate", "13 m 9 s", "13.15 min × $0.002", "$0.0263"],
-    ["Namespace Linux amd64 8x16", "8 vCPU, 16 GB, prepaid rate", "30 m", "30 min × $0.008", "$0.24"],
-    ["Runner size not recorded", "older run attempts, priced when they were published", "10 m", "size and rate not kept", "$0.04"],
-    ["No published rate", "self-hosted, larger or unrecognised runners", "2 m", "not priced", "Not priced"],
+    ["GitHub-hosted Linux x64", null, "30 m", "$0.18 | 30 min × $0.006", "$0.18 | 30 min × $0.006"],
+    ["Namespace Linux amd64 2x4", "2 vCPU, 4 GB", "13 m 9 s", "$0.0395 | 13.15 min × $0.003", "$0.0263 | 13.15 min × $0.002"],
+    ["Namespace Linux amd64 8x16", "8 vCPU, 16 GB", "30 m", "$0.36 | 30 min × $0.012", "$0.24 | 30 min × $0.008"],
+    ["Runner size not recorded", "older run attempts, at their published amount in both", "10 m", "$0.04 | as published", "$0.04 | as published"],
+    ["No published rate", GITHUB_NOTE, "2 m", "Not priced", "Not priced"],
   ]);
-  // The lines come to the total, and the total is the headline's own figure and time.
+  // The lines come to the totals, and those are the headline's own figures and time.
   assert.equal(sum.ms.reduce((a, b) => a + b, 0), realized(PRICED));
-  assert.deepEqual([sum.total, sum.micros], [["1 h 25 m", "", "$0.4863"], 486300]);
-  assert.equal(await microsOf(cdp, "#cost"), 486300);
-  assert.equal(await textOf(cdp, "cost"), "$0.4863");
+  assert.deepEqual([costMicros(PRICED), overMicros(PRICED), legacyMicros(PRICED)], [486300, 619450, 40000]);
+  assert.deepEqual([sum.total, sum.overage, sum.micros, sum.columns], [["1 h 25 m", "$0.6195", "$0.4863"], 619450, 486300, [619450, 486300]]);
+  assert.deepEqual(await tileOf(cdp), [[["$0.6195", "With Namespace at overage rates"], 619450, true], [["$0.4863", "With Namespace at prepaid rates"], 486300, false]]);
+  assert.equal(await textOf(cdp, "cost-note"), "for 98% of Saved; the rest is not priced. Both include $0.04 with no runner size recorded, kept as published.");
+  assert.equal(await run(cdp, () => document.getElementById("pricing-note").innerText),
+    "A report cannot tell which Namespace rate applied, so it prices the same minutes at both. Once a plan's included minutes are used, read the overage figures. Either way this is command time at published rates, not an invoice.");
   assert.equal(await run(cdp, () => document.querySelector("#pricing-sum .more-note").textContent),
     "Each run attempt's amount is rounded down to a millionth of a dollar for each runner size before they are added up, so a line can come to a little less than its minutes times its rate.");
   // The headline leads here, and the rates stand beside the sum with the pages they come from.
@@ -2077,26 +2172,33 @@ test("the cost adds up by runner size, at rates it names and links to, with noth
     "github-windows-arm64": "GitHub-hosted Windows arm64", "github-windows-x64": "GitHub-hosted Windows x64",
     "namespace-linux-amd64-2x4": "Namespace Linux amd64 2x4", "namespace-linux-amd64-4x8": "Namespace Linux amd64 4x8", "namespace-linux-amd64-8x16": "Namespace Linux amd64 8x16",
   };
-  for (const [key, rate] of Object.entries(RATES)) {
-    const price = `$${(rate / 1e6).toFixed(3)}`;
-    assert.deepEqual(sheet[named[key]], [price, key.startsWith("github-") ? "free" : price], key);
-  }
+  const price = (rate) => `$${(rate / 1e6).toFixed(3)}`;
+  for (const [key, rate] of Object.entries(RATES)) assert.deepEqual(sheet[named[key]], key.startsWith("github-") ? [price(rate), "free"] : [price(OVERAGE[key]), price(rate)], key);
+  // Namespace's go by plan and GitHub's by repository, so each has a table with its own columns. A unit's price times
+  // the units a size uses in a minute is that size's rate.
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll(".rate-table")].map((t) => [...t.tHead.rows[0].cells].map((c) => c.textContent))), [
+    ["Namespace runner", "Overage", "Prepaid"], ["GitHub-hosted runner", "Private repository", "Public repository"],
+  ]);
+  assert.equal(await run(cdp, () => document.querySelector(".sheet .more-note").textContent), "Namespace prices a unit at $0.0015 in overage, past the minutes a plan includes, and at $0.001 prepaid.");
+  const units = await run(cdp, () => [...document.querySelectorAll(".rate-table")[0].querySelectorAll("tbody .sub")].map((s) => Number(s.textContent.match(/, (\d+) units a minute$/)[1])));
+  assert.deepEqual(units.map((n) => [n * 1500, n * 1000]), Object.keys(OVERAGE).map((key) => [OVERAGE[key], RATES[key]]));
   assert.deepEqual(sheet["Any other runner"], ["not priced", "not priced"]);
   assert.equal(Object.keys(sheet).length, Object.keys(RATES).length + 1, "the sheet lists every size with a rate and no other");
   assert.deepEqual(await run(cdp, () => [...document.querySelectorAll(".sheet a")].map((a) => [a.textContent, a.href])), [
-    ["Namespace prepaid rates", "https://namespace.so/pricing#shape-unit-minutes"], ["GitHub runner rates", "https://docs.github.com/en/billing/reference/actions-runner-pricing"],
+    ["Namespace rates", "https://namespace.so/pricing#shape-unit-minutes"], ["GitHub runner rates", "https://docs.github.com/en/billing/reference/actions-runner-pricing"],
   ]);
   await shotOf(cdp, "cost-sum", "#pricing");
   // A public report: GitHub's own runners are free, which their line says, and the older half of the history stays whole.
   const history = await open(pages.history);
-  const lines = (await sumTable(history.cdp)).lines;
+  const whole = await sumTable(history.cdp);
+  const { lines } = whole;
   assert.deepEqual(lines.find(([name]) => name === "GitHub-hosted Linux x64").slice(1, 2), ["free for public repositories"]);
   assert.match(lines.find(([name]) => name === "GitHub-hosted Linux x64")[3], / min × \$0$/);
   const legacy = measured(ALL).filter((r) => !r.breakdown);
   const line = lines.find(([name]) => name === "Runner size not recorded");
   assert.ok(legacy.length > 0 && line);
-  assert.equal(await run(history.cdp, () => Number(document.querySelector("#pricing-sum tr.legacy [data-micros]").dataset.micros)), costMicros(legacy));
-  assert.equal((await sumTable(history.cdp)).micros, costMicros(ALL));
+  assert.deepEqual(await run(history.cdp, () => [...document.querySelectorAll("#pricing-sum tr.legacy [data-micros]")].map((n) => Number(n.dataset.micros))), [costMicros(legacy), costMicros(legacy)]);
+  assert.deepEqual([whole.overage, whole.micros, whole.columns], [overMicros(ALL), costMicros(ALL), [overMicros(ALL), costMicros(ALL)]]);
 });
 
 test("one attempt's own page shows its jobs and how its cost was made", async () => {
@@ -2105,12 +2207,205 @@ test("one attempt's own page shows its jobs and how its cost was made", async ()
   assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#section-links a")].map((a) => [a.textContent, a.getAttribute("href")])), [
     ["Summary", "#attempt-summary"], ["Jobs and commands", "#attempt-jobs"], ["Command timing", "#attempt-commands"], ["Cost", "#pricing"], ["How it's counted", "#method"],
   ]);
+  // Its overage is worked out in the page from the record's own sizes, as the service works out a report's.
   const sum = await sumTable(cdp);
-  assert.deepEqual(sum.lines, [["GitHub-hosted Linux x64", null, "30 m", "30 min × $0.006", "$0.18"], ["Namespace Linux amd64 8x16", "8 vCPU, 16 GB, prepaid rate", "30 m", "30 min × $0.008", "$0.24"]]);
-  assert.deepEqual(sum.total, ["1 h", "", "$0.42"]);
+  assert.deepEqual(sum.lines, [
+    ["GitHub-hosted Linux x64", null, "30 m", "$0.18 | 30 min × $0.006", "$0.18 | 30 min × $0.006"],
+    ["Namespace Linux amd64 8x16", "8 vCPU, 16 GB", "30 m", "$0.36 | 30 min × $0.012", "$0.24 | 30 min × $0.008"],
+  ]);
+  assert.deepEqual([sum.total, sum.overage, sum.micros], [["1 h", "$0.54", "$0.42"], 540000, 420000]);
+  assert.deepEqual(await tileOf(cdp), [[["$0.54", "With Namespace at overage rates"], 540000, true], [["$0.42", "With Namespace at prepaid rates"], 420000, false]]);
+  assert.equal(await textOf(cdp, "cost-note"), "an estimate at published rates, not a bill", "every size of it is recorded and has a rate");
   const facts = await factsOf(cdp);
-  assert.deepEqual(facts["Estimated cost saved"], [["Total", "$0.42"], ["GitHub-hosted Linux x64", "$0.18 for 30 m"], ["Namespace Linux amd64 8x16", "$0.24 for 30 m"], ["Priced time", "1 h"], ["Saved, not priced", "0 s"]]);
+  assert.deepEqual(facts["Estimated cost saved"], [
+    ["Total", "overage $0.54 prepaid $0.42"], ["GitHub-hosted Linux x6430 m", "$0.18"], ["Namespace Linux amd64 8x1630 m", "overage $0.36 prepaid $0.24"], ["Priced time", "1 h"], ["Saved, not priced", "0 s"],
+  ]);
   assert.deepEqual([(await jobsOf(cdp)).total, (await jobsOf(cdp)).cover], ["1 job", ""]);
+  // The report's own row for it says the same.
+  const listed = await open(pages.priced);
+  assert.deepEqual(await costsOf(listed.cdp, `#rows tr.run[data-key="${keyOf(PRICED[1])}"] .c-cost`), [[[["overage", 540000], ["prepaid", 420000]], null, null]]);
+});
+
+test("overage leads and prepaid stands beside it in the totals, the breakdowns, the runs and their details", async () => {
+  const { cdp, problems, logged, requests } = await open(pages.priced);
+  await clean(cdp, problems, logged, requests);
+  const tally = Object.entries(await tallyLines(cdp)).filter(([name]) => /cost|size/i.test(name));
+  assert.deepEqual(tally, [
+    ["Est. cost saved, overage", ["$0.6195", "with Namespace at overage rates; for 98% of Saved; the rest is not priced"]],
+    ["Est. cost saved, prepaid", ["$0.4863", "with Namespace at prepaid rates, for the same time"]],
+    ["Runner size not recorded", ["$0.04", "part of both estimates, at its published amount"]],
+  ]);
+  assert.equal(await textOf(cdp, "where-note"), "Select a name to show only its runs. A cost given once is the same in both estimates.");
+  // Every line of a breakdown adds up its own runs, whatever sizes they have.
+  const history = await open(pages.history);
+  const sums = (rows) => (rows.some((r) => overageOf(r) !== null) ? [[["overage", overMicros(rows)], ["prepaid", costMicros(rows)]], null, null] : [[], String(costMicros(rows)), null]);
+  const groups = { source: (r) => r.run.ref_kind, workflow: (r) => r.run.workflow_id, pr: (r) => r.run.pr_number, branch: (r) => (r.run.ref_kind === "branch" ? r.branch : null) };
+  for (const [name, keyIn] of Object.entries(groups)) {
+    const by = Map.groupBy(ALL.filter((r) => keyIn(r) !== null), (r) => String(keyIn(r)));
+    const lines = FIXTURES.history.summary[`by_${name}`].filter((g) => g.measured);
+    assert.ok(lines.length > 0, name);
+    assert.deepEqual(await costsOf(history.cdp, `#by-${name} td.c-cost:not([colspan])`), lines.map((g) => sums(by.get(g.key))), `by ${name}`);
+  }
+  assert.ok(FIXTURES.history.summary.by_pr.some((g) => !Object.hasOwn(g, "overage_added")), "a line with nothing to price again is among them");
+  // A run with only Namespace time, one with some of GitHub's, one with no size recorded and one with no rate at all.
+  assert.deepEqual(await costsOf(cdp, "#rows tr.run .c-cost"), PRICED.slice().sort(newest).map(costsIn));
+  assert.deepEqual(PRICED.map(costsIn), [
+    [[["overage", 37200], ["prepaid", 24800]], null, null], [[["overage", 540000], ["prepaid", 420000]], null, null], [[], "40000", "as published"], [[], null, null], [[["overage", 2250], ["prepaid", 1500]], null, null],
+  ]);
+  // The chart of runs says the same of the one pointed at, and an opened row has each size at both rates.
+  await run(cdp, (k) => document.querySelector(`#plot-runs .slot[data-key="${k}"]`).dispatchEvent(new PointerEvent("pointerenter")), keyOf(PRICED[1]));
+  assert.match(await textOf(cdp, "readout-runs"), /, est\. \$0\.54 with Namespace at overage rates and \$0\.42 at prepaid rates \(/);
+  await press(cdp, `#rows tr.run[data-key="${keyOf(PRICED[1])}"] .toggle`);
+  assert.deepEqual((await factsOf(cdp))["Estimated cost saved"].slice(0, 3), [["Total", "overage $0.54 prepaid $0.42"], ["GitHub-hosted Linux x6430 m", "$0.18"], ["Namespace Linux amd64 8x1630 m", "overage $0.36 prepaid $0.24"]]);
+  await shotOf(cdp, "overage-runs", "#ledger");
+  // Each amount is rounded down on its own: two runs of 50 ms come to 4 millionths, not 3 or 5.
+  const floors = await open(pages.floors);
+  assert.deepEqual((await tileOf(floors.cdp)).map(([, micros]) => micros), [4, 2]);
+  assert.deepEqual(await costsOf(floors.cdp, "#rows tr.run .c-cost"), [[[["overage", 2], ["prepaid", 1]], null, null], [[["overage", 2], ["prepaid", 1]], null, null]]);
+});
+
+test("a report with no Namespace time has one estimate and says nothing of rates it did not use", async () => {
+  // GitHub's runners alone, runs from before sizes were recorded, and nothing measured.
+  for (const [name, cost] of [["github", 160000], ["untimed", costMicros(UNTIMED)], ["noneMeasured", 0]]) {
+    const { cdp, problems, logged, requests } = await open(pages[name]);
+    await clean(cdp, problems, logged, requests);
+    const tile = await tileOf(cdp);
+    assert.deepEqual([tile.length, tile[0][0].length, tile[0][1], tile[0][2]], [1, 1, cost, true], name);
+    assert.doesNotMatch(await saidOfRates(cdp), RATE_WORDS, name);
+    assert.equal(await run(cdp, () => document.querySelectorAll(".over, .pre, .kept, #pricing-overage").length), 0, name);
+    assert.ok(Object.hasOwn(await tallyLines(cdp), "Estimated cost saved"), name);
+    assert.ok((await textOf(cdp, "ledger-note")).length > 0 && !RATE_WORDS.test(await textOf(cdp, "ledger-note")), name);
+  }
+  const { cdp } = await open(pages.github);
+  const sum = await sumTable(cdp);
+  assert.deepEqual([sum.heads, sum.lines, sum.total], [["Runner", "Saved", "Minutes × rate", "Est. cost"],
+    [["GitHub-hosted Linux arm64", null, "8 m", "8 min × $0.005", "$0.04"], ["GitHub-hosted Linux x64", null, "20 m", "20 min × $0.006", "$0.12"]], ["28 m", "", "$0.16"]]);
+});
+
+test("a service from before overage is still read, with the published estimate alone, until one that has it answers", async () => {
+  // The page came from a newer service than the one that answers its first two questions, as while one is replacing the other.
+  const older = service(PRICED, { mode: "private", older: true });
+  const { cdp, live, problems, logged, requests } = await openLive("priced", { rows: PRICED, mode: "private", reply: (n) => (n <= 2 ? older.answer({ url: live.wire.at(-1).url, method: "GET", headers: { "x-stoop-rates": live.wire.at(-1).rates } }) : undefined) });
+  assert.equal((await tileOf(cdp)).length, 2);
+  await setField(cdp, "#f-gaps", false);
+  await setField(cdp, "#f-source", "branch");
+  assert.equal(await noticeOf(cdp), null, "its answer is not refused");
+  assert.deepEqual(await tileOf(cdp), [[["$0.4863"], 486300, true]]);
+  const sum = await sumTable(cdp);
+  assert.deepEqual([sum.heads, sum.lines, sum.total], [["Runner", "Saved", "Minutes × rate", "Est. cost"], [
+    ["GitHub-hosted Linux x64", null, "30 m", "30 min × $0.006", "$0.18"],
+    ["Namespace Linux amd64 2x4", "2 vCPU, 4 GB, prepaid rate", "13 m 9 s", "13.15 min × $0.002", "$0.0263"],
+    ["Namespace Linux amd64 8x16", "8 vCPU, 16 GB, prepaid rate", "30 m", "30 min × $0.008", "$0.24"],
+    ["Runner size not recorded", "older run attempts, priced when they were published", "10 m", "size and rate not kept", "$0.04"],
+    ["No published rate", GITHUB_NOTE, "2 m", "not priced", "Not priced"],
+  ], ["1 h 25 m", "", "$0.4863"]]);
+  // Its runs say no more than its totals do, though each has the sizes to work overage out from.
+  assert.equal(await run(cdp, () => document.querySelectorAll(".over, .pre, .kept").length), 0);
+  await press(cdp, "#runs .sort[data-sort='cost']");
+  await answered(cdp);
+  assert.match(await textOf(cdp, "ledger-note"), /^Runs 1 to 5 of 5, highest estimated cost first\. /);
+  await press(cdp, "#f-clear");
+  await answered(cdp);
+  assert.deepEqual((await tileOf(cdp)).map(([, micros]) => micros), [619450, 486300], "the newer service answered");
+  assert.match(await textOf(cdp, "ledger-note"), /^Runs 1 to 5 of 5, highest estimated cost at overage rates first\. /);
+  assert.deepEqual(live.asked(), ["page=1&source=branch", "page=1&source=branch&sort=cost", "page=1&sort=cost"]);
+  assert.deepEqual(live.wire.map((w) => w.rates), ["overage", "overage", "overage"]);
+  await clean(cdp, problems, logged, requests, live.allowed);
+});
+
+test("an overage estimate outside the service's closed shape is refused, and so is one that does not add up", async () => {
+  const REFUSAL = "This report's data did not match the expected format, so nothing is shown.";
+  const good = report(PRICED, {}, { mode: "private" });
+  const { all, last30, days } = good.summary;
+  assert.deepEqual(all.overage, { added: 133150, classes: [
+    { class: "namespace-linux-amd64-2x4", usd_micros_per_minute: 3000, realized_ms: 789001, usd_micros: 39450 }, { class: "namespace-linux-amd64-8x16", usd_micros_per_minute: 12000, realized_ms: 1800000, usd_micros: 360000 },
+  ] });
+  assert.deepEqual(last30.overage, all.overage);
+  assert.deepEqual(days.map((d) => d.totals.overage?.added ?? null), [12400, 120000, null, null, 750]);
+  const both = (s, fn) => { fn(s.all.overage); fn(s.last30.overage); };
+  for (const [name, fn] of Object.entries({
+    "null in its place": (s) => { s.all.overage = null; },
+    "a key of its own": (s) => { s.all.overage.rate = 3000; },
+    "no sizes": (s) => { both(s, (o) => { o.classes = []; o.added = 0; }); },
+    "a size left out": (s) => { both(s, (o) => { o.classes.pop(); o.added = 13150; }); },
+    "one of GitHub's sizes": (s) => { both(s, (o) => o.classes.unshift({ ...s.all.classes[0] })); },
+    "the prepaid rate": (s) => { both(s, (o) => { o.classes[0].usd_micros_per_minute = 2000; }); },
+    "another time for a size": (s) => { both(s, (o) => { o.classes[0].realized_ms += 1; }); },
+    "an amount rounded up": (s) => { both(s, (o) => { o.classes[0].usd_micros += 1; o.added += 1; }); },
+    "an amount under the published one": (s) => { both(s, (o) => { o.classes[0].usd_micros = 26299; o.added = 119999; }); },
+    "more added than its sizes come to": (s) => { both(s, (o) => { o.added += 1; }); },
+    "a last 30 days without it": (s) => { delete s.last30.overage; },
+    "a day without it": (s) => { delete s.days[0].totals.overage; },
+    "a day with it and no Namespace time": (s) => { s.days[2].totals.overage = { added: 0, classes: [] }; },
+    "a line that adds more than the whole report": (s) => { s.by_source[0].overage_added = s.all.overage.added + 1; },
+    "a line that adds less than nothing": (s) => { s.by_source[0].overage_added = -1; },
+    "a line with part of a millionth": (s) => { s.by_source[0].overage_added = 0.5; },
+    "a line with null": (s) => { s.by_source[0].overage_added = null; },
+    "a line of a report that has none": (s) => { for (const t of [s.all, s.last30, ...s.days.map((d) => d.totals)]) delete t.overage; },
+  })) {
+    const copy = structuredClone(good);
+    fn(copy.summary);
+    const { cdp, problems } = await open(mirror(copy));
+    assert.deepEqual(problems, [], name);
+    assert.equal(await textOf(cdp, "main"), REFUSAL, name);
+  }
+  // Untouched it is drawn, and so is the same report from a service that says nothing of overage anywhere.
+  for (const [body, figures] of [[good, [619450, 486300]], [reportBackend({ repo: REPO, mode: "private", rows: PRICED, now: NOW_S }).view({}, false), [486300]]]) {
+    const { cdp } = await open(mirror(body));
+    assert.deepEqual((await tileOf(cdp)).map(([, micros]) => micros), figures);
+  }
+});
+
+test("two estimates fit every screen, each figure under the one before it", async () => {
+  for (const [name, view, wide, dark] of [
+    ["priced", DESKTOP], ["priced", { width: 1001, height: 900, mobile: false }], ["priced", { width: 768, height: 1024, mobile: false }, true], ["priced", MOBILE], ["priced", SMALL, true, true],
+    ["history", MOBILE], ["history", SMALL, true], ["pricedRun", DESKTOP], ["pricedRun", MOBILE], ["pricedRun", SMALL, true, true],
+  ]) {
+    const { cdp, problems, logged, requests } = await open(pages[name], ADDRESS[name] ?? HISTORY, view, { dark });
+    if (wide) await wideFaces(cdp);
+    const label = `${name} at ${view.width}${wide ? " in wide faces" : ""}`;
+    assert.equal((await tileOf(cdp)).length, 2, label);
+    const o = await overflow(cdp);
+    assert.ok(o.page <= o.vw, `${label}: the page scrolls sideways: ${o.page} > ${o.vw}; ${o.out.join("; ")}`);
+    assert.deepEqual(o.out, [], `${label}: elements leave the screen`);
+    assert.deepEqual(await spill(cdp, "#cost-tile .at, #cost-tile .unit, #pricing-note, .sum-table .calc, .sum-table .sub, .rate-table th, .more-note, #tally dt, #tally .why"), [], `${label}: words leave their box`);
+    const fit = await run(cdp, () => {
+      const shown = (s, host = document) => [...host.querySelectorAll(s)].filter((n) => n.getClientRects().length);
+      const right = (n) => Math.round(n.getBoundingClientRect().right * 2) / 2;
+      // The figures of one cell or column that do not end where the others do.
+      const ragged = (list) => (new Set(list.map(right)).size > 1 ? list.map((n) => `${n.textContent} ${right(n)}`) : []);
+      const cells = shown(".c-cost, .facts dd").filter((c) => c.querySelector(".over")).flatMap((c) => ragged(shown(".num", c)));
+      const columns = [".at-overage", ".at-prepaid"].flatMap((c) => ragged(shown(`.sum-table ${c} :is(.num, .na)`)));
+      // Words of neighbouring cells that run into each other.
+      const met = [...document.querySelectorAll(".sum-table tbody tr, .sum-table tfoot tr, .rate-table tr")].flatMap((tr) => {
+        const words = [...tr.cells].filter((c) => c.getClientRects().length && !c.closest(".sum-table.two thead")).map((c) => { const r = document.createRange(); r.selectNodeContents(c); return [c, [...r.getClientRects()].filter((b) => b.width > 1)]; });
+        return words.flatMap(([a, p], i) => words.slice(i + 1).filter(([, q]) => p.some((x) => q.some((y) => x.left < y.right - 0.5 && y.left < x.right - 0.5 && x.top < y.bottom - 0.5 && y.top < x.bottom - 0.5))).map(([b]) => `${a.textContent.slice(0, 24)} / ${b.textContent.slice(0, 24)}`));
+      });
+      const small = shown("#cost-tile *, #pricing *, .over *, .pre *, .kept").filter((n) => !n.closest("svg, .vh, thead") && n.childElementCount === 0 && n.textContent.trim() && parseFloat(getComputedStyle(n).fontSize) < 12).map((n) => n.textContent);
+      const [first, second] = shown("#cost-tile .figure [data-micros]").map((n) => [n.getBoundingClientRect(), parseFloat(getComputedStyle(n).fontSize)]);
+      return { cells, columns, met, small, led: first[0].bottom <= second[0].top + 1 && first[1] > second[1] * 1.25 };
+    });
+    assert.deepEqual(fit, { cells: [], columns: [], met: [], small: [], led: true }, label);
+    await clean(cdp, problems, logged, requests);
+    await shotOf(cdp, `overage-${name}-${view.width}${wide ? "-wide" : ""}-top`, "#top");
+    await shotOf(cdp, `overage-${name}-${view.width}${wide ? "-wide" : ""}-cost`, "#pricing");
+  }
+});
+
+test("every report's tab has the Stoop icon, from the page itself", async () => {
+  for (const name of ["history", "private", "priced", "single", "empty"]) {
+    const { cdp, problems, logged, requests } = await open(pages[name], ADDRESS[name] ?? HISTORY);
+    const icon = await run(cdp, async () => {
+      const links = [...document.querySelectorAll("link")];
+      const image = new Image();
+      image.src = links[0].href;
+      await image.decode();
+      return { links: links.map((l) => [l.rel, l.type, l.getAttribute("sizes"), l.getAttribute("href")]), size: [image.naturalWidth, image.naturalHeight] };
+    });
+    assert.deepEqual(icon, { links: [["icon", "image/png", "32x32", ICON]], size: [32, 32] }, name);
+    // Decoding it under the page's own policy breaks nothing, and asks for nothing.
+    await clean(cdp, problems, logged, requests);
+  }
 });
 
 test("a breakdown outside the service's closed shape is refused, as the service refuses it", async () => {

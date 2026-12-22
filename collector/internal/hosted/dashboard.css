@@ -221,6 +221,18 @@ button { cursor: pointer; }
 .unit { display: block; margin: 0.3rem 0 0; font-size: 0.875rem; line-height: 1.35; color: var(--soft); }
 .unit a { font-weight: 500; white-space: nowrap; }
 .meter { display: block; height: 4px; margin-top: 0.55rem; background: linear-gradient(90deg, var(--deep) var(--w, 0%), var(--none) var(--w, 0%)); }
+/* One estimate at two rates, where Namespace priced any of it: the overage figure leads, and the prepaid one stands
+   under a rule, smaller, with its rate beside it. The tile is taller for it, so the bars beside it grow to match. */
+.figure .at { font-size: 0.875rem; line-height: 1.35; }
+.two #cost-first { row-gap: 0; }
+.two #cost-first .at { flex: 1 1 100%; font-weight: 600; }
+.two #cost-figure { margin-top: 0.45rem; padding-top: 0.4rem; border-top: 1px solid var(--line); color: var(--soft); }
+.two #cost { font: 600 1.35rem/1.15 var(--display); font-variant-numeric: lining-nums tabular-nums; white-space: nowrap; }
+@media (min-width: 761px) {
+  .lead:has(.two) .compare-body { align-content: space-evenly; }
+  .lead:has(.two) .compare-bars .pair { gap: 0.8rem; }
+  .lead:has(.two) .compare-bars .pt { height: 2.1rem; }
+}
 .spark svg { display: block; width: 100%; height: 1.6rem; margin-top: 0.45rem; }
 .spark rect { fill: var(--post); }
 .attn { display: grid; gap: 0.1rem; margin: 0.4rem 0 0; padding: 0; list-style: none; font-size: 0.875rem; line-height: 1.35; }
@@ -348,15 +360,34 @@ main[data-asking] :is(.page-chart, .table-wrap, .empty), main[data-asking="all"]
 .split-table td .sub { white-space: nowrap; }
 .split-table .num, .split-table .dur { white-space: nowrap; }
 .split-table .shadowed { color: var(--shadow); }
+/* The same estimate in a cell: each figure behind the name of its rate, so all of them keep one right edge. */
+.over, .pre { display: flex; align-items: baseline; justify-content: flex-end; gap: 0 0.35rem; }
+.pre, .over .at { font-size: 0.8125rem; color: var(--soft); }
 .share { color: var(--soft); font-size: 0.8125rem; }
 .more-note { margin: 0.6rem 0 0; color: var(--soft); font-size: 0.875rem; max-width: 46em; }
 .drill { font-weight: 500; }
 
 /* How the cost adds up: the sum on one side, ruled off at its total, and the rates it used on the other. */
 .pricing-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 2.2rem 3rem; align-items: start; }
+.pricing-grid:has(.two) { grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); }
 .sum-table td.n:last-child, .rate-table td.n:last-child { min-width: 5.5rem; }
 .sum-table .calc { font: 400 0.8125rem/1.7 var(--mono); font-variant-numeric: tabular-nums; color: var(--soft); }
 .sum-table tfoot :is(th, td) { border-top: 2px solid var(--ink); border-bottom: 0; font-weight: 600; }
+/* A column for each of Namespace's rates, each with its amounts over how they were made, down to a total of its own.
+   The overage one has a ground of its own, so it is the one that is read first and the two never run together. */
+.sum-table.two thead th { vertical-align: bottom; }
+.sum-table.two thead span { display: block; }
+.sum-table.two .calc { display: block; line-height: 1.45; }
+.sum-table.two :is(.at-overage, .at-prepaid) { padding-left: 0.6rem; }
+.sum-table.two .at-overage { background: color-mix(in srgb, var(--haze) 45%, transparent); }
+.sum-table.two th.at-overage { color: var(--ink); }
+.sum-table.two td.at-prepaid { color: var(--soft); }
+/* Two sheets with the same columns, since a rate goes by plan at one vendor and by repository at the other. */
+.rate-table { table-layout: fixed; }
+.rate-table th:first-child { width: 50%; }
+.rate-table th:nth-child(2) { width: 26.5%; }
+.rate-table thead th, .rate-table thead th.n { white-space: normal; vertical-align: bottom; }
+.sheet .more-note + .rate-table { margin-top: 1.4rem; }
 .rate-table td { font-family: var(--mono); font-size: 0.875rem; font-variant-numeric: tabular-nums; }
 .rate-table :is(tbody th, tbody td) { padding-top: 0.4rem; padding-bottom: 0.4rem; }
 .rate-table tbody + tbody tr:first-child :is(th, td) { border-top: 1px solid var(--rule); }
@@ -447,6 +478,8 @@ main[data-asking] :is(.page-chart, .table-wrap, .empty), main[data-asking="all"]
 #runs .c-run .sub { white-space: nowrap; }
 #runs .c-saved { min-width: 6.5rem; }
 #runs .c-cost { min-width: 6rem; }
+/* Two estimates take a wider column, which the evidence beside them, words that wrap, makes room for. */
+@media (min-width: 761px) { #runs.two:not(.tiers) .c-gaps { min-width: 9rem; } }
 #runs .c-gaps { min-width: 10rem; }
 #runs .c-source { min-width: 12rem; }
 /* Where each part of a run stands when a narrower screen sets it on lines of its own. A table takes no notice. */
@@ -590,8 +623,14 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
   #runs.tiers > * > tr > .c-run { padding-left: 1.55rem; }
   #runs.tiers > tbody > tr > .c-cmp { align-self: start; }
   #runs.tiers .c-cost .na, #runs.tiers .c-saved .na, #runs.tiers .res-mark, #runs.tiers .gapnote { white-space: normal; }
+  /* Two estimates need more of that width, and where there is still too little the name of a rate goes above its figure. */
+  #runs.two.tiers > thead > tr, #runs.two.tiers > tbody > tr.run { grid-template-columns: 10.25rem minmax(0, 1.5fr) minmax(0, 0.95fr) minmax(0, 1.05fr) minmax(0, 0.95fr); }
+  #runs.tiers :is(.over, .pre) { flex-wrap: wrap; }
   #runs.tiers .duo { min-width: 0; }
 }
+
+/* Four columns need more room than two tables side by side leave them here. */
+@media (max-width: 1100px) { .pricing-grid:has(.two) { grid-template-columns: minmax(0, 1fr); } }
 
 @media (max-width: 1000px) {
   .charts { grid-template-columns: minmax(0, 1fr); }
@@ -631,6 +670,14 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
   .tile .unit { grid-area: note; margin-top: 0.1rem; font-size: 0.8125rem; }
   .attn { grid-area: list; margin-top: 0.3rem; font-size: 0.8125rem; }
   .meter { grid-area: meter; margin-top: 0.45rem; }
+  /* Two estimates are two lines: the rate on the left and its figure on the right. */
+  .t-cost.two { grid-template-areas: "k k" "first first" "second second" "note note" "meter meter"; }
+  .t-cost.two .figure { flex-flow: row-reverse nowrap; justify-content: space-between; justify-self: stretch; }
+  .t-cost.two .at { font-size: 0.8125rem; }
+  .two #cost-first { grid-area: first; }
+  .two #cost-first .at { flex: 0 1 auto; }
+  .two #cost-figure { grid-area: second; margin-top: 0.2rem; padding-top: 0.25rem; }
+  .t-cost.two .unit { margin-top: 0.35rem; }
   .spark { display: none; }
   .big { font-size: 1.9rem; }
   .big.word { font-size: 1.3rem; }
@@ -661,8 +708,23 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
   /* Fallback faces run wider than the ones the page names, so on a narrow screen the headings and
      the lines under each figure wrap between words; a duration itself never breaks. */
   .split-table thead th, .split-table .n, .split-table td .sub { white-space: normal; }
+  /* Where a cell has no room for both, the name of a rate goes above its figure. */
+  .over, .pre { flex-wrap: wrap; }
+  .rate-table th:first-child { width: 40%; }
+  .rate-table th:nth-child(2) { width: 30%; }
   .split-table td.n:last-child, .split-table td.c-cost { min-width: 0; }
   .split-table thead th, .split-table :is(tbody, tfoot) :is(th, td) { padding-right: 0.45rem; }
+  /* The sum has no room for two columns of amounts, so each rate is a line under its runner: the rate, how, how much. */
+  .sum-table.two, .sum-table.two :is(caption, tbody, tfoot) { display: block; }
+  .sum-table.two thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .sum-table.two tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.1rem 0.8rem; padding: 0.6rem 0; border-top: 1px solid var(--line); }
+  .sum-table.two tbody tr:first-child, .sum-table.two tfoot tr { border-top: 2px solid var(--ink); }
+  .sum-table.two :is(tbody, tfoot) :is(th, td) { min-width: 0; padding: 0; border: 0; }
+  .sum-table.two .rate { grid-column: 1 / -1; display: grid; grid-template-columns: 4.2rem minmax(0, 1fr) auto; align-items: baseline; gap: 0 0.5rem; background: none; }
+  .sum-table.two .rate .calc { grid-column: 2; grid-row: 1; text-align: left; }
+  .sum-table.two .rate :is(.num, .na) { grid-column: 3; }
+  /* A line that is the same at both rates needs saying once, and one with no rate needs no name for it. */
+  .sum-table.two .same .at-prepaid, .sum-table.two .unpriced .m-label { display: none; }
   .ledger-head { gap: 0.6rem; }
   .ledger-note { flex-basis: 100%; }
   /* The two steps at the edges, where a thumb is, and the place between them. */

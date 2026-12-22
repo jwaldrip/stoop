@@ -44,6 +44,22 @@ func TestParseReportQuery(t *testing.T) {
 			t.Errorf("accepted invalid search header %q", search)
 		}
 	}
+	r.Header.Del("X-Stoop-Search")
+	r.Header.Set("X-Stoop-Rates", "overage")
+	q, err := parseReportQuery(r)
+	if err != nil || !q.Overage {
+		t.Fatalf("overage header: %+v, %v", q, err)
+	}
+	rawQuery, err := json.Marshal(q)
+	if err != nil || strings.Contains(string(rawQuery), "overage") {
+		t.Fatalf("query leaked overage flag on the wire: %s, %v", rawQuery, err)
+	}
+	for _, rates := range [][]string{{"overage", "overage"}, {"prepaid"}, {""}} {
+		r.Header["X-Stoop-Rates"] = rates
+		if _, err := parseReportQuery(r); err == nil {
+			t.Errorf("accepted invalid rates header %q", rates)
+		}
+	}
 }
 
 // A measured zero, with one command that ran in full. Individual tests
@@ -348,5 +364,287 @@ func TestReportEmptyResultIsOnePageWithoutMeasurements(t *testing.T) {
 		if totals["first"] != nil || totals["last"] != nil || !reflect.DeepEqual(totals["classes"], []any{}) || totals["measured"] != float64(0) {
 			t.Errorf("%s should not manufacture a timestamp, measurement or class: %+v", name, totals)
 		}
+	}
+}
+
+func breakdownRecord(id, started int64, mode string, classes ...RateClass) RunRecord {
+	r := rollupRecord(id, started)
+	r.Mode = mode
+	var ms, usd int64
+	for _, c := range classes {
+		ms += c.RealizedMS
+		usd += c.USDMicros
+	}
+	r.Savings = Savings{RealizedMS: ms, PostLaunchMS: ms}
+	r.Totals = Totals{Jobs: 1, Tracked: 1, Commands: 1, Skipped: 1}
+	r.Comparison = &Comparison{WithoutMS: ms, Matched: 1}
+	r.Cost = &Cost{Rates: "stoop-rates/2", PricedMS: ms, USDMicros: usd}
+	r.Breakdown = &Breakdown{Jobs: JobOutcomes{Stooped: 1}, Classes: classes}
+	return r
+}
+
+func TestReportOverageSubMinuteFloorsAndKnownSizes(t *testing.T) {
+	now := time.Unix(1800, 0)
+	// Two separate 50 ms attempts on 2x4: prepaid floors are 1 + 1 = 2,
+	// overage floors are 2 + 2 = 4 (not 3 from 2*1.5, not 5 from floor(100*3000/60000)).
+	a := breakdownRecord(1, 1001, "private", RateClass{Class: "namespace-linux-amd64-2x4", USDMicrosPerMinute: 2000, RealizedMS: 50, USDMicros: 1})
+	b := breakdownRecord(2, 1002, "private", RateClass{Class: "namespace-linux-amd64-2x4", USDMicrosPerMinute: 2000, RealizedMS: 50, USDMicros: 1})
+	records := []RunRecord{a, b}
+
+	off, _, _, _ := summarize(records, nil, reportQuery{}, now)
+	if off.All.USD != 2 || off.All.Overage != nil || off.Last30.Overage != nil || off.Days[0].Totals.Overage != nil || off.BySource[0].OverageAdded != nil {
+		t.Fatalf("overage disabled should omit extensions: %+v", off)
+	}
+	rawOff, err := json.Marshal(off)
+	if err != nil || strings.Contains(string(rawOff), "overage") {
+		t.Fatalf("disabled wire leaked overage keys: %s, %v", rawOff, err)
+	}
+
+	on, _, _, _ := summarize(records, nil, reportQuery{Overage: true}, now)
+	wantOverage := &reportOverage{
+		Added: 2,
+		Classes: []RateClass{
+			{Class: "namespace-linux-amd64-2x4", USDMicrosPerMinute: 3000, RealizedMS: 100, USDMicros: 4},
+		},
+	}
+	if on.All.USD != 2 || !reflect.DeepEqual(on.All.Overage, wantOverage) ||
+		!reflect.DeepEqual(on.Last30.Overage, wantOverage) ||
+		!reflect.DeepEqual(on.Days[0].Totals.Overage, wantOverage) ||
+		on.BySource[0].OverageAdded == nil || *on.BySource[0].OverageAdded != 2 {
+		t.Fatalf("sub-minute floors wrong: all=%+v last30=%+v day=%+v group=%+v", on.All, on.Last30, on.Days[0].Totals, on.BySource[0])
+	}
+
+	// All three Namespace sizes plus a zero-diff row (10 ms -> 0 prepaid, 0 overage)
+	// still carry the extension because an applicable Namespace row exists.
+	allSizes := []RunRecord{
+		breakdownRecord(3, 1003, "private",
+			RateClass{Class: "namespace-linux-amd64-2x4", USDMicrosPerMinute: 2000, RealizedMS: 10, USDMicros: 0},
+			RateClass{Class: "namespace-linux-amd64-4x8", USDMicrosPerMinute: 4000, RealizedMS: 720000, USDMicros: 48000},
+			RateClass{Class: "namespace-linux-amd64-8x16", USDMicrosPerMinute: 8000, RealizedMS: 1800000, USDMicros: 240000},
+		),
+	}
+	s, _, _, _ := summarize(allSizes, nil, reportQuery{Overage: true}, now)
+	wantAllSizes := &reportOverage{
+		Added: 144000,
+		Classes: []RateClass{
+			{Class: "namespace-linux-amd64-2x4", USDMicrosPerMinute: 3000, RealizedMS: 10, USDMicros: 0},
+			{Class: "namespace-linux-amd64-4x8", USDMicrosPerMinute: 6000, RealizedMS: 720000, USDMicros: 72000},
+			{Class: "namespace-linux-amd64-8x16", USDMicrosPerMinute: 12000, RealizedMS: 1800000, USDMicros: 360000},
+		},
+	}
+	if s.All.USD != 288000 || !reflect.DeepEqual(s.All.Overage, wantAllSizes) {
+		t.Fatalf("all namespace sizes: %+v", s.All.Overage)
+	}
+	zeroOnly := []RunRecord{
+		breakdownRecord(4, 1004, "private", RateClass{Class: "namespace-linux-amd64-2x4", USDMicrosPerMinute: 2000, RealizedMS: 10, USDMicros: 0}),
+	}
+	z, _, _, _ := summarize(zeroOnly, nil, reportQuery{Overage: true}, now)
+	rawZero, err := json.Marshal(z)
+	if err != nil || z.All.Overage == nil || z.All.Overage.Added != 0 || z.BySource[0].OverageAdded == nil || *z.BySource[0].OverageAdded != 0 ||
+		!strings.Contains(string(rawZero), `"overage_added":0`) {
+		t.Fatalf("zero-diff applicable row must retain zero extension: %s, %v", rawZero, err)
+	}
+}
+
+func TestReportOveragePrivatePublicMixedLumpUnknownAndGroups(t *testing.T) {
+	now := time.Unix(40*86400+1800, 0)
+	pr1, pr2 := int64(41), int64(42)
+
+	// Public repo: GitHub runners are 0 and omitted from overage.classes; Namespace runners still reprice.
+	pubGitHubOnly := breakdownRecord(1, now.Unix()-100, "public", RateClass{Class: "github-linux-x64", USDMicrosPerMinute: 0, RealizedMS: 600000, USDMicros: 0})
+	sPubOnly, _, _, _ := summarize([]RunRecord{pubGitHubOnly}, nil, reportQuery{Overage: true}, now)
+	if sPubOnly.All.Overage != nil || sPubOnly.BySource[0].OverageAdded != nil {
+		t.Fatalf("public GitHub-only repo must omit overage: %+v", sPubOnly)
+	}
+	pubMixed := breakdownRecord(2, now.Unix()-100, "public",
+		RateClass{Class: "github-linux-x64", USDMicrosPerMinute: 0, RealizedMS: 600000, USDMicros: 0},
+		RateClass{Class: "namespace-linux-amd64-2x4", USDMicrosPerMinute: 2000, RealizedMS: 744000, USDMicros: 24800},
+	)
+	sPubMixed, _, _, _ := summarize([]RunRecord{pubMixed}, nil, reportQuery{Overage: true}, now)
+	if sPubMixed.All.USD != 24800 || sPubMixed.All.Overage == nil || sPubMixed.All.Overage.Added != 12400 ||
+		len(sPubMixed.All.Overage.Classes) != 1 || sPubMixed.All.Overage.Classes[0].Class != "namespace-linux-amd64-2x4" {
+		t.Fatalf("public mixed repo: %+v", sPubMixed.All)
+	}
+
+	// Private repo: PRICED composition plus older/unpaired/v1/legacy runs and distinct last30/day/group scopes.
+	// Older run (>30 days ago) with Namespace; today's runs are GitHub-only so last30 omits overage.
+	oldNS := breakdownRecord(10, 1000, "private",
+		RateClass{Class: "namespace-linux-amd64-2x4", USDMicrosPerMinute: 2000, RealizedMS: 744000, USDMicros: 24800},
+	)
+	oldNS.Run.RefKind, oldNS.Run.WorkflowID, oldNS.Run.PRNumber = "pull_request", 101, &pr1
+
+	oldNS2 := breakdownRecord(11, 1001, "private",
+		RateClass{Class: "github-linux-x64", USDMicrosPerMinute: 6000, RealizedMS: 1800000, USDMicros: 180000},
+		RateClass{Class: "namespace-linux-amd64-8x16", USDMicrosPerMinute: 8000, RealizedMS: 1800000, USDMicros: 240000},
+	)
+	oldNS2.Run.RefKind, oldNS2.Run.WorkflowID, oldNS2.Run.PRNumber = "pull_request", 101, &pr1
+
+	oldNS3 := breakdownRecord(12, 1002, "private",
+		RateClass{Class: "namespace-linux-amd64-2x4", USDMicrosPerMinute: 2000, RealizedMS: 45001, USDMicros: 1500},
+	)
+	oldNS3.Run.RefKind, oldNS3.Run.WorkflowID = "branch", 102
+
+	// Today's runs: private GitHub-only (in PR #42 alongside a Namespace 4x8 on day 1, wait - put today's PR #42 GitHub only
+	// and check last30 omits overage, while another PR on day 1 tests mixed PR).
+	todayGH := breakdownRecord(13, now.Unix()-60, "private",
+		RateClass{Class: "github-linux-x64", USDMicrosPerMinute: 6000, RealizedMS: 600000, USDMicros: 60000},
+	)
+	todayGH.Run.RefKind, todayGH.Run.WorkflowID, todayGH.Run.PRNumber = "merge_queue", 103, &pr2
+
+	// Legacy stoop-rates/1 lump on day 0 (retained, never repriced).
+	lump := rollupRecord(14, 1003)
+	lump.Savings = Savings{RealizedMS: 600000, PlannerMS: 600000}
+	lump.Comparison = &Comparison{WithoutMS: 600000, Matched: 1}
+	lump.Cost = &Cost{Rates: "stoop-rates/1", PricedMS: 600000, USDMicros: 40000}
+	lump.Run.RefKind, lump.Run.WorkflowID = "branch", 102
+
+	// Measured stoop-rates/2 with unpriced time only.
+	unpriced := breakdownRecord(15, 1004, "private")
+	unpriced.Savings = Savings{RealizedMS: 120000, PostLaunchMS: 120000}
+	unpriced.Comparison = &Comparison{WithoutMS: 120000, Matched: 1}
+	unpriced.Cost = &Cost{Rates: "stoop-rates/2", UnpricedMS: 120000}
+	unpriced.Breakdown = &Breakdown{Jobs: JobOutcomes{Stooped: 1}}
+	unpriced.Run.RefKind, unpriced.Run.WorkflowID = "branch", 102
+
+	// V1, unmeasured (Comparison == nil), and unpaired (Matched == 0) must not alter overage.
+	v1 := rollupRecord(16, 1005)
+	v1.V, v1.Cost, v1.Comparison = 1, nil, nil
+	unmeasured := breakdownRecord(17, 1006, "private", RateClass{Class: "namespace-linux-amd64-2x4", USDMicrosPerMinute: 2000, RealizedMS: 60000, USDMicros: 2000})
+	unmeasured.Comparison = nil
+	unpaired := breakdownRecord(18, 1007, "private", RateClass{Class: "namespace-linux-amd64-2x4", USDMicrosPerMinute: 2000, RealizedMS: 60000, USDMicros: 2000})
+	unpaired.Comparison = &Comparison{Unmatched: 1}
+
+	b1, b2 := "feat/ns", "feat/other"
+	live := map[string]labels{
+		"12/1": {Branch: &b1},
+		"14/1": {Branch: &b2},
+		"15/1": {Branch: &b2},
+	}
+	records := []RunRecord{oldNS, oldNS2, oldNS3, todayGH, lump, unpriced, v1, unmeasured, unpaired}
+	s, _, _, _ := summarize(records, live, reportQuery{Overage: true}, now)
+
+	// Prepaid USD: 24800 + 420000 + 1500 + 60000 + 40000 = 546300; added = 12400 + 120000 + 750 = 133150.
+	wantAll := &reportOverage{
+		Added: 133150,
+		Classes: []RateClass{
+			{Class: "namespace-linux-amd64-2x4", USDMicrosPerMinute: 3000, RealizedMS: 789001, USDMicros: 39450},
+			{Class: "namespace-linux-amd64-8x16", USDMicrosPerMinute: 12000, RealizedMS: 1800000, USDMicros: 360000},
+		},
+	}
+	if s.All.USD != 546300 || s.All.LegacyUSDMicros != 40000 || !reflect.DeepEqual(s.All.Overage, wantAll) {
+		t.Fatalf("mixed all totals: usd=%d legacy=%d overage=%+v", s.All.USD, s.All.LegacyUSDMicros, s.All.Overage)
+	}
+	if s.Last30.Runs != 1 || s.Last30.USD != 60000 || s.Last30.Overage != nil {
+		t.Fatalf("last30 with only GitHub runs must omit overage: %+v", s.Last30)
+	}
+	if len(s.Days) != 2 || !reflect.DeepEqual(s.Days[0].Totals.Overage, wantAll) || s.Days[1].Totals.Overage != nil {
+		t.Fatalf("day scopes wrong: day0=%+v day1=%+v", s.Days[0].Totals.Overage, s.Days[1].Totals.Overage)
+	}
+
+	groupByKey := func(list []*reportGroup) map[string]*reportGroup {
+		out := make(map[string]*reportGroup, len(list))
+		for _, g := range list {
+			out[g.Key] = g
+		}
+		return out
+	}
+	src := groupByKey(s.BySource)
+	wf := groupByKey(s.ByWorkflow)
+	prs := groupByKey(s.ByPR)
+	br := groupByKey(s.ByBranch)
+	if *src["pull_request"].OverageAdded != 132400 || *src["branch"].OverageAdded != 750 || src["merge_queue"].OverageAdded != nil {
+		t.Fatalf("by_source overage_added: %+v", src)
+	}
+	if *wf["101"].OverageAdded != 132400 || *wf["102"].OverageAdded != 750 || wf["103"].OverageAdded != nil {
+		t.Fatalf("by_workflow overage_added: %+v", wf)
+	}
+	if *prs["41"].OverageAdded != 132400 || prs["42"].OverageAdded != nil {
+		t.Fatalf("by_pr overage_added: %+v", prs)
+	}
+	if *br["feat/ns"].OverageAdded != 750 || br["feat/other"].OverageAdded != nil {
+		t.Fatalf("by_branch overage_added: %+v", br)
+	}
+
+	// Single PR holding private GitHub x64 (10 min = 60,000) and Namespace 4x8 (12 min = 48,000 -> 72,000).
+	ghPR := breakdownRecord(21, 1010, "private", RateClass{Class: "github-linux-x64", USDMicrosPerMinute: 6000, RealizedMS: 600000, USDMicros: 60000})
+	nsPR := breakdownRecord(22, 1011, "private", RateClass{Class: "namespace-linux-amd64-4x8", USDMicrosPerMinute: 4000, RealizedMS: 720000, USDMicros: 48000})
+	ghPR.Run.RefKind, ghPR.Run.PRNumber = "pull_request", &pr1
+	nsPR.Run.RefKind, nsPR.Run.PRNumber = "pull_request", &pr1
+	sPR, _, _, _ := summarize([]RunRecord{ghPR, nsPR}, nil, reportQuery{Overage: true}, now)
+	if sPR.ByPR[0].USD != 108000 || sPR.ByPR[0].OverageAdded == nil || *sPR.ByPR[0].OverageAdded != 24000 {
+		t.Fatalf("PR holding GH + 4x8: %+v", sPR.ByPR[0])
+	}
+}
+
+func TestReportOverageCostSortAcrossPagesAndFilters(t *testing.T) {
+	now := time.Unix(1800, 0)
+	pr := int64(99)
+	// Core three from spec: lump 65,000; private GH x64 60,000; NS 4x8 48,000 (72,000 overage).
+	lump := rollupRecord(1, 1001)
+	lump.Run.RefKind, lump.Run.PRNumber = "pull_request", &pr
+	lump.Savings = Savings{RealizedMS: 650000, PlannerMS: 650000}
+	lump.Comparison = &Comparison{WithoutMS: 650000, Matched: 1}
+	lump.Cost = &Cost{Rates: "stoop-rates/1", PricedMS: 650000, USDMicros: 65000}
+
+	gh := breakdownRecord(2, 1002, "private", RateClass{Class: "github-linux-x64", USDMicrosPerMinute: 6000, RealizedMS: 600000, USDMicros: 60000})
+	gh.Run.RefKind, gh.Run.PRNumber = "pull_request", &pr
+
+	ns := breakdownRecord(3, 1003, "private", RateClass{Class: "namespace-linux-amd64-4x8", USDMicrosPerMinute: 4000, RealizedMS: 720000, USDMicros: 48000})
+	ns.Run.RefKind, ns.Run.PRNumber = "pull_request", &pr
+
+	// Add 20 more matching PR runs priced between 61,000 and 63,000 (at 61,100..63,000) plus 1 measured zero,
+	// 1 unpriced run, and 1 non-matching branch run with high cost to test filter + 2-page boundary.
+	records := []RunRecord{lump, gh, ns}
+	for i := int64(1); i <= 20; i++ {
+		r := breakdownRecord(100+i, 1100+i, "private", RateClass{
+			Class: "github-linux-x64", USDMicrosPerMinute: 6000, RealizedMS: (610 + i) * 1000, USDMicros: (610 + i) * 100,
+		})
+		r.Run.RefKind, r.Run.PRNumber = "pull_request", &pr
+		records = append(records, r)
+	}
+	zero := breakdownRecord(201, 1201, "public", RateClass{Class: "github-linux-x64", USDMicrosPerMinute: 0, RealizedMS: 60000, USDMicros: 0})
+	zero.Run.RefKind, zero.Run.PRNumber = "pull_request", &pr
+	unpriced := breakdownRecord(202, 1202, "private")
+	unpriced.Run.RefKind, unpriced.Run.PRNumber = "pull_request", &pr
+	unpriced.Savings = Savings{RealizedMS: 60000, PostLaunchMS: 60000}
+	unpriced.Comparison = &Comparison{WithoutMS: 60000, Matched: 1}
+	unpriced.Cost = &Cost{Rates: "stoop-rates/2", UnpricedMS: 60000}
+	unpriced.Breakdown = &Breakdown{Jobs: JobOutcomes{Stooped: 1}}
+	excluded := breakdownRecord(203, 1203, "private", RateClass{Class: "namespace-linux-amd64-8x16", USDMicrosPerMinute: 8000, RealizedMS: 6000000, USDMicros: 800000})
+	excluded.Run.RefKind = "branch"
+	records = append(records, zero, unpriced, excluded)
+
+	// Prepaid desc: lump(65k) is #1, 20 GH runs(63k..61.1k) are #2..#21 (GH #119..#101), so page 2 starts with 61.1k, gh(60k), ns(48k), zero(0), unpriced(-1).
+	qPre := reportQuery{Source: "pull_request", Sort: "cost", Dir: "desc", Page: 1}
+	_, p1Pre, _, pages := summarize(records, nil, qPre, now)
+	qPre.Page = 2
+	_, p2Pre, _, _ := summarize(records, nil, qPre, now)
+	if pages != 2 || p1Pre[0].Run.ID != 1 || p2Pre[0].Run.ID != 101 || p2Pre[1].Run.ID != 2 || p2Pre[2].Run.ID != 3 || p2Pre[3].Run.ID != 201 || p2Pre[4].Run.ID != 202 {
+		t.Fatalf("prepaid desc order across pages wrong: p1[0]=%d p2=%d,%d,%d,%d,%d", p1Pre[0].Run.ID, p2Pre[0].Run.ID, p2Pre[1].Run.ID, p2Pre[2].Run.ID, p2Pre[3].Run.ID, p2Pre[4].Run.ID)
+	}
+
+	// Overage desc: ns(72k) moves to #1 on page 1, lump(65k) is #2, pushing 61.1k + gh(60k) + zero + unpriced to page 2.
+	qOver := reportQuery{Source: "pull_request", Sort: "cost", Dir: "desc", Page: 1, Overage: true}
+	s1, p1Over, _, pagesOver := summarize(records, nil, qOver, now)
+	qOver.Page = 2
+	s2, p2Over, _, _ := summarize(records, nil, qOver, now)
+	if pagesOver != 2 || !reflect.DeepEqual(s1, s2) || p1Over[0].Run.ID != 3 || p1Over[1].Run.ID != 1 ||
+		p2Over[0].Run.ID != 102 || p2Over[1].Run.ID != 101 || p2Over[2].Run.ID != 2 || p2Over[3].Run.ID != 201 || p2Over[4].Run.ID != 202 {
+		t.Fatalf("overage desc across pages wrong: p1=%d,%d p2=%d,%d,%d,%d,%d", p1Over[0].Run.ID, p1Over[1].Run.ID, p2Over[0].Run.ID, p2Over[1].Run.ID, p2Over[2].Run.ID, p2Over[3].Run.ID, p2Over[4].Run.ID)
+	}
+	// Check immutable published rows: ns still has stored prepaid USD 48,000.
+	if p1Over[0].Cost.USDMicros != 48000 || ns.Cost.USDMicros != 48000 {
+		t.Fatalf("published row cost mutated: %+v", p1Over[0].Cost)
+	}
+
+	// Overage asc: unpriced(-1), zero(0), gh(60k), 20 GH runs(61.1k..63k) fill page 1 (20..23 -> wait: 1+1+1+17=20),
+	// leaving 62.8k, 62.9k, 63k, lump(65k), ns(72k) on page 2.
+	qAsc := reportQuery{Source: "pull_request", Sort: "cost", Dir: "asc", Page: 1, Overage: true}
+	_, p1Asc, _, _ := summarize(records, nil, qAsc, now)
+	qAsc.Page = 2
+	_, p2Asc, _, _ := summarize(records, nil, qAsc, now)
+	if p1Asc[0].Run.ID != 202 || p1Asc[1].Run.ID != 201 || p1Asc[2].Run.ID != 2 || p1Asc[3].Run.ID != 101 ||
+		p2Asc[3].Run.ID != 1 || p2Asc[4].Run.ID != 3 {
+		t.Fatalf("overage asc across pages wrong: p1=%d,%d,%d,%d p2=%d,%d", p1Asc[0].Run.ID, p1Asc[1].Run.ID, p1Asc[2].Run.ID, p1Asc[3].Run.ID, p2Asc[3].Run.ID, p2Asc[4].Run.ID)
 	}
 }

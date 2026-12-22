@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -126,6 +127,15 @@ func TestDashboardServesItsOwnPinnedPage(t *testing.T) {
 	fog, _ := dashboardFiles.ReadFile("dashboard-fog.webp")
 	if !strings.Contains(page, `src="data:image/webp;base64,`+base64.StdEncoding.EncodeToString(fog)+`"`) {
 		t.Error("the fog plate is not inlined")
+	}
+	// A tab without an icon of its own keeps GitHub's from the sign-in. This one is the site's own, inside the page.
+	icon, err := os.ReadFile(filepath.FromSlash("../../../assets/favicon-32.png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := `<link rel="icon" type="image/png" sizes="32x32" href="data:image/png;base64,` + base64.StdEncoding.EncodeToString(icon) + `">`
+	if strings.Count(page, link) != 1 || strings.Count(page, "<link") != 1 {
+		t.Error("the page does not have the Stoop icon as its one link element")
 	}
 	var got map[string]any
 	if err := json.Unmarshal([]byte(island), &got); err != nil {
@@ -287,6 +297,12 @@ func TestDashboardSourcesStayInsideTheirPolicy(t *testing.T) {
 	page, _ := dashboardFiles.ReadFile("dashboard.html")
 	js, _ := dashboardFiles.ReadFile("dashboard.js")
 	css, _ := dashboardFiles.ReadFile("dashboard.css")
+	// The tab icon is the one link element, and its address is only ever the token the presenter fills with the image.
+	icon := []byte(`<link rel="icon" type="image/png" sizes="32x32" href="` + dashboardToken + `ICON__">`)
+	if bytes.Count(page, icon) != 1 {
+		t.Fatal("template has no tab icon")
+	}
+	page = bytes.Replace(page, icon, nil, 1)
 	if m := regexp.MustCompile(`(?i)\son[a-z]+\s*=|\sstyle\s*=|javascript:|<link|<iframe|<object|<embed|<base`).Find(page); m != nil {
 		t.Fatalf("template carries %q", m)
 	}
@@ -434,6 +450,25 @@ func TestDashboardSaysNetOnlyOfTheBadgeReading(t *testing.T) {
 	}
 }
 
+// The page works out one attempt's overage itself and checks the service's, so its rates are the service's own: the
+// same runner sizes, each at the rate it is published at, and the Namespace ones at their overage rate too.
+func TestDashboardHoldsTheServicesRates(t *testing.T) {
+	js, _ := dashboardFiles.ReadFile("dashboard.js")
+	published, overage := map[string]int64{}, map[string]int64{}
+	for _, m := range regexp.MustCompile(`(?m)^    "([a-z0-9-]+)": \{ name: .*?rate: (\d+)(?:, overage: (\d+))? \},$`).FindAllStringSubmatch(string(js), -1) {
+		published[m[1]], _ = strconv.ParseInt(m[2], 10, 64)
+		if m[3] != "" {
+			overage[m[1]], _ = strconv.ParseInt(m[3], 10, 64)
+		}
+	}
+	if !reflect.DeepEqual(published, ratesV2) {
+		t.Errorf("the script's published rates are %v, not %v", published, ratesV2)
+	}
+	if !reflect.DeepEqual(overage, overageV2) {
+		t.Errorf("the script's overage rates are %v, not %v", overage, overageV2)
+	}
+}
+
 // The script checks a badge reading with the service's own rules (collector/internal/hosted/schema.go): the same
 // three keys and no others, the same last moment it may be read at, and whole numbers in the safe range, the
 // figure signed. Go cannot run the script, so this pins the facts it states; the browser test feeds the page every
@@ -572,7 +607,8 @@ func TestDashboardRenderFixtures(t *testing.T) {
 			Rows  []historyRow `json:"rows"`
 			Query struct {
 				reportQuery
-				Page int `json:"page"`
+				Page    int  `json:"page"`
+				Overage bool `json:"overage"`
 			} `json:"query"`
 		}
 		raw, err := os.ReadFile(input)
@@ -583,7 +619,7 @@ func TestDashboardRenderFixtures(t *testing.T) {
 			t.Fatal(err)
 		}
 		q := set.Query.reportQuery
-		q.Page = set.Query.Page
+		q.Page, q.Overage = set.Query.Page, set.Query.Overage
 		view := reportFixtureView(set.Rows, set.Repo, set.Mode, q, time.Unix(set.Now, 0))
 		body, err := json.Marshal(view)
 		if err != nil {
