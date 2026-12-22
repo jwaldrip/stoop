@@ -18,6 +18,7 @@
 
 <h2 id="shipped">Released in 0.21.27</h2>
 <p>Managed sharing needs a valid <code>scope</code>. The setup command catches missing or invalid literal scopes even when it cannot plan the job. The action warns when a scope expression produces an unusable name, and runs the checks locally.</p>
+<p>Pass and output relays now run outside the checkout. On macOS, a relay left in the project folder could prevent Stoop from tracing any later command in the job.</p>
 
 <h2 id="release-0-21-26">Released in 0.21.26</h2>
 <ul>

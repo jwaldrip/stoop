@@ -189,7 +189,10 @@ fn start(url: &OsStr, sealed: bool) -> Result<(), String> {
     };
     let executable = std::env::current_exe().map_err(|_| "cannot locate stoop")?;
     let mut command = Command::new(executable);
+    // The daemon outlives this step. Holding the checkout as its working
+    // directory would prevent the next macOS step from mounting the overlay.
     command
+        .current_dir("/")
         .args(["relay", "serve"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -219,6 +222,14 @@ fn start(url: &OsStr, sealed: bool) -> Result<(), String> {
             || key == "STOOP_SECRET_KEY"
         {
             command.env_remove(key);
+        } else if (key == "RUNNER_TEMP" || key == "STOOP_JOB_TEMP")
+            && std::path::Path::new(&value).is_relative()
+        {
+            // Resolve relative job paths before leaving the caller's directory.
+            command.env(
+                key,
+                std::path::absolute(value).map_err(|_| "invalid job temp")?,
+            );
         }
     }
     let mut child = command.spawn().map_err(|_| "cannot start relay")?;
