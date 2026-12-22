@@ -56,7 +56,9 @@ struct State {
     corrupt: Option<String>,
     publish_calls: usize,
     candidate_keys: Vec<String>,
+    reads_at_listing: Vec<usize>,
     blob_reads: Vec<String>,
+    contest_on_relist: Option<String>,
     throttle_continuation: usize,
     stall_discovery_blob: bool,
     find_probes: Vec<Vec<wire::Probe>>,
@@ -212,6 +214,16 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
     let mut state = state.lock().unwrap();
     if let wire::Request::Candidates { key, cursor } = &request {
         state.candidate_keys.push(key.clone());
+        if cursor.is_none() {
+            let reads = state.blob_reads.len();
+            state.reads_at_listing.push(reads);
+            // Let the watcher verify the winner, then veto it on the next live listing.
+            if !state.find_probes.is_empty() {
+                if let Some(signature) = state.contest_on_relist.take() {
+                    state.records.get_mut(&signature).unwrap().contested = true;
+                }
+            }
+        }
         if state.throttle_continuation > 0 {
             if cursor.is_none() {
                 // An empty first page is legal when its rows have expired.
@@ -997,9 +1009,14 @@ fn a_missing_or_replaced_level_above_a_protected_name_directory_is_never_reused(
             stderr(&hit)
         );
 
-        // Neither level is a real directory below which the leaf can be trusted. A missing parent, a
-        // missing leaf and a file in the parent's place are an absence. A link in the parent's place
-        // that leads to a leaf which really is there cannot be verified at all.
+        // The first mismatch wins. A recorded directory changes to a link. If the parent was
+        // not observed or only held as absent from Git, the protected leaf refuses that link.
+        let parent_link_reason = match inputs.iter().find(|input| input["path"] == "nest") {
+            Some(parent) if parent["id"] == "d" => CHANGED,
+            Some(parent) if parent["id"] == "a" && git => UNVERIFIED,
+            None => UNVERIFIED,
+            Some(parent) => panic!("unexpected parent observation: {parent}"),
+        };
         let no_parent = root("no-parent");
         let no_leaf = root("no-leaf");
         fs::create_dir(no_leaf.join("nest")).unwrap();
@@ -1013,7 +1030,7 @@ fn a_missing_or_replaced_level_above_a_protected_name_directory_is_never_reused(
             ("no parent", &no_parent, CHANGED),
             ("no leaf", &no_leaf, CHANGED),
             ("a file for a parent", &file_parent, CHANGED),
-            ("a link for a parent", &link_parent, UNVERIFIED),
+            ("a link for a parent", &link_parent, parent_link_reason),
         ] {
             let line = lookup_miss(consumer, &relay.path, script);
             assert!(line.ends_with(reason), "git={git} {state}: {line}");
@@ -1451,6 +1468,256 @@ fn slow_discovery_after_admission_runs_and_publishes_the_new_result() {
     let state = relay.state.lock().unwrap();
     assert_eq!(state.publish_calls, 2);
     assert!(state.uses.is_empty());
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn paused_lookup_advances_while_running_and_rechecks_a_late_older_pass() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    const ROWS: usize = 20;
+    fn foreground_scan(result: &Output) -> serde_json::Value {
+        let log = stderr(result);
+        assert!(result.status.success(), "{log}");
+        assert!(!log.contains("pass store unavailable"), "{log}");
+        assert!(!log.contains("lookup timed out"), "{log}");
+        serde_json::from_str(
+            log.lines()
+                .find_map(|line| line.strip_prefix("stoop: pass-lookup-v1 "))
+                .unwrap_or_else(|| panic!("missing foreground scan: {log}")),
+        )
+        .unwrap()
+    }
+
+    fn assert_paused(result: &Output) {
+        let scan = foreground_scan(result);
+        assert_eq!(scan["outcome"], "paused", "{scan}");
+        assert_eq!(scan["rows"], ROWS, "{scan}");
+        assert_eq!(scan["proof_downloads"], 16, "{scan}");
+        assert_eq!(scan["unread"], ROWS - 16, "{scan}");
+        assert!(scan["check_ms"].is_u64(), "{scan}");
+    }
+
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let script = temp.0.join("step.sh");
+    fs::write(
+        &script,
+        r#"read -r branch < input
+cat "part-$branch" >/dev/null
+read -r -t 60 gate < ../gate || exit 73
+printf '%s' "$gate"
+"#,
+    )
+    .unwrap();
+    let job = |name: &str, branch: &str| {
+        let root = workspace(&temp.0, name);
+        fs::write(root.join("input"), format!("{branch}\n")).unwrap();
+        fs::write(root.join(format!("part-{branch}")), "data").unwrap();
+        let mut job = shell_command(&root, &relay.path, &script, "checks", "{}");
+        job.env_remove("STOOP_NO_OUTPUTS")
+            .env("GITHUB_ACTIONS", "true")
+            .env("STOOP_LOOKUP_TIMEOUT", "30s")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        job
+    };
+
+    // Each run reads a distinct path list. Hold its row out of the index while
+    // recording the others so setup does not itself scan a growing history.
+    fs::write(temp.0.join("gate"), "ran\n").unwrap();
+    let mut history = Vec::new();
+    let mut launch = String::new();
+    for i in 0..ROWS {
+        let branch = format!("old-{i}");
+        let mut producer = job(&branch, &branch);
+        if i == 0 {
+            // Discover the actual launcher under this test run's tier selection. Debug
+            // disables peer stopping, so use it only on the first history producer.
+            producer.env("STOOP_DEBUG", "1");
+        }
+        let result = producer.output().unwrap();
+        recorded(&result);
+        if i == 0 {
+            launch = stderr(&result);
+        }
+        let mut state = relay.state.lock().unwrap();
+        let (signature, mut row) = state.records.drain().next().expect("published row");
+        row.origin.run_id = (100 - i).to_string();
+        history.push((signature, row));
+    }
+    let hashes: Vec<_> = history
+        .iter()
+        .map(|(_, row)| row.envelope.proof_hash.clone())
+        .collect();
+    relay.state.lock().unwrap().records.extend(history);
+
+    // A host-only lookup cannot hand off. It must find the oldest recording before
+    // launch even on a runner where the default launcher can stop a command.
+    fs::write(temp.0.join("gate"), "unexpected launch\n").unwrap();
+    let deep = job("host-only", &format!("old-{}", ROWS - 1))
+        .env("STOOP_OVERLAY_TIERS", "fuse-host")
+        .output()
+        .unwrap();
+    let scan = foreground_scan(&deep);
+    assert_eq!(scan["outcome"], "hit", "{scan}");
+    assert_eq!(scan["rows"], ROWS, "{scan}");
+    assert_eq!(scan["proof_downloads"], ROWS, "{scan}");
+    assert!(stderr(&deep).contains("stoop: skip"), "{deep:?}");
+    assert!(!stderr(&deep).contains("stoop: exited early"), "{deep:?}");
+    assert_eq!(deep.stdout, b"ran", "{deep:?}");
+    assert!(relay.state.lock().unwrap().blob_reads.starts_with(&hashes));
+
+    // Only the namespace launchers register a stopper. An unknown or missing
+    // launch diagnostic must not silently drop the watcher assertions.
+    let tier = launch.lines().rev().find_map(|line| {
+        line.strip_prefix("stoop: overlay frontend=")?
+            .split_once(" tier=")
+            .map(|(_, tier)| tier)
+    });
+    let tier = match tier {
+        _ if launch.contains("recording with the ptrace tracer instead") => {
+            eprintln!("ptrace fallback: checked foreground lookup only");
+            return;
+        }
+        Some("fuse-host") => {
+            eprintln!("fuse-host: checked foreground lookup only");
+            return;
+        }
+        Some(tier @ ("fuse-userns" | "fuse-sudo" | "nfs-sudo")) => tier,
+        _ => panic!("unknown launcher: {launch}"),
+    };
+    let start = |name: &str| {
+        {
+            let mut state = relay.state.lock().unwrap();
+            state.blob_reads.clear();
+            state.reads_at_listing.clear();
+            state.find_probes.clear();
+        }
+        let mut job = job(&format!("{name}/checkout"), "current");
+        job.env("STOOP_OVERLAY_TIERS", tier);
+        let path = temp.0.join(name).join("gate");
+        let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let mut child = job.spawn().unwrap();
+        // A writer can connect only once the command has read both inputs.
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+            {
+                Ok(writer) => return (child, writer),
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {}
+                Err(e) => panic!("open gate: {e}"),
+            }
+            if child.try_wait().unwrap().is_some() || Instant::now() >= end {
+                let _ = child.kill();
+                panic!("command never reached gate: {:?}", child.wait_with_output());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    // Keep a true miss silent through two watcher reads, then finish normally.
+    let (mut child, mut writer) = start("miss");
+    let end = Instant::now() + Duration::from_secs(20);
+    while relay.state.lock().unwrap().blob_reads.len() < 18 {
+        if child.try_wait().unwrap().is_some() || Instant::now() >= end {
+            drop(writer);
+            panic!("watcher made no progress: {:?}", child.wait_with_output());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    writer.write_all(b"ran\n").unwrap();
+    let result = child.wait_with_output().unwrap();
+    recorded(&result);
+    assert_paused(&result);
+    assert!(!stderr(&result).contains("stoop: pass-missed-v1 "));
+    let mut winner = {
+        let mut state = relay.state.lock().unwrap();
+        assert!(
+            state.reads_at_listing.starts_with(&[0, 16, 17]),
+            "{:?}",
+            state.reads_at_listing
+        );
+        assert!(
+            hashes.starts_with(&state.blob_reads),
+            "{:?}",
+            state.blob_reads
+        );
+        assert_eq!(state.publish_calls, ROWS + 1);
+        assert_eq!(state.records.len(), ROWS + 1);
+        let signature = state
+            .records
+            .iter()
+            .find(|(_, row)| !hashes.contains(&row.envelope.proof_hash))
+            .expect("the miss published its result")
+            .0
+            .clone();
+        state.records.remove(&signature).unwrap()
+    };
+
+    // Even a producer with a lower run id takes precedence over queued history.
+    // Do not release the first invocation: only a clean retry can print "retry".
+    winner.origin.run_id = "1".into();
+    for (name, contest) in [("hit", false), ("contested", true)] {
+        let (child, hold) = start(name);
+        let gate = temp.0.join(name).join("gate");
+        fs::remove_file(&gate).unwrap();
+        fs::write(&gate, if contest { "retry\n" } else { "ran\n" }).unwrap();
+        let signature = &winner.envelope.signature;
+        let max_history = {
+            let mut state = relay.state.lock().unwrap();
+            state.records.insert(signature.clone(), winner.clone());
+            state.contest_on_relist = contest.then(|| signature.clone());
+            // Only an in-flight poll can still start a read of an old row.
+            let before = state.blob_reads.len();
+            before + usize::from(state.reads_at_listing.last() == Some(&before))
+        };
+        let result = child.wait_with_output().unwrap();
+        drop(hold);
+        assert_paused(&result);
+        let log = stderr(&result);
+        let mut state = relay.state.lock().unwrap();
+        let reads = &state.blob_reads;
+        let first = reads
+            .iter()
+            .position(|hash| hash == &winner.envelope.proof_hash)
+            .unwrap_or_else(|| panic!("winner never read: {reads:?}, {log}"));
+        assert!(
+            first <= max_history && hashes.starts_with(&reads[..first]),
+            "{reads:?}"
+        );
+        assert!(
+            reads[first..].iter().all(|hash| !hashes.contains(hash)),
+            "{reads:?}"
+        );
+        assert!(!state.find_probes.is_empty(), "{log}");
+        if contest {
+            assert!(state.records[signature].contested, "{log}");
+            assert!(!log.contains("stoop: exited early"), "{log}");
+            assert!(!log.contains("stoop: skip"), "{log}");
+            assert_eq!(result.stdout, b"retry", "{log}");
+        } else {
+            assert!(log.contains("stoop: exited early"), "{log}");
+            assert!(!log.contains("stoop: recorded"), "{log}");
+            assert_eq!(result.stdout, b"ran", "{log}");
+            assert!(
+                reads[first + 1..].contains(&winner.envelope.proof_hash),
+                "{reads:?}"
+            );
+            state.records.remove(signature);
+        }
+    }
 }
 
 #[test]

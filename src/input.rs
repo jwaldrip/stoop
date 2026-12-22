@@ -1194,18 +1194,18 @@ impl Observations {
 /// The ids one entry of a path list can have, as `entry_ids` answers.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) enum EntryIds {
-    /// Every id `pathset_content` would accept for the entry now, in order and without repeats. Empty when
+    /// Every id `pathset_matches` would accept for the entry now, in order and without repeats. Empty when
     /// it would refuse the entry whatever the recording held.
     Ids(Vec<String>),
     /// A protected name whose state is not decided here.
     Unknown,
 }
 
-/// The ids `pathset_content` would accept for one entry of a path list on this disk. The path list does
+/// The ids `pathset_matches` would accept for one entry of a path list on this disk. The path list does
 /// not say how a recording held an entry, so an entry answers for every kind its path and flags admit:
 /// a present name that Git does not track was recorded as `a` or by its bytes, and a protected name held
 /// a file or a directory witnessed by name. Each kind reads the disk through the functions the same
-/// branch of `current_id` uses, and an id `pathset_content` refuses (an error, an unreadable path) is
+/// branch of `current_id` uses, and an id `pathset_matches` refuses (an error, an unreadable path) is
 /// left out.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn entry_ids(
@@ -1271,7 +1271,7 @@ fn protected_entry_ids(root: &Path, path: &str, abs: &Path) -> EntryIds {
     }
 }
 
-/// What `pathset_content` accepts of these answers: an id that exists and is not `u`, once each, in order.
+/// What `pathset_matches` accepts of these answers: an id that exists and is not `u`, once each, in order.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn acceptable(found: impl IntoIterator<Item = Option<String>>) -> Vec<String> {
     let mut ids: Vec<String> = found.into_iter().flatten().filter(|id| id != "u").collect();
