@@ -505,36 +505,72 @@ var (
 	secondSums = []string{"overhead_ms", "inputs_checked"}
 )
 
-// Sums runs the query Aggregate runs, in one read-only transaction over the
-// same 15-day chunks, but reads only the three sums a badge shows: the job count
-// and saved_ms come from the first SUM group and overhead_ms from the second. A
-// 30-day read is four aggregation queries, where Aggregate makes ten reads (six
-// aggregation queries and four document queries).
+// Sums reads both indexed groups at one snapshot. Alternating dates between
+// the two 15-day queries spreads a recent surge across both halves without
+// spending more reads. The badge waits for the slowest scan, not all four in series.
 func (s *Store) Sums(ctx context.Context, f store.Filter) (store.Sums, error) {
 	if f.PKey == "" {
 		return store.Sums{}, store.ErrBadDoc
 	}
-	if _, err := s.query(f); err != nil {
+	q, err := s.query(f)
+	if err != nil {
 		return store.Sums{}, err
 	}
-	var result store.Sums
-	err := s.client.RunTransaction(ctx, func(txCtx context.Context, tx *firestore.Transaction) error {
-		result = store.Sums{}
-		for start := 0; start < len(f.Days); start += 15 {
-			end := min(start+15, len(f.Days))
+	queries := [2]firestore.Query{q}
+	n := 1
+	if len(f.Days) > 15 {
+		n = 2
+		for i := range n {
 			part := f
-			part.Days = f.Days[start:end]
-			value, err := s.sumsChunk(txCtx, tx, part)
+			part.Days = make([]string, 0, 15)
+			for j := i; j < len(f.Days); j += n {
+				part.Days = append(part.Days, f.Days[j])
+			}
+			queries[i], err = s.query(part)
 			if err != nil {
+				return store.Sums{}, err
+			}
+		}
+	}
+	var result store.Sums
+	err = s.client.RunTransaction(ctx, func(txCtx context.Context, tx *firestore.Transaction) error {
+		var first, second [2]map[string]interface{}
+		var reads [4]func(context.Context) error
+		for i := range n {
+			reads[2*i] = func(ctx context.Context) error {
+				var err error
+				first[i], err = aggIn(ctx, queries[i], firstSums, tx)
 				return err
 			}
-			targets := []*int64{&result.Jobs, &result.SavedMS, &result.OverheadMS}
-			values := []int64{value.Jobs, value.SavedMS, value.OverheadMS}
-			for i := range targets {
-				*targets[i], err = addCount(*targets[i], values[i])
+			reads[2*i+1] = func(ctx context.Context) error {
+				var err error
+				second[i], err = aggIn(ctx, queries[i], secondSums, tx)
+				return err
+			}
+		}
+		if err := readTogether(txCtx, reads[:2*n]...); err != nil {
+			return err
+		}
+		result = store.Sums{}
+		for i := range n {
+			for _, field := range []struct {
+				target *int64
+				values map[string]interface{}
+				name   string
+			}{
+				{&result.Jobs, first[i], "jobs"},
+				{&result.SavedMS, first[i], "saved_ms"},
+				{&result.OverheadMS, second[i], "overhead_ms"},
+			} {
+				value, ok := intField(field.values, field.name)
+				if !ok {
+					return store.ErrBadDoc
+				}
+				sum, err := addCount(*field.target, value)
 				if err != nil {
 					return err
 				}
+				*field.target = sum
 			}
 		}
 		return nil
@@ -543,33 +579,6 @@ func (s *Store) Sums(ctx context.Context, f store.Filter) (store.Sums, error) {
 		return store.Sums{}, class(err)
 	}
 	return result, nil
-}
-
-func (s *Store) sumsChunk(ctx context.Context, tx *firestore.Transaction, f store.Filter) (store.Sums, error) {
-	q, err := s.query(f)
-	if err != nil {
-		return store.Sums{}, err
-	}
-	first, err := aggIn(ctx, q, firstSums, tx)
-	if err != nil {
-		return store.Sums{}, err
-	}
-	second, err := aggIn(ctx, q, secondSums, tx)
-	if err != nil {
-		return store.Sums{}, err
-	}
-	var out store.Sums
-	var ok bool
-	if out.Jobs, ok = intField(first, "jobs"); !ok {
-		return store.Sums{}, store.ErrBadDoc
-	}
-	if out.SavedMS, ok = intField(first, "saved_ms"); !ok {
-		return store.Sums{}, store.ErrBadDoc
-	}
-	if out.OverheadMS, ok = intField(second, "overhead_ms"); !ok {
-		return store.Sums{}, store.ErrBadDoc
-	}
-	return out, nil
 }
 
 func countSkipping(ctx context.Context, tx *firestore.Transaction, q firestore.Query) (int64, error) {
