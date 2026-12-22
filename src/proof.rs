@@ -485,17 +485,26 @@ impl PathsetError {
     }
 }
 
+/// The recording's index has already been checked against the candidate. One
+/// changed identity rules it out without reading or hashing the remaining files.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn pathset_matches(root: &Path, proof: &Proof) -> Result<bool, PathsetError> {
+    check_pathset(root, proof, |input, current| input.id == current)
+}
+
 /// Only a verified recording tells us how to observe each name. The public
 /// pathset cannot distinguish a Git absence marker from a regular file.
-#[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) fn pathset_content(root: &Path, proof: &Proof) -> Result<String, PathsetError> {
+fn check_pathset<'a>(
+    root: &Path,
+    proof: &'a Proof,
+    mut matches: impl FnMut(&'a Input, String) -> bool,
+) -> Result<bool, PathsetError> {
     let paths = proof.shared_inputs().ok_or(PathsetError::InvalidEvidence)?;
     if !proof.protected_write_parents_match(root) {
         return Err(PathsetError::ProtectedIdentity);
     }
     let ignore = crate::ignore::Ignore::recorded(proof.ignore.as_deref());
     let names = std::sync::OnceLock::new();
-    let mut ids = Vec::with_capacity(paths.len());
     for ((path, _), input) in paths {
         if Path::new(path)
             .components()
@@ -528,8 +537,21 @@ pub(crate) fn pathset_content(root: &Path, proof: &Proof) -> Result<String, Path
         if id == "u" {
             return Err(PathsetError::Unreadable);
         }
-        ids.push((path, id));
+        if !matches(input, id) {
+            return Ok(false);
+        }
     }
+    Ok(true)
+}
+
+// The view tests need the complete content ID even when this recording differs.
+#[cfg(test)]
+fn pathset_content(root: &Path, proof: &Proof) -> Result<String, PathsetError> {
+    let mut ids = Vec::with_capacity(proof.inputs.len());
+    check_pathset(root, proof, |input, id| {
+        ids.push((input.path.as_str(), id));
+        true
+    })?;
     Ok(content_id(&ids))
 }
 
@@ -538,7 +560,7 @@ pub(crate) fn pathset_content(root: &Path, proof: &Proof) -> Result<String, Path
 pub(crate) const MAX_VIEW_VARIANTS: usize = 256;
 
 /// What a lookup can tell about a row from its path list alone, before it spends a download on the row.
-/// A view only ever puts a row off or rules it out. A row it lets through still faces `pathset_content`
+/// A view only ever puts a row off or rules it out. A row it lets through still faces `pathset_matches`
 /// and every check after it, so a view that is wrong can lose a hit but never grant one.
 #[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2853,6 +2875,24 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_changed_input_stops_the_scan_before_an_unreadable_prior() {
+        let root = ViewFixture::new("changed-before-prior");
+        let path = root.root.join("a");
+        fs::write(&path, b"before").unwrap();
+        let id = crate::input::identify(&path, true, false).unwrap();
+        let mut recording = proof(&id);
+        std::os::unix::fs::symlink("z", root.root.join("z")).unwrap();
+        recording.priors = Some(vec![held_input("z/file", &id)]);
+        assert_eq!(
+            pathset_matches(&root.root, &recording),
+            Err(PathsetError::Unreadable)
+        );
+        fs::write(path, b"after").unwrap();
+        assert_eq!(pathset_matches(&root.root, &recording), Ok(false));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_protected_name_directory_is_shared_by_name_and_bits_and_refused_in_every_other_shape() {
         use std::os::unix::fs::{symlink, PermissionsExt};
 
@@ -3482,12 +3522,17 @@ mod tests {
         for path in fixture.paths() {
             for kind in recorded_kinds() {
                 let recording = fixture.recording(&path, &kind);
-                let Some((pathset, _)) = recording.shared_index() else {
+                let Some((pathset, recorded)) = recording.shared_index() else {
                     continue;
                 };
                 let Ok(current) = pathset_content(&fixture.root, &recording) else {
                     continue;
                 };
+                assert_eq!(
+                    pathset_matches(&fixture.root, &recording),
+                    Ok(current == recorded),
+                    "{path} held as {kind}"
+                );
                 let view = views
                     .entry(pathset.id.clone())
                     .or_insert_with(|| view_of(&fixture.root, &recording, &mut obs).unwrap());
@@ -3645,12 +3690,16 @@ mod tests {
                     oid_basis: None,
                 })
                 .collect();
-            let Some((pathset, _)) = recording.shared_index() else {
+            let Some((pathset, recorded)) = recording.shared_index() else {
                 continue;
             };
             let Ok(current) = pathset_content(&fixture.root, &recording) else {
                 continue;
             };
+            assert_eq!(
+                pathset_matches(&fixture.root, &recording),
+                Ok(current == recorded)
+            );
             let ignore = crate::ignore::Ignore::recorded(recording.ignore.as_deref());
             let view =
                 pathset_view(&fixture.root, &pathset.paths, &ignore, &mut obs, &|| false).unwrap();

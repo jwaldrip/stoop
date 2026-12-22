@@ -56,6 +56,8 @@ use crate::sync::Remote;
 use crate::trace::{self, Trace};
 use crate::volatile;
 use std::cell::RefCell;
+#[cfg(unix)]
+use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 #[cfg(unix)]
@@ -2067,7 +2069,10 @@ struct Runtime {
     #[cfg(unix)]
     pass_preflight_started: Option<Instant>,
     #[cfg(target_os = "linux")]
-    hosted_snapshot: Option<blake3::Hash>,
+    backlog: Option<peer::Backlog>,
+    /// The foreground order, kept separately because the watcher advances its own queue.
+    #[cfg(target_os = "linux")]
+    paused: VecDeque<String>,
     peer_stopped: bool,
     compared: bool,
     command_duration_ms: Option<u64>,
@@ -4438,6 +4443,8 @@ fn replay_id(proof: &Proof) -> (String, Option<String>) {
 struct LookupRejections<'a> {
     restore: &'a HashMap<(String, Option<String>), String>,
     vetoes: &'a HashMap<String, crate::pass::Origin>,
+    #[cfg(unix)]
+    search: &'a SharedSearch,
 }
 
 impl LookupControl {
@@ -4463,7 +4470,7 @@ struct SharedSource {
 struct LookupResult {
     lookup: Lookup,
     #[cfg(target_os = "linux")]
-    hosted_snapshot: Option<blake3::Hash>,
+    backlog: Option<peer::Backlog>,
     pending_restore: Option<Proof>,
     pending_log: Option<Proof>,
     remote_import: Option<Vec<u8>>,
@@ -4699,14 +4706,46 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str) -> Lookup {
 /// Runs only the deadline-bound part on a worker. Output restore plans stay on
 /// this thread, so an abandoned worker never holds the outputs-store lock.
 fn lookup_until(cx: &RunCx<'_>, key: &str, seconds: u64) -> Option<Lookup> {
-    lookup_inner(cx, key, seconds, true)
+    lookup_inner(
+        cx,
+        key,
+        seconds,
+        #[cfg(unix)]
+        SharedSearch::All,
+    )
 }
 
-fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Option<Lookup> {
-    #[cfg(not(unix))]
-    let _ = fetch_peer;
+/// A poll narrows only the shared downloads. A stop must confirm the same
+/// signature even if an unrelated local proof arrived in the meantime.
+#[cfg(unix)]
+#[derive(Clone)]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+enum SharedSearch {
+    All,
+    Handoff,
+    Watch(Arc<BTreeSet<String>>),
+    Winner(String),
+}
+
+#[cfg(unix)]
+impl SharedSearch {
+    fn includes(&self, signature: &str) -> bool {
+        match self {
+            Self::All | Self::Handoff => true,
+            Self::Watch(only) => only.contains(signature),
+            Self::Winner(winner) => winner == signature,
+        }
+    }
+}
+
+fn lookup_inner(
+    cx: &RunCx<'_>,
+    key: &str,
+    seconds: u64,
+    #[cfg(unix)] search: SharedSearch,
+) -> Option<Lookup> {
     #[cfg(unix)]
-    let mut courier = (fetch_peer && peer::enabled(cx))
+    let mut courier = (matches!(search, SharedSearch::All) && peer::enabled(cx))
         .then(crate::outputs_relay::Client::peer)
         .flatten()
         .map(|client| (client, false));
@@ -4731,6 +4770,16 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
     if deadline.is_some_and(|end| Instant::now() >= end) {
         return None;
     }
+    #[cfg(target_os = "linux")]
+    let search = if matches!(search, SharedSearch::All)
+        && deadline.is_some()
+        && crate::pass::Client::configured().is_some()
+        && peer::race::Race::eligible(cx)
+    {
+        SharedSearch::Handoff
+    } else {
+        search
+    };
     let mut rejected = HashMap::new();
     let mut vetoed = HashMap::new();
     loop {
@@ -4763,6 +4812,8 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
         let key_owned = key.to_string();
         let ignored = rejected.clone();
         let prior_vetoes = vetoed.clone();
+        #[cfg(unix)]
+        let worker_search = search.clone();
         if std::thread::Builder::new()
             .spawn(move || {
                 let remote =
@@ -4796,6 +4847,8 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
                     LookupRejections {
                         restore: &ignored,
                         vetoes: &prior_vetoes,
+                        #[cfg(unix)]
+                        search: &worker_search,
                     },
                 );
                 let _ = send.send(result);
@@ -5042,11 +5095,26 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
             runtime.report.contested |= !result.contested_signatures.is_empty();
             #[cfg(target_os = "linux")]
             {
-                // A rejected log or output can become available without
-                // changing the index. Let the first poll retry that miss.
-                runtime.hosted_snapshot = result.hosted_snapshot.filter(|_| {
-                    rejected.is_empty() && result.lookup.reason_code != "pass-store-unavailable"
-                });
+                if let Some(progress) = &mut result.backlog {
+                    if matches!(search, SharedSearch::All | SharedSearch::Handoff) {
+                        // A rejected log or output can become available without a
+                        // new index entry. Retry that recording, not the whole scan.
+                        if !rejected.is_empty() {
+                            for proof in &result.lookup.proofs {
+                                if rejected.contains_key(&replay_id(proof)) {
+                                    progress.known.remove(&proof.signature(key));
+                                }
+                            }
+                        }
+                        if control.scan_counts().end == ScanEnd::Paused
+                            && !cx.o.quiet
+                            && env_switch("GITHUB_ACTIONS", true)
+                        {
+                            runtime.paused.clone_from(&progress.unread);
+                        }
+                    }
+                }
+                runtime.backlog = result.backlog;
             }
             if let Some(index) = result.lookup.hit_idx {
                 let proof = &result.lookup.proofs[index];
@@ -5080,13 +5148,15 @@ struct ScanReport<'a> {
 impl Drop for ScanReport<'_> {
     fn drop(&mut self) {
         if !self.quiet && env_switch("GITHUB_ACTIONS", true) {
-            report_pass_lookup(self);
+            if let Some(line) = pass_lookup_line(self) {
+                eprintln!("stoop: pass-lookup-v1 {line}");
+            }
         }
     }
 }
 
 #[cfg(unix)]
-fn report_pass_lookup(report: &ScanReport<'_>) {
+fn pass_lookup_line(report: &ScanReport<'_>) -> Option<String> {
     #[derive(serde::Serialize)]
     struct Line {
         rows: u64,
@@ -5102,10 +5172,14 @@ fn report_pass_lookup(report: &ScanReport<'_>) {
         scan_ms: u64,
         incomplete: bool,
         outcome: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        unread: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        check_ms: Option<u64>,
     }
     let counts = report.control.scan_counts();
     if !counts.listed {
-        return;
+        return None;
     }
     let incomplete = report.control.abandoned.load(Ordering::SeqCst);
     let outcome = if report.hit {
@@ -5117,6 +5191,8 @@ fn report_pass_lookup(report: &ScanReport<'_>) {
         "budget"
     } else if counts.end == ScanEnd::Failed {
         "error"
+    } else if counts.end == ScanEnd::Paused {
+        "paused"
     } else {
         "miss"
     };
@@ -5134,11 +5210,19 @@ fn report_pass_lookup(report: &ScanReport<'_>) {
         scan_ms: counts.scan_ms,
         incomplete,
         outcome,
+        unread: (outcome == "paused").then_some(counts.unread),
+        check_ms: (outcome == "paused").then_some(counts.check_time.as_millis() as u64),
     };
-    eprintln!(
-        "stoop: pass-lookup-v1 {}",
-        serde_json::to_string(&line).expect("lookup counts serialize")
-    );
+    Some(serde_json::to_string(&line).expect("lookup counts serialize"))
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn missed_pass(unread: &VecDeque<String>, signature: &str) -> Option<String> {
+    let position = unread.iter().position(|s| s == signature)? + 1;
+    Some(format!(
+        r#"stoop: pass-missed-v1 {{"unread":{},"position":{position}}}"#,
+        unread.len()
+    ))
 }
 
 fn stored_proof(store: &Store, key: &str, digest: &str) -> Option<Proof> {
@@ -5447,6 +5531,8 @@ struct ScanCounts {
     proof_downloads: u64,
     listing_ms: u64,
     scan_ms: u64,
+    check_time: Duration,
+    unread: usize,
     end: ScanEnd,
 }
 
@@ -5458,6 +5544,8 @@ enum ScanEnd {
     Open,
     /// Every row was looked at.
     Exhausted,
+    /// The running command's watcher can continue this scan.
+    Paused,
     /// The lookup ran out of time, or was abandoned.
     Budget,
     /// The pass service failed a request.
@@ -5488,12 +5576,19 @@ struct PathsetViewState {
     read_at: u64,
 }
 
+/// Sampled hits needed up to 12 reads. Misses still waiting at the
+/// discovery deadline had started at least 21. Move the tail off startup.
+#[cfg(unix)]
+const FOREGROUND_READS: u64 = 16;
+
 #[cfg(unix)]
 struct SharedCandidates {
-    entries: std::vec::IntoIter<crate::pass::Candidate>,
-    /// Rows a view could neither rule out nor confirm, tried once every other row has been.
-    deferred: Vec<crate::pass::Candidate>,
-    second: Option<std::vec::IntoIter<crate::pass::Candidate>>,
+    rows: Vec<crate::pass::Candidate>,
+    /// Keep the current row at the front until its download succeeds. Rows a
+    /// view defers go behind the untouched rows, in their original order.
+    pending: VecDeque<usize>,
+    untouched: usize,
+    handoff: bool,
     remaining: usize,
     rejection: Option<(&'static str, &'static str)>,
     /// Every path list a verified recording has shown the scan, by pathset ID. The disk is read for one
@@ -5537,6 +5632,7 @@ impl SharedCandidates {
         mut candidates: Vec<crate::pass::Candidate>,
         existing: &BTreeSet<String>,
         vetoes: &mut HashMap<String, crate::pass::Origin>,
+        search: &SharedSearch,
     ) -> Self {
         let rows = candidates.len() as u64;
         // Never try a recording before the entire index, including vetoes,
@@ -5547,24 +5643,29 @@ impl SharedCandidates {
                 vetoes.insert(pass.signature.clone(), origin.clone());
             }
         }
-        let mut seen = BTreeSet::new();
         candidates.retain(|candidate| {
-            let pass = &candidate.pass;
-            !vetoes.contains_key(&pass.signature)
-                && !existing.contains(&pass.signature)
-                && seen.insert(pass.proof_hash.clone())
+            let signature = &candidate.pass.signature;
+            !vetoes.contains_key(signature) && search.includes(signature)
         });
-        candidates.sort_by_key(|candidate| {
-            let origin = &candidate.pass.origin;
+        let mut seen = HashSet::new();
+        let mut pending: VecDeque<_> = (0..candidates.len())
+            .filter(|&index| {
+                let pass = &candidates[index].pass;
+                !existing.contains(&pass.signature) && seen.insert(pass.proof_hash.as_str())
+            })
+            .collect();
+        pending.make_contiguous().sort_by_key(|&index| {
+            let origin = &candidates[index].pass.origin;
             std::cmp::Reverse((
                 origin.run_id.parse::<u128>().unwrap_or(0),
                 origin.run_attempt,
             ))
         });
         Self {
-            entries: candidates.into_iter(),
-            deferred: Vec::new(),
-            second: None,
+            rows: candidates,
+            untouched: pending.len(),
+            pending,
+            handoff: matches!(search, SharedSearch::Handoff),
             remaining: (2 * crate::pass::MAX_BLOB_SIZE) as usize,
             rejection: None,
             pathsets: HashMap::new(),
@@ -5575,6 +5676,36 @@ impl SharedCandidates {
                 ..ScanCounts::default()
             },
         }
+    }
+
+    /// Retain identities only, never a verdict or a downloaded proof. On a
+    /// poll the unvisited tail stays new, even if a retry listed more rows.
+    #[cfg(any(target_os = "linux", test))]
+    fn into_backlog(self, search: &SharedSearch, failed: Option<&str>) -> peer::Backlog {
+        let mut unread: VecDeque<_> = self
+            .pending
+            .into_iter()
+            .map(|i| self.rows[i].pass.signature.clone())
+            .collect();
+        let mut known: HashMap<_, _> = self
+            .rows
+            .into_iter()
+            .map(|row| (row.pass.signature, row.pass.proof_hash))
+            .collect();
+        if matches!(search, SharedSearch::Watch(_)) {
+            // A transient transfer failure goes behind the other work. A
+            // dead blob needs a new listing identity before it is tried again.
+            let retry = failed.and_then(|code| {
+                unread
+                    .pop_front()
+                    .filter(|_| !matches!(code, "missing" | "damaged" | "invalid" | "too_large"))
+            });
+            for signature in unread.drain(..) {
+                known.remove(&signature);
+            }
+            unread.extend(retry);
+        }
+        peer::Backlog { known, unread }
     }
 
     /// The next recording that passes every check up to the comparison of its inputs, with the lookup's
@@ -5594,13 +5725,16 @@ impl SharedCandidates {
             .counts
             .scan_ms
             .saturating_add(started.elapsed().as_millis() as u64);
+        self.counts.unread = self.pending.len();
         self.counts.end = match &found {
             Ok(Some(_)) => ScanEnd::Open,
-            Ok(None) => ScanEnd::Exhausted,
+            Ok(None) if self.pending.is_empty() => ScanEnd::Exhausted,
+            Ok(None) => ScanEnd::Paused,
             Err(error)
-                if error.message == DISCOVERY_BUDGET
-                    || control.abandoned.load(Ordering::SeqCst)
-                    || deadline.is_some_and(|end| Instant::now() >= end) =>
+                if error.code == "unavailable"
+                    && (error.message == DISCOVERY_BUDGET
+                        || (error.message == "relay deadline elapsed"
+                            && deadline.is_some_and(|end| Instant::now() >= end))) =>
             {
                 ScanEnd::Budget
             }
@@ -5623,37 +5757,36 @@ impl SharedCandidates {
             control.abandoned.load(Ordering::SeqCst)
                 || deadline.is_some_and(|end| Instant::now() >= end)
         };
-        loop {
-            let (candidate, second_pass) = match self.entries.next() {
-                Some(candidate) => (candidate, false),
-                None => match self
-                    .second
-                    .get_or_insert_with(|| std::mem::take(&mut self.deferred).into_iter())
-                    .next()
-                {
-                    Some(candidate) => (candidate, true),
-                    None => return Ok(None),
-                },
-            };
+        while let Some(&index) = self.pending.front() {
             if out_of_time() {
                 return Err(discovery_budget());
             }
-            match self.verdict(&candidate, root, o, &out_of_time)? {
+            // A match on the last read still goes through every worker check.
+            // Do not build another disk view just to hand off the next row.
+            if self.handoff && self.counts.proof_downloads >= FOREGROUND_READS {
+                return Ok(None);
+            }
+            let verdict = self.verdict(index, root, o, &out_of_time)?;
+            match verdict {
                 Some(crate::proof::Admit::Never) => {
+                    self.untouched = self.untouched.saturating_sub(1);
+                    self.pending.pop_front();
                     self.counts.prefiltered += 1;
                     self.rejection
                         .get_or_insert(("input", "shared input or prior changed"));
                     continue;
                 }
-                Some(crate::proof::Admit::Later) if !second_pass => {
+                Some(crate::proof::Admit::Later) if self.untouched > 0 => {
+                    self.untouched -= 1;
                     self.counts.deferred += 1;
-                    self.deferred.push(candidate);
+                    self.pending.rotate_left(1);
                     continue;
                 }
                 Some(_) => {}
                 None => self.counts.seeds += 1,
             }
-            let pass = candidate.pass;
+            let candidate = &self.rows[index];
+            let pass = &candidate.pass;
             let mut blob = SharedBlobBudget {
                 bytes: Vec::new(),
                 remaining: &mut self.remaining,
@@ -5661,6 +5794,8 @@ impl SharedCandidates {
             self.counts.proof_downloads += 1;
             control.record_scan(self.counts);
             client.get_blob(&pass.proof_hash, &mut blob, deadline)?;
+            self.untouched = self.untouched.saturating_sub(1);
+            self.pending.pop_front();
             // The next view must see an index or ignore rule changed during this transfer.
             self.observations = crate::input::Observations::new();
             self.ignore = None;
@@ -5697,32 +5832,37 @@ impl SharedCandidates {
                     view: None,
                     read_at: 0,
                 });
-            match crate::proof::pathset_content(root, &proof) {
-                Ok(current) if current == content => {
+            let started = Instant::now();
+            let matches = crate::proof::pathset_matches(root, &proof);
+            self.counts.check_time += started.elapsed();
+            match matches {
+                Ok(true) => {
                     return Ok(Some((
                         proof,
                         SharedSource {
-                            origin: pass.origin,
-                            proof_hash: pass.proof_hash,
+                            origin: pass.origin.clone(),
+                            proof_hash: pass.proof_hash.clone(),
                             output_packs: recording.output_packs,
                         },
                     )));
                 }
-                Ok(_) => self.rejection = Some(("input", "shared input or prior changed")),
+                Ok(false) => self.rejection = Some(("input", "shared input or prior changed")),
                 Err(cause) => self.rejection = Some(("input", cause.reason())),
             }
         }
+        Ok(None)
     }
 
     /// What the view of the row's path list says of it, or `None` when no recording has vouched for the
     /// path list yet, or the disk cannot be read for it.
     fn verdict(
         &mut self,
-        candidate: &crate::pass::Candidate,
+        index: usize,
         root: &Path,
         o: &Opts,
         out_of_time: &dyn Fn() -> bool,
     ) -> Result<Option<crate::proof::Admit>, crate::pass::CallError> {
+        let candidate = &self.rows[index];
         let id = candidate.pathset.id.as_str();
         let Some(state) = self.pathsets.get(id) else {
             return Ok(None);
@@ -5738,10 +5878,13 @@ impl SharedCandidates {
         }) {
             return Ok(admit);
         }
-        self.observe(id, root, o, out_of_time)?;
+        let started = Instant::now();
+        self.observe(index, root, o, out_of_time)?;
+        self.counts.check_time += started.elapsed();
+        let candidate = &self.rows[index];
         Ok(self
             .pathsets
-            .get(id)
+            .get(&candidate.pathset.id)
             .and_then(|state| state.view.as_ref())
             .map(|view| view.admit(&candidate.content)))
     }
@@ -5750,11 +5893,12 @@ impl SharedCandidates {
     /// no view, and every row of the path list is checked in full.
     fn observe(
         &mut self,
-        id: &str,
+        index: usize,
         root: &Path,
         o: &Opts,
         out_of_time: &dyn Fn() -> bool,
     ) -> Result<(), crate::pass::CallError> {
+        let id = self.rows[index].pathset.id.as_str();
         let ignore = self.ignore.get_or_insert_with(|| {
             let patterns = crate::ignore::catalog_ignore(root, &o.ignore, &o.transient)
                 .ok()?
@@ -5859,7 +6003,7 @@ fn lookup_worker(
     #[cfg(unix)]
     let mut shared: Option<SharedCandidates> = None;
     #[cfg(target_os = "linux")]
-    let mut hosted_snapshot = None;
+    let mut scan_failure = None;
     let refused = !unauthenticated && store.is_refused(key).unwrap_or(true);
     let bypass = cx.bypass || refused || unauthenticated || unavailable;
     let explain = cx.explain;
@@ -5871,7 +6015,7 @@ fn lookup_worker(
         Err(error) => {
             return LookupResult {
                 #[cfg(target_os = "linux")]
-                hosted_snapshot: None,
+                backlog: None,
                 lookup: Lookup {
                     proofs: Vec::new(),
                     hit_idx: None,
@@ -5902,7 +6046,7 @@ fn lookup_worker(
             Err(error) => {
                 return LookupResult {
                     #[cfg(target_os = "linux")]
-                    hosted_snapshot: None,
+                    backlog: None,
                     lookup: Lookup {
                         proofs: Vec::new(),
                         hit_idx: None,
@@ -5942,6 +6086,48 @@ fn lookup_worker(
     let current_view = std::cell::OnceCell::new();
     #[cfg(unix)]
     let check_invocation = crate::outputs_relay::Client::peer().is_some() && cx.hook.is_none();
+    // Leave time to return a miss and trace the command if discovery stalls.
+    // The original deadline still governs probes, restores and skips.
+    #[cfg(unix)]
+    let discovery_end = deadline.map(|end| {
+        let reserve = end.saturating_duration_since(t0) / 4;
+        end - reserve.min(Duration::from_secs(1))
+    });
+    #[cfg(unix)]
+    let list = |client: &crate::pass::Client,
+                first,
+                proofs: &mut Vec<Proof>,
+                vetoes: &mut HashMap<String, crate::pass::Origin>| {
+        let listing = Instant::now();
+        let rows = client.candidates_from(key, first, discovery_end);
+        control.scan_listed(listing.elapsed(), rows.is_ok());
+        let rows = rows?;
+        let existing = proofs.iter().map(|p| p.signature(key)).collect();
+        let cursor = SharedCandidates::new(rows, &existing, vetoes, rejections.search);
+        control.record_scan(cursor.counts);
+        if !vetoes.is_empty() {
+            proofs.retain(|p| !vetoes.contains_key(&p.signature(key)));
+        }
+        Ok::<_, crate::pass::CallError>(cursor)
+    };
+    // A poll and a post-stop lookup must apply every current veto even to
+    // a newly imported local proof. A partial listing authorizes no stop.
+    #[cfg(unix)]
+    let mut list_error = None;
+    #[cfg(unix)]
+    if !bypass
+        && matches!(
+            rejections.search,
+            SharedSearch::Watch(_) | SharedSearch::Winner(_)
+        )
+    {
+        if let (Some(client), Some(first)) = (&pass_client, first_page.take()) {
+            match list(client, first, &mut proofs, &mut vetoes) {
+                Ok(cursor) => shared = Some(cursor),
+                Err(error) => list_error = Some(error),
+            }
+        }
+    }
     let mut start = 0;
     loop {
         why = if refused {
@@ -5955,6 +6141,15 @@ fn lookup_worker(
         pending_log = None;
         let mut nearest = None;
         for (i, p) in proofs.iter().enumerate().skip(start) {
+            #[cfg(unix)]
+            if list_error.is_some() {
+                break;
+            }
+            #[cfg(unix)]
+            if matches!(rejections.search, SharedSearch::Winner(winner) if p.signature(key) != *winner)
+            {
+                continue;
+            }
             if p.command_identity != o.identity {
                 if nearest.is_none() {
                     why = "command identity changed".into();
@@ -6416,28 +6611,12 @@ fn lookup_worker(
         #[cfg(unix)]
         if !bypass && !unavailable && !unauthenticated && hit_idx.is_none() {
             if let Some(client) = &pass_client {
-                // Admission succeeded. Leave the worker enough time to return
-                // a miss and trace the real command if remote discovery stalls.
-                // The outer deadline still governs probes, restores and skips.
-                let discovery_end = deadline.map(|end| {
-                    let reserve = end.saturating_duration_since(t0) / 4;
-                    end - reserve.min(Duration::from_secs(1))
-                });
                 let next = (|| {
+                    if let Some(error) = list_error.take() {
+                        return Err(error);
+                    }
                     if let Some(first) = first_page.take() {
-                        let listing = Instant::now();
-                        let rows = client.candidates_from(key, first, discovery_end);
-                        control.scan_listed(listing.elapsed(), rows.is_ok());
-                        let rows = rows?;
-                        #[cfg(target_os = "linux")]
-                        {
-                            hosted_snapshot = Some(peer::race::snapshot(&rows));
-                        }
-                        let existing = proofs.iter().map(|p| p.signature(key)).collect();
-                        let cursor = SharedCandidates::new(rows, &existing, &mut vetoes);
-                        control.record_scan(cursor.counts);
-                        shared = Some(cursor);
-                        proofs.retain(|p| !vetoes.contains_key(&p.signature(key)));
+                        shared = Some(list(client, first, &mut proofs, &mut vetoes)?);
                     }
                     match &mut shared {
                         Some(cursor) => cursor.next(client, key, o, root, discovery_end, control),
@@ -6471,6 +6650,10 @@ fn lookup_worker(
                                 "stoop: pass store unavailable: {}",
                                 safe(&error.to_string())
                             );
+                        }
+                        #[cfg(target_os = "linux")]
+                        {
+                            scan_failure = Some(error.code);
                         }
                     }
                 }
@@ -6544,9 +6727,25 @@ fn lookup_worker(
             }
         }
     }
+    #[cfg(unix)]
+    if let Some(cursor) = &shared {
+        if cursor.counts.end == ScanEnd::Paused {
+            why.push_str(&format!(
+                "; read {} of {} shared recordings",
+                cursor.counts.proof_downloads, cursor.counts.rows
+            ));
+        }
+    }
     LookupResult {
         #[cfg(target_os = "linux")]
-        hosted_snapshot: hosted_snapshot.filter(|_| !unavailable && !unauthenticated),
+        backlog: shared
+            .filter(|_| {
+                !unauthenticated
+                    && (!unavailable || scan_failure.is_some())
+                    && (hit_idx.is_none() || matches!(rejections.search, SharedSearch::Watch(_)))
+                    && !matches!(rejections.search, SharedSearch::Winner(_))
+            })
+            .map(|cursor| cursor.into_backlog(rejections.search, scan_failure.as_deref())),
         lookup: Lookup {
             proofs,
             hit_idx,
@@ -7513,6 +7712,16 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             #[cfg(unix)]
             if saved && !store.is_refused(&key).unwrap_or(true) {
                 if let Some((client, proof)) = shared_proof {
+                    #[cfg(target_os = "linux")]
+                    RUNTIME.with(|runtime| {
+                        let runtime = runtime.borrow();
+                        if !runtime.paused.is_empty() {
+                            if let Some(line) = missed_pass(&runtime.paused, &proof.signature(&key))
+                            {
+                                eprintln!("{line}");
+                            }
+                        }
+                    });
                     match publish_shared(&client, cx, &key, &proof) {
                         Ok(instance) => RUNTIME.with(|runtime| {
                             runtime.borrow_mut().report.queued_instance = Some(instance);
@@ -10280,8 +10489,12 @@ mod tests {
             if !contested {
                 // A previous miss must not make an interrupted scan look
                 // complete to the peer watcher, even with an unchanged index.
-                let mut delayed =
-                    SharedCandidates::new(rows.clone(), &BTreeSet::new(), &mut vetoes);
+                let mut delayed = SharedCandidates::new(
+                    rows.clone(),
+                    &BTreeSet::new(),
+                    &mut vetoes,
+                    &SharedSearch::All,
+                );
                 delayed.rejection = Some(("input", "shared input or prior changed"));
                 let scan = delayed.next(
                     &client,
@@ -10293,7 +10506,8 @@ mod tests {
                 );
                 assert!(matches!(scan, Err(e) if e.code == "unavailable"));
             }
-            let mut cursor = SharedCandidates::new(rows, &BTreeSet::new(), &mut vetoes);
+            let mut cursor =
+                SharedCandidates::new(rows, &BTreeSet::new(), &mut vetoes, &SharedSearch::All);
             let result = cursor
                 .next(&client, key, &opts, &root, None, &LookupControl::default())
                 .unwrap();
@@ -12620,7 +12834,8 @@ mod discovery_scan_tests {
         fn scan(&self) -> (SharedCandidates, HashMap<String, crate::pass::Origin>) {
             let rows = self.client().candidates(&key(), None).unwrap();
             let mut vetoes = HashMap::new();
-            let scan = SharedCandidates::new(rows, &BTreeSet::new(), &mut vetoes);
+            let scan =
+                SharedCandidates::new(rows, &BTreeSet::new(), &mut vetoes, &SharedSearch::All);
             (scan, vetoes)
         }
     }
@@ -12650,6 +12865,262 @@ mod discovery_scan_tests {
                 &LookupControl::default(),
             )?
             .map(|(proof, _)| proof.shared_index().unwrap().1))
+    }
+
+    fn history(count: u64) -> Vec<Row> {
+        (0..count)
+            .map(|n| {
+                let name = format!("input-{n}");
+                Row::served(&recording(&[(&name, &held("current"))]), count - n)
+            })
+            .collect()
+    }
+
+    fn selected(rows: &[crate::pass::Candidate], search: &SharedSearch) -> SharedCandidates {
+        SharedCandidates::new(rows.to_vec(), &BTreeSet::new(), &mut HashMap::new(), search)
+    }
+
+    #[test]
+    fn the_sixteenth_read_can_hit_and_only_an_unfinished_miss_pauses() {
+        for (count, matched, search, end, reads) in [
+            (17, Some(15), SharedSearch::Handoff, ScanEnd::Open, 16),
+            (16, None, SharedSearch::Handoff, ScanEnd::Exhausted, 16),
+            (17, Some(16), SharedSearch::Handoff, ScanEnd::Paused, 16),
+            (17, Some(16), SharedSearch::All, ScanEnd::Open, 17),
+            (85, Some(11), SharedSearch::Handoff, ScanEnd::Open, 12),
+            (375, None, SharedSearch::Handoff, ScanEnd::Paused, 16),
+        ] {
+            let checkout = Checkout::new();
+            if let Some(n) = matched {
+                checkout.write(&format!("input-{n}"), "current");
+            }
+            let rows = history(count);
+            let relay = Relay::serve(&checkout.dir, &rows, |_| {});
+            let listing = relay.client().candidates(&key(), None).unwrap();
+            let mut scan = selected(&listing, &search);
+            let answer = next(&mut scan, &relay, &checkout.root).unwrap();
+            assert_eq!(
+                answer,
+                matched.filter(|n| *n < reads).map(|n| rows[n].content())
+            );
+            assert_eq!(
+                relay.reads(),
+                rows[..reads].iter().map(Row::hash).collect::<Vec<_>>()
+            );
+            assert!(scan.counts.end == end);
+            if end == ScanEnd::Paused {
+                let progress = scan.into_backlog(&search, None);
+                assert!(progress.unread.iter().eq(rows[reads..]
+                    .iter()
+                    .map(|row| &row.candidate.pass.signature)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_paused_scan_checks_untouched_rows_before_deferred_rows_and_confirms_the_winner() {
+        let checkout = Checkout::new();
+        checkout.git();
+        let names: Vec<_> = (0..9).map(|n| format!("loose{n}")).collect();
+        for name in &names {
+            checkout.write(name, "current");
+        }
+        let ambiguous = |value: &str, run| {
+            let id = held(value);
+            let inputs: Vec<_> = names
+                .iter()
+                .map(|name| (name.as_str(), id.as_str()))
+                .collect();
+            Row::served(&recording(&inputs), run)
+        };
+        let seed = ambiguous("other", 100);
+        let winner = ambiguous("current", 90);
+        let signature = &winner.candidate.pass.signature;
+        let mut rows = vec![seed, winner.clone()];
+        rows.extend(history(16));
+        let relay = Relay::serve(&checkout.dir, &rows, |_| {});
+        let listing = relay.client().candidates(&key(), None).unwrap();
+        let mut scan = selected(&listing, &SharedSearch::Handoff);
+        assert_eq!(next(&mut scan, &relay, &checkout.root).unwrap(), None);
+        assert_eq!(scan.counts.deferred, 1);
+        assert!(scan.counts.end == ScanEnd::Paused);
+        let mut backlog = scan.into_backlog(&SharedSearch::Handoff, None);
+        let last = &rows.last().unwrap().candidate.pass.signature;
+        assert_eq!(backlog.unread, [last.clone(), signature.clone()]);
+        assert_eq!(
+            missed_pass(&backlog.unread, signature).as_deref(),
+            Some(r#"stoop: pass-missed-v1 {"unread":2,"position":2}"#)
+        );
+        assert!(missed_pass(&backlog.unread, &rows[0].candidate.pass.signature).is_none());
+        for (expected, content) in [(last, None), (signature, Some(winner.content()))] {
+            let only = backlog.select(&listing);
+            assert_eq!(only, BTreeSet::from([expected.clone()]));
+            let watch = SharedSearch::Watch(Arc::new(only));
+            let mut scan = selected(&listing, &watch);
+            assert_eq!(next(&mut scan, &relay, &checkout.root).unwrap(), content);
+            backlog.settle(scan.into_backlog(&watch, None));
+        }
+        assert!(backlog.select(&listing).is_empty());
+        let reads = relay.reads();
+        assert_eq!(reads.len(), rows.len());
+        assert_eq!(reads.iter().collect::<HashSet<_>>().len(), rows.len());
+        // After stopping, the winner needs a new download and disk check,
+        // without reaching it by way of the same sixteen refusals.
+        let confirm = SharedSearch::Winner(signature.clone());
+        let mut scan = selected(&listing, &confirm);
+        assert_eq!(
+            next(&mut scan, &relay, &checkout.root).unwrap(),
+            Some(winner.content())
+        );
+        assert_eq!(relay.reads()[reads.len()..], [winner.hash()]);
+        checkout.write(&names[0], "changed");
+        let mut scan = selected(&listing, &confirm);
+        assert_eq!(next(&mut scan, &relay, &checkout.root).unwrap(), None);
+    }
+
+    #[test]
+    fn a_relist_prioritizes_late_arrivals_and_replacements_and_retires_stale_rows() {
+        let checkout = Checkout::new();
+        let rows = history(20);
+        let mut backlog = peer::Backlog {
+            known: rows[..19]
+                .iter()
+                .map(|row| {
+                    (
+                        row.candidate.pass.signature.clone(),
+                        row.candidate.pass.proof_hash.clone(),
+                    )
+                })
+                .collect(),
+            unread: rows[16..19]
+                .iter()
+                .map(|row| row.candidate.pass.signature.clone())
+                .collect(),
+        };
+        // The last (lowest run ID) is new. A known signature has a new blob.
+        let mut updated = rows.clone();
+        let mut replacement = recording(&[("input-0", &held("current"))]);
+        replacement.created = 1;
+        updated[0] = Row::served(&replacement, 20);
+        updated[16] = updated[16].clone().contested();
+        updated.remove(17);
+        let relay = Relay::serve(&checkout.dir, &updated, |_| {});
+        let listing = relay.client().candidates(&key(), None).unwrap();
+        let fresh = BTreeSet::from([
+            rows[0].candidate.pass.signature.clone(),
+            rows[19].candidate.pass.signature.clone(),
+        ]);
+        // No settlement on an interrupted refresh or a busy stop gate.
+        assert_eq!(backlog.select(&listing), fresh);
+        assert_eq!(backlog.select(&listing), fresh);
+        let watch = SharedSearch::Watch(Arc::new(fresh));
+        let mut vetoes = HashMap::new();
+        let mut scan =
+            SharedCandidates::new(listing.clone(), &BTreeSet::new(), &mut vetoes, &watch);
+        assert!(vetoes.contains_key(&rows[16].candidate.pass.signature));
+        // The first candidate stopped this scan before it could examine the
+        // second arrival. It must still be new on the next successful listing.
+        checkout.write("input-0", "current");
+        assert_eq!(
+            next(&mut scan, &relay, &checkout.root).unwrap(),
+            Some(updated[0].content())
+        );
+        backlog.settle(scan.into_backlog(&watch, None));
+        let late = rows[19].candidate.pass.signature.clone();
+        assert_eq!(backlog.select(&listing), BTreeSet::from([late]));
+        let watch = SharedSearch::Watch(Arc::new(backlog.select(&listing)));
+        let mut scan = selected(&listing, &watch);
+        assert_eq!(next(&mut scan, &relay, &checkout.root).unwrap(), None);
+        backlog.settle(scan.into_backlog(&watch, None));
+        let remaining = BTreeSet::from([rows[18].candidate.pass.signature.clone()]);
+        assert_eq!(backlog.select(&listing), remaining);
+        assert_eq!(backlog.select(&listing), remaining);
+        assert!(!backlog
+            .known
+            .contains_key(&rows[16].candidate.pass.signature));
+        assert!(!backlog
+            .known
+            .contains_key(&rows[17].candidate.pass.signature));
+        assert!(backlog.select(&[]).is_empty());
+        assert!(backlog.known.is_empty());
+        assert!(backlog.unread.is_empty());
+    }
+
+    #[test]
+    fn a_failed_poll_keeps_untried_rows_and_retries_transient_but_not_dead_blobs() {
+        let checkout = Checkout::new();
+        let mut rows = history(3);
+        rows[1] = Row::dead(&rows[1], 88, 2);
+        let relay = Relay::serve(&checkout.dir, &rows, |_| {});
+        let listing = relay.client().candidates(&key(), None).unwrap();
+        let mut backlog = peer::Backlog::default();
+        let watch = SharedSearch::Watch(Arc::new(backlog.select(&listing)));
+        let mut scan = selected(&listing, &watch);
+        let failure = next(&mut scan, &relay, &checkout.root).unwrap_err();
+        assert_eq!(failure.code, "missing");
+        assert!(scan.counts.end == ScanEnd::Failed);
+        assert_eq!(scan.counts.unread, 2);
+        backlog.settle(scan.into_backlog(&watch, Some(&failure.code)));
+        let third = rows[2].candidate.pass.signature.clone();
+        assert_eq!(backlog.select(&listing), BTreeSet::from([third.clone()]));
+        let watch = SharedSearch::Watch(Arc::new(backlog.select(&listing)));
+        let mut scan = selected(&listing, &watch);
+        let offline = crate::pass::Client::for_test(checkout.dir.join("offline.sock"));
+        let error = scan
+            .next(
+                &offline,
+                &key(),
+                &opts(),
+                &checkout.root,
+                None,
+                &LookupControl::default(),
+            )
+            .err()
+            .expect("an offline relay fails the scan");
+        assert_eq!(error.code, "unavailable");
+        backlog.settle(scan.into_backlog(&watch, Some(&error.code)));
+        assert_eq!(backlog.select(&listing), BTreeSet::from([third]));
+        let mut scan = selected(&listing, &watch);
+        assert_eq!(next(&mut scan, &relay, &checkout.root).unwrap(), None);
+        backlog.settle(scan.into_backlog(&watch, None));
+        assert!(backlog.select(&listing).is_empty());
+        assert_eq!(
+            relay.reads(),
+            rows.iter().map(Row::hash).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn only_a_paused_lookup_appends_the_unread_count_and_check_time() {
+        let control = LookupControl::default();
+        let report = ScanReport {
+            control: &control,
+            quiet: true,
+            deadline: None,
+            hit: false,
+        };
+        assert!(pass_lookup_line(&report).is_none());
+        control.scan_listed(Duration::from_millis(7), true);
+        for (end, suffix) in [
+            (ScanEnd::Exhausted, r#""outcome":"miss"}"#),
+            (ScanEnd::Failed, r#""outcome":"error"}"#),
+            (ScanEnd::Budget, r#""outcome":"budget"}"#),
+            (
+                ScanEnd::Paused,
+                r#""outcome":"paused","unread":3,"check_ms":12}"#,
+            ),
+        ] {
+            control.record_scan(ScanCounts {
+                end,
+                rows: 19,
+                proof_downloads: 16,
+                unread: 3,
+                check_time: Duration::from_millis(12),
+                ..ScanCounts::default()
+            });
+            let line = pass_lookup_line(&report).unwrap();
+            assert!(line.ends_with(suffix), "{line}");
+        }
     }
 
     #[test]
@@ -13080,6 +13551,13 @@ mod discovery_scan_tests {
         assert_eq!(error.message, "shared discovery budget exhausted");
         assert!(relay.reads().is_empty());
         assert!(control.scan_counts().end == ScanEnd::Budget);
+        let backlog = scan.into_backlog(&SharedSearch::Handoff, Some(&error.code));
+        assert_eq!(
+            backlog.unread,
+            rows.iter()
+                .map(|r| r.candidate.pass.signature.clone())
+                .collect::<Vec<_>>()
+        );
         // An abandoned lookup stops the same way.
         let (mut scan, _) = relay.scan();
         let control = LookupControl::default();

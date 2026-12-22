@@ -15,7 +15,7 @@ use crate::{
     outputs_relay::{Batch, Client},
     plan::{
         eval::{self, PlanCtx, Prefilter},
-        spec::{JobSpec, StepSpec, Unverified},
+        spec::{Code, JobSpec, StepSpec, Unverified},
     },
     proof::{self, Store},
     run,
@@ -596,6 +596,9 @@ struct Walk<'s> {
     later: Vec<LaterJob<'s>>,
     veto: LaterVeto,
     reason: Rejection,
+    // A verified path list containing a protected name always needs disk,
+    // even if an older recording has different bytes for that name.
+    checkout_only: BTreeSet<String>,
 }
 
 type Queue<'v, 's> = VecDeque<(&'v Visit<'s>, Walk<'s>)>;
@@ -1356,7 +1359,13 @@ impl<'s> Sources<'s> {
 
     // A command with no usable candidate rules out the whole search. A
     // producer mismatch only rules out this particular run.
-    fn has_producer(&self, leg: &Leg, job: &PastJob, gate: &Gate) -> Result<bool, Stop<'s>> {
+    fn has_producer(
+        &self,
+        leg: &Leg,
+        job: &PastJob,
+        gate: &Gate,
+        walk: &Walk<'_>,
+    ) -> Result<bool, Stop<'s>> {
         if self.managed.is_none() {
             return Ok(true);
         }
@@ -1373,7 +1382,10 @@ impl<'s> Sources<'s> {
             if usable.peek().is_none() {
                 return Err("no candidate: no usable hosted pass".into());
             }
-            if !usable.any(|c| c.evidence_for(&run_id, job.attempt).next().is_some()) {
+            if !usable.any(|c| {
+                c.evidence_for(&run_id, job.attempt).next().is_some()
+                    && !walk.checkout_only.contains(&c.pathset.id)
+            }) {
                 return Ok(false);
             }
         }
@@ -1416,6 +1428,8 @@ impl<'s> Sources<'s> {
             if job.inert {
                 continue;
             }
+            // Even a source that needs disk can veto a different, older
+            // recording. Keep its log pending until we know there is none.
             pending.push(job);
             if !job.success {
                 continue;
@@ -1430,7 +1444,7 @@ impl<'s> Sources<'s> {
             }
             // PRs need the service first. Push and queue commits can still
             // rule out incompatible workflows before a network lookup.
-            if job.pr_head.is_some() && !self.has_producer(leg, job, &gate)? {
+            if job.pr_head.is_some() && !self.has_producer(leg, job, &gate, walk)? {
                 walk.reason.note(Rejection::NoProducer);
                 continue;
             }
@@ -1445,7 +1459,7 @@ impl<'s> Sources<'s> {
                 });
                 continue;
             }
-            if job.pr_head.is_none() && !self.has_producer(leg, job, &gate)? {
+            if job.pr_head.is_none() && !self.has_producer(leg, job, &gate, walk)? {
                 walk.reason.note(Rejection::NoProducer);
                 continue;
             }
@@ -1494,7 +1508,7 @@ impl<'s> Sources<'s> {
         let current = &target.job;
         let leg = target.leg;
         if target.producer {
-            match self.check_recording(target.id, leg, current, steps, &walk.later) {
+            match self.check_recording(target.id, leg, current, steps, walk) {
                 Ok(proven) => return Ok(Some(proven)),
                 Err(err)
                     if matches!(
@@ -1867,7 +1881,7 @@ impl<'s> Sources<'s> {
         leg: &Leg,
         job: &PastJob,
         steps: Option<Vec<StepRecord>>,
-        later: &[LaterJob<'_>],
+        walk: &mut Walk<'_>,
     ) -> Result<Proven, String> {
         let keys = &leg.commands;
         let steps = steps.ok_or_else(|| {
@@ -1935,6 +1949,20 @@ impl<'s> Sources<'s> {
         });
         let verdict = eval::with_job_log(&spec, &mut self.ctx, &source);
         if !verdict.skip {
+            if verdict.code == Code::Unplannable {
+                // load_managed_pass verified the path list against the actual
+                // recording. Remember only the ID, never a protected name.
+                for (pass, selection) in passes.iter().zip(managed_selected) {
+                    if pass
+                        .inputs
+                        .iter()
+                        .chain(pass.priors.iter().flatten())
+                        .any(|input| crate::capture_guard::protected_input(&input.path))
+                    {
+                        walk.checkout_only.insert(selection.pathset.id);
+                    }
+                }
+            }
             return Err(verdict.safe_reason(self.ctx.salt.as_deref()));
         }
         if self.managed.is_none() && std::env::var("STOOP_PASS_MODE").as_deref() == Ok("on") {
@@ -1965,7 +1993,7 @@ impl<'s> Sources<'s> {
             }
         }
         let mut later_managed = Vec::new();
-        for (newer, outcomes) in later {
+        for (newer, outcomes) in &walk.later {
             // A PR checkout used to distinguish a failure must also have a
             // logged producer that we authenticate and revalidate below.
             let checked = newer.pr_head.is_none()

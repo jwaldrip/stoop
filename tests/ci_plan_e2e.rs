@@ -1769,6 +1769,12 @@ fn managed_planning_gives_each_leg_a_turn_and_rechecks_survivors_after_throttlin
     dynamic_fixture("turns");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn repeated_checkout_only_paths_do_not_spend_another_log_or_blob_read() {
+    dynamic_fixture("checkout");
+}
+
 #[test]
 fn missing_logs_incomplete_indexes_and_local_refusals_never_remove_a_leg() {
     dynamic_fixture("refused");
@@ -1822,6 +1828,11 @@ fn dynamic_fixture(mode: &str) {
     } else {
         "ubuntu-24.04"
     };
+    let check = if mode == "checkout" {
+        "cat .env.zzprivate >/dev/null 2>&1 || :"
+    } else {
+        "test -s input"
+    };
     let text = format!(
         r#"name: CI
 on: push
@@ -1854,14 +1865,18 @@ jobs:
       - name: Check input
         shell: stoop sh {{0}}
         run: |
-          test -s input
+          {check}
           printf 'checked\n'
 "#
     );
     fs::write(root.join(workflow), text).unwrap();
     fs::write(root.join("input"), "first").unwrap();
     fs::write(root.join("setup.sh"), "echo prepare\n").unwrap();
-    fs::write(dir.0.join("script"), "test -s input\nprintf 'checked\\n'\n").unwrap();
+    fs::write(
+        dir.0.join("script"),
+        format!("{check}\nprintf 'checked\\n'\n"),
+    )
+    .unwrap();
     fs::write(dir.0.join("event"), "{}").unwrap();
     git(&["add", "."]);
     git(&["commit", "-qm", "fixture"]);
@@ -1962,11 +1977,11 @@ jobs:
             format!("2026-01-01T00:00:00.001Z {receipt}\n"),
         )
         .unwrap();
-        if mode == "turns" {
+        if matches!(mode, "turns" | "checkout") {
             // Each newer candidate must really belong to that run and leg.
             // Only its GitHub log will be changed or withheld below.
             for (run_id, count) in [("11", 8), ("12", 1)] {
-                if index >= count {
+                if index >= count || (mode == "checkout" && run_id == "12") {
                     continue;
                 }
                 managed_state.lock().unwrap().scenario = "force-miss".into();
@@ -1979,6 +1994,18 @@ jobs:
                     "{}",
                     String::from_utf8_lossy(&other.stderr)
                 );
+                if mode == "checkout" {
+                    let stderr = String::from_utf8(other.stderr).unwrap();
+                    let receipt = stderr
+                        .lines()
+                        .find(|line| line.starts_with("stoop: ci-pass-v2 "))
+                        .unwrap_or_else(|| panic!("{stderr}"));
+                    fs::write(
+                        dir.0.join(format!("log{}", 30 + index)),
+                        format!("2026-01-01T00:00:00.001Z {receipt}\n"),
+                    )
+                    .unwrap();
+                }
                 let mut state = managed_state.lock().unwrap();
                 state.scenario.clear();
                 let extra = state.second_envelope.take().expect("new producer");
@@ -2439,6 +2466,36 @@ exec cat "$HOME/$name"
             last_reach.borrow().as_ref().unwrap()["github"]["sources"],
             0
         );
+    }
+    if mode == "checkout" {
+        write_jobs(legs.len());
+        write_history("jobs11", 11, 30, legs.len());
+        let mut newer = run.clone();
+        newer["id"] = json!(11);
+        fs::write(dir.0.join("run11"), newer.to_string()).unwrap();
+        fs::write(
+            dir.0.join("runs"),
+            json!({"total_count":2,"workflow_runs":[newer,run]}).to_string(),
+        )
+        .unwrap();
+        managed_state.lock().unwrap().begin_plan("batch");
+        let (report, remaining) = plan(&legs, false, Some(&managed_socket));
+        assert_eq!(remaining.unwrap()["include"], json!(legs));
+        for row in report["jobs"][0]["legs"].as_array().unwrap() {
+            assert_eq!(row["decision"], "run");
+            assert_eq!(row["reason"], "unplannable: protected-absence, step 1");
+        }
+        let reach = last_reach.borrow();
+        let reach = reach.as_ref().unwrap();
+        assert_eq!(reach["github"]["logs"], legs.len());
+        assert_eq!(reach["service"]["blobs"], legs.len());
+        assert_eq!(reach["revalidation"]["kept"], 0);
+        let requests = fs::read_to_string(dir.0.join("gh-calls")).unwrap();
+        for index in 0..legs.len() {
+            assert!(requests.contains(&format!("/actions/jobs/{}/logs", 30 + index)));
+            assert!(!requests.contains(&format!("/actions/jobs/{}/logs", 20 + index)));
+        }
+        assert!(managed_state.lock().unwrap().uses.is_empty());
     }
     if mode == "turns" {
         write_jobs(legs.len());

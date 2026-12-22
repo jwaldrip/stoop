@@ -56,7 +56,9 @@ struct State {
     corrupt: Option<String>,
     publish_calls: usize,
     candidate_keys: Vec<String>,
+    reads_at_listing: Vec<usize>,
     blob_reads: Vec<String>,
+    contest_on_relist: Option<String>,
     throttle_continuation: usize,
     stall_discovery_blob: bool,
     find_probes: Vec<Vec<wire::Probe>>,
@@ -212,6 +214,16 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
     let mut state = state.lock().unwrap();
     if let wire::Request::Candidates { key, cursor } = &request {
         state.candidate_keys.push(key.clone());
+        if cursor.is_none() {
+            let reads = state.blob_reads.len();
+            state.reads_at_listing.push(reads);
+            // Let the watcher verify the winner, then veto it on the next live listing.
+            if !state.find_probes.is_empty() {
+                if let Some(signature) = state.contest_on_relist.take() {
+                    state.records.get_mut(&signature).unwrap().contested = true;
+                }
+            }
+        }
         if state.throttle_continuation > 0 {
             if cursor.is_none() {
                 // An empty first page is legal when its rows have expired.
@@ -1451,6 +1463,205 @@ fn slow_discovery_after_admission_runs_and_publishes_the_new_result() {
     let state = relay.state.lock().unwrap();
     assert_eq!(state.publish_calls, 2);
     assert!(state.uses.is_empty());
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn paused_lookup_advances_while_running_and_rechecks_a_late_older_pass() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    const ROWS: usize = 20;
+    fn assert_paused(result: &Output) {
+        let log = stderr(result);
+        assert!(result.status.success(), "{log}");
+        let scan: serde_json::Value = serde_json::from_str(
+            log.lines()
+                .find_map(|line| line.strip_prefix("stoop: pass-lookup-v1 "))
+                .unwrap_or_else(|| panic!("missing foreground scan: {log}")),
+        )
+        .unwrap();
+        assert_eq!(scan["outcome"], "paused", "{log}");
+        assert_eq!(scan["rows"], ROWS, "{log}");
+        assert_eq!(scan["proof_downloads"], 16, "{log}");
+        assert_eq!(scan["unread"], ROWS - 16, "{log}");
+        assert!(scan["check_ms"].is_u64(), "{log}");
+        assert!(!log.contains("pass store unavailable"), "{log}");
+        assert!(!log.contains("lookup timed out"), "{log}");
+    }
+
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let script = temp.0.join("step.sh");
+    fs::write(
+        &script,
+        r#"read -r branch < input
+cat "part-$branch" >/dev/null
+read -r -t 60 gate < ../gate || exit 73
+printf '%s' "$gate"
+"#,
+    )
+    .unwrap();
+    let job = |name: &str, branch: &str| {
+        let root = workspace(&temp.0, name);
+        fs::write(root.join("input"), format!("{branch}\n")).unwrap();
+        fs::write(root.join(format!("part-{branch}")), "data").unwrap();
+        let mut job = shell_command(&root, &relay.path, &script, "checks", "{}");
+        job.env_remove("STOOP_NO_OUTPUTS")
+            .env("GITHUB_ACTIONS", "true")
+            .env("STOOP_LOOKUP_TIMEOUT", "30s")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        job
+    };
+
+    // Each run reads a distinct path list. Hold its row out of the index while
+    // recording the others so setup does not itself scan a growing history.
+    fs::write(temp.0.join("gate"), "ran\n").unwrap();
+    let mut history = Vec::new();
+    for i in 0..ROWS {
+        let branch = format!("old-{i}");
+        recorded(&job(&branch, &branch).output().unwrap());
+        let mut state = relay.state.lock().unwrap();
+        let (signature, mut row) = state.records.drain().next().expect("published row");
+        row.origin.run_id = (100 - i).to_string();
+        history.push((signature, row));
+    }
+    let hashes: Vec<_> = history
+        .iter()
+        .map(|(_, row)| row.envelope.proof_hash.clone())
+        .collect();
+    relay.state.lock().unwrap().records.extend(history);
+
+    let start = |name: &str| {
+        {
+            let mut state = relay.state.lock().unwrap();
+            state.blob_reads.clear();
+            state.reads_at_listing.clear();
+            state.find_probes.clear();
+        }
+        let mut job = job(&format!("{name}/checkout"), "current");
+        let path = temp.0.join(name).join("gate");
+        let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let mut child = job.spawn().unwrap();
+        // A writer can connect only once the command has read both inputs.
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+            {
+                Ok(writer) => return (child, writer),
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {}
+                Err(e) => panic!("open gate: {e}"),
+            }
+            if child.try_wait().unwrap().is_some() || Instant::now() >= end {
+                let _ = child.kill();
+                panic!("command never reached gate: {:?}", child.wait_with_output());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    // Keep a true miss silent through two watcher reads, then finish normally.
+    let (mut child, mut writer) = start("miss");
+    let end = Instant::now() + Duration::from_secs(20);
+    while relay.state.lock().unwrap().blob_reads.len() < 18 {
+        if child.try_wait().unwrap().is_some() || Instant::now() >= end {
+            drop(writer);
+            panic!("watcher made no progress: {:?}", child.wait_with_output());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    writer.write_all(b"ran\n").unwrap();
+    let result = child.wait_with_output().unwrap();
+    recorded(&result);
+    assert_paused(&result);
+    assert!(!stderr(&result).contains("stoop: pass-missed-v1 "));
+    let mut winner = {
+        let mut state = relay.state.lock().unwrap();
+        assert!(
+            state.reads_at_listing.starts_with(&[0, 16, 17]),
+            "{:?}",
+            state.reads_at_listing
+        );
+        assert!(
+            hashes.starts_with(&state.blob_reads),
+            "{:?}",
+            state.blob_reads
+        );
+        assert_eq!(state.publish_calls, ROWS + 1);
+        assert_eq!(state.records.len(), ROWS + 1);
+        let signature = state
+            .records
+            .iter()
+            .find(|(_, row)| !hashes.contains(&row.envelope.proof_hash))
+            .expect("the miss published its result")
+            .0
+            .clone();
+        state.records.remove(&signature).unwrap()
+    };
+
+    // Even a producer with a lower run id takes precedence over queued history.
+    // Do not release the first invocation: only a clean retry can print "retry".
+    winner.origin.run_id = "1".into();
+    for (name, contest) in [("hit", false), ("contested", true)] {
+        let (child, hold) = start(name);
+        let gate = temp.0.join(name).join("gate");
+        fs::remove_file(&gate).unwrap();
+        fs::write(&gate, if contest { "retry\n" } else { "ran\n" }).unwrap();
+        let signature = &winner.envelope.signature;
+        let max_history = {
+            let mut state = relay.state.lock().unwrap();
+            state.records.insert(signature.clone(), winner.clone());
+            state.contest_on_relist = contest.then(|| signature.clone());
+            // Only an in-flight poll can still start a read of an old row.
+            let before = state.blob_reads.len();
+            before + usize::from(state.reads_at_listing.last() == Some(&before))
+        };
+        let result = child.wait_with_output().unwrap();
+        drop(hold);
+        assert_paused(&result);
+        let log = stderr(&result);
+        let mut state = relay.state.lock().unwrap();
+        let reads = &state.blob_reads;
+        let first = reads
+            .iter()
+            .position(|hash| hash == &winner.envelope.proof_hash)
+            .unwrap_or_else(|| panic!("winner never read: {reads:?}, {log}"));
+        assert!(
+            first <= max_history && hashes.starts_with(&reads[..first]),
+            "{reads:?}"
+        );
+        assert!(
+            reads[first..].iter().all(|hash| !hashes.contains(hash)),
+            "{reads:?}"
+        );
+        assert!(!state.find_probes.is_empty(), "{log}");
+        if contest {
+            assert!(state.records[signature].contested, "{log}");
+            assert!(!log.contains("stoop: exited early"), "{log}");
+            assert!(!log.contains("stoop: skip"), "{log}");
+            assert_eq!(result.stdout, b"retry", "{log}");
+        } else {
+            assert!(log.contains("stoop: exited early"), "{log}");
+            assert!(!log.contains("stoop: recorded"), "{log}");
+            assert_eq!(result.stdout, b"ran", "{log}");
+            assert!(
+                reads[first + 1..].contains(&winner.envelope.proof_hash),
+                "{reads:?}"
+            );
+            state.records.remove(signature);
+        }
+    }
 }
 
 #[test]

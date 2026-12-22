@@ -72,45 +72,81 @@ pub(super) fn invocation(o: &Opts, key: &str, p: &Proof) -> bool {
     p.shell_identity.is_none() && shared_key_matches(key, p, &o.argv)
 }
 
+/// Only a scheduling hint. The worker always checks the current listing,
+/// downloads the selected recording again and asks whether it is still live.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+pub(super) struct Backlog {
+    pub(super) known: HashMap<String, String>,
+    pub(super) unread: VecDeque<String>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Backlog {
+    /// Called only with every validated page, in signature order. A new
+    /// recording can arrive from an older run or replace the same signature.
+    pub(super) fn select(&mut self, rows: &[crate::pass::Candidate]) -> BTreeSet<String> {
+        self.known.retain(|signature, hash| {
+            rows.binary_search_by(|row| row.pass.signature.cmp(signature))
+                .is_ok_and(|i| {
+                    let pass = &rows[i].pass;
+                    pass.contested_by.is_none() && pass.proof_hash == *hash
+                })
+        });
+        self.unread
+            .retain(|signature| self.known.contains_key(signature));
+        let mut selected: BTreeSet<_> = rows
+            .iter()
+            .map(|row| &row.pass)
+            .filter(|pass| pass.contested_by.is_none() && !self.known.contains_key(&pass.signature))
+            .map(|pass| pass.signature.clone())
+            .collect();
+        if selected.is_empty() {
+            // Peek, don't pop: an interrupted refresh or busy gate must
+            // leave this row pending until we have a result for it.
+            selected.extend(self.unread.front().cloned());
+        }
+        selected
+    }
+
+    pub(super) fn settle(&mut self, progress: Self) {
+        self.unread
+            .retain(|signature| !progress.known.contains_key(signature));
+        self.known.extend(progress.known);
+        self.unread.extend(progress.unread);
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(super) mod race {
     use super::*;
     use crate::overlay::stop::StopGate;
     use std::os::unix::fs::MetadataExt;
 
-    // Validated candidate pages are in signature order. All four identities
-    // have fixed widths. This digest is a change notification, never a pass.
-    pub(in crate::run) fn snapshot(rows: &[crate::pass::Candidate]) -> blake3::Hash {
-        let mut hash = blake3::Hasher::new();
-        for candidate in rows {
-            hash.update(candidate.pass.signature.as_bytes());
-            hash.update(candidate.pass.proof_hash.as_bytes());
-            hash.update(candidate.pathset.id.as_bytes());
-            hash.update(candidate.content.as_bytes());
-            hash.update(&[u8::from(candidate.pass.contested_by.is_some())]);
-        }
-        hash.finalize()
-    }
-
     pub(in crate::run) struct Race {
         pub(in crate::run) gate: Arc<StopGate>,
         client: Option<Client>,
         service: Option<crate::pass::Client>,
-        initial: Option<blake3::Hash>,
         file_commands: crate::gha::file_commands::Snapshot,
     }
 
     impl Race {
+        pub(in crate::run) fn eligible(cx: &RunCx<'_>) -> bool {
+            enabled(cx)
+                && cx.full_reason.is_none()
+                && !cx.o.no_record
+                && cx.o.capture_log
+                && cx.o.observer != Observer::Ptrace
+                && cx.remote.is_none()
+                && std::env::var_os("STOOP_DEBUG").is_none()
+                && !RUNTIME.with(|runtime| runtime.borrow().peer_stopped)
+                // Neither a shared input offset nor an inherited write can
+                // be rolled back if post-stop validation needs a clean retry.
+                && crate::overlay::launch::peer_stop_inputs().is_ok()
+        }
+
         pub(in crate::run) fn arm(cx: &RunCx<'_>) -> Option<Self> {
-            if !enabled(cx)
-                || cx.full_reason.is_some()
-                || cx.o.no_record
-                || !cx.o.capture_log
-                || cx.o.observer == Observer::Ptrace
-                || cx.remote.is_some()
-                || std::env::var_os("STOOP_DEBUG").is_some()
-                || RUNTIME.with(|runtime| runtime.borrow().peer_stopped)
-            {
+            if !Self::eligible(cx) {
                 return None;
             }
             let client = Client::peer();
@@ -122,14 +158,10 @@ pub(super) mod race {
             {
                 return None;
             }
-            // Neither a shared input offset nor an inherited write can be
-            // rolled back if post-stop validation has to retry the command.
-            crate::overlay::launch::peer_stop_inputs().ok()?;
             Some(Self {
                 gate: StopGate::new(),
                 client,
                 service,
-                initial: RUNTIME.with(|runtime| runtime.borrow_mut().hosted_snapshot.take()),
                 file_commands: crate::gha::file_commands::Snapshot::capture(),
             })
         }
@@ -143,11 +175,13 @@ pub(super) mod race {
             key: &str,
             launch: impl FnOnce() -> T,
         ) -> (T, Option<String>) {
+            let backlog =
+                RUNTIME.with(|runtime| runtime.borrow_mut().backlog.take().unwrap_or_default());
             std::thread::scope(|scope| {
                 let (done, finished) = mpsc::channel::<()>();
                 let waiter = std::thread::Builder::new()
                     .name("stoop-peer".into())
-                    .spawn_scoped(scope, move || self.watch(cx, key, finished));
+                    .spawn_scoped(scope, move || self.watch(cx, key, finished, backlog));
                 let result = launch();
                 drop(done);
                 let signature = waiter.ok().and_then(|w| w.join().ok()).flatten();
@@ -155,7 +189,13 @@ pub(super) mod race {
             })
         }
 
-        fn watch(&self, cx: &RunCx<'_>, key: &str, done: mpsc::Receiver<()>) -> Option<String> {
+        fn watch(
+            &self,
+            cx: &RunCx<'_>,
+            key: &str,
+            done: mpsc::Receiver<()>,
+            mut backlog: Backlog,
+        ) -> Option<String> {
             let path = cx.store.file(key);
             // The store publishes by atomic rename. Do not repeatedly hash a
             // workspace just to find out whether a peer has finished.
@@ -165,7 +205,6 @@ pub(super) mod race {
                     .map(|m| (m.dev(), m.ino(), m.mtime(), m.mtime_nsec()))
             };
             let mut old = None;
-            let mut hosted = self.initial;
             let mut delay = Duration::from_secs(1);
             let mut more = false;
             let mut retry = false;
@@ -200,19 +239,24 @@ pub(super) mod race {
                         }
                     });
                 let new = stamp();
-                // Candidate metadata is a notification, not a verdict. Keep
-                // the last successful snapshot on errors so a later response
-                // cannot consume a newly published pass without checking it.
-                let rows = self.service.as_ref().and_then(|service| {
-                    service
-                        .watch_candidates(key, Instant::now() + Duration::from_secs(5))
-                        .ok()
-                });
-                let changed = rows.as_deref().is_some_and(|candidates| {
-                    let latest = snapshot(candidates);
-                    hosted.replace(latest) != Some(latest)
-                });
-                if !pending && !arrived && !changed && old == new {
+                // A failed page tells us nothing about removals, vetoes or
+                // arrivals. Retain both the backlog and any local notification.
+                let rows = if let Some(service) = &self.service {
+                    match service.watch_candidates(key, Instant::now() + Duration::from_secs(5)) {
+                        Ok(rows) => Some(rows),
+                        Err(_) => {
+                            retry = pending || arrived;
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let selected = rows
+                    .as_deref()
+                    .map(|rows| backlog.select(rows))
+                    .unwrap_or_default();
+                if !pending && !arrived && selected.is_empty() && old == new {
                     continue;
                 }
                 old = new;
@@ -254,18 +298,25 @@ pub(super) mod race {
                         (key.to_owned(), Ok(page))
                     });
                 });
-                let Some(found) = lookup_inner(&check, key, 5, false) else {
+                let Some(found) =
+                    lookup_inner(&check, key, 5, SharedSearch::Watch(Arc::new(selected)))
+                else {
                     retry = true;
                     continue;
                 };
-                if found.store_error.is_some()
-                    || found.ignore_error.is_some()
-                    || found.reason_code == "pass-store-unavailable"
-                {
+                let progress = RUNTIME.with(|runtime| runtime.borrow_mut().backlog.take());
+                if found.store_error.is_some() || found.ignore_error.is_some() {
                     retry = true;
                     continue;
                 }
-                let Some(index) = found.hit_idx else { continue };
+                let Some(index) = found.hit_idx else {
+                    if let Some(progress) = progress {
+                        backlog.settle(progress);
+                    } else if found.reason_code == "pass-store-unavailable" {
+                        retry = true;
+                    }
+                    continue;
+                };
                 let proof = &found.proofs[index];
                 if !invocation(&options, key, proof)
                     || !shell_unchanged(cx)
@@ -280,6 +331,10 @@ pub(super) mod race {
                 }
                 // An eligible gate can still be busy. Revalidate the pending
                 // proof on the next attempt, even if its inode hasn't changed.
+                if let Some(mut progress) = progress {
+                    progress.known.remove(&signature);
+                    backlog.settle(progress);
+                }
                 retry = true;
                 delay = Duration::from_millis(100);
             }
@@ -316,7 +371,12 @@ pub(super) mod race {
                 measure: Measure::None,
             };
         }
-        let checked = lookup_inner(cx, &key, lookup_seconds(), false);
+        let checked = lookup_inner(
+            cx,
+            &key,
+            lookup_seconds(),
+            SharedSearch::Winner(signature.to_owned()),
+        );
         let Some(mut lookup) =
             checked.filter(|l| l.store_error.is_none() && l.ignore_error.is_none())
         else {
