@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1508,4 +1509,328 @@ func TestDisabledRoutesAvoidGitHub(t *testing.T) {
 	if g.calls != 0 {
 		t.Fatal("disabled route reached github")
 	}
+}
+
+func validOverageRun(t *testing.T, id, workflowID int64, refKind string, pr *int64, startedAt int64, mode string, classes ...RateClass) RunRecord {
+	t.Helper()
+	var ms, usd int64
+	for _, c := range classes {
+		ms += c.RealizedMS
+		usd += c.USDMicros
+	}
+	rec := RunRecord{
+		V: 2, Mode: mode,
+		Run: Run{
+			ID: id, Attempt: 1, WorkflowID: workflowID, HeadSHA: strings.Repeat("ab", 20),
+			Event: "pull_request", RefKind: refKind, PRNumber: pr,
+			StartedAt: startedAt, UpdatedAt: startedAt + 60, Conclusion: "success",
+		},
+		Totals:     Totals{Jobs: 1, Tracked: 1, Commands: 1, Skipped: 1},
+		Savings:    Savings{RealizedMS: ms, PostLaunchMS: ms},
+		Comparison: &Comparison{WithoutMS: ms, Matched: 1},
+		Cost:       &Cost{Rates: "stoop-rates/2", PricedMS: ms, USDMicros: usd},
+		Breakdown:  &Breakdown{Jobs: JobOutcomes{Stooped: 1}, Classes: classes},
+		Commands:   []Command{{Cmd: fmt.Sprintf("%032x", id), Decision: "skip"}},
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodeRun(raw)
+	if err != nil {
+		t.Fatalf("invalid test record %d: %v", id, err)
+	}
+	return decoded
+}
+
+func requestWithHeader(h http.Handler, path string, cookie *http.Cookie, headers map[string]string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("GET", path, nil)
+	if cookie != nil {
+		r.AddCookie(cookie)
+	}
+	for k, v := range headers {
+		r.Header.Set(k, v)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+func TestReportOverageHTTPAndLegacyCompatibility(t *testing.T) {
+	h, s, g, _ := pairedFixture(t)
+	cookie := userCookie(t, h)
+	g.actionsToken = "user"
+	dayStart := (time.Now().UTC().Unix() / 86400) * 86400
+	pr1, pr2 := int64(42), int64(43)
+
+	// Mix: legacy lump (65k), private GH x64 (60k), NS 4x8 (48k -> 72k overage), two separate
+	// 50ms 2x4 runs (1+1 prepaid -> 2+2 overage), an unpriced run, and 18 GH runs across 2 pages.
+	lump := RunRecord{
+		V: 2, Mode: "private",
+		Run: Run{
+			ID: 1, Attempt: 1, WorkflowID: 101, HeadSHA: strings.Repeat("ab", 20),
+			Event: "pull_request", RefKind: "pull_request", PRNumber: &pr1,
+			StartedAt: dayStart + 1, UpdatedAt: dayStart + 61, Conclusion: "success",
+		},
+		Totals:     Totals{Jobs: 1, Tracked: 1, Commands: 1, Skipped: 1},
+		Savings:    Savings{RealizedMS: 650000, PostLaunchMS: 650000},
+		Comparison: &Comparison{WithoutMS: 650000, Matched: 1},
+		Cost:       &Cost{Rates: "stoop-rates/1", PricedMS: 650000, USDMicros: 65000},
+		Commands:   []Command{{Cmd: fmt.Sprintf("%032x", 1), Decision: "skip"}},
+	}
+	if _, err := DecodeRun(marshalBreakdownRun(t, lump)); err != nil {
+		t.Fatal(err)
+	}
+	gh := validOverageRun(t, 2, 101, "pull_request", &pr1, dayStart+2, "private",
+		RateClass{Class: "github-linux-x64", USDMicrosPerMinute: 6000, RealizedMS: 600000, USDMicros: 60000},
+	)
+	ns4x8 := validOverageRun(t, 3, 101, "pull_request", &pr1, dayStart+3, "private",
+		RateClass{Class: "namespace-linux-amd64-4x8", USDMicrosPerMinute: 4000, RealizedMS: 720000, USDMicros: 48000},
+	)
+	ns2x4A := validOverageRun(t, 4, 102, "branch", nil, dayStart+4, "private",
+		RateClass{Class: "namespace-linux-amd64-2x4", USDMicrosPerMinute: 2000, RealizedMS: 50, USDMicros: 1},
+	)
+	ns2x4B := validOverageRun(t, 5, 102, "branch", nil, dayStart+5, "private",
+		RateClass{Class: "namespace-linux-amd64-2x4", USDMicrosPerMinute: 2000, RealizedMS: 50, USDMicros: 1},
+	)
+	unpriced := RunRecord{
+		V: 2, Mode: "private",
+		Run: Run{
+			ID: 6, Attempt: 1, WorkflowID: 103, HeadSHA: strings.Repeat("ab", 20),
+			Event: "merge_group", RefKind: "merge_queue", PRNumber: &pr2,
+			StartedAt: dayStart + 6, UpdatedAt: dayStart + 66, Conclusion: "success",
+		},
+		Totals:     Totals{Jobs: 1, Tracked: 1, Commands: 1, Skipped: 1},
+		Savings:    Savings{RealizedMS: 60000, PostLaunchMS: 60000},
+		Comparison: &Comparison{WithoutMS: 60000, Matched: 1},
+		Cost:       &Cost{Rates: "stoop-rates/2", UnpricedMS: 60000},
+		Breakdown:  &Breakdown{Jobs: JobOutcomes{Stooped: 1}, Classes: []RateClass{}},
+		Commands:   []Command{{Cmd: fmt.Sprintf("%032x", 6), Decision: "skip"}},
+	}
+	records := []RunRecord{lump, gh, ns4x8, ns2x4A, ns2x4B, unpriced}
+	for i := int64(1); i <= 18; i++ {
+		records = append(records, validOverageRun(t, 100+i, 101, "pull_request", &pr1, dayStart+10+i, "private",
+			RateClass{Class: "github-linux-x64", USDMicrosPerMinute: 6000, RealizedMS: (610 + i) * 1000, USDMicros: (610 + i) * 100},
+		))
+	}
+	s.records = records
+	s.rec = ns4x8
+	snapshot := slicesCloneRecords(records)
+	g.runs = make(map[string]githubRun, len(records))
+	for _, r := range records {
+		branch, wf := "feat/ns", "CI"
+		if r.Run.WorkflowID == 101 {
+			branch = "feat/pr"
+		}
+		run := githubRun{
+			ID: r.Run.ID, Attempt: r.Run.Attempt, HeadSHA: r.Run.HeadSHA,
+			Branch: &branch, Name: &wf, WorkflowID: r.Run.WorkflowID,
+		}
+		g.runs[reportLabelKey(&r.Run)] = run
+		if r.Run.ID == 4 || r.Run.ID == 5 {
+			g.recent.Runs = append(g.recent.Runs, run)
+		}
+	}
+
+	// 1. Headerless legacy data.json and single-attempt endpoints stay untouched even with X-Stoop-Rates.
+	for _, path := range []string{
+		"/example/project/data.json",
+		"/example/project/runs/3/attempts/1/data.json",
+		"/example/project/runs/3/attempts/1/data.json?view=report",
+		"/example/project/runs/3/attempts/1",
+	} {
+		w := requestWithHeader(h, path, cookie, map[string]string{"X-Stoop-Rates": "overage"})
+		if w.Code != 200 {
+			t.Fatalf("%s: status %d", path, w.Code)
+		}
+		body := w.Body.String()
+		if !strings.HasSuffix(path, ".json") && !strings.Contains(path, ".json?") {
+			_, _, body = dashboardInline(t, body)
+		}
+		var legacy historyData
+		if err := json.Unmarshal([]byte(body), &legacy); err != nil || legacy.Schema != "stoop.hosted.history/1" || strings.Contains(body, "overage") {
+			t.Fatalf("%s altered legacy/attempt wire shape: %s, err=%v", path, body, err)
+		}
+	}
+
+	// 2. view=report JSON without X-Stoop-Rates keeps exact existing wire shape and prepaid cost sort.
+	wNoHdr := requestWithHeader(h, "/example/project/data.json?view=report&sort=cost&dir=desc&page=1", cookie, nil)
+	if wNoHdr.Code != 200 || strings.Contains(wNoHdr.Body.String(), "overage") {
+		t.Fatalf("headerless view=report exposed overage: %d %s", wNoHdr.Code, wNoHdr.Body.String())
+	}
+	vNoHdr := readReportResponse(t, wNoHdr)
+	if vNoHdr.Rows[0].Run.ID != 1 || vNoHdr.Rows[19].Run.ID != 2 {
+		t.Fatalf("headerless cost desc should put lump(65k) first and gh(60k) 20th, got first=%d last=%d", vNoHdr.Rows[0].Run.ID, vNoHdr.Rows[19].Run.ID)
+	}
+	wNoHdrP2 := readReportResponse(t, requestWithHeader(h, "/example/project/data.json?view=report&sort=cost&dir=desc&page=2", cookie, nil))
+	if len(wNoHdrP2.Rows) != 4 || wNoHdrP2.Rows[0].Run.ID != 3 || wNoHdrP2.Rows[1].Run.ID != 5 || wNoHdrP2.Rows[2].Run.ID != 4 || wNoHdrP2.Rows[3].Run.ID != 6 {
+		t.Fatalf("headerless page 2 cost order wrong: %+v", wNoHdrP2.Rows)
+	}
+
+	// 3. view=report JSON WITH X-Stoop-Rates: overage enables overage totals, groups, and cost order across pages.
+	hdr := map[string]string{"X-Stoop-Rates": "overage"}
+	wOverP1 := requestWithHeader(h, "/example/project/data.json?view=report&sort=cost&dir=desc&page=1", cookie, hdr)
+	if wOverP1.Code != 200 {
+		t.Fatalf("overage page 1: %d", wOverP1.Code)
+	}
+	rawOverP1 := wOverP1.Body.String()
+	var rawMap map[string]any
+	if err := json.Unmarshal([]byte(rawOverP1), &rawMap); err != nil {
+		t.Fatal(err)
+	}
+	if _, leaked := rawMap["query"].(map[string]any)["overage"]; leaked {
+		t.Fatalf("query leaked overage key: %v", rawMap["query"])
+	}
+	vOverP1 := readReportResponse(t, wOverP1)
+	vOverP2 := readReportResponse(t, requestWithHeader(h, "/example/project/data.json?view=report&sort=cost&dir=desc&page=2", cookie, hdr))
+	if !reflect.DeepEqual(vOverP1.Summary, vOverP2.Summary) {
+		t.Fatal("summary differed between page 1 and page 2")
+	}
+	if vOverP1.Rows[0].Run.ID != 3 || vOverP1.Rows[1].Run.ID != 1 ||
+		len(vOverP2.Rows) != 4 || vOverP2.Rows[0].Run.ID != 2 || vOverP2.Rows[1].Run.ID != 5 || vOverP2.Rows[2].Run.ID != 4 || vOverP2.Rows[3].Run.ID != 6 {
+		t.Fatalf("overage desc order across pages wrong: p1[0]=%d p1[1]=%d p2=%d,%d,%d,%d",
+			vOverP1.Rows[0].Run.ID, vOverP1.Rows[1].Run.ID, vOverP2.Rows[0].Run.ID, vOverP2.Rows[1].Run.ID, vOverP2.Rows[2].Run.ID, vOverP2.Rows[3].Run.ID)
+	}
+	// Check reverse sort direction (asc) with overage across pages.
+	vAscP1 := readReportResponse(t, requestWithHeader(h, "/example/project/data.json?view=report&sort=cost&dir=asc&page=1", cookie, hdr))
+	vAscP2 := readReportResponse(t, requestWithHeader(h, "/example/project/data.json?view=report&sort=cost&dir=asc&page=2", cookie, hdr))
+	if vAscP1.Rows[0].Run.ID != 6 || vAscP1.Rows[1].Run.ID != 5 || vAscP1.Rows[2].Run.ID != 4 || vAscP1.Rows[3].Run.ID != 2 ||
+		vAscP2.Rows[2].Run.ID != 1 || vAscP2.Rows[3].Run.ID != 3 {
+		t.Fatalf("overage asc order across pages wrong: p1=%d,%d,%d,%d p2=%d,%d",
+			vAscP1.Rows[0].Run.ID, vAscP1.Rows[1].Run.ID, vAscP1.Rows[2].Run.ID, vAscP1.Rows[3].Run.ID, vAscP2.Rows[2].Run.ID, vAscP2.Rows[3].Run.ID)
+	}
+	groupByKey := func(list []*reportGroup) map[string]*reportGroup {
+		out := make(map[string]*reportGroup, len(list))
+		for _, g := range list {
+			out[g.Key] = g
+		}
+		return out
+	}
+	src := groupByKey(vOverP1.Summary.BySource)
+	wf := groupByKey(vOverP1.Summary.ByWorkflow)
+	prs := groupByKey(vOverP1.Summary.ByPR)
+	br := groupByKey(vOverP1.Summary.ByBranch)
+	if *src["pull_request"].OverageAdded != 24000 || *src["branch"].OverageAdded != 2 || src["merge_queue"].OverageAdded != nil ||
+		*wf["101"].OverageAdded != 24000 || *wf["102"].OverageAdded != 2 || wf["103"].OverageAdded != nil ||
+		*prs["42"].OverageAdded != 24000 || prs["43"].OverageAdded != nil ||
+		*br["feat/ns"].OverageAdded != 2 {
+		t.Fatalf("group overage_added wrong: src=%+v wf=%+v pr=%+v br=%+v", src, wf, prs, br)
+	}
+	summaryMap := rawMap["summary"].(map[string]any)
+	for _, entry := range summaryMap["by_source"].([]any) {
+		g := entry.(map[string]any)
+		_, has := g["overage_added"]
+		if (g["key"] == "merge_queue") == has {
+			t.Fatalf("unexpected raw overage_added presence on by_source: %v", g)
+		}
+	}
+	allOverage := summaryMap["all"].(map[string]any)["overage"].(map[string]any)
+	if allOverage["added"] != float64(24002) || len(allOverage["classes"].([]any)) != 2 {
+		t.Fatalf("raw summary.all.overage wrong: %v", allOverage)
+	}
+	// Combined search + overage header stays scoped to searched branch.
+	vSearch := readReportResponse(t, requestWithHeader(h, "/example/project/data.json?view=report", cookie, map[string]string{
+		"X-Stoop-Search": "feat%2Fns",
+		"X-Stoop-Rates":  "overage",
+	}))
+	if vSearch.Summary.All.Runs != 2 || vSearch.Summary.All.USD != 2 || vSearch.Summary.All.Overage == nil || vSearch.Summary.All.Overage.Added != 2 {
+		t.Fatalf("search + overage wrong: %+v", vSearch.Summary.All)
+	}
+	// Check filtered request (sub-minute branch runs: prepaid 2 -> overage 4; unpriced queue run omits overage).
+	vSub := readReportResponse(t, requestWithHeader(h, "/example/project/data.json?view=report&source=branch", cookie, hdr))
+	if vSub.Summary.All.USD != 2 || vSub.Summary.All.Overage == nil || vSub.Summary.All.Overage.Added != 2 ||
+		len(vSub.Summary.All.Overage.Classes) != 1 || vSub.Summary.All.Overage.Classes[0].USDMicros != 4 ||
+		len(vSub.Summary.ByBranch) != 1 || vSub.Summary.ByBranch[0].OverageAdded == nil || *vSub.Summary.ByBranch[0].OverageAdded != 2 {
+		t.Fatalf("filtered branch sub-minute totals: %+v", vSub.Summary)
+	}
+	wUnpricedOnly := requestWithHeader(h, "/example/project/data.json?view=report&workflow=103", cookie, hdr)
+	if wUnpricedOnly.Code != 200 || strings.Contains(wUnpricedOnly.Body.String(), "overage") {
+		t.Fatalf("filtered workflow with no Namespace rows should omit overage: %s", wUnpricedOnly.Body.String())
+	}
+
+	// 4. Automatic HTML first paint (no X-Stoop-Rates header) includes overage and sorts cost by overage.
+	wHTML := requestWithHeader(h, "/example/project?sort=cost&dir=desc", cookie, nil)
+	vHTML := readReportResponse(t, wHTML)
+	if vHTML.Rows[0].Run.ID != 3 || !reflect.DeepEqual(vHTML.Summary, vOverP1.Summary) {
+		t.Fatalf("automatic HTML first paint disagreed with header opt-in: first=%d", vHTML.Rows[0].Run.ID)
+	}
+
+	// 5. Invalid X-Stoop-Rates returns 400 when authorized, and 404 when Actions access is denied.
+	for _, bad := range []string{"prepaid", "unknown"} {
+		if w := requestWithHeader(h, "/example/project/data.json?view=report", cookie, map[string]string{"X-Stoop-Rates": bad}); w.Code != 400 {
+			t.Fatalf("invalid X-Stoop-Rates %q returned %d", bad, w.Code)
+		}
+	}
+	rDup := httptest.NewRequest("GET", "/example/project/data.json?view=report", nil)
+	rDup.AddCookie(cookie)
+	rDup.Header.Add("X-Stoop-Rates", "overage")
+	rDup.Header.Add("X-Stoop-Rates", "overage")
+	wDup := httptest.NewRecorder()
+	h.ServeHTTP(wDup, rDup)
+	if wDup.Code != 400 {
+		t.Fatalf("duplicate X-Stoop-Rates returned %d", wDup.Code)
+	}
+	g.errorActions = errDenied
+	if w := requestWithHeader(h, "/example/project/data.json?view=report", cookie, map[string]string{"X-Stoop-Rates": "bad"}); w.Code != 404 {
+		t.Fatalf("invalid X-Stoop-Rates before Actions check disclosed enrollment: %d", w.Code)
+	}
+	g.errorActions = nil
+
+	// 6. Public repo: GitHub-only omits overage even on HTML; mixed public repo reprices only Namespace.
+	hPub, sPub, gPub, _ := fixture(t)
+	pubGH := validOverageRun(t, 201, 11, "branch", nil, dayStart+1, "public",
+		RateClass{Class: "github-linux-x64", USDMicrosPerMinute: 0, RealizedMS: 600000, USDMicros: 0},
+	)
+	sPub.records = []RunRecord{pubGH}
+	gPub.runs = map[string]githubRun{reportLabelKey(&pubGH.Run): {ID: 201, Attempt: 1, HeadSHA: pubGH.Run.HeadSHA}}
+	wPubHTML := requestWithHeader(hPub, "/example/project", nil, nil)
+	if _, _, island := dashboardInline(t, wPubHTML.Body.String()); strings.Contains(island, "overage") {
+		t.Fatalf("public GitHub-only HTML leaked overage: %s", island)
+	}
+	pubNS := validOverageRun(t, 202, 11, "branch", nil, dayStart+2, "public",
+		RateClass{Class: "github-linux-x64", USDMicrosPerMinute: 0, RealizedMS: 600000, USDMicros: 0},
+		RateClass{Class: "namespace-linux-amd64-2x4", USDMicrosPerMinute: 2000, RealizedMS: 60000, USDMicros: 2000},
+	)
+	sPub.records = []RunRecord{pubGH, pubNS}
+	gPub.runs[reportLabelKey(&pubNS.Run)] = githubRun{ID: 202, Attempt: 1, HeadSHA: pubNS.Run.HeadSHA}
+	vPubMixed := readReportResponse(t, requestWithHeader(hPub, "/example/project", nil, nil))
+	if vPubMixed.Summary.All.USD != 2000 || vPubMixed.Summary.All.Overage == nil || vPubMixed.Summary.All.Overage.Added != 1000 ||
+		len(vPubMixed.Summary.All.Overage.Classes) != 1 || vPubMixed.Summary.All.Overage.Classes[0].Class != "namespace-linux-amd64-2x4" {
+		t.Fatalf("public mixed repo overage wrong: %+v", vPubMixed.Summary.All)
+	}
+
+	// 7. Published records stay immutable and no writes happened.
+	if !reflect.DeepEqual(s.records, snapshot) || s.published || s.withdrawn {
+		t.Fatal("published records were mutated or store saw writes")
+	}
+}
+
+func slicesCloneRecords(in []RunRecord) []RunRecord {
+	out := make([]RunRecord, len(in))
+	for i, r := range in {
+		if r.Run.PRNumber != nil {
+			pr := *r.Run.PRNumber
+			r.Run.PRNumber = &pr
+		}
+		if r.Cost != nil {
+			c := *r.Cost
+			r.Cost = &c
+		}
+		if r.Comparison != nil {
+			c := *r.Comparison
+			r.Comparison = &c
+		}
+		if r.Breakdown != nil {
+			b := *r.Breakdown
+			b.Classes = slices.Clone(r.Breakdown.Classes)
+			r.Breakdown = &b
+		}
+		if r.BadgeSnapshot != nil {
+			b := *r.BadgeSnapshot
+			r.BadgeSnapshot = &b
+		}
+		r.Commands = slices.Clone(r.Commands)
+		out[i] = r
+	}
+	return out
 }

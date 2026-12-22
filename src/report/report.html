@@ -8,6 +8,7 @@
 <meta name="robots" content="noindex, nofollow">
 <meta name="color-scheme" content="light dark">
 <title>stoop CI report</title>
+<link rel="icon" type="image/png" sizes="32x32" href="data:image/png;base64,__STOOP_ICON__">
 <style>
 /* A stoop CI report. Palette from the bird: morning sky, slate back, barred breast, malar black,
    and the cere yellow of the eye-ring, which marks things and never colors text. */
@@ -193,8 +194,10 @@ h1.repo { font-size: clamp(1.9rem, 3.1vw, 2.85rem); line-height: 1.06; letter-sp
 .vs-without .vs-f { background: var(--haze); box-shadow: inset 0 0 0 1px var(--none-edge); }
 .vs-with .vs-f { background: var(--ran); }
 .vs-v { font: 400 0.8rem/1.2 var(--mono); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
-.vs-net { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.3rem; font: 400 1.15rem/1.2 var(--mono); font-variant-numeric: tabular-nums; }
-.vs-net .u { font: 400 0.84rem/1.3 var(--text); color: var(--soft); }
+.vs-net, .prepaid { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.3rem; font: 400 1.15rem/1.2 var(--mono); font-variant-numeric: tabular-nums; }
+.vs-net .u, .prepaid .u { font: 400 0.84rem/1.3 var(--text); color: var(--soft); }
+/* The gap keeps a label that wraps under its own figure clear of the figure after it. */
+.prepaid { margin-top: 0.35rem; }
 .vs-net b.word { font: 600 1rem/1.2 var(--text); }
 .across-vs { display: grid; gap: 0.3rem; min-width: min(100%, 20rem); flex: 1 1 20rem; }
 .across-vs .who { font-size: 0.78rem; color: var(--soft); }
@@ -220,7 +223,8 @@ h1.repo { font-size: clamp(1.9rem, 3.1vw, 2.85rem); line-height: 1.06; letter-sp
 .cost-priced { background: var(--cost); }
 .cost-unpriced { background: transparent; outline: 1px dashed var(--rule); outline-offset: -1px; }
 /* The estimated runner cost: each run's figure, then the runner sizes behind it on one scale, each
-   with its arithmetic, and the sum ruled off as in a ledger. */
+   with its arithmetic, and the sum ruled off as in a ledger. Namespace time has two published rates,
+   so its amounts come in pairs, overage first and in ink, prepaid under it. */
 .costs { margin-top: 1.5rem; padding-top: 0.9rem; border-top: 1px solid var(--rule); }
 .costs h3 { font-size: 1.05rem; line-height: 1.3; }
 .cost-num { min-width: 0; }
@@ -228,6 +232,7 @@ h1.repo { font-size: clamp(1.9rem, 3.1vw, 2.85rem); line-height: 1.06; letter-sp
 .cost-num .big { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.1rem 0.5rem; margin-top: 0.1rem; }
 .cost-num .big > data, .cost-num .big > b { font: 400 clamp(2rem, 3.2vw, 2.7rem)/1 var(--mono); letter-spacing: -0.035em; font-variant-numeric: tabular-nums; }
 .cost-num .big > b.word { font: 600 clamp(1.4rem, 2.2vw, 1.8rem)/1.05 var(--text); letter-spacing: -0.015em; }
+.cost-num .big > .u { font-size: 0.95rem; color: var(--soft); }
 .cost-num .ev { margin-top: 0.3rem; }
 .cost-cov { display: flex; flex-wrap: wrap; gap: 0.2rem 1.1rem; margin-top: 0.45rem; font-size: 0.84rem; }
 .cost-cov .cc { display: inline-flex; align-items: baseline; gap: 0.35rem; }
@@ -239,12 +244,18 @@ h1.repo { font-size: clamp(1.9rem, 3.1vw, 2.85rem); line-height: 1.06; letter-sp
 .cls-n { font-size: 0.86rem; min-width: 0; overflow-wrap: anywhere; }
 .cls-n small { display: block; font-size: 0.78rem; color: var(--soft); }
 .cls-v { font: 400 0.9rem/1.3 var(--mono); text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* One line height for both rates, so the second sits level with the size named across from it. */
+.cls-v .at { display: block; font: 400 0.78rem/1.25rem var(--text); color: var(--soft); }
+.cls-v .at .usd { font: 400 0.9rem/1.25rem var(--mono); }
+.cls-v .at:first-child .usd { color: var(--ink); }
 .cls .sb { grid-column: 1 / -1; height: 0.45rem; }
 .cls-m { grid-column: 1 / -1; font-size: 0.78rem; color: var(--soft); }
 .cls-m .dur { font-family: var(--mono); }
 .cls-x { grid-column: 1 / -1; font: 400 0.76rem/1.4 var(--mono); color: var(--soft); font-variant-numeric: tabular-nums; }
 .cls li.cls-sum { margin-top: -1px; border-top: 1px solid var(--ink); }
 .cls-sum .cls-n { font-weight: 600; }
+.cls li.cls-sum + .cls-sum { margin-top: 0; border-top: 0; }
+.cls-sum + .cls-sum .cls-n { font-weight: 400; }
 .cost-note { margin-top: 0.5rem; font-size: 0.8rem; color: var(--soft); max-width: 40rem; }
 .planrow .runner { display: block; margin-top: 0.1rem; font-size: 0.76rem; color: var(--soft); }
 /* Reading notes and formulas wait behind a disclosure, so the figures read first. */
@@ -796,11 +807,19 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
   // A command key as stoop writes one: 1 to 256 ASCII letters, digits, '-', '_', '.' or '/'.
   const KEY_RULE = /^[A-Za-z0-9._\/-]{1,256}$/;
   // An estimated runner cost, as stoop writes one: priced from each runner class's published
-  // per-minute rate in millionths of a dollar. The page shows these figures; it never prices anything.
+  // per-minute rate in millionths of a dollar. The page shows these figures as written. The only
+  // price it works out itself is Namespace's overage, below.
   const RATES_RULE = /^stoop-rates\/[1-9][0-9]{0,5}$/;
   const CLASS_RULE = /^[a-z0-9][a-z0-9-]{0,63}$/;
   const COST_KEYS = ['usd_micros', 'priced_ms', 'unpriced_ms', 'projected_usd_micros', 'projected_priced_ms', 'projected_unpriced_ms'];
   const CLASS_KEYS = ['usd_micros_per_minute', 'realized_ms', 'usd_micros', 'projected_ms', 'projected_usd_micros'];
+  // What Namespace charges a minute, by size, once a plan's included minutes are used, in millionths of
+  // a dollar. Rate table 2 carries its prepaid prices only, what the same minute costs inside a plan.
+  const OVERAGE = new Map([
+    ['namespace-linux-amd64-2x4', 3000],
+    ['namespace-linux-amd64-4x8', 6000],
+    ['namespace-linux-amd64-8x16', 12000],
+  ]);
   // Command time with and without stoop on the commands that carry both, as stoop writes it.
   const COMPARE_KEYS = ['without_ms', 'with_ms', 'matched', 'unmatched'];
   const MAX_PAIR_MS = 4320000000000;
@@ -975,7 +994,11 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
   // stoop rounds down to. Neither is rounded again here, so the arithmetic shown can be checked by hand.
   const perMinute = (r) => `$${(r / 1e6).toFixed(6).replace(/0{1,3}$/, '')}`;
   const exactMoney = (u) => `$${nf.format(Math.floor(u / 1e6))}.${String(u % 1e6).padStart(6, '0')}`;
-  const rateText = (r) => (r === 0 ? 'free in public repositories' : `${perMinute(r)} a minute`);
+  // Time at a price a minute, rounded down to a whole millionth of a dollar, as stoop prices it.
+  const priceOf = (ms, rate) => Number((BigInt(ms) * BigInt(rate)) / 60000n);
+  // A runner class's published price, or both of them for a Namespace size.
+  const rateText = (x) => (x.over ? `${perMinute(x.over.rate)} a minute in overage, ${perMinute(x.usd_micros_per_minute)} prepaid`
+    : x.usd_micros_per_minute === 0 ? 'free in public repositories' : `${perMinute(x.usd_micros_per_minute)} a minute`);
   // Free only on rate evidence: priced time exists, none is unpriced, and every class that carries
   // time has a published rate of zero. A zero amount alone never says free.
   const freeCost = (c) => c.priced_ms > 0 && c.unpriced_ms === 0 && c.classes.every((x) => !x.realized_ms || x.usd_micros_per_minute === 0);
@@ -1146,8 +1169,8 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
         row[k] = x[k];
       }
       if (row.usd_micros_per_minute > 600000) throw bad(`runner class ${x.class} has a rate above any published runner rate`);
-      const price = (ms) => Number((BigInt(ms) * BigInt(row.usd_micros_per_minute)) / 60000n);
-      if (row.usd_micros !== price(row.realized_ms) || row.projected_usd_micros !== price(row.projected_ms)) throw bad(`runner class ${x.class} is not priced at its own rate`);
+      const rate = row.usd_micros_per_minute;
+      if (row.usd_micros !== priceOf(row.realized_ms, rate) || row.projected_usd_micros !== priceOf(row.projected_ms, rate)) throw bad(`runner class ${x.class} is not priced at its own rate`);
       for (const k of Object.keys(totals)) totals[k] += row[k];
       return row;
     });
@@ -1337,6 +1360,19 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
   // A job still running has no outcome yet: it is never counted as failed, and its work is not counted.
   const failed = (job) => job.coverage !== 'pending' && (/^(failure|timed_out|startup_failure)$/.test(job.conclusion) || Boolean(job.totals && job.totals.nums.failed > 0));
 
+  // The same cost with its Namespace time at overage prices: each size worked out from its own time and
+  // rounded down on its own, then added to the rows overage does not touch. Null when no time is on
+  // Namespace. Rate table 1 could put a job's time on a runner it never asked for, so a cost recorded
+  // with it keeps its amount and gets no overage figure.
+  function addOverage(cost) {
+    for (const x of cost.classes) {
+      const rate = cost.rates === 'stoop-rates/2' ? OVERAGE.get(x.class) : undefined;
+      x.over = rate ? { rate, usd_micros: priceOf(x.realized_ms, rate), projected_usd_micros: priceOf(x.projected_ms, rate) } : null;
+    }
+    const total = (ms, usd) => (cost.classes.some((x) => x.over && x[ms] > 0) ? sum(cost.classes, (x) => (x.over || x)[usd]) : null);
+    cost.over = total('realized_ms', 'usd_micros');
+    cost.projected_over = total('projected_ms', 'projected_usd_micros');
+  }
   function derive(run, repo) {
     run.jobById = new Map();
     run.cmds = [];
@@ -1383,6 +1419,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
     buildGraph(run);
     // Each job and planner leg points at its runner class's priced row, or at nothing: not priced.
     const cost = run.savings ? run.savings.cost : null;
+    if (cost) addOverage(cost);
     const rows = new Map(cost ? cost.classes.map((c) => [c.class, c]) : []);
     const priced = (id, what) => {
       if (id === null) return null;
@@ -1961,10 +1998,11 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
           : c.unpriced_ms ? `${pct(c.priced_ms / total)} of time saved priced; the rest unknown.`
             : freeCost(c) ? 'Free at published rates.' : 'Estimate at published prices, not a bill.';
       const assumed = assumedRunners(run) ? ' Some runners assumed.' : '';
+      const recorded = recordedPrepaid(c) ? ' Namespace at prepaid rates, as recorded.' : '';
       return row(i, 'cost', c.usd_micros, [
-        h('p', { class: 'gl-v' }, !total ? h('b', { class: 'word' }, 'No estimate') : c.priced_ms ? moneyEl(c.usd_micros, paidTiny(c)) : h('b', { class: 'word' }, 'Not priced')),
+        costFigure(c, { class: 'gl-v' }),
         total ? segBar([['cost-priced', c.priced_ms], ['cost-unpriced', c.unpriced_ms]], total) : null,
-        h('p', { class: 'gl-q' }, qual + assumed)]);
+        h('p', { class: 'gl-q' }, qual + assumed + recorded)]);
     });
     const items = attentionItems();
     const bad = items.filter((it) => it.lvl === 'problem').length;
@@ -2024,17 +2062,33 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
   // the job asked for. The file does not say how much of a figure rests on that, so the figure stands
   // as recorded and says so.
   const assumedRunners = (run) => run.savings.cost.rates === 'stoop-rates/1' && run.savings.planner_ms > 0;
+  // Nor does that table's Namespace time get an overage figure, so its one amount says which rate it has.
+  const recordedPrepaid = (c) => c.rates === 'stoop-rates/1' && c.classes.some((x) => x.realized_ms > 0 && OVERAGE.has(x.class));
+  // A run's estimate. With time on Namespace it is two figures, overage first and prepaid to set it
+  // against: the file does not say which rate a minute would have had, so each names its own.
+  function costFigure(c, props) {
+    if (!c.priced_ms) return h('p', props, h('b', { class: 'word' }, c.unpriced_ms ? 'Not priced' : 'No estimate'));
+    if (c.over === null) return h('p', props, moneyEl(c.usd_micros, paidTiny(c)));
+    return [h('p', props, moneyEl(c.over, true), h('span', { class: 'u' }, ' with Namespace at overage rates')),
+      h('p', { class: 'prepaid' }, moneyEl(c.usd_micros, true), h('span', { class: 'u' }, ' with Namespace at prepaid rates'))];
+  }
+  // The amount a runner size leads with, and the one its bar is drawn from.
+  const leading = (x) => (x.over || x).usd_micros;
   // One runner size worked out in the open: the time saved on it, its published price, and the amount
   // stoop recorded for it. validCost has already refused a row that is not priced at its own rate.
+  // A Namespace size is worked out at both its prices.
   function classRow(x, top) {
     const rate = x.usd_micros_per_minute;
     const size = /-(\d+)x(\d+)$/.exec(x.class);
-    return h('li', { data: { class: x.class, value: x.usd_micros, ms: x.realized_ms, rate } },
+    const at = (name, u) => h('span', { class: 'at' }, `${name} `, moneyEl(u, true));
+    const working = (r, u) => h('span', { class: 'cls-x' }, `${int(x.realized_ms)} ms \u00d7 ${perMinute(r)} \u00f7 60,000 = ${exactMoney(u)}`);
+    return h('li', { data: { class: x.class, value: x.usd_micros, ms: x.realized_ms, rate, ...(x.over ? { overage: x.over.usd_micros } : {}) } },
       h('span', { class: 'cls-n' }, x.name, size ? h('small', null, `${size[1]} vCPU, ${size[2]} GB of memory`) : null),
-      h('span', { class: 'cls-v' }, moneyEl(x.usd_micros, rate > 0)),
-      segBar([['cost-priced', x.usd_micros]], top),
-      h('span', { class: 'cls-m' }, durEl(x.realized_ms), rate ? ` at ${rateText(rate)}` : `, ${rateText(rate)}`),
-      h('span', { class: 'cls-x' }, `${int(x.realized_ms)} ms \u00d7 ${perMinute(rate)} \u00f7 60,000 = ${exactMoney(x.usd_micros)}`));
+      h('span', { class: 'cls-v' }, x.over ? [at('overage', x.over.usd_micros), ' ', at('prepaid', x.usd_micros)] : moneyEl(x.usd_micros, rate > 0)),
+      segBar([['cost-priced', leading(x)]], top),
+      h('span', { class: 'cls-m' }, durEl(x.realized_ms), rate ? ` at ${rateText(x)}` : `, ${rateText(x)}`),
+      x.over ? working(x.over.rate, x.over.usd_micros) : null,
+      working(rate, x.usd_micros));
   }
   // What the time saved would have cost on its runners, at published per-minute prices.
   function costBlock() {
@@ -2050,17 +2104,20 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
       const state = !total ? ['none', 'No measured savings'] : !c.priced_ms ? ['none', 'No runner price known'] : c.unpriced_ms ? ['partial', 'Partly priced']
         : freeCost(c) ? ['observed', 'Free at published rates'] : ['observed', 'Every saving priced'];
       const shown = c.classes.filter((x) => x.realized_ms > 0);
-      const top = Math.max(0, ...shown.map((x) => x.usd_micros));
+      const top = Math.max(0, ...shown.map(leading));
       const needsVisibility = run.visibility === null && [...run.jobs, ...run.plan.entries].some((x) => x.runner_class !== null && x.runner_class.startsWith('github-'));
+      const added = (id, label, u) => h('li', { class: 'cls-sum', data: { class: id, value: u, ms: c.priced_ms } }, h('span', { class: 'cls-n' }, label), h('span', { class: 'cls-v' }, exactMoney(u)));
+      const sums = c.over === null ? added('added-up', 'Added up', c.usd_micros)
+        : [added('added-up-overage', 'Added up, Namespace at overage', c.over), added('added-up', 'Added up, Namespace at prepaid', c.usd_micros)];
       const list = h('ul', { class: 'cls', 'aria-label': 'Estimate by runner size' }, shown.map((x) => classRow(x, top)),
-        shown.length > 1 ? h('li', { class: 'cls-sum', data: { class: 'added-up', value: c.usd_micros, ms: c.priced_ms } }, h('span', { class: 'cls-n' }, 'Added up'), h('span', { class: 'cls-v' }, exactMoney(c.usd_micros))) : null,
+        shown.length > 1 ? sums : null,
         c.unpriced_ms ? h('li', { class: 'unpriced', data: { class: 'not-priced', value: 'unknown', ms: c.unpriced_ms } },
           h('span', { class: 'cls-n' }, 'Not priced'), h('span', { class: 'cls-v' }, unknownSpan('no estimate')),
           h('span', { class: 'sb unknown', 'aria-hidden': 'true' }),
           h('span', { class: 'cls-m' }, durEl(c.unpriced_ms), ' on runners with no known price', needsVisibility ? '. GitHub\u2019s price depends on whether the repository is public, which this report does not say' : null)) : null);
       const unpaired = run.comparison ? run.comparison.unmatched : 0;
       return h('div', { class: 'cost-num', data: { metric: 'cost-usd-micros', run: i, value: c.usd_micros, rates: c.rates } }, who,
-        h('p', { class: 'big' }, !total ? h('b', { class: 'word' }, 'No estimate') : c.priced_ms ? moneyEl(c.usd_micros, paidTiny(c)) : h('b', { class: 'word' }, 'Not priced')),
+        costFigure(c, { class: 'big', data: c.over === null ? null : { metric: 'cost-overage-usd-micros', run: i, value: c.over } }),
         ev(state[0], state[1]),
         h('p', { class: 'cost-cov', data: { metric: 'unpriced-ms', run: i, value: c.unpriced_ms } },
           h('span', { class: 'cc' }, swatch('cost-priced'), h('span', { class: 'sl' }, 'Priced'), ' ', durEl(c.priced_ms)),
@@ -2068,8 +2125,12 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
         shown.length || c.unpriced_ms ? list : null,
         unpaired ? h('p', { class: 'cost-note', data: { metric: 'cost-unpaired', run: i, value: unpaired } }, `${plural(unpaired, 'command')} had no Full and Ran times, so ${unpaired === 1 ? 'it adds' : 'they add'} nothing to this estimate.`) : null,
         assumedRunners(run) ? h('p', { class: 'cost-note', data: { metric: 'cost-assumed', run: i, value: c.rates } }, 'Recorded with an earlier rate table, which assumed the runner for each job that was not launched. That part may be too high or too low. It is shown as recorded, not worked out again.') : null,
+        recordedPrepaid(c) ? h('p', { class: 'cost-note', data: { metric: 'cost-recorded-prepaid', run: i, value: c.rates } }, 'Namespace time here is at prepaid rates, as recorded with an earlier rate table, and has no overage figure.') : null,
         c.projected_priced_ms || c.projected_unpriced_ms ? more('Shadow projection', 'how', h('p', { data: { metric: 'projected-usd-micros', run: i, value: c.projected_usd_micros, priced: c.projected_priced_ms, unpriced: c.projected_unpriced_ms } },
-          'Would avoid, from shadow decisions, estimated: ', c.projected_priced_ms ? moneyEl(c.projected_usd_micros, c.projected_usd_micros === 0 && c.classes.some((x) => x.projected_ms > 0 && x.usd_micros_per_minute > 0)) : unknownSpan('no estimate'),
+          'Would avoid, from shadow decisions, estimated: ',
+          c.projected_over === null ? null : [moneyEl(c.projected_over, true), ' with Namespace at overage rates, '],
+          c.projected_priced_ms ? moneyEl(c.projected_usd_micros, c.projected_usd_micros === 0 && c.classes.some((x) => x.projected_ms > 0 && x.usd_micros_per_minute > 0)) : unknownSpan('no estimate'),
+          c.projected_over === null ? null : ' at prepaid rates,',
           ` on ${dur(c.projected_priced_ms)} priced, ${dur(c.projected_unpriced_ms)} not priced. Never added to the estimate.`)) : null);
     });
     const rates = [...new Set(R.runs.map((r) => (r.savings && r.savings.cost ? r.savings.cost.rates : null)).filter(Boolean))];
@@ -2079,8 +2140,8 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
       more('How this is figured, with sources', 'how',
         h('p', null, 'Each row is one runner size: its Saved time (Full minus Ran) in milliseconds, times its published price a minute, divided by the 60,000 milliseconds in a minute, rounded down to a millionth of a dollar. The rows are then added up.'),
         h('p', null, 'GitHub-hosted runners use GitHub\u2019s list price for private repositories. Its standard runners are free in public ones. Source: ', anchor(PRICE_LISTS.github, 'Actions runner pricing, docs.github.com'), '.'),
-        h('p', null, 'Namespace runners use the prepaid price, what a minute costs inside a plan. Minutes past the plan are overage, which Namespace prices at 1.5 times prepaid. The report cannot tell which a minute would have been, so it always uses prepaid, the lower of the two. Source: ', anchor(PRICE_LISTS.namespace, 'unit-minute pricing, namespace.so'), '.'),
-        h('p', null, 'It is an estimate, not a bill. It prices command time that never ran, not minutes a provider charged for. Private discounts, included minutes and rounding each job up to a whole minute are not applied, so an invoice will show a different figure.'),
+        h('p', null, 'Namespace prices a Linux unit-minute at $0.0015 in overage and $0.001 prepaid. A 2 vCPU, 4 GB runner uses two units a minute, a 4 vCPU, 8 GB runner four, and an 8 vCPU, 16 GB runner eight. The report cannot tell which Namespace rate applied, so it shows both. Once a plan\u2019s included minutes are used, read the overage estimate. Source: ', anchor(PRICE_LISTS.namespace, 'unit-minute pricing, namespace.so'), '.'),
+        h('p', null, 'This is an estimate, not a bill. It prices command time saved. A runner that starts can still cost you a full minute. The estimate excludes discounts, included minutes and each provider\u2019s minimum charges and rounding rules.'),
         h('p', null, 'A runner stoop could not identify, such as a self-hosted or larger one, is left out and counted as not priced. Its cost is never guessed.'),
         rates.length ? h('p', null, `Rate table: ${rates.join(', ')}.`) : null));
   }
@@ -3223,7 +3284,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
         h('td', { 'data-label': 'Path guard', class: `c-guard${blank(x.c.guard) ? ' empty' : ''}` }, x.c.guard ? x.c.guard : unknownSpan('none')))))));
   }
   // A job's or leg's runner as a person reads it: its class and published rate, or not priced.
-  const runnerText = (row) => (row ? `${row.name}, ${rateText(row.usd_micros_per_minute)}` : 'Not priced');
+  const runnerText = (row) => (row ? `${row.name}, ${rateText(row)}` : 'Not priced');
   function jobRecord(run, j) {
     const facts = [
       ['Workflow job', j.family || 'not recorded'],

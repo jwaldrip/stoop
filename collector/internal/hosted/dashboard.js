@@ -61,6 +61,9 @@
     "usd", "priced", "unpriced", "pusd", "ppriced", "punpriced", "gappy", "unpricedRuns", "dark", "attention", "without", "with", "matched", "unmatched",
     "measured", "unpairedRuns", "left", "jobs_recorded", "legacy_priced_ms", "legacy_usd_micros"];
   const SUM_KEYS = [...SUM_NUMBERS, "first", "last", "outcomes", "classes"];
+  // With Namespace time in it, a total also says what that time comes to at overage rates (reportOverage), and a line
+  // of a breakdown how much more its own does. An older service sends neither, and the page then shows neither.
+  const OVERAGE_KEYS = ["added", "classes"];
   const GROUP_NUMBERS = ["runs", "realized", "planner", "projected", "unknown", "last", "queue", "usd", "priced", "measured"];
   const SUMMARY_KEYS = ["today", "kept", "labeled", "sources", "workflows", "all", "last30", "days", "by_source", "by_workflow", "by_pr", "by_branch", "group_counts", "badge_snapshot"];
   const REPORT_KEYS = ["schema", "repo", "mode", "rows", "page", "pages", "query", "summary", "unlabeled"];
@@ -89,8 +92,10 @@
   const ENERGY_W = 5.4;
   const GRID_G = 460;
   // The runner sizes with a published rate, named as the reporter names them (src/report/price.rs), each with its
-  // rate for a private repository in millionths of a dollar a minute. Nothing is priced with these: they name a
-  // size, and check that a record's own amounts follow the sheet it says it was priced on.
+  // rate for a private repository in millionths of a dollar a minute. They name a size, and check that a record's own
+  // amounts follow the sheet it says it was priced on. Namespace has two rates: rate is the prepaid one, which records
+  // are published at, and overage is what a minute costs past the ones a plan includes (overageV2 in
+  // collector/internal/hosted/schema.go).
   const RUNNERS = {
     "github-linux-arm64": { name: "GitHub-hosted Linux arm64", rate: 5000 },
     "github-linux-slim": { name: "GitHub-hosted Linux slim", rate: 2000 },
@@ -98,9 +103,9 @@
     "github-macos": { name: "GitHub-hosted macOS", rate: 62000 },
     "github-windows-arm64": { name: "GitHub-hosted Windows arm64", rate: 10000 },
     "github-windows-x64": { name: "GitHub-hosted Windows x64", rate: 10000 },
-    "namespace-linux-amd64-2x4": { name: "Namespace Linux amd64 2x4", size: "2 vCPU, 4 GB", rate: 2000 },
-    "namespace-linux-amd64-4x8": { name: "Namespace Linux amd64 4x8", size: "4 vCPU, 8 GB", rate: 4000 },
-    "namespace-linux-amd64-8x16": { name: "Namespace Linux amd64 8x16", size: "8 vCPU, 16 GB", rate: 8000 },
+    "namespace-linux-amd64-2x4": { name: "Namespace Linux amd64 2x4", size: "2 vCPU, 4 GB", rate: 2000, overage: 3000 },
+    "namespace-linux-amd64-4x8": { name: "Namespace Linux amd64 4x8", size: "4 vCPU, 8 GB", rate: 4000, overage: 6000 },
+    "namespace-linux-amd64-8x16": { name: "Namespace Linux amd64 8x16", size: "8 vCPU, 16 GB", rate: 8000, overage: 12000 },
   };
 
   const EVENT_TEXT = {
@@ -122,6 +127,10 @@
     ["branch", "Branches"], ["tag", "Tags"], ["other", "Other"],
   ];
   // The service puts a run with nothing measured, or nothing priced, below every other, so the least first begins there.
+  // Where Namespace time is priced at both rates, the overage amount is the one it orders by.
+  const COST_ORDER = {
+    "cost desc": "highest estimated cost at overage rates first", "cost asc": "lowest estimated cost at overage rates first, after runs with none",
+  };
   const ORDER_TEXT = {
     "started desc": "newest first", "started asc": "oldest first",
     "cost desc": "highest estimated cost first", "cost asc": "lowest estimated cost first, after runs with none",
@@ -240,11 +249,28 @@
     typeof q.gaps === "boolean" && typeof q.unpriced === "boolean" && SORTS.includes(q.sort) && (q.dir === "desc" || q.dir === "asc");
   const isChoice = (c) => exactly(c, CHOICE_KEYS) && isQuery(c) && isInt(c.page, 1, MAX_ID);
 
+  // The Namespace sizes of a total again, each with the same time at its overage rate. Every attempt's amount is
+  // rounded down before they are added up, so a size comes to no more than its time at its rate, and to no less than it
+  // was published at. added is how much more they all come to.
+  function validOverage(o, sizes) {
+    if (!exactly(o, OVERAGE_KEYS) || !Array.isArray(o.classes) || o.classes.length !== sizes.length) return false;
+    let added = 0;
+    for (const [i, c] of o.classes.entries()) {
+      const was = sizes[i];
+      const rate = RUNNERS[was.class].overage;
+      if (!exactly(c, CLASS_KEYS) || c.class !== was.class || c.usd_micros_per_minute !== rate || c.realized_ms !== was.realized_ms ||
+        !isInt(c.usd_micros, was.usd_micros, atRate(c.realized_ms, rate))) return false;
+      added += c.usd_micros - was.usd_micros;
+    }
+    return o.added === added;
+  }
   // A total adds up, so nothing drawn from it can disagree with itself: every attempt is measured, unpaired or left
   // out; Saved is Full minus Ran, the jobs not launched plus the commands stooped, and what was priced plus what was
-  // not; and the runner sizes and the older amounts with no size recorded come to the cost.
-  function validTotal(t) {
-    if (!exactly(t, SUM_KEYS) || !SUM_NUMBERS.every((k) => isSum(t[k]))) return false;
+  // not; and the runner sizes and the older amounts with no size recorded come to the cost. repriced: the report says
+  // what its Namespace time comes to at overage rates, so each total with any says it too, and none without does.
+  function validTotal(t, repriced) {
+    const over = isObject(t) && Object.hasOwn(t, "overage");
+    if (!exactly(t, over ? [...SUM_KEYS, "overage"] : SUM_KEYS) || !SUM_NUMBERS.every((k) => isSum(t[k]))) return false;
     if (t.runs ? !isInt(t.first, 0, MAX_ID) || !isInt(t.last, t.first, MAX_ID) : t.first !== null || t.last !== null) return false;
     if (t.measured + t.unpairedRuns + t.left !== t.runs || t.jobs_recorded > t.runs || t.attention > t.runs) return false;
     if (t.planner + t.post !== t.realized || t.without - t.with !== t.realized || t.priced + t.unpriced !== t.realized) return false;
@@ -256,22 +282,29 @@
       ms += c.realized_ms;
       usd += c.usd_micros;
     }
-    return ms === t.priced && usd === t.usd;
+    const sizes = t.classes.filter((c) => RUNNERS[c.class].overage);
+    return ms === t.priced && usd === t.usd && over === (repriced && sizes.length > 0) && (!over || validOverage(t.overage, sizes));
   }
-  const validGroups = (list, full, isKey) => Array.isArray(list) && list.length <= TOP && isInt(full, list.length, MAX_ID) &&
-    list.every((g) => exactly(g, ["key", ...GROUP_NUMBERS]) && typeof g.key === "string" && isKey(g.key) && GROUP_NUMBERS.every((k) => isSum(g[k])) &&
-      g.planner <= g.realized && g.priced <= g.realized && g.measured <= g.runs && g.queue <= g.runs);
+  // most: how much more the whole report comes to at overage rates, or null when it does not say. No line adds more.
+  const validGroups = (list, full, isKey, most) => Array.isArray(list) && list.length <= TOP && isInt(full, list.length, MAX_ID) &&
+    list.every((g) => {
+      const over = isObject(g) && Object.hasOwn(g, "overage_added");
+      return exactly(g, ["key", ...GROUP_NUMBERS, ...(over ? ["overage_added"] : [])]) && typeof g.key === "string" && isKey(g.key) && GROUP_NUMBERS.every((k) => isSum(g[k])) &&
+        g.planner <= g.realized && g.priced <= g.realized && g.measured <= g.runs && g.queue <= g.runs && (!over || (most !== null && g.priced > 0 && isInt(g.overage_added, 0, most)));
+    });
   const isNumber = (k) => k !== "all" && isWorkflow(k);
   function validSummary(s) {
     if (!exactly(s, SUMMARY_KEYS) || !isSum(s.today) || !isSum(s.kept)) return false;
     if (!isObject(s.sources) || !Object.entries(s.sources).every(([k, n]) => REFS.includes(k) && isSum(n))) return false;
     if (!Array.isArray(s.workflows) || !s.workflows.every((w) => exactly(w, ["id", "name"]) && isInt(w.id, 1, MAX_ID) && isLabel(w.name))) return false;
-    if (!validTotal(s.all) || !validTotal(s.last30) || s.all.runs > s.kept || s.last30.runs > s.all.runs || !isInt(s.labeled, 0, s.all.runs)) return false;
+    const repriced = isObject(s.all) && Object.hasOwn(s.all, "overage");
+    if (!validTotal(s.all, repriced) || !validTotal(s.last30, repriced) || s.all.runs > s.kept || s.last30.runs > s.all.runs || !isInt(s.labeled, 0, s.all.runs)) return false;
     // Only days some attempt in view started on, in order.
-    if (!Array.isArray(s.days) || !s.days.every((d, i) => exactly(d, ["day", "totals"]) && isInt(d.day, i ? s.days[i - 1].day + 1 : 0, MAX_ID) && validTotal(d.totals) && d.totals.runs > 0)) return false;
+    if (!Array.isArray(s.days) || !s.days.every((d, i) => exactly(d, ["day", "totals"]) && isInt(d.day, i ? s.days[i - 1].day + 1 : 0, MAX_ID) && validTotal(d.totals, repriced) && d.totals.runs > 0)) return false;
     const n = s.group_counts;
-    return exactly(n, ["source", "workflow", "pr", "branch"]) && validGroups(s.by_source, n.source, (k) => REFS.includes(k)) && validGroups(s.by_workflow, n.workflow, isNumber) &&
-      validGroups(s.by_pr, n.pr, isNumber) && validGroups(s.by_branch, n.branch, (k) => k !== "" && isLabel(k)) && (s.badge_snapshot === null || validSnapshot(s.badge_snapshot));
+    const most = repriced ? s.all.overage.added : null;
+    return exactly(n, ["source", "workflow", "pr", "branch"]) && validGroups(s.by_source, n.source, (k) => REFS.includes(k), most) && validGroups(s.by_workflow, n.workflow, isNumber, most) &&
+      validGroups(s.by_pr, n.pr, isNumber, most) && validGroups(s.by_branch, n.branch, (k) => k !== "" && isLabel(k), most) && (s.badge_snapshot === null || validSnapshot(s.badge_snapshot));
   }
   const validHead = (h, schema, repo, mode) => h.schema === schema && typeof h.repo === "string" && REPO.test(h.repo) &&
     (repo === null || h.repo.toLowerCase() === repo.toLowerCase()) && (h.mode === "public" || h.mode === "private") && (mode === null || h.mode === mode);
@@ -478,6 +511,18 @@
   const usdOf = (r) => costOf(r)?.usd_micros ?? 0;
   const pairOf = (c) => (Object.hasOwn(c, "without_ms") ? c : null);
   const classesOf = (r) => (measuredOf(r) ? r.breakdown?.classes ?? [] : []);
+  // One attempt's Namespace sizes at overage rates, in the shape the service totals them in: each size's time at its
+  // rate, rounded down to a millionth of a dollar as its published amount is. An attempt with none has nothing here,
+  // and an amount published before sizes were recorded is never priced again.
+  function overageOf(r) {
+    const sizes = classesOf(r).filter((c) => RUNNERS[c.class].overage);
+    if (!sizes.length) return null;
+    const classes = sizes.map((c) => ({ ...c, usd_micros_per_minute: RUNNERS[c.class].overage, usd_micros: atRate(c.realized_ms, RUNNERS[c.class].overage) }));
+    return { added: classes.reduce((sum, c, i) => sum + c.usd_micros - sizes[i].usd_micros, 0), classes };
+  }
+  // Overage is shown where the report's own totals carry it, so its runs never say more than they do. One attempt's own
+  // page has no totals but its record's.
+  const repriced = () => only !== null || Object.hasOwn(view.summary.all, "overage");
   // One attempt in the shape the service totals a report in, so its own page draws with the same blocks.
   function totalsOf(r) {
     const s = r.savings;
@@ -486,6 +531,7 @@
     const old = r.v === 2 ? r.cost : null;
     const gap = hasGap(r);
     const dark = savedOf(r) > 0 && pricedOf(r) === 0;
+    const overage = overageOf(r);
     return {
       ...r.totals, runs: 1, first: r.run.started_at, last: r.run.started_at,
       measured: m ? 1 : 0, unpairedRuns: c && !m ? 1 : 0, left: c ? 0 : 1, matched: c?.matched ?? 0, unmatched: c?.unmatched ?? 0,
@@ -496,6 +542,7 @@
       gappy: gap ? 1 : 0, dark: dark ? 1 : 0, attention: gap || dark ? 1 : 0,
       jobs_recorded: r.breakdown ? 1 : 0, outcomes: r.breakdown?.jobs ?? { full: 0, mixed: 0, stooped: 0, not_launched: 0, other: 0 },
       classes: classesOf(r), legacy_priced_ms: r.breakdown ? 0 : pricedOf(r), legacy_usd_micros: r.breakdown ? 0 : usdOf(r),
+      ...(overage ? { overage } : {}),
     };
   }
 
@@ -689,8 +736,9 @@
     if (want.unpriced) params.set("unpriced", "1");
     if (want.sort !== "started") params.set("sort", want.sort);
     if (want.dir !== "desc") params.set("dir", want.dir);
-    // A search can name a private branch, so it travels in a header and never in an address.
-    const headers = { accept: "application/json", ...(want.q === "" ? {} : { "x-stoop-search": encodeURIComponent(want.q) }) };
+    // A search can name a private branch, so it travels in a header and never in an address. The rates do too, since an
+    // older service refuses a query it does not know and takes no notice of a header.
+    const headers = { accept: "application/json", "x-stoop-rates": "overage", ...(want.q === "" ? {} : { "x-stoop-search": encodeURIComponent(want.q) }) };
     try {
       const response = await fetch(`${base}/data.json?${params}`, { credentials: "same-origin", cache: "no-store", redirect: "error", headers, signal });
       if (response.status === 401) return { why: "your session ended.", signin: true };
@@ -870,6 +918,9 @@
     if (!t.measured || (!t.realized && t.unknown)) return "Not measured";
     return t.realized ? "Not priced" : money(0);
   }
+  // The estimate with Namespace at overage rates: what it came to as published, and how much more its sizes add. The
+  // rest of it, GitHub's runners and amounts with no size recorded, stays as it was published.
+  const overageUsd = (t) => t.usd + t.overage.added;
   function attentionItems(t) {
     const items = [];
     if (t.gappy) items.push(single ? el("span", { text: "Evidence gaps in this attempt" }) : drill({ gaps: true }, `${plural(t.gappy, "run")} with evidence gaps`));
@@ -1027,7 +1078,20 @@
     cost.classList.toggle("word", !t.priced && (t.realized > 0 || t.unknown > 0 || !t.measured));
     cost.title = t.priced ? `${microsText(t.usd)} for ${exact(t.priced)} of priced time` : t.unpriced ? `${exact(t.unpriced)} not priced` : "";
     cost.dataset.micros = String(t.usd);
-    byId("cost-note").textContent = costNote(t);
+    // Where Namespace priced any of it there are two estimates, and the overage one leads: it is the big figure, and
+    // the prepaid one stands under it. An amount with no runner size recorded is in both as it is, and the note says so.
+    const over = byId("cost-overage");
+    const two = Boolean(t.overage);
+    byId("cost-tile").classList.toggle("two", two);
+    byId("cost-first").hidden = !two;
+    byId("cost-at").hidden = !two;
+    over.textContent = two ? money(overageUsd(t)) : "";
+    over.title = two ? `${microsText(overageUsd(t))} for ${exact(t.priced)} of priced time` : "";
+    over.dataset.micros = two ? String(overageUsd(t)) : "";
+    over.classList.toggle("big", two);
+    cost.classList.toggle("big", !two);
+    const kept = two && t.legacy_priced_ms ? `. Both include ${money(t.legacy_usd_micros)} with no runner size recorded, kept as published.` : "";
+    byId("cost-note").textContent = `${costNote(t)}${kept}`;
     byId("cost-how").hidden = !t.priced;
     byId("cost-meter").style.setProperty("--w", `${t.realized > 0 ? (t.priced / t.realized) * 100 : 0}%`);
     byId("cost-meter").title = t.realized > 0 ? `Priced: ${share(t.priced, t.realized) ?? "0%"} of Saved` : "";
@@ -1199,8 +1263,14 @@
       t.measured ? line("Commands stooped", dur(t.post), "part of Saved", { title: exact(t.post), data: { metric: "stooped-ms" } }) : null,
       t.measured ? line("Jobs not launched", dur(t.planner), "part of Saved", { title: exact(t.planner), data: { metric: "not-launched-ms" } }) : null,
       t.left ? line("Older runs", count(t.left), "no Full and Ran timings; left out", { class: "flag", data: { metric: "left-runs" } }) : null,
-      line("Estimated cost saved", costWord(t), costNote(t),
-        { class: "cost", title: microsText(t.usd), vars: { "--priced": `${pricedShare}%` }, data: { metric: "cost-usd-micros", micros: t.usd } }),
+      t.overage ? line("Est. cost saved, overage", money(overageUsd(t)), `with Namespace at overage rates; ${costNote(t)}`,
+        { class: "cost", title: microsText(overageUsd(t)), vars: { "--priced": `${pricedShare}%` }, data: { metric: "cost-overage-usd-micros", micros: overageUsd(t) } }) : null,
+      t.overage ? line("Est. cost saved, prepaid", costWord(t), "with Namespace at prepaid rates, for the same time",
+        { title: microsText(t.usd), data: { metric: "cost-usd-micros", micros: t.usd } })
+        : line("Estimated cost saved", costWord(t), costNote(t),
+          { class: "cost", title: microsText(t.usd), vars: { "--priced": `${pricedShare}%` }, data: { metric: "cost-usd-micros", micros: t.usd } }),
+      t.overage && t.legacy_priced_ms ? line("Runner size not recorded", money(t.legacy_usd_micros), "part of both estimates, at its published amount",
+        { class: "flag", title: `${microsText(t.legacy_usd_micros)} for ${exact(t.legacy_priced_ms)}`, data: { metric: "legacy-usd-micros", micros: t.legacy_usd_micros } }) : null,
       t.measured ? line("Saved, not priced", dur(t.unpriced), t.unpriced ? "no published rate for these runners" : "every saved minute has a rate",
         { class: t.unpriced ? "flag" : null, title: exact(t.unpriced), data: { metric: "unpriced-ms" } }) : null,
       shadow ? line("Historical shadow estimate", dur(t.projected), `older records only, not added${t.ppriced ? `; ${money(t.pusd)} for ${dur(t.ppriced)} priced, ${dur(t.punpriced)} not` : "; not priced"}`,
@@ -1241,7 +1311,7 @@
         return el("tr", null,
           el("th", { scope: "row" }, label(g)),
           el("td", { class: "n num", text: count(g.runs) }),
-          el("td", { class: "n c-cost" }, costFigure({ usd: g.usd, priced: g.priced, realized: g.realized, unknown: g.unknown, measured: g.measured })),
+          el("td", { class: "n c-cost" }, costFigure({ usd: g.usd, over: Object.hasOwn(g, "overage_added") ? g.usd + g.overage_added : null, priced: g.priced, realized: g.realized, unknown: g.unknown, measured: g.measured })),
           el("td", { class: "n" },
             el("span", { class: "num", title: exact(g.realized), text: dur(g.realized) }),
             part ? el("span", { class: "share", text: ` ${part}` }) : null,
@@ -1260,7 +1330,7 @@
     const s = view.summary;
     const names = workflowNames();
     byId("where-note").textContent = t.runs
-      ? `${t.measured ? "" : `Not measured: ${notMeasuredNote(t)}, so no line has a Saved. `}Select a name to show only its runs.${shadow ? " Shadow estimates are never added." : ""}`
+      ? `${t.measured ? "" : `Not measured: ${notMeasuredNote(t)}, so no line has a Saved. `}Select a name to show only its runs.${t.overage ? " A cost given once is the same in both estimates." : ""}${shadow ? " Shadow estimates are never added." : ""}`
       : "No run attempt matches the filters, so there is nothing to split.";
     const fill = (id, parts) => byId(id).replaceChildren(...[parts].flat(Infinity).filter(Boolean));
     const sourceText = Object.fromEntries(SOURCES);
@@ -1523,48 +1593,57 @@
   // ---------- how the cost adds up ----------
   // Each runner size that priced some of Saved, with its time, its published rate and what they come to. Amounts
   // priced before a record named its runner sizes stay whole on a line of their own, with no size guessed for them,
-  // and time no rate covers is listed and never priced.
+  // and time no rate covers is listed and never priced. With Namespace time in view there is a column for each of its
+  // two rates, overage first, and a line that is the same at both is in both, so each column adds up to its own total.
   function renderPricing(t) {
     const section = byId("pricing");
     section.hidden = !only && view.summary.kept === 0;
+    byId("pricing-note").hidden = section.hidden || !t.overage;
     if (section.hidden) return;
     const host = byId("pricing-sum");
     const none = (text) => host.replaceChildren(el("p", { class: "soft", text }));
     if (!t.runs) return none("No run attempt matches the filters, so there is nothing to price.");
     if (!t.measured) return none(`Not measured: ${notMeasuredNote(t)}, so there is no Saved to price.`);
     if (!t.realized) return none(t.unknown ? `No measured saving to price. ${plural(t.unknown, "command")} without both timings ${t.unknown === 1 ? "is" : "are"} left out.` : "Every paired command ran, so there is no saving to price.");
-    const row = (name, note, ms, how, amount, cls = null) => el("tr", { class: cls },
+    const two = Boolean(t.overage);
+    const amount = (micros) => (micros === null ? na("Not priced") : el("span", { class: "num", title: microsText(micros), data: { micros }, text: money(micros) }));
+    const sum = (c) => [`${minutesOf(c.realized_ms)} min × ${rateText(c.usd_micros_per_minute)}`, c.usd_micros];
+    // On a phone there are no columns, so each figure has the name of its rate before it.
+    const rate = (cls, label, figure, how = null) => el("td", { class: `n rate ${cls}` }, el("span", { class: "m-label", text: `${label} ` }), figure, how ? [" ", el("span", { class: "calc", text: how })] : null);
+    // One line: a runner, its time, and how that came to what it did (pre), as it was published. over is the same at
+    // overage rates, for a Namespace size. Any other line is the same at both.
+    const row = (cls, name, note, ms, pre, over = null) => el("tr", { class: two && !over ? `${cls} same` : cls },
       el("th", { scope: "row" }, name, note ? el("span", { class: "sub", text: note }) : null),
-      el("td", { class: "n" }, el("span", { class: "num", title: exact(ms), text: dur(ms) }),
+      el("td", { class: "n time" }, el("span", { class: "num", title: exact(ms), text: dur(ms) }),
         el("span", { class: "mini", "aria-hidden": "true", vars: { "--w": `${(ms / t.realized) * 100}%`, "--split": "0%" } })),
-      el("td", { class: "n calc" }, how),
-      el("td", { class: "n" }, amount));
-    const priced = (micros) => el("span", { class: "num", title: microsText(micros), data: { micros }, text: money(micros) });
+      two ? [rate("at-overage", over ? "overage" : "both", amount((over ?? pre)[1]), (over ?? pre)[0]), rate("at-prepaid", "prepaid", amount(pre[1]), pre[0])]
+        : [el("td", { class: "n calc" }, pre[0]), el("td", { class: "n" }, amount(pre[1]))]);
     const lines = [
       ...t.classes.map((c) => {
-        const { name, size = null } = RUNNERS[c.class];
-        const free = c.usd_micros_per_minute === 0;
-        return row(name, free ? "free for public repositories" : [size, c.class.startsWith("namespace-") ? "prepaid rate" : null].filter(Boolean).join(", "),
-          c.realized_ms, `${minutesOf(c.realized_ms)} min × ${rateText(c.usd_micros_per_minute)}`, priced(c.usd_micros), "size");
+        const { name, size = null, overage = null } = RUNNERS[c.class];
+        const over = overage && two ? t.overage.classes.find((o) => o.class === c.class) : null;
+        return row("size", name, c.usd_micros_per_minute === 0 ? "free for public repositories" : [size, overage && !two ? "prepaid rate" : null].filter(Boolean).join(", "),
+          c.realized_ms, sum(c), over && sum(over));
       }),
-      t.legacy_priced_ms ? row("Runner size not recorded", single ? "priced when this attempt was published" : "older run attempts, priced when they were published",
-        t.legacy_priced_ms, "size and rate not kept", priced(t.legacy_usd_micros), "legacy") : null,
-      t.unpriced ? row("No published rate", "self-hosted, larger or unrecognised runners", t.unpriced, "not priced", na("Not priced"), "unpriced") : null,
+      t.legacy_priced_ms ? row("legacy", "Runner size not recorded", two ? "older run attempts, at their published amount in both" : single ? "priced when this attempt was published" : "older run attempts, priced when they were published",
+        t.legacy_priced_ms, [two ? "as published" : "size and rate not kept", t.legacy_usd_micros]) : null,
+      t.unpriced ? row("unpriced", "No published rate", "self-hosted, larger or unrecognised runners", t.unpriced, [two ? null : "not priced", null]) : null,
     ];
+    const total = { class: "num", title: microsText(t.usd), data: { metric: "sum-usd-micros", micros: t.usd }, text: costWord(t) };
     host.replaceChildren();
-    kids(host, [el("table", { class: "split-table sum-table" },
+    kids(host, [el("table", { class: `split-table sum-table${two ? " two" : ""}` },
       el("caption", { text: single ? "Saved in this attempt, by runner size" : "Saved in view, by runner size" }),
       el("thead", null, el("tr", null,
         el("th", { scope: "col", text: "Runner" }),
         el("th", { scope: "col", class: "n", text: "Saved" }),
-        el("th", { scope: "col", class: "n", text: "Minutes × rate" }),
-        el("th", { scope: "col", class: "n", text: "Est. cost" }))),
+        two ? ["overage", "prepaid"].map((name) => el("th", { scope: "col", class: `n at-${name}` }, "With Namespace ", el("span", { text: `at ${name} rates` })))
+          : ["Minutes × rate", "Est. cost"].map((text) => el("th", { scope: "col", class: "n", text })))),
       el("tbody", null, lines),
       el("tfoot", null, el("tr", null,
         el("th", { scope: "row", text: "Total" }),
-        el("td", { class: "n num", title: exact(t.realized), text: dur(t.realized) }),
-        el("td", { class: "n" }),
-        el("td", { class: "n num", title: microsText(t.usd), data: { metric: "sum-usd-micros", micros: t.usd }, text: costWord(t) })))),
+        el("td", { class: "n time num", title: exact(t.realized), text: dur(t.realized) }),
+        two ? [rate("at-overage", "overage", el("span", { class: "num", id: "pricing-overage", title: microsText(overageUsd(t)), data: { metric: "sum-overage-usd-micros", micros: overageUsd(t) }, text: money(overageUsd(t)) })),
+          rate("at-prepaid", "prepaid", el("span", total))] : [el("td", { class: "n" }), el("td", { ...total, class: "n num" })]))),
     t.classes.length ? el("p", { class: "more-note", text: `${single ? "Each" : "Each run attempt's"} amount is rounded down to a millionth of a dollar for each runner size${single ? "" : " before they are added up"}, so a line can come to a little less than its minutes times its rate.` }) : null]);
   }
 
@@ -1637,7 +1716,8 @@
     const c = cmpOf(r);
     if (!c) return `${head}: an older record with no Full and Ran timings, left out of the totals.${jobs}`;
     if (!c.matched) return `${head}: not measured, as no command has both timings; left out of the totals.${jobs}`;
-    const priced = pricedOf(r) > 0 ? `, est. ${money(usdOf(r))}` : s.realized_ms ? ", not priced" : "";
+    const over = overOf(r);
+    const priced = pricedOf(r) > 0 ? `, est. ${over === null ? money(usdOf(r)) : `${money(over)} with Namespace at overage rates and ${money(usdOf(r))} at prepaid rates`}` : s.realized_ms ? ", not priced" : "";
     return `${head}: Full ${dur(c.without_ms)}, Ran ${dur(c.with_ms)}, Saved ${dur(s.realized_ms)}${priced} (${dur(s.post_launch_ms)} stooped, ${dur(s.planner_ms)} not launched)${s.projected_ms ? `; historical shadow ${dur(s.projected_ms)}` : ""}${untimed}.${jobs}`;
   }
   // One column for each run the list holds, left to right as the list runs from top to bottom: its jobs above,
@@ -1734,8 +1814,18 @@
   // A cost figure. Dollars when any of Saved has a rate, with a bar of the share priced; "Not priced"
   // for runners without a rate; "Not measured" for an older record, for a run with no paired command, or
   // when nothing measured was saved and some commands lack both timings. A zero estimate is never called free.
-  const costOfRun = (r) => ({ usd: usdOf(r), priced: pricedOf(r), realized: savedOf(r), unknown: r.savings.unknown, measured: measuredOf(r) ? 1 : 0 });
-  function costFigure({ usd: usdMicros, priced, realized, unknown, measured }) {
+  // over: what it comes to at overage rates, or null when no Namespace size priced any of it. With one there are two
+  // figures, each behind the name of its rate, overage first. kept: published before runner sizes were recorded, so it
+  // stands as it is beside figures that have both.
+  function overOf(r) {
+    const o = repriced() ? overageOf(r) : null;
+    return o === null ? null : usdOf(r) + o.added;
+  }
+  const costOfRun = (r) => ({
+    usd: usdOf(r), over: overOf(r), priced: pricedOf(r), realized: savedOf(r), unknown: r.savings.unknown, measured: measuredOf(r) ? 1 : 0,
+    kept: !only && repriced() && pricedOf(r) > 0 && !r.breakdown,
+  });
+  function costFigure({ usd: usdMicros, over = null, priced, realized, unknown, measured, kept = false }) {
     if (!measured) return el("span", { class: "na", title: "No Full and Ran timings: left out of the totals", text: "Not measured" });
     if (realized === 0) {
       return unknown
@@ -1744,8 +1834,12 @@
     }
     if (priced === 0) return el("span", { class: "na", title: `${exact(realized)} with no published rate`, text: "Not priced" });
     const part = priced < realized;
+    const how = (micros) => `${microsText(micros)} for ${exact(priced)} of priced time${micros === 0 ? ": rounds to $0, a free rate or under a millionth" : ""}${part ? `; ${exact(realized - priced)} not priced` : ""}`;
+    const at = (rate, cls, micros) => el("span", { class: cls, title: `With Namespace at ${rate} rates: ${how(micros)}`, data: { micros } },
+      el("span", { class: "at", text: rate }), " ", el("span", { class: "num", text: money(micros) }));
     return [
-      el("span", { class: "num", title: `${microsText(usdMicros)} for ${exact(priced)} of priced time${usdMicros === 0 ? ": rounds to $0, a free rate or under a millionth" : ""}${part ? `; ${exact(realized - priced)} not priced` : ""}`, text: money(usdMicros) }),
+      over === null ? el("span", { class: "num", title: how(usdMicros), text: money(usdMicros) }) : [at("overage", "over", over), " ", at("prepaid", "pre", usdMicros)],
+      kept ? el("span", { class: "sub kept", title: "Published before runner sizes were recorded, so it is not priced again at overage rates.", text: "as published" }) : null,
       part ? el("span", { class: "vh", text: ` for ${share(priced, realized)} of Saved` }) : null,
       part ? el("span", { class: "cov", "aria-hidden": "true", vars: { "--w": `${(priced / realized) * 100}%` } }) : null,
     ];
@@ -1803,7 +1897,7 @@
   }
 
   function facts(title, rows, cls = null) {
-    return el("section", { class: cls }, el("h4", { text: title }), el("dl", null, rows.map(([label, value, rowCls]) => el("div", { class: rowCls ?? null }, el("dt", { text: label }), el("dd", null, value)))));
+    return el("section", { class: cls }, el("h4", { text: title }), el("dl", null, rows.map(([label, value, rowCls]) => el("div", { class: rowCls ?? null }, el("dt", null, label), el("dd", null, value)))));
   }
   // Saved, in its two parts. An older record keeps its own figure here, apart and not counted.
   function avoidedFacts(r) {
@@ -1822,13 +1916,22 @@
       ...aside,
     ].filter(Boolean), old ? "old" : null);
   }
-  // The cost of one attempt, with a line for each runner size that priced it when its record names them.
+  // The cost of one attempt, with a line for each runner size that priced it when its record names them. With a
+  // Namespace size among them there are two figures to a line, so each has its time under its name.
   function costFacts(r) {
     const c = r.v === 2 ? r.cost : null;
     const s = r.savings;
+    const total = costOfRun(r);
+    const over = total.over === null ? [] : overageOf(r).classes;
+    const size = (x) => {
+      const { name } = RUNNERS[x.class];
+      const time = { priced: x.realized_ms, realized: x.realized_ms, unknown: 0, measured: 1 };
+      return over.length ? [[name, el("span", { class: "sub", text: dur(x.realized_ms) })], costFigure({ ...time, usd: x.usd_micros, over: over.find((o) => o.class === x.class)?.usd_micros })]
+        : [name, `${money(x.usd_micros)} for ${dur(x.realized_ms)}`];
+    };
     return facts("Estimated cost saved", [
-      ["Total", costFigure(costOfRun(r)), "sum"],
-      ...classesOf(r).map((x) => [RUNNERS[x.class].name, `${money(x.usd_micros)} for ${dur(x.realized_ms)}`]),
+      ["Total", costFigure(total), "sum"],
+      ...classesOf(r).map(size),
       pricedOf(r) && !r.breakdown ? ["Runner sizes", na("not recorded")] : null,
       measuredOf(r) ? ["Priced time", dur(pricedOf(r))] : null,
       measuredOf(r) ? ["Saved, not priced", dur(unpricedOf(r))] : null,
@@ -2015,6 +2118,7 @@
     }
     byId("rows").replaceChildren(frag);
     byId("ledger-list").hidden = rows.length === 0;
+    byId("runs").classList.toggle("two", repriced());
     if (rows.length) fitRuns();
     for (const th of document.querySelectorAll("#runs th")) {
       const button = th.querySelector(".sort");
@@ -2037,7 +2141,8 @@
     partial.replaceChildren(...(unlabeled ? [el("b", { text: "Partial branch search." }),
       ` A search also looks in branch names, which GitHub gives the page as it is read. It gave none for ${plural(unlabeled, "run attempt")}, so ${unlabeled === 1 ? "it" : "any of them"} may match and not be listed or counted here. ${unlabeled === 1 ? "Its report is" : "Their reports are"} kept, and count again when the search is cleared.`] : []));
     const note = byId("ledger-note");
-    note.textContent = rows.length ? `${rangeText()}, ${ORDER_TEXT[`${query.sort} ${query.dir}`]}. Open a row for its jobs, commands and cost.`
+    const order = `${query.sort} ${query.dir}`;
+    note.textContent = rows.length ? `${rangeText()}, ${(repriced() ? COST_ORDER[order] : undefined) ?? ORDER_TEXT[order]}. Open a row for its jobs, commands and cost.`
       : past ? `None of the ${count(view.summary.all.runs)} run attempts in view is listed here.` : "No runs to list.";
     // The runs above an older link's place are on the same page, which no step leads to when it is the only one.
     if (rows.length && startOf() > (view.page - 1) * PAGE_SIZE) {

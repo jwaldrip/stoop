@@ -52,6 +52,21 @@ fn embedded_evidence_remains_json_and_cannot_close_the_script() {
         String::from_utf8_lossy(&result.stderr)
     );
     let text = fs::read_to_string(dir.0.join("report.html")).unwrap();
+    // The tab icon travels in the file: a PNG whose header says 32 by 32, as long as the asset itself.
+    let icon = text
+        .split_once(
+            "<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"data:image/png;base64,",
+        )
+        .unwrap()
+        .1
+        .split_once("\">")
+        .unwrap()
+        .0;
+    assert!(icon.starts_with("iVBORw0KGgoAAAANSUhEUgAAACAAAAAg"));
+    assert_eq!(
+        icon.len(),
+        include_bytes!("../assets/favicon-32.png").len().div_ceil(3) * 4
+    );
     assert!(!text.contains("</ScRiPt>"));
     let data = text
         .split_once("id=\"stoop-data\"")

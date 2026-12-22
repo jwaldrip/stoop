@@ -2,7 +2,7 @@
 // A stub document.modelContext is installed before the page's scripts run, so the shipped
 // webmcp.js registers its tools against it. Each tool is then executed in the page, and the
 // same budget, content and error guards as the in-memory tests run on what it resolves with.
-import { test, before, after } from "node:test";
+import { test, before, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -46,6 +46,7 @@ before(async () => {
   chrome = await launchChrome(findChrome());
   site = await serveSite(SITE_DIR);
 });
+afterEach(() => chrome?.closePages());
 after(async () => {
   await site?.close();
   await chrome?.close();

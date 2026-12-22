@@ -4,9 +4,32 @@ import { chmod, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { launchChrome } from "./support/chrome.mjs";
+import { launchChrome, newTarget, waitFor } from "./support/chrome.mjs";
 
 const shellQuote = (text) => `'${text.replaceAll("'", "'\\''")}'`;
+
+test("a finished report test retires its pages, even with a disconnected client", async () => {
+  const chrome = await launchChrome();
+  try {
+    const pages = async () => {
+      const response = await fetch(`http://127.0.0.1:${chrome.port}/json/list`);
+      return (await response.json()).filter((p) => p.type === "page").map((p) => p.id).sort();
+    };
+    const before = await pages();
+    const first = await newTarget(chrome);
+    const second = await newTarget(chrome);
+    await Promise.all([first.send("Page.enable"), second.send("Page.enable")]);
+    assert.equal((await pages()).length, before.length + 2);
+    first.close();
+    const interrupted = assert.rejects(second.evaluate("new Promise(() => {})"), /DevTools closed/);
+    await second.send("Page.getFrameTree");
+    await chrome.closePages();
+    await interrupted;
+    await waitFor(async () => { assert.deepEqual(await pages(), before); return true; }, 5000);
+  } finally {
+    await chrome.close();
+  }
+});
 
 test("a browser that never starts DevTools is killed and its profile is removed", async () => {
   const root = await mkdtemp(join(tmpdir(), "stoop-chrome-test-"));

@@ -10,6 +10,7 @@ export const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 export const TEMPLATE = join(ROOT, "src", "report", "report.html");
 const bytes = (path) => readFileSync(join(ROOT, path));
 const ASSETS = {
+  ICON: () => bytes("assets/favicon-32.png").toString("base64"),
   LOGO: () => bytes("assets/stoop-logo-on-light.svg").toString("utf8"),
   MONO: () => bytes("site/static/fonts/IBMPlexMono-normal-400.woff2").toString("base64"),
   SANS: () => bytes("site/static/fonts/IBMPlexSans-normal-400.woff2").toString("base64"),

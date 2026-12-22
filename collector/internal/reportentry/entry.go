@@ -22,6 +22,14 @@ var photo []byte
 //go:embed logo.svg
 var logo string
 
+//go:embed favicon-32.png
+var icon []byte
+
+// IconData is the same offline Stoop icon for the chooser, history and attempt pages.
+func IconData() string {
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(icon)
+}
+
 const legacy = `<div class="entry-nav">
 <h1>Repository reports</h1>
 <p>This older badge link doesn’t identify the repository. Enter the GitHub owner and repository name on Stoop Reports to find its published runs.</p>
@@ -49,6 +57,7 @@ func init() {
 	policy = "default-src 'none'; style-src 'sha256-" + base64.StdEncoding.EncodeToString(styleHash[:]) + "'; img-src data:; base-uri 'none'; frame-ancestors 'none'; form-action "
 	base := strings.NewReplacer(
 		"__ENTRY_STYLE__", css,
+		"__ENTRY_ICON__", IconData(),
 		"__ENTRY_PHOTO__", base64.StdEncoding.EncodeToString(photo),
 		"__ENTRY_LOGO__", strings.ReplaceAll(logo, `fill="#15181c"`, `fill="currentColor"`),
 	).Replace(page)

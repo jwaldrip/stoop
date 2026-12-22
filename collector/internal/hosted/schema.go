@@ -153,6 +153,11 @@ var (
 		"namespace-linux-amd64-4x8":  4000,
 		"namespace-linux-amd64-8x16": 8000,
 	}
+	overageV2 = map[string]int64{
+		"namespace-linux-amd64-2x4":  3000,
+		"namespace-linux-amd64-4x8":  6000,
+		"namespace-linux-amd64-8x16": 12000,
+	}
 )
 
 // parseValue rejects duplicate object keys at every depth before decoding.
