@@ -289,6 +289,8 @@ steps:
   <li>Use <code>publish: private</code> to require GitHub sign-in and current Actions access. Use <code>publish: public</code> only for a public repository. Leave <code>publish-commands</code> off unless you want <a href="privacy.html#hosted-history">per-command measurements</a>.</li>
 </ol>
 <p>After publication, the job summary links to <code>reports.stoop.build/OWNER/REPO</code> and the specific run attempt. For owners named <code>auth</code>, <code>v1</code> or <code>github</code>, the path starts with <code>/github/</code>.</p>
+<p>You can open a repository there before its first report. The page shows how to publish and lists recent public GitHub Actions runs when available. To open private history, sign in with a GitHub account that can read the repository’s Actions runs.</p>
+<p>When a run is cancelled, some jobs stop before they write their totals. Reports shows these interruptions separately and leaves unmeasured time out. Missing logs, pending jobs, conflicting evidence and unverified decisions still need attention, even after cancellation.</p>
 <p>Publishing the same attempt again replaces it. A new attempt counts separately. The report estimates the value of time saved from the runner's published rate. It leaves time unpriced when it can't identify the runner.</p>
 <p>When GitHub reruns only failed jobs, it can list earlier successes with new job IDs. Stoop excludes work that finished before the current attempt began. If it cannot establish when an omission happened, it withholds that credit.</p>
 <p>Opening a repository report asks Stoop Metrics for the same 30-day net saving as the README badge. This figure covers accepted CI job reports and subtracts Stoop overhead. Check the reading time if the image and report differ: GitHub can cache the image. If Metrics is unavailable, Reports labels any older reading from CI.</p>
@@ -309,7 +311,7 @@ steps:
   <dd>Deletion is off on the hosted collector. A collector that enables it needs a separate HTTPS token audience in <code>DELETE_AUDIENCE</code>.</dd>
 </dl>
 <div class="note warn"><p>Keep tokens private. Anyone holding one can reuse it while the collector accepts it, including up to 60 seconds after expiry.</p></div>
-<p>Since-launch totals flag days still being recovered and days that expired before the collector could count them. The last 30 days have their own total.</p>
+<p>Both <a href="privacy.html#totals">global views</a> include measured work the planner prevented from starting. The last 30 days have their own total. The since-launch total flags gaps in job counts and gives the start date for planner savings once older reports expire.</p>
 <h3 id="report-action">Report jobs without an OIDC token</h3>
 <p>Jobs without <code>id-token: write</code> can leave their counts and command time in the job log. A <a href="privacy.html#reporter">reporter workflow</a> on the default branch forwards the totals without running pull request code. Use 0.21.1 or later for both the source and reporter to include Full and Ran time. The <strong>With timing</strong> column counts accepted reports with both durations.</p>
 <p>Save this example as <code>.github/workflows/stoop-report.yml</code>. Replace the workflow names and runner label with yours. For an immutable version, pin the Action to a published release commit.</p>

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/jwaldrip/stoop/collector/internal/duration"
 )
 
 //go:embed template.svg
@@ -39,6 +41,8 @@ func width(s string) (int, error) {
 			w = 47
 		case 't':
 			w = 44
+		case 'w':
+			w = 91
 		default:
 			return 0, ErrInvalid
 		}
@@ -81,25 +85,15 @@ func text(kind string, net *int64) (label, value, long string, saving bool, err 
 		long = fmt.Sprintf("%s: %s saved under 1 minute net in the last 30 days", label, subject)
 		return
 	}
-	minutes := *net / 60_000
-	hours := minutes / 60
-	minutes %= 60
 	var short, full strings.Builder
-	if hours > 0 {
-		fmt.Fprintf(&short, "%dh", hours)
-		fmt.Fprintf(&full, "%d hour", hours)
-		if hours != 1 {
-			full.WriteByte('s')
+	for i, part := range duration.Parts(*net / 60_000) {
+		if i > 0 {
+			short.WriteString(", ")
+			full.WriteString(", ")
 		}
-	}
-	if minutes > 0 {
-		if hours > 0 {
-			short.WriteByte(' ')
-			full.WriteByte(' ')
-		}
-		fmt.Fprintf(&short, "%dm", minutes)
-		fmt.Fprintf(&full, "%d minute", minutes)
-		if minutes != 1 {
+		fmt.Fprintf(&short, "%d%s", part.Value, part.Unit)
+		fmt.Fprintf(&full, "%d %s", part.Value, part.Word)
+		if part.Value != 1 {
 			full.WriteByte('s')
 		}
 	}

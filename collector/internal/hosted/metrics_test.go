@@ -34,7 +34,11 @@ func metricsResponse(status int, body string) *http.Response {
 }
 
 func testMetrics(f metricsTransport) *metricsReader {
-	return &metricsReader{client: &http.Client{Transport: f, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	return &metricsReader{
+		client:  &http.Client{Transport: f, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		planned: func(context.Context) (map[int64]int64, error) { return nil, nil },
+		now:     func() time.Time { return time.Date(2026, 1, 30, 0, 0, 0, 0, time.UTC) },
+	}
 }
 
 func TestRepositoryBadgeWireAndValidation(t *testing.T) {
@@ -115,7 +119,7 @@ func TestReportBadgeReadFollowsAuthorization(t *testing.T) {
 	store.repo.Mode, store.repo.Visibility = "private", "private"
 	store.rec.Mode = "private"
 	gh.repo.Visibility = "private"
-	if w := request(h, "GET", "/example/project", nil, nil); w.Code != 302 || calls.Load() != 0 {
+	if w := request(h, "GET", "/example/project", nil, nil); w.Code != 200 || !strings.Contains(w.Body.String(), "/auth/login?return=") || calls.Load() != 0 {
 		t.Fatalf("anonymous: %d, calls %d", w.Code, calls.Load())
 	}
 	value, err := h.Sessions.seal(sessionData{Kind: "session", UserID: 5, Token: "user-token", Expiry: time.Now().Add(time.Hour).Unix()})
@@ -252,7 +256,7 @@ func TestPublicTotalsFailureBackoffAndRecovery(t *testing.T) {
 		return metricsResponse(200, string(body)), nil
 	})
 	m.cached = &value
-	m.cachedUntil = time.Now().Add(-time.Second)
+	m.cachedUntil = m.now().Add(-time.Second)
 	if m.publicTotals(context.Background()) != nil || m.publicTotals(context.Background()) != nil || calls.Load() != 1 {
 		t.Fatalf("failed totals returned stale data or retried: calls=%d", calls.Load())
 	}

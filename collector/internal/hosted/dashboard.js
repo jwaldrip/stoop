@@ -75,7 +75,7 @@
   // What a reader can choose: the service's own query, and which page of its answer.
   const QUERY_KEYS = ["source", "workflow", "q", "gaps", "unpriced", "sort", "dir"];
   const CHOICE_KEYS = [...QUERY_KEYS, "page"];
-  const FILTER_KEYS = ["source", "workflow", "q", "gaps", "unpriced"];
+  const FILTER_KEYS = ["source", "workflow", "q", "gaps", "interrupted", "unpriced"];
   const SORTS = ["started", "cost", "saved"];
   const MAX_SEARCH = 200;
   const REPO = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
@@ -254,8 +254,10 @@
   const isSum = (v) => isInt(v, 0, MAX_ID);
   const isWorkflow = (w) => typeof w === "string" && (w === "all" || (/^[1-9][0-9]{0,15}$/.test(w) && Number(w) <= MAX_ID));
   const isQuery = (q) => SOURCES.some(([v]) => v === q.source) && isWorkflow(q.workflow) && typeof q.q === "string" && q.q.length <= 2 * MAX_SEARCH &&
-    typeof q.gaps === "boolean" && typeof q.unpriced === "boolean" && SORTS.includes(q.sort) && (q.dir === "desc" || q.dir === "asc");
-  const isChoice = (c) => exactly(c, CHOICE_KEYS) && isQuery(c) && isInt(c.page, 1, MAX_ID);
+    typeof q.gaps === "boolean" && (!Object.hasOwn(q, "interrupted") || typeof q.interrupted === "boolean") &&
+    typeof q.unpriced === "boolean" && SORTS.includes(q.sort) && (q.dir === "desc" || q.dir === "asc");
+  const queryKeys = (q, keys) => isObject(q) && exactly(q, Object.hasOwn(q, "interrupted") ? [...keys, "interrupted"] : keys);
+  const isChoice = (c) => queryKeys(c, CHOICE_KEYS) && isQuery(c) && isInt(c.page, 1, MAX_ID);
 
   // The Namespace sizes of a total again, each with the same time at its overage rate. Every attempt's amount is
   // rounded down before they are added up, so a size comes to no more than its time at its rate, and to no less than it
@@ -278,7 +280,12 @@
   // what its Namespace time comes to at overage rates, so each total with any says it too, and none without does.
   function validTotal(t, repriced) {
     const over = isObject(t) && Object.hasOwn(t, "overage");
-    if (!exactly(t, over ? [...SUM_KEYS, "overage"] : SUM_KEYS) || !SUM_NUMBERS.every((k) => isSum(t[k]))) return false;
+    const interrupted = isObject(t) && Object.hasOwn(t, "interrupted");
+    const keys = [...SUM_KEYS, ...(over ? ["overage"] : []), ...(interrupted ? ["interrupted", "interrupted_unknown"] : [])];
+    if (!exactly(t, keys) || !SUM_NUMBERS.every((k) => isSum(t[k]))) return false;
+    if (interrupted && (!isSum(t.interrupted) || !isSum(t.interrupted_unknown) ||
+      t.interrupted + t.gappy > t.runs || t.interrupted_unknown > t.unknown ||
+      (t.interrupted === 0 && t.interrupted_unknown !== 0))) return false;
     if (t.runs ? !isInt(t.first, 0, MAX_ID) || !isInt(t.last, t.first, MAX_ID) : t.first !== null || t.last !== null) return false;
     if (t.measured + t.unpairedRuns + t.left !== t.runs || t.jobs_recorded > t.runs || t.attention > t.runs) return false;
     if (t.planner + t.post !== t.realized || t.without - t.with !== t.realized || t.priced + t.unpriced !== t.realized) return false;
@@ -328,7 +335,7 @@
   function validReport(h, repo, mode) {
     const placed = isObject(h) && Object.hasOwn(h, "offset");
     if (!exactly(h, placed ? [...REPORT_KEYS, "offset"] : REPORT_KEYS) || !validHead(h, REPORT_SCHEMA, repo, mode)) return false;
-    if (!isSum(h.unlabeled) || !exactly(h.query, QUERY_KEYS) || !isQuery(h.query) || !validSummary(h.summary, mode === null)) return false;
+    if (!isSum(h.unlabeled) || !queryKeys(h.query, QUERY_KEYS) || !isQuery(h.query) || !validSummary(h.summary, mode === null)) return false;
     const { runs } = h.summary.all;
     if (h.pages !== Math.max(1, Math.ceil(runs / PAGE_SIZE)) || !isInt(h.page, 1, h.pages)) return false;
     if (placed && (!isInt(h.offset, 0, runs) || h.page !== Math.min(1 + Math.floor(h.offset / PAGE_SIZE), h.pages))) return false;
@@ -343,15 +350,22 @@
   const decimal = (v, digits) => new Intl.NumberFormat("en-US", { maximumFractionDigits: digits }).format(v);
   const sig = (v, digits) => new Intl.NumberFormat("en-US", { maximumSignificantDigits: digits }).format(v);
   const exact = (ms) => `${count(ms)} ms`;
+  function elapsedParts(ms) {
+    let minutes = Math.floor(ms / MINUTE_MS);
+    return [[525600, "y"], [10080, "w"], [1440, "d"], [60, "h"], [1, "m"]].flatMap(([size, unit]) => {
+      const value = Math.floor(minutes / size);
+      minutes %= size;
+      return value ? [[count(value), unit]] : [];
+    });
+  }
   function dur(ms) {
     if (ms === 0) return "0 s";
     if (ms < 1000) return `${ms} ms`;
     if (ms < 10000) return `${(Math.floor(ms / 100) / 10).toFixed(1)} s`;
     const s = Math.round(ms / 1000);
     if (s < 60) return `${s} s`;
-    if (s < 3600) return s % 60 ? `${Math.floor(s / 60)} m ${s % 60} s` : `${s / 60} m`;
-    const m = Math.round(s / 60);
-    return m % 60 ? `${count(Math.floor(m / 60))} h ${m % 60} m` : `${count(m / 60)} h`;
+    if (ms < HOUR_MS) return s % 60 ? `${Math.floor(s / 60)} m ${s % 60} s` : `${s / 60} m`;
+    return elapsedParts(ms).map(([n, unit]) => `${n}${unit}`).join(", ");
   }
   // Under a hundredth of an hour, three significant figures, so a positive time never reads as 0 h.
   const hoursOf = (ms) => (ms > 0 && ms < 36000 ? sig(ms / HOUR_MS, 3) : decimal(ms / HOUR_MS, 4));
@@ -499,19 +513,22 @@
   // is shown only for older records that hold one, apart from every total, and never offered.
   let shadow = false;
 
-  const blank = () => ({ source: "all", workflow: "all", q: "", gaps: false, unpriced: false, sort: "started", dir: "desc", page: 1 });
-  const same = (a, b) => CHOICE_KEYS.every((k) => a[k] === b[k]);
-  const sameFilters = (a, b) => FILTER_KEYS.every((k) => a[k] === b[k]);
+  const blank = () => ({ source: "all", workflow: "all", q: "", gaps: false, interrupted: false, unpriced: false, sort: "started", dir: "desc", page: 1 });
+  const sameKey = (a, b, k) => k === "interrupted" ? Boolean(a[k]) === Boolean(b[k]) : a[k] === b[k];
+  const same = (a, b) => [...CHOICE_KEYS, "interrupted"].every((k) => sameKey(a, b, k));
+  const sameFilters = (a, b) => FILTER_KEYS.every((k) => sameKey(a, b, k));
   const filtering = (c) => !sameFilters(c, blank());
   // drawn: the choice the page shows. heading: the one it is on its way to, or shows already.
-  const drawn = () => ({ ...view.query, page: view.page });
+  const drawn = () => ({ ...blank(), ...view.query, page: view.page });
   const heading = () => asked ?? drawn();
   // placed: an older link opened this list part way down a page, so it is not yet the whole of any page.
   const placed = () => Object.hasOwn(view, "offset");
 
   // ---------- one run attempt's own figures ----------
   const unread = (t) => t.partial + t.unavailable + t.pending;
-  const hasGap = (r) => r.savings.unknown + r.savings.unverified + r.savings.conflicts + unread(r.totals) > 0;
+  const interruptedOf = (r) => r.run.conclusion === "cancelled" && r.totals.partial > 0 &&
+    r.totals.unavailable + r.totals.pending + r.savings.unverified + r.savings.conflicts === 0;
+  const hasGap = (r) => !interruptedOf(r) && r.savings.unknown + r.savings.unverified + r.savings.conflicts + unread(r.totals) > 0;
   // Compared: a version 2 record with its Full and Ran comparison. Measured: a compared record whose
   // comparison holds at least one command with both timings. Only measured records add to the totals. A
   // version 1 record's older saved figure, or a record with no comparison, is left out of them and counted
@@ -549,7 +566,7 @@
     const m = measuredOf(r);
     const old = r.v === 2 ? r.cost : null;
     const gap = hasGap(r);
-    const dark = savedOf(r) > 0 && pricedOf(r) === 0;
+    const dark = Boolean(m) && savedOf(r) > 0 && pricedOf(r) === 0;
     const overage = overageOf(r);
     return {
       ...r.totals, runs: 1, first: r.run.started_at, last: r.run.started_at,
@@ -558,7 +575,8 @@
       usd: usdOf(r), priced: pricedOf(r), unpriced: unpricedOf(r), unpricedRuns: unpricedOf(r) > 0 ? 1 : 0,
       projected: s.projected_ms, pusd: old?.projected_usd_micros ?? 0, ppriced: old?.projected_priced_ms ?? 0, punpriced: old ? old.projected_unpriced_ms : s.projected_ms,
       overlap: s.overlap_commands, unknown: s.unknown, unverified: s.unverified, conflicts: s.conflicts,
-      gappy: gap ? 1 : 0, dark: dark ? 1 : 0, attention: gap || dark ? 1 : 0,
+      gappy: gap ? 1 : 0, interrupted: interruptedOf(r) ? 1 : 0, interrupted_unknown: interruptedOf(r) ? s.unknown : 0,
+      dark: dark ? 1 : 0, attention: gap || dark ? 1 : 0,
       jobs_recorded: r.breakdown ? 1 : 0, outcomes: r.breakdown?.jobs ?? { full: 0, mixed: 0, stooped: 0, not_launched: 0, other: 0 },
       classes: classesOf(r), legacy_priced_ms: r.breakdown ? 0 : pricedOf(r), legacy_usd_micros: r.breakdown ? 0 : usdOf(r),
       ...(overage ? { overage } : {}),
@@ -582,6 +600,7 @@
     }
     if (c.q !== "") what.push(`“${clip(c.q)}”`);
     if (c.gaps) what.push("with evidence gaps");
+    if (c.interrupted) what.push("interrupted attempts");
     if (c.unpriced) what.push("with time not priced");
     return what;
   }
@@ -618,6 +637,7 @@
     if (isWorkflow(workflow)) c.workflow = workflow;
     c.q = tidy(params.get("q") ?? "");
     c.gaps = params.get("gaps") === "1";
+    c.interrupted = params.get("interrupted") === "1";
     c.unpriced = params.get("unpriced") === "1";
     const sort = params.get("sort");
     if (SORTS.includes(sort)) c.sort = sort;
@@ -633,6 +653,7 @@
     if (c.workflow !== "all") params.set("workflow", c.workflow);
     if (c.q !== "") params.set("q", c.q);
     if (c.gaps) params.set("gaps", "1");
+    if (c.interrupted) params.set("interrupted", "1");
     if (c.unpriced) params.set("unpriced", "1");
     if (c.sort !== "started") params.set("sort", c.sort);
     if (c.dir !== "desc") params.set("dir", c.dir);
@@ -752,12 +773,14 @@
     if (want.source !== "all") params.set("source", want.source);
     if (want.workflow !== "all") params.set("workflow", want.workflow);
     if (want.gaps) params.set("gaps", "1");
+    if (want.interrupted) params.set("interrupted", "1");
     if (want.unpriced) params.set("unpriced", "1");
     if (want.sort !== "started") params.set("sort", want.sort);
     if (want.dir !== "desc") params.set("dir", want.dir);
     // A search can name a private branch, so it travels in a header and never in an address. The rates do too, since an
     // older service refuses a query it does not know and takes no notice of a header.
-    const headers = { accept: "application/json", "x-stoop-rates": "overage", ...(want.q === "" ? {} : { "x-stoop-search": encodeURIComponent(want.q) }) };
+    const headers = { accept: "application/json", "x-stoop-rates": "overage", "x-stoop-coverage": "interruptions",
+      ...(want.q === "" ? {} : { "x-stoop-search": encodeURIComponent(want.q) }) };
     try {
       const response = await fetch(`${base}/data.json?${params}`, { credentials: "same-origin", cache: "no-store", redirect: "error", headers, signal });
       if (response.status === 401) return { why: "your session ended.", signin: true };
@@ -768,7 +791,8 @@
       if (!response.ok) return { why: `the server answered ${response.status}.` };
       const answer = await response.json().catch(() => null);
       // The answer has to be to the question asked: the service clamps a page past the end, and changes nothing else.
-      if (validReport(answer, repo, mode) && !Object.hasOwn(answer, "offset") && QUERY_KEYS.every((k) => answer.query[k] === want[k])) return { answer: withoutBadge(answer) };
+      if (validReport(answer, repo, mode) && !Object.hasOwn(answer, "offset") &&
+        [...QUERY_KEYS, "interrupted"].every((k) => sameKey(answer.query, want, k))) return { answer: withoutBadge(answer) };
       return { why: "the answer did not match the expected format." };
     } catch {
       return { why: "the connection failed. Check it, then try again." };
@@ -824,9 +848,9 @@
   function clearFilters() {
     typing = false;
     byId("f-query").value = "";
-    const { source, workflow, q, gaps, unpriced } = blank();
+    const { source, workflow, q, gaps, interrupted, unpriced } = blank();
     // Words typed and never searched for are only taken out of the field: nothing drawn came from them.
-    if (filtering(heading())) pick({ source, workflow, q, gaps, unpriced });
+    if (filtering(heading())) pick({ source, workflow, q, gaps, interrupted, unpriced });
     syncForm();
   }
 
@@ -943,6 +967,10 @@
   function attentionItems(t) {
     const items = [];
     if (t.gappy) items.push(single ? el("span", { text: "Evidence gaps in this attempt" }) : drill({ gaps: true }, `${plural(t.gappy, "run")} with evidence gaps`));
+    if (t.interrupted) {
+      const message = `${plural(t.interrupted, "cancelled attempt")} with a partial record; unfinished timings are unknown and left out of Saved`;
+      items.push(single ? el("span", { text: message }) : drill({ interrupted: true }, message));
+    }
     if (t.unpricedRuns) {
       const what = single ? `${dur(t.unpriced)} of Saved not priced` : `${dur(t.unpriced)} not priced, in ${plural(t.unpricedRuns, "run")}`;
       items.push(single ? el("span", { text: what }) : drill({ unpriced: true }, what));
@@ -1136,15 +1164,15 @@
     byId("cost-meter").title = t.realized > 0 ? `Priced: ${share(t.priced, t.realized) ?? "0%"} of Saved` : "";
     const flagged = t.attention;
     const figure = byId("attention");
-    figure.textContent = single ? (flagged ? "Check" : "Clear") : t.runs ? count(flagged) : "No runs";
+    figure.textContent = single ? (flagged ? "Check" : t.interrupted ? "Interrupted" : !t.measured ? "Not measured" : "Clear") : t.runs ? count(flagged) : "No runs";
     figure.classList.toggle("word", Boolean(single) || !t.runs);
     figure.classList.toggle("calm", flagged === 0);
     // Only the causes present are named: runs with evidence gaps and every minute priced are never said
     // to lack a price.
     const causes = t.gappy && t.dark ? `${count(t.gappy)} with evidence gaps, ${count(t.dark)} with no price` : t.gappy ? "evidence gaps" : "Saved with no price";
     byId("attention-note").textContent = single
-      ? (flagged ? (t.gappy && t.dark ? "evidence gaps, and no runner priced" : t.gappy ? "evidence gaps" : "no runner priced") : t.unpricedRuns ? "timed and matched; some of Saved not priced" : "timed, matched and priced throughout")
-      : !t.runs ? NO_MATCH : flagged ? `of ${plural(t.runs, "run")}: ${causes}` : t.unpricedRuns ? "no gaps; some of Saved not priced" : "every run in view timed, matched and priced";
+      ? (flagged ? (t.gappy && t.dark ? "evidence gaps, and no runner priced" : t.gappy ? "evidence gaps" : "no runner priced") : t.interrupted ? "partial record from a cancelled attempt" : !t.measured ? "no paired timings to measure" : t.unpricedRuns ? "timed and matched; some of Saved not priced" : "timed, matched and priced throughout")
+      : !t.runs ? NO_MATCH : flagged ? `of ${plural(t.runs, "run")}: ${causes}` : t.interrupted ? "no actionable gaps; interrupted attempts are incomplete" : t.left || t.unpairedRuns ? "no actionable gaps; some attempts have no paired timings" : t.unpricedRuns ? "no gaps; some of Saved not priced" : "every run in view timed, matched and priced";
     byId("attention-list").replaceChildren(...attentionItems(t).map((item) => el("li", null, item)));
     renderSpark(days, t);
     let parts;
@@ -1188,10 +1216,7 @@
   function badgeSteps(ms) {
     if (ms <= 0) return "No net saving";
     if (ms < 60000) return "Under 1 minute";
-    const minutes = (ms - (ms % 60000)) / 60000;
-    const m = minutes % 60;
-    const h = (minutes - m) / 60;
-    return [h ? [count(h), "h"] : null, m ? [String(m), "m"] : null].filter(Boolean);
+    return elapsedParts(ms);
   }
   function renderReading() {
     const box = byId("reading");
@@ -1212,8 +1237,10 @@
     const steps = b === null ? (live ? "No reports yet" : "Not available") : badgeSteps(b.net_saved_ms);
     const word = typeof steps === "string";
     // How many characters the figure has, for the style to fit it to the room there is.
-    const size = { "--n": String(word ? steps.length : steps.flat().join(" ").length) };
-    const figure = word ? steps : spaced(steps.map(([n, unit]) => el("span", { class: "part" }, n, " ", el("i", { text: unit }))));
+    const size = { "--n": String(word ? steps.length : steps.map(([n, unit]) => `${n}${unit}`).join(", ").length) };
+    const figure = word ? steps : steps.flatMap(([n, unit], i) => [
+      ...(i ? [", "] : []), el("span", { class: "part" }, n, el("i", { text: unit })),
+    ]);
     const over = b && (state === "current" ? `in the last ${WINDOW_DAYS} UTC days` : `in the ${WINDOW_DAYS} UTC days to ${dayText(day, true)}`);
     // With no run attempt kept there are no filters and no figures under this one to speak of.
     const below = view.summary.kept > 0;
@@ -1315,7 +1342,7 @@
       tally.replaceChildren();
       return;
     }
-    const gaps = t.unknown + t.unverified + t.conflicts;
+    const gaps = t.unknown - (t.interrupted_unknown ?? 0) + t.unverified + t.conflicts;
     const others = [
       [t.partial, "partly read"], [t.unavailable, "with no readable record"], [t.untracked, "not run by Stoop"],
       [t.not_run, "that did not run"], [t.pending, "still running when reported"],
@@ -1345,8 +1372,9 @@
         { class: t.unpriced ? "flag" : null, title: exact(t.unpriced), data: { metric: "unpriced-ms" } }) : null,
       shadow ? line("Historical shadow estimate", dur(t.projected), `older records only, not added${t.ppriced ? `; ${money(t.pusd)} for ${dur(t.ppriced)} priced, ${dur(t.punpriced)} not` : "; not priced"}`,
         { class: "muted", title: exact(t.projected), data: { metric: "shadow-priced-ms", priced: t.ppriced } }) : null,
-      line("Evidence gaps", count(gaps), gaps ? `${plural(t.unknown, "untimed command")}, ${count(t.unverified)} unverified and ${count(t.conflicts)} conflicting receipts; only that work is left out` : "every command and receipt read was timed and matched",
-        { class: gaps ? "flag" : null }),
+      line("Evidence gaps", count(t.gappy), gaps ? `${plural(t.unknown - (t.interrupted_unknown ?? 0), "untimed command")}, ${count(t.unverified)} unverified and ${count(t.conflicts)} conflicting receipts; only that work is left out` : t.gappy ? "incomplete job records need attention" : t.interrupted ? "no actionable timing or receipt gaps; interrupted attempts are incomplete" : t.left || t.unpairedRuns ? "some attempts have no paired timings" : "every command and receipt read was timed and matched",
+        { class: t.gappy ? "flag" : null }),
+      t.interrupted ? line("Interrupted attempts", count(t.interrupted), `${plural(t.interrupted_unknown ?? 0, "untimed command")}; unfinished timings are unknown and left out of Saved`) : null,
       line("Complete job records", `${count(t.tracked)} of ${count(t.jobs)}`, others.length ? `also ${others.slice(0, 2).join(", ")}` : `recorded job time ${dur(t.runner_ms)}`),
       line("Commands", count(t.commands), `${cmdParts.join(", ")}; lookups ${dur(t.lookup_ms)}`),
     ].filter(Boolean));
@@ -1938,6 +1966,7 @@
     if (s.conflicts) parts.push(`${count(s.conflicts)} conflicting`);
     const n = unread(r.totals);
     if (n) parts.push(`${count(n)} of ${plural(r.totals.jobs, "job")} not fully read`);
+    if (interruptedOf(r)) return el("span", { text: `Interrupted: ${parts.join(" · ")}; unfinished timings left out` });
     return parts.length ? el("span", { text: parts.join(" · ") }) : el("span", { class: "ok", text: "No gaps" });
   }
   const rowId = (k) => `run-${k.replace("/", "-")}`;

@@ -19,19 +19,21 @@ export function reportBackend({ repo, mode, rows, now, badge }) {
   const MAX_SAFE = Number.MAX_SAFE_INTEGER;
   const COUNTED = ["jobs", "tracked", "partial", "unavailable", "untracked", "not_run", "pending", "commands", "skipped", "ran", "exited_early", "failed", "command_ms", "lookup_ms", "runner_ms"];
   const SUMMED = ["runs", "realized", "planner", "post", "projected", "overlap", "unknown", "unverified", "conflicts", "usd", "priced", "unpriced", "pusd", "ppriced", "punpriced", "gappy",
-    "unpricedRuns", "dark", "attention", "without", "with", "matched", "unmatched", "measured", "unpairedRuns", "left", "jobs_recorded", "legacy_priced_ms", "legacy_usd_micros"];
+    "interrupted", "interrupted_unknown", "unpricedRuns", "dark", "attention", "without", "with", "matched", "unmatched", "measured", "unpairedRuns", "left", "jobs_recorded", "legacy_priced_ms", "legacy_usd_micros"];
   // What Namespace charges past the minutes a plan includes, in millionths of a dollar a minute (overageV2, schema.go).
   const OVERAGE = { "namespace-linux-amd64-2x4": 3000, "namespace-linux-amd64-4x8": 6000, "namespace-linux-amd64-8x16": 12000 };
   const today = Math.floor(now / 86400);
   const keyOf = (r) => `${r.run.id}/${r.run.attempt}`;
   const chrono = (a, b) => a.run.started_at - b.run.started_at || a.run.attempt - b.run.attempt || a.run.id - b.run.id;
   const order = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
-  const blank = () => ({ source: "all", workflow: "all", q: "", gaps: false, unpriced: false, sort: "started", dir: "desc", page: 1 });
+  const blank = () => ({ source: "all", workflow: "all", q: "", gaps: false, interrupted: false, unpriced: false, sort: "started", dir: "desc", page: 1 });
 
   const measured = (r) => r.v === 2 && r.comparison !== undefined && r.comparison.matched > 0;
-  const gap = (r) => r.savings.unknown + r.savings.unverified + r.savings.conflicts + r.totals.partial + r.totals.unavailable + r.totals.pending > 0;
+  const interrupted = (r) => r.run.conclusion === "cancelled" && r.totals.partial > 0 &&
+    r.savings.unverified + r.savings.conflicts + r.totals.unavailable + r.totals.pending === 0;
+  const gap = (r) => !interrupted(r) && r.savings.unknown + r.savings.unverified + r.savings.conflicts + r.totals.partial + r.totals.unavailable + r.totals.pending > 0;
   const passes = (r, q) => (q.source === "all" || r.run.ref_kind === q.source) && (q.workflow === "all" || String(r.run.workflow_id) === q.workflow) &&
-    (!q.gaps || gap(r)) && (!q.unpriced || (measured(r) && r.cost.unpriced_ms > 0));
+    (!q.gaps || gap(r)) && (!q.interrupted || interrupted(r)) && (!q.unpriced || (measured(r) && r.cost.unpriced_ms > 0));
   // One attempt's Namespace sizes at those rates, each rounded down on its own, and how much more they come to. Null for
   // an attempt with none: one with no size recorded keeps its amount, and is not priced again.
   function overageOf(r) {
@@ -86,6 +88,10 @@ export function reportBackend({ repo, mode, rows, now, badge }) {
       t.ppriced += r.cost.projected_priced_ms;
       t.punpriced += r.cost.projected_unpriced_ms;
     } else t.punpriced += s.projected_ms;
+    if (interrupted(r)) {
+      t.interrupted += 1;
+      t.interrupted_unknown += s.unknown;
+    }
     if (gap(r)) {
       t.gappy += 1;
       t.attention += 1;
@@ -192,6 +198,7 @@ export function reportBackend({ repo, mode, rows, now, badge }) {
     const pages = Math.max(1, Math.ceil(sorted.length / PAGE_SIZE));
     const page = Math.min(Math.max(q.page, 1), pages);
     const { page: _, ...query } = q;
+    if (!query.interrupted) delete query.interrupted;
     return {
       schema: "stoop.hosted.history/2", repo, mode, rows: sorted.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE), page, pages, query,
       summary: {
@@ -234,6 +241,7 @@ export function reportBackend({ repo, mode, rows, now, badge }) {
         source: () => ["all", "pull_request", "merge_queue", "branch", "tag", "other"].includes(v) && Boolean((q.source = v)),
         workflow: () => (v === "all" || (/^[1-9][0-9]{0,15}$/.test(v) && Number(v) <= MAX_SAFE)) && Boolean((q.workflow = v)),
         gaps: () => ["0", "1"].includes(v) && ((q.gaps = v === "1"), true),
+        interrupted: () => ["0", "1"].includes(v) && ((q.interrupted = v === "1"), true),
         unpriced: () => ["0", "1"].includes(v) && ((q.unpriced = v === "1"), true),
         sort: () => ["started", "saved", "cost"].includes(v) && Boolean((q.sort = v)),
         dir: () => ["asc", "desc"].includes(v) && Boolean((q.dir = v)),

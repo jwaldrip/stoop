@@ -21,7 +21,8 @@ import { checkBuiltLinks, checkPages, checkGeneratedLinks, checkDashes, checkLlm
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = join(here, "..");
 const out = join(here, "_site");
-rmSync(out, { recursive: true, force: true });
+// A browser can still have a file open as the next build removes the tree.
+rmSync(out, { recursive: true, force: true, maxRetries: 3 });
 mkdirSync(out, { recursive: true });
 cpSync(join(here, "static"), out, { recursive: true });
 cpSync(join(repo, "assets"), join(out, "assets"), { recursive: true });
@@ -48,13 +49,20 @@ if (!VERSION || !/^\d+\.\d+\.\d+$/.test(VERSION)) {
   process.exit(1);
 }
 
-// Where the home page reads its totals. The published build reads them from the stoop metrics
-// collector: GET on load and visible refreshes (see docs/privacy.html#totals). The Pages
+// The published build reads combined totals from Reports and its one badge from Metrics.
+// Totals refresh on load and while visible (see docs/privacy.html#totals). The Pages
 // workflow leaves STOOP_SITE_COLLECTOR unset and uploads whatever the site tests leave in _site,
 // so this default is what visitors get. STOOP_SITE_COLLECTOR names another https origin; set to
 // an empty value, it builds an offline copy whose page asks for nothing and says so.
 const PUBLISHED_COLLECTOR = "https://metrics.stoop.build";
 const COLLECTOR = process.env.STOOP_SITE_COLLECTOR ?? PUBLISHED_COLLECTOR;
+// A custom collector keeps the existing single-origin behavior; the published site
+// reads combined totals from Reports while the repository badge stays on Metrics.
+const TOTALS = process.env.STOOP_SITE_TOTALS ?? (process.env.STOOP_SITE_COLLECTOR === undefined ? "https://reports.stoop.build" : COLLECTOR);
+if (TOTALS && !/^https:\/\/[a-z0-9.-]+$/.test(TOTALS)) {
+  console.error(`site build failed:\n  STOOP_SITE_TOTALS must be an https origin or empty, got ${TOTALS}`);
+  process.exit(1);
+}
 if (COLLECTOR && !/^https:\/\/[a-z0-9.-]+$/.test(COLLECTOR)) {
   console.error(`site build failed:\n  STOOP_SITE_COLLECTOR must be an https origin or empty, got ${COLLECTOR}`);
   process.exit(1);
@@ -331,8 +339,9 @@ const home = (() => {
       })
       .replaceAll("{{version}}", VERSION).replaceAll("{{docsearch}}", DOC_SEARCH)
       .replaceAll("{{collector}}", COLLECTOR ? ` data-collector="${COLLECTOR}"` : "")
+      .replaceAll("{{totals}}", TOTALS ? ` data-totals="${TOTALS}"` : "")
       .replace(/jwaldrip\/stoop@v\d+\.\d+\.\d+/g, `jwaldrip/stoop@v${VERSION}`));
-  const left = /\{\{(?:logo|toggle|root|version|docsearch|collector)\}\}/.exec(html);
+  const left = /\{\{(?:logo|toggle|root|version|docsearch|collector|totals)\}\}/.exec(html);
   if (left) throw new Error(`index.html: ${left[0]} was not filled in`);
   return { kind: "home", key: "index.html", path: "index.md", canonicalUrl: `${SITE}/`, meta, html };
 })();

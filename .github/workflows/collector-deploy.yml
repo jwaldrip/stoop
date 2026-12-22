@@ -677,7 +677,7 @@ jobs:
             if [[ "$views" == true ]]; then
               probe GET / 200
               probe GET /github/example/example 308 /example/example
-              probe GET /example/example 302 '/auth/login?return=%2Fexample%2Fexample'
+              probe GET /example/example 200
               probe GET /example/example/data.json 401
             else
               for path in / /github/example/example /example/example /example/example/data.json; do

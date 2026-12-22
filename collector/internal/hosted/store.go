@@ -33,6 +33,7 @@ type (
 		Publish(context.Context, string, Repository, RunRecord) error
 		List(context.Context, Repository, string, int) ([]RunRecord, string, error)
 		Attempts(context.Context, Repository) (string, []RunRecord, error)
+		Planned(context.Context, func(Repository) bool) (map[int64]int64, error)
 		Records(context.Context, Repository, string, []RunRecord) ([]RunRecord, error)
 		Get(context.Context, Repository, int64, int64) (RunRecord, error)
 		Withdraw(context.Context, Repository) error

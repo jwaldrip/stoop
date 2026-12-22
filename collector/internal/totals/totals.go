@@ -55,6 +55,13 @@ type Work struct {
 	WorkMS     int64 `json:"work_ms"`
 }
 
+// Planned is present only on Reports' combined reading. Its time is already
+// included in saved_ms and net_saved_ms, never in the job or timing counters.
+type Planned struct {
+	From    string `json:"from"`
+	SavedMS int64  `json:"saved_ms"`
+}
+
 type Window struct {
 	From         string `json:"from"`
 	To           string `json:"to"`
@@ -62,9 +69,10 @@ type Window struct {
 	Jobs         int64  `json:"jobs"`
 	JobsSkipping int64  `json:"jobs_skipping"`
 	Metrics
-	Developer Metrics `json:"developer"`
-	Timed     *Timed  `json:"timed,omitempty"`
-	Work      *Work   `json:"work,omitempty"`
+	Developer Metrics  `json:"developer"`
+	Timed     *Timed   `json:"timed,omitempty"`
+	Work      *Work    `json:"work,omitempty"`
+	Planned   *Planned `json:"planned,omitempty"`
 }
 type SinceWindow struct {
 	Window

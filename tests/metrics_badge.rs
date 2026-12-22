@@ -114,7 +114,7 @@ fn selected_store_is_used_and_corrupt_stats_do_not_overwrite_output() {
     let w = Workspace::new();
     w.seed("custom", 1, 3_660_000, 0);
     success(&w.run(&["badge", "--svg", "badge.svg", "--store", "custom"]));
-    assert!(w.badge().contains("1h 1m saved, 30d"));
+    assert!(w.badge().contains("1h, 1m saved, 30d"));
     let output = w
         .command()
         .env("STOOP_STORE", "custom")
@@ -122,7 +122,7 @@ fn selected_store_is_used_and_corrupt_stats_do_not_overwrite_output() {
         .output()
         .unwrap();
     success(&output);
-    assert!(w.badge().contains("1h 1m saved, 30d"));
+    assert!(w.badge().contains("1h, 1m saved, 30d"));
     fs::write(w.0.join("custom/metrics/v1/days.json"), b"bad json").unwrap();
     fs::write(w.0.join("badge.svg"), b"keep").unwrap();
     let output = w.run(&["badge", "--svg", "badge.svg", "--store", "custom"]);

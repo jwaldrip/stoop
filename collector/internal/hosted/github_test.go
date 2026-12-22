@@ -100,6 +100,35 @@ func TestGitHubHistoryRejectsMissingOrTruncatedRuns(t *testing.T) {
 	}
 }
 
+func TestInstallationServiceFailure(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/app/installations/3/access_tokens", "/repos/example/project"} {
+		for _, tc := range []struct {
+			code int
+			want error
+		}{{503, errGitHubTransient}, {403, errGitHubQuota}, {404, errDenied}} {
+			t.Run(fmt.Sprintf("%s/%d", path, tc.code), func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == path {
+						w.Header().Set("X-RateLimit-Remaining", "0")
+						w.WriteHeader(tc.code)
+						return
+					}
+					fmt.Fprint(w, `{"id":3,"token":"installation-token"}`)
+				}))
+				defer server.Close()
+				g := githubClient{appID: "123", key: key, api: server.URL, client: server.Client()}
+				if _, _, err := g.Installation(t.Context(), "example/project", "1"); !errors.Is(err, tc.want) {
+					t.Fatalf("got %v, want %v", err, tc.want)
+				}
+			})
+		}
+	}
+}
+
 func TestGitHubInstallationAndNoRedirect(t *testing.T) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {

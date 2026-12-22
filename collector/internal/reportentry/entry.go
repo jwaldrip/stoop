@@ -1,5 +1,4 @@
-// Package reportentry serves the signed-out landing pages. None of them
-// accepts a handle or repository, or needs to look up a visitor's data.
+// Package reportentry serves the signed-out pages without private history.
 package reportentry
 
 import (
@@ -38,7 +37,7 @@ const legacy = `<div class="entry-nav">
 </div>`
 
 // lookup is the way to one repository's report: a named repository, never a list of them.
-const lookup = `<p>Enter a repository that publishes Stoop reports. Public reports open directly. For a private report, sign in with a GitHub account that can read its Actions runs.</p>
+const lookup = `<p>Enter any GitHub repository. If there’s no report you can read, you’ll see setup steps and any public runs GitHub returns. Sign in to read a private report.</p>
 <form action="/" method="get">
 <label for="repo">GitHub owner and repository</label>
 <input id="repo" name="repo" type="text" required autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="owner/repository">

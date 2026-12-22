@@ -3,7 +3,7 @@
 <table>
   <thead><tr><th>Where</th><th>Who can read it</th><th>What they see</th></tr></thead>
   <tbody>
-    <tr><td><a href="../#totals">CI totals</a></td><td>Anyone</td><td>Combined figures from participating jobs, including jobs in private repositories.</td></tr>
+    <tr><td><a href="../#totals">CI totals</a></td><td>Anyone</td><td>Combined job metrics and time saved before launch from public and private reports. The totals list no repositories.</td></tr>
     <tr><td><a href="#badge-access">README badge</a></td><td>Anyone with the image link</td><td>One repository's net time saved over the last 30 UTC days.</td></tr>
     <tr><td><a href="ci.html#ci-report-action">Run artifact</a></td><td>Readers GitHub allows to download the artifact</td><td>An HTML report and JSON evidence, including repository and job names, links and timings.</td></tr>
     <tr><td><a href="#hosted-history">Hosted history</a></td><td>Public for published public reports. Private reports require current GitHub Actions access.</td><td>Published runs, their totals and any command details the repository chose to share.</td></tr>
@@ -54,17 +54,20 @@
 </dl>
 
 <h2 id="totals">How the homepage counts savings</h2>
-<p>The <a href="../#totals">homepage</a> shows net CI time saved over the last 30 UTC days and since launch. Like the README badge, it counts every accepted job and deducts Stoop's own overhead. The electricity and emissions estimates use positive net hours, an average draw of 5.4 W per runner and 460 g CO2e per kWh. Stoop collects no meter readings.</p>
+<p>The <a href="../#totals">homepage</a> and <a href="https://reports.stoop.build/">global report</a> start with every accepted CI job, including jobs in private repositories. They add the recorded duration of work the planner kept from starting, once per published run attempt. Both public and private histories contribute. The totals include no project names or links.</p>
+<p>When a command runs, Stoop counts the time its wrapper took beyond the command’s own runtime as overhead. When a check stoops, Stoop deducts the time spent checking inputs, restoring outputs and replaying logs from the recorded duration. Only the excess counts as overhead. Without a recorded duration, the whole lookup counts as overhead. That way no cost comes off twice.</p>
+<p>The net figure deducts reported overhead. It excludes runner setup and the planner’s own runtime. The electricity and emissions estimates use positive net hours, an average draw of 5.4 W per runner and 460 g CO2e per kWh. Stoop collects no meter readings.</p>
 <p>The separate command comparison includes only jobs that reported both totals. Each period shows how many qualified.</p>
 <ol class="steps">
   <li><strong>Full.</strong> Add the runtimes of commands that ran and the recorded durations of commands that stooped. For an early exit, use at least the time the command already ran.</li>
   <li><strong>Ran.</strong> Add the command work that actually ran. A command that stooped before it started contributes zero. Neither side includes lookup, restore or replay time.</li>
   <li><strong>Saved.</strong> Subtract Ran from Full. Divide the difference by Full for the percentage. With no positive baseline, the page shows no percentage.</li>
 </ol>
-<p>The <a href="https://reports.stoop.build/">global report</a> uses the same public totals. It lists no repositories. Only individual run reports can also count work the planner prevented from starting.</p>
+<p>Job, check and repository counts come from Metrics. A repository’s README badge and its matching report figure count those jobs alone. The global total also counts measured prelaunch savings by the attempt’s UTC start day. Replacing an attempt replaces its credit. Projected savings and time already credited to started jobs never get added again.</p>
+<p>Reports keeps 90 days of history. Once the job count spans more than 90 days, the since-launch figure gives the date its prelaunch coverage starts. Setting <code>STOOP_REPORT=off</code> stops job metrics. Set <code>publish: 'off'</code> on the CI report action to stop adding new attempts to hosted history.</p>
 <p>Parallel commands each contribute their own time. A workflow with two jobs running side by side can save more command time than the clock on the workflow shows.</p>
 <h3 id="refresh">When the figures change</h3>
-<p>The page reads <code>/v1/totals</code> on load, 15 seconds after each response while visible, and when you return. It shows when the collector counted the results and marks the last reading stale if a refresh fails.</p>
+<p>The homepage reads <code>https://reports.stoop.build/v1/totals</code> on load, 15 seconds after each response while visible, and when you return. Reports shares one reading for up to 30 seconds. Compare the UTC timestamps when two pages differ. A failed refresh marks the last reading stale.</p>
 <p>As you near the README badge, the page also requests Stoop's own badge from the collector. Neither request carries cookies or credentials. The collector sends <code>no-store</code> for totals and badges, but an intermediary can ignore that directive.</p>
 <h3 id="badge-access">Who can read a badge?</h3>
 <p>Anyone with the unlisted <code>/b/&lt;address&gt;.svg</code> link can see net time saved, even for a private repository. The image includes today. An unknown address gives the same image as a repository with no reports.</p>
@@ -73,6 +76,7 @@
 
 <h2 id="hosted-history">Optional repository history</h2>
 <p>The <a href="ci.html#ci-report-action">CI report Action</a> keeps the HTML and JSON artifacts on GitHub. Hosted history defaults to <code>publish: 'off'</code>. An App installation alone publishes nothing.</p>
+<p>If no hosted history is visible, the setup page asks GitHub for recent public Actions runs using the repository name in the address. Your browser makes that request without cookies or a token. These runs show GitHub activity, not Stoop savings.</p>
 <dl class="facts">
   <dt>Public</dt>
   <dd>Only an enrolled public repository can choose <code>publish: public</code>. Anyone can read a published public report.</dd>

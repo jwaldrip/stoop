@@ -105,6 +105,10 @@ An empty bucket, empty Firestore collections, and a Cloud Run service with zero 
 
 `ci-report` attaches its files to GitHub without contacting the history service unless a repository chooses publication. The separate `report` action still handles job counters. Neither an App installation nor a public repository turns on history.
 
+On the Reports origin, a valid repository page without readable history serves setup and a sign-in link. The browser can show GitHub’s public Actions rows without authentication. A setup page returning 200 does not establish publication. Check the actual report rows and attempt identity. The JSON routes retain their access checks.
+
+`GET https://reports.stoop.build/v1/totals` serves the combined public reading used by both homepages. Each window includes `planned.from` and `planned.saved_ms`. The amount is already in `saved_ms` and `net_saved_ms`. It comes from measured, unexpired attempts in admitted histories, including private histories, and uses the UTC day the attempt started. Other counters and `work` still cover job submissions only. The Metrics origin keeps its job-only contract. Reports returns 503 if it cannot read either source.
+
 Provision in this order. Use the protected deployment pipelines for infrastructure changes. Do not put App keys, OAuth secrets or session keys in Git, Terraform variables or workflow output.
 
 1. Leave `STOOP_REPORTS_PROVISIONED` unset. Preview and apply keep both routes off while reports are unprovisioned. Bootstrap creates the `reports` Firestore database, its deny-all rules and expiry policies, the `PROJECT_ID-reports` Firebase site, the custom domain and request-log exclusions. Keep the DNS change separate until the site exists. Before provisioning a new or replacement service, set the `reports_publish_accepted` and `reports_views_accepted` defaults to `false` in `collector/terraform/runtime/variables.tf`. The plan guard rejects active routes on creation and replacement.

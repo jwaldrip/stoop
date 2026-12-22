@@ -135,11 +135,13 @@ h1.repo { font-size: clamp(1.9rem, 3.1vw, 2.85rem); line-height: 1.06; letter-sp
 .score { margin-top: 1.4rem; border-top: 2px solid var(--ink); padding-top: 0.9rem; }
 .hero h3 { font-size: 1.05rem; line-height: 1.3; }
 .hero-nums { display: grid; grid-template-columns: repeat(var(--n, 1), minmax(0, 1fr)); gap: 0.6rem 2rem; margin-top: 0.4rem; }
-.hero-num { min-width: 0; }
+.hero-num { min-width: 0; container-type: inline-size; }
 .hero-num .who, .trow .tn { font-size: 0.78rem; color: var(--soft); }
 .hero-num .big { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.1rem 0.5rem; margin-top: 0.1rem; }
 .hero-num .big > data, .hero-num .big > b { font: 400 clamp(2.35rem, 3.9vw, 3.3rem)/1 var(--mono); letter-spacing: -0.035em; font-variant-numeric: tabular-nums; }
 .hero-num .big > b.word { font: 600 clamp(1.6rem, 2.6vw, 2.1rem)/1.05 var(--text); letter-spacing: -0.015em; }
+/* A long time shrinks to its column: --chars is how many characters it prints. */
+:is(.hero-num, .across-sum) .big > .dur { font-size: min(clamp(2.35rem, 3.9vw, 3.3rem), calc(100cqi / (var(--chars) * 0.57))); }
 .hero-num .qual { font-size: 0.95rem; color: var(--soft); }
 .hero-num .cov, .hero-num .share { font-size: 0.84rem; color: var(--soft); margin-top: 0.2rem; }
 .hero-num .ev { margin-top: 0.3rem; }
@@ -169,13 +171,14 @@ h1.repo { font-size: clamp(1.9rem, 3.1vw, 2.85rem); line-height: 1.06; letter-sp
 .would-n { font-size: 0.78rem; color: var(--soft); margin-top: 0.15rem; }
 /* At a glance: time saved, its estimated runner cost and what needs a look, before any detail. */
 .glance { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem 1.75rem; margin: 0 0 1.6rem; }
-.gl { min-width: 0; padding-top: 0.5rem; border-top: 3px solid var(--ink); }
+.gl { min-width: 0; padding-top: 0.5rem; border-top: 3px solid var(--ink); container-type: inline-size; }
 .gl.bad { border-top-color: var(--fail); }
 .gl h3 { font-size: 0.8rem; line-height: 1.3; font-weight: 600; color: var(--soft); }
 .gl-rows { display: grid; gap: 0.7rem; margin-top: 0.35rem; }
 .gl-r { min-width: 0; display: grid; gap: 0.22rem; }
 .gl-n { font-size: 0.74rem; color: var(--soft); }
 .gl-v { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.3rem; font: 400 clamp(1.55rem, 2.5vw, 2.1rem)/1.05 var(--mono); letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
+.gl-v .dur { font-size: min(1em, calc(100cqi / (var(--chars) * 0.58))); }
 .gl-v .qual { font: 400 1rem/1 var(--mono); color: var(--soft); letter-spacing: 0; }
 .gl-v b.word { font: 600 clamp(1.15rem, 1.8vw, 1.4rem)/1.15 var(--text); letter-spacing: -0.01em; }
 .gl-v .u { font: 400 0.86rem/1.3 var(--text); letter-spacing: 0; color: var(--soft); }
@@ -186,8 +189,14 @@ h1.repo { font-size: clamp(1.9rem, 3.1vw, 2.85rem); line-height: 1.06; letter-sp
    that ran everywhere else on the page; Full, the work there would have been, is its pale outline. */
 .hero-num .scope { font-size: 0.8rem; color: var(--soft); margin-top: 0.2rem; max-width: 34rem; }
 .vs { display: grid; gap: 0.2rem; max-width: 40rem; }
-/* Every column but the bar's is fixed, so the tracks are equally wide and one scale holds across rows. */
-.vs-r { display: grid; grid-template-columns: 2.6rem minmax(0, 1fr) 4.9rem; gap: 0.6rem; align-items: center; min-width: 0; }
+/* Every column but the bar's is fixed, so the tracks are equally wide and one scale holds across rows. --v is
+   the most characters a time on that scale can take; long ones on a narrow page go over their bar. */
+.vs-r { display: grid; grid-template-columns: 2.6rem minmax(0, 1fr) max(4.9rem, var(--v, 0) * 0.48rem); gap: 0.6rem; align-items: center; min-width: 0; }
+@container (max-width: 20rem) {
+  .vs.long { gap: 0.4rem; }
+  .vs.long .vs-r { grid-template-columns: 2.6rem minmax(0, 1fr); gap: 0.15rem 0.6rem; }
+  .vs.long .vs-t { grid-column: 1 / -1; order: 1; }
+}
 .vs-l { font-size: 0.76rem; color: var(--soft); white-space: nowrap; }
 .vs-t { position: relative; display: block; height: 0.6rem; background: var(--pale); min-width: 0; }
 .vs-f { position: absolute; left: 0; top: 0; bottom: 0; display: block; }
@@ -202,7 +211,7 @@ h1.repo { font-size: clamp(1.9rem, 3.1vw, 2.85rem); line-height: 1.06; letter-sp
 .across-vs { display: grid; gap: 0.3rem; min-width: min(100%, 20rem); flex: 1 1 20rem; }
 .across-vs .who { font-size: 0.78rem; color: var(--soft); }
 .across-vs .gl-q { font-size: 0.8rem; color: var(--soft); }
-.jobvs { display: grid; gap: 0.35rem; }
+.jobvs { display: grid; gap: 0.35rem; container-type: inline-size; }
 .jobvs .say { margin-top: 0; font-size: 0.84rem; }
 /* Jobs by outcome: one bar of jobs per run on one scale, its five counts in columns under it. The
    columns line up from run to run, so an outcome compares straight down. */
@@ -282,7 +291,7 @@ h1.repo { font-size: clamp(1.9rem, 3.1vw, 2.85rem); line-height: 1.06; letter-sp
 @media (prefers-reduced-motion: reduce) { .how > summary::before { transition: none; } }
 /* The run attempts together: one total over the distinct attempts in the file, then each attempt
    in the order it started, its time saved on one scale. Only these attempts, nothing between them. */
-.across { margin: 0 0 1.5rem; padding: 0 0 1.3rem; border-bottom: 1px solid var(--rule); }
+.across { margin: 0 0 1.5rem; padding: 0 0 1.3rem; border-bottom: 1px solid var(--rule); container-type: inline-size; }
 .across h3 { font-size: 1.05rem; line-height: 1.3; }
 .across-total { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0.6rem 2.5rem; margin-top: 0.4rem; }
 .across-sum { min-width: 0; }
@@ -297,10 +306,11 @@ h1.repo { font-size: clamp(1.9rem, 3.1vw, 2.85rem); line-height: 1.06; letter-sp
 .across-notes { list-style: none; margin: 0.75rem 0 0; padding: 0; display: grid; gap: 0.15rem; font-size: 0.84rem; color: var(--soft); max-width: 52rem; }
 .across-notes li { position: relative; padding-left: 0.9rem; }
 .across-notes li::before { content: ""; position: absolute; left: 0.1rem; top: 0.6em; width: 0.32rem; height: 0.32rem; background: var(--rule); }
-.runrows { list-style: none; margin: 1rem 0 0; padding: 0; border-top: 1px solid var(--ink); max-width: 64rem; }
+/* The rows share their columns, so every bar has the same length to be measured against. */
+.runrows { list-style: none; margin: 1rem 0 0; padding: 0; border-top: 1px solid var(--ink); max-width: 64rem; display: grid; grid-template-columns: minmax(0, 18rem) minmax(0, 1fr) max-content max-content; column-gap: 1.25rem; }
 .runrow {
-  display: grid; grid-template-columns: minmax(0, 18rem) minmax(0, 1fr) minmax(6.5rem, max-content) max-content;
-  grid-template-areas: "when bar value go" "who bar value go"; gap: 0.1rem 1.25rem; align-items: center;
+  display: grid; grid-column: 1 / -1; grid-template-columns: subgrid;
+  grid-template-areas: "when bar value go" "who bar value go"; row-gap: 0.1rem; align-items: center;
   padding: 0.6rem 0.6rem 0.6rem 0.8rem; border-bottom: 1px solid var(--line); box-shadow: inset 3px 0 0 transparent;
 }
 .runrow.shown { background: var(--sheet); box-shadow: inset 3px 0 0 var(--cere); }
@@ -315,7 +325,8 @@ h1.repo { font-size: clamp(1.9rem, 3.1vw, 2.85rem); line-height: 1.06; letter-sp
 .rr-go { grid-area: go; display: flex; align-items: center; justify-content: flex-end; gap: 0.7rem; }
 .rr-shown { font-size: 0.78rem; color: var(--ink); white-space: nowrap; padding-left: 0.45rem; border-left: 3px solid var(--cere); }
 .across-span { margin-top: 0.6rem; font-size: 0.84rem; color: var(--soft); max-width: 52rem; }
-@media (max-width: 720px) {
+@container (max-width: 52rem) {
+  .runrows { display: block; }
   .runrow { grid-template-columns: minmax(0, 1fr) max-content; grid-template-areas: "when value" "who who" "bar bar" "go go"; gap: 0.3rem 0.9rem; padding-left: 0.7rem; }
   .rr-go { justify-content: space-between; }
   .rr-go .go { min-height: 2.5rem; }
@@ -324,6 +335,7 @@ h1.repo { font-size: clamp(1.9rem, 3.1vw, 2.85rem); line-height: 1.06; letter-sp
 .tc { display: block; margin-top: 0.9rem; max-width: 40rem; overflow: visible; }
 .tc text { font: 400 12.5px var(--text); fill: var(--soft); }
 .tc .tc-v { font-family: var(--mono); fill: var(--ink); }
+@container (max-width: 20rem) { .tc.long text { font-size: 11px; } }
 .tc-t { fill: var(--pale); }
 .tc-t.unk, .fl-t.unk { fill: none; stroke: var(--rule); stroke-dasharray: 3 2; }
 .c-ran .tc-f { fill: var(--ran); }
@@ -339,6 +351,8 @@ h1.repo { font-size: clamp(1.9rem, 3.1vw, 2.85rem); line-height: 1.06; letter-sp
 .fl-t { fill: var(--pale); }
 .fl-saved .fl-f { fill: var(--skip); }
 .fl-ran .fl-f { fill: var(--ran); }
+/* In a narrower column the bars give way to the times beside them, all by the same share. */
+@media (max-width: 1100px) { .fc rect { transform: scaleX(0.8); } }
 .fl-saved.fl-b .fl-f { fill: url(#hatch-skip); stroke: var(--skip); stroke-width: 1; }
 .fl-ran.fl-b .fl-f { fill: url(#hatch-ran); stroke: var(--ran); stroke-width: 1; }
 .p-skip { fill: var(--skip); }
@@ -351,8 +365,8 @@ h1.repo { font-size: clamp(1.9rem, 3.1vw, 2.85rem); line-height: 1.06; letter-sp
 .gb-g { display: grid; grid-template-columns: minmax(0, 10.5rem) minmax(0, 1fr); gap: 0.15rem 0.9rem; align-items: center; min-width: 0; }
 .gb-l { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.82rem; color: var(--soft); min-width: 0; overflow-wrap: anywhere; }
 .gb-rs { display: grid; gap: 0.22rem; min-width: 0; }
-.gb-r { display: grid; grid-template-columns: 3.4rem minmax(0, 1fr) 6rem; gap: 0.6rem; align-items: center; min-width: 0; width: 100%; padding: 0; border: 0; background: none; text-align: left; font: inherit; color: inherit; }
-.gb-r.one { grid-template-columns: minmax(0, 1fr) 6rem; }
+.gb-r { display: grid; grid-template-columns: 3.4rem minmax(0, 1fr) max(6rem, var(--v, 0) * 0.51rem); gap: 0.6rem; align-items: center; min-width: 0; width: 100%; padding: 0; border: 0; background: none; text-align: left; font: inherit; color: inherit; }
+.gb-r.one { grid-template-columns: minmax(0, 1fr) max(6rem, var(--v, 0) * 0.51rem); }
 button.gb-r { cursor: pointer; border-radius: 2px; }
 button.gb-r:hover .gb-t { box-shadow: inset 0 0 0 1px var(--ink); }
 button.gb-r:hover .gb-v { text-decoration: underline; text-decoration-color: var(--cere); }
@@ -409,7 +423,7 @@ button.gb-r:hover .gb-v { text-decoration: underline; text-decoration-color: var
 .ft-name b { font: 400 0.86rem/1.3 var(--mono); overflow-wrap: anywhere; }
 .ft-runs { display: grid; gap: 0.25rem; font-size: 0.72rem; color: var(--soft); text-align: right; }
 .ft-runs span { line-height: 1.625rem; }
-.ft-l { display: grid; grid-template-columns: minmax(0, 1fr) 5.75rem; gap: 0.6rem; align-items: center; min-height: 1.625rem; }
+.ft-l { display: grid; grid-template-columns: minmax(0, 1fr) max(6.3rem, var(--v, 0) * 0.48rem); gap: 0.6rem; align-items: center; min-height: 1.625rem; }
 .ft-l.fl2 { display: flex; align-items: center; gap: 0.6rem; }
 .ft-l .gb-t { height: 0.6rem; }
 .ft-v { font: 400 0.8rem/1.2 var(--mono); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; min-width: 0; }
@@ -659,8 +673,10 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
 .notes .problems { margin-top: 2rem; border-top: 1px solid #2a3540; padding-top: 1rem; }
 .notes .problems h3 { font-size: 1rem; color: #f3f6f8; margin-bottom: 0.5rem; }
 .notes .problems li { color: var(--night-soft); font-size: 0.88rem; overflow-wrap: anywhere; }
-.sign { display: flex; align-items: center; gap: 0.8rem; margin-top: 2.5rem; padding-top: 1.25rem; border-top: 1px solid #2a3540; color: var(--night-soft); font-size: 0.85rem; }
-.sign svg { height: 2rem; width: auto; flex: none; }
+/* The drawing's box ends at the foot of its p, 28 of its 149 units under the letters' own line. Let down by that
+   much, stoop stands on the first line of the words beside it. */
+.sign { display: flex; align-items: baseline; gap: 0.8rem; margin-top: 2.5rem; padding-top: 1.25rem; border-top: 1px solid #2a3540; color: var(--night-soft); font-size: 0.85rem; }
+.sign svg { height: 2rem; width: auto; flex: none; translate: 0 18.8%; }
 .sign svg path { fill: #e6ebef; }
 
 /* The cover: the brand alone, shown only where a first screen is short and narrow. */
@@ -714,6 +730,12 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
   .lsum::after { content: ""; flex: none; width: 0.5rem; height: 0.5rem; border-right: 1.5px solid var(--slate); border-bottom: 1.5px solid var(--slate); transform: rotate(45deg); }
   .ledger.closed .lgroups { display: none; }
   .ledger .cap { margin-top: 0.6rem; }
+  .ft-head { display: none; }
+  .ft-btn { grid-template-columns: minmax(0, 1fr); gap: 0.45rem; padding: 0.7rem 0.4rem; }
+  .ft-runs { display: none !important; }
+  .ft-lab { display: block !important; font-size: 0.76rem; color: var(--soft); }
+  .ft-l { grid-template-columns: auto minmax(0, 1fr) max(6.3rem, var(--v, 0) * 0.48rem); }
+  .ft-rn { display: block !important; min-width: 2.6rem; }
 }
 @media (max-width: 760px) {
   .cols { grid-auto-flow: row; grid-auto-columns: auto; grid-template-columns: minmax(0, 1fr); row-gap: 2rem; width: auto; min-width: 0; }
@@ -722,19 +744,14 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
   .node .needs { display: block; }
   .edges { display: none; }
   .tl { --label: 0px; }
+  .axis.dense span:nth-child(even) { display: none; }
   .lane { grid-template-columns: minmax(0, 1fr); }
   .lname { justify-self: start; position: relative; z-index: 1; max-width: 100%; padding: 0.35rem 0.5rem 0.05rem 0; background: var(--sky); }
   .tally { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .hero-nums, .tiles, .glance { grid-template-columns: minmax(0, 1fr); }
   .jo-key { grid-template-columns: repeat(auto-fill, minmax(6.5rem, 1fr)); }
   .gb-g, .gb-outcome .gb-g, .gb-cost .gb-g, .gb-reasons .gb-g { grid-template-columns: minmax(0, 1fr); }
-  .gb-r { grid-template-columns: 3rem minmax(0, 1fr) 5.4rem; }
-  .ft-head { display: none; }
-  .ft-btn { grid-template-columns: minmax(0, 1fr); gap: 0.45rem; padding: 0.7rem 0.4rem; }
-  .ft-runs { display: none !important; }
-  .ft-lab { display: block !important; font-size: 0.76rem; color: var(--soft); }
-  .ft-l { grid-template-columns: auto minmax(0, 1fr) 5.5rem; }
-  .ft-rn { display: block !important; min-width: 2.6rem; }
+  .gb-r { grid-template-columns: 3rem minmax(0, 1fr) max(5.4rem, var(--v, 0) * 0.51rem); }
   table.rows tr.jobrow { grid-template-areas: "name time" "name saved" "out src"; }
   tr.jobrow > .c-saved { grid-area: saved; text-align: right !important; }
   table.rows thead { display: none; }
@@ -767,7 +784,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
   tr.detail > td { padding: 0.9rem 0.75rem 1rem !important; }
   .side { grid-template-columns: minmax(0, 1fr) repeat(2, minmax(0, 6.5rem)); }
   .facts { grid-template-columns: max-content minmax(0, 1fr); }
-  .sign { flex-wrap: wrap; }
+  .sign { flex-wrap: wrap; row-gap: 1.15rem; }
 }
 @media (max-width: 520px) {
   .trow .tv { font-size: 1.3rem; }
@@ -977,14 +994,23 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
   const nf = new Intl.NumberFormat('en-US');
   const int = (n) => nf.format(Math.round(n));
   const plural = (n, one, many) => `${int(n)} ${n === 1 ? one : (many || one + 's')}`;
-  // Compact durations round to the last unit shown, carrying over; the exact value is kept beside them.
+  // Compact durations round to the last unit shown, carrying over; the exact value is kept beside them. From an
+  // hour up they are whole minutes, rounded down, from the largest unit that fits: 5w, 3d, 22h, 40m.
+  const UNITS = [[525600, 'y'], [10080, 'w'], [1440, 'd'], [60, 'h'], [1, 'm']];
+  function longText(s) {
+    let m = Math.floor(s / 60);
+    const parts = [];
+    for (const [size, unit] of UNITS) {
+      if (m >= size) parts.push(`${nf.format(Math.floor(m / size))}${unit}`);
+      m %= size;
+    }
+    return parts.join(', ');
+  }
   function secs(s) {
     if (s === null || s === undefined || !Number.isFinite(s)) return 'unknown';
-    const t = Math.round(s);
-    if (t < 60) return `${t} s`;
-    if (t < 3600) return `${Math.floor(t / 60)} m ${String(t % 60).padStart(2, '0')} s`;
-    const m = Math.round(t / 60);
-    return `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')} m`;
+    if (s >= 3600) return longText(s);
+    const t = Math.min(Math.round(s), 3599);
+    return t < 60 ? `${t} s` : `${Math.floor(t / 60)} m ${String(t % 60).padStart(2, '0')} s`;
   }
   function dur(ms) {
     if (ms === null || ms === undefined || !Number.isFinite(ms)) return 'unknown';
@@ -994,6 +1020,9 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
     if (tenths < 100) return `${(tenths / 10).toFixed(1)} s`;
     return secs(ms / 1000);
   }
+  // The most characters a duration up to this one can take. Rows on one scale give their times that much room,
+  // so their bars stay as long as one another whatever each prints.
+  const charsUpTo = (ms) => (ms >= 31536e6 ? 22 : ms >= 6048e5 ? 17 : ms >= 864e5 ? 12 : 9);
   function msText(v) {
     if (v === null || v === undefined || !Number.isFinite(v)) return 'unknown';
     if (v < 1000) return `${int(v)} ms`;
@@ -1940,7 +1969,8 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
   function durEl(ms) {
     if (ms === null || ms === undefined) return unknownSpan();
     const exact = `${int(ms)} ms`;
-    return h('data', { class: 'dur', value: String(Math.round(ms)), title: exact }, h('span', { 'aria-hidden': 'true' }, dur(ms)), h('span', { class: 'sr' }, `${dur(ms)}, ${exact}`));
+    const shown = dur(ms);
+    return h('data', { class: 'dur', value: String(Math.round(ms)), title: exact, style: { '--chars': shown.length } }, h('span', { 'aria-hidden': 'true' }, shown), h('span', { class: 'sr' }, `${shown}, ${exact}`));
   }
   function secEl(s) {
     if (s === null || s === undefined) return unknownSpan();
@@ -1966,9 +1996,9 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
       shortRun(i) === eventLabel(run.event) ? `${runTitle(run)}, the ${run.role.toLowerCase()}` : `${shortRun(i)}: ${runTitle(run)}, the ${run.role.toLowerCase()}`)));
   }
   // Grouped bars: each group is one measure, each row one run, every bar on the one scale given.
-  function gbars(groups, max, cls) {
+  function gbars(groups, max, cls, chars) {
     const two = R.runs.length === 2;
-    const box = h('div', { class: `gb${cls ? ` ${cls}` : ''}` });
+    const box = h('div', { class: `gb${cls ? ` ${cls}` : ''}`, style: chars ? { '--v': chars } : null });
     for (const g of groups) {
       const rows = g.rows.map((r) => {
         const track = h('span', { class: `gb-t${r.value === null ? ' unknown' : ''}`, 'aria-hidden': 'true' });
@@ -2020,7 +2050,8 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
       h('span', { class: 'vs-l' }, name),
       h('span', { class: 'vs-t', 'aria-hidden': 'true' }, v > 0 && max > 0 ? h('i', { class: 'vs-f', style: { width: `${Math.max(0.6, (v / max) * 100).toFixed(2)}%` } }) : null),
       h('span', { class: 'vs-v' }, durEl(v)));
-    return h('div', { class: 'vs', role: 'group', 'aria-label': label || `Full ${dur(w)}, Ran ${dur(wi)}, saved ${dur(w - wi)}` }, row('without', 'Full', w), row('with', 'Ran', wi));
+    const chars = charsUpTo(max);
+    return h('div', { class: `vs${chars > 9 ? ' long' : ''}`, role: 'group', 'aria-label': label || `Full ${dur(w)}, Ran ${dur(wi)}, saved ${dur(w - wi)}`, style: { '--v': chars } }, row('without', 'Full', w), row('with', 'Ran', wi));
   }
   const fullHow = () => more('How Full and Ran are figured', 'how',
     h('p', null, 'Full counts each command\u2019s work without stoop: a stooped command at its recorded time from the run that proved it, a command that ran at its own time, and a job that was not launched at its commands\u2019 verified prior time, once. Ran counts the command work that ran: nothing for a stooped command, the partial run for an early exit.'),
@@ -2498,7 +2529,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
       y += 36;
     }
     const label = `${R.runs.length === 2 ? `${shortRun(i)} run: ` : ''}${rows.map((r) => `${r.label.toLowerCase()} ${r.value === null || r.value === undefined ? r.missing : (r.least ? 'at least ' : '') + dur(r.value)}`).join('; ')}.`;
-    return sv('svg', { class: 'tc', width: '100%', height: y - 6, role: 'img', 'aria-label': label }, svt('title', null, label), kids);
+    return sv('svg', { class: `tc${charsUpTo(max) > 12 ? ' long' : ''}`, width: '100%', height: y - 6, role: 'img', 'aria-label': label }, svt('title', null, label), kids);
   }
   function tile(name, question, rows, notes = []) {
     const kept = notes.filter(Boolean);
@@ -2688,7 +2719,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
   }
   function famRow(id, per, maxSaved, maxRunner) {
     const two = R.runs.length === 2;
-    const cell = (cls, label, lines) => h('span', { class: `ft-c ${cls}` }, h('span', { class: 'ft-lab' }, label), lines);
+    const cell = (cls, label, lines, chars) => h('span', { class: `ft-c ${cls}`, style: chars ? { '--v': chars } : null }, h('span', { class: 'ft-lab' }, label), lines);
     const rn = (i) => (two ? h('span', { class: 'ft-rn' }, shortRun(i)) : null);
     const skipLines = per.map((f, i) => {
       const max = Math.max(...per.map((x) => (x ? x.cmds : 0)));
@@ -2714,13 +2745,14 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
     return h('div', { class: 'ft-row', role: 'listitem', data: { family: id } },
       h('button', { type: 'button', class: 'ft-btn', 'aria-pressed': String(state.family === id), 'aria-label': `${famName(id)}. ${say}. Show its jobs.`, data: { family: id }, onclick: () => drillFamily(id) },
         h('span', { class: 'ft-c ft-name' }, h('b', null, famName(id)), two ? h('span', { class: 'ft-runs', 'aria-hidden': 'true' }, R.runs.map((r, i) => h('span', null, shortRun(i)))) : null),
-        cell('ft-skip', 'Commands stooped', skipLines), cell('ft-saved', 'Saved against ran', savedLines), cell('ft-runner', 'Runner time', runnerLines)));
+        cell('ft-skip', 'Commands stooped', skipLines), cell('ft-saved', 'Saved against ran', savedLines), cell('ft-runner', 'Runner time', runnerLines, charsUpTo(maxRunner * 1000))));
   }
   // Per workflow job and run: time saved inside its jobs over the command time that ran, as two
   // bars on the section's one scale. Names go in through textContent; nothing is summed across runs.
   function famChart(id, per, max) {
     const two = R.runs.length === 2;
-    const SPAN = 70;
+    // The longest bar stops short of the longest time these rows can print, with a floor's sign before it.
+    const SPAN = { 9: 70, 12: 58, 17: 40, 22: 30 }[charsUpTo(max)];
     return per.map((f, i) => {
       const kids = [svt('title', null, `${famName(id)}${two ? `, ${shortRun(i)}` : ''}`)];
       [['saved', famSaved(f)], ['ran', famRan(f)]].forEach(([kind, v], n) => {
@@ -2778,7 +2810,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
     ];
     return h('section', { class: 'chart', 'aria-labelledby': 'cost-h' }, h('h3', { id: 'cost-h' }, 'Runner starts where everything stooped'),
       h('p', { class: 'cnote' }, 'A runner started, set up and tore down for these jobs, though every command stoop tracked in them stooped. This is runner time spent, not saved.'),
-      gbars(groups, max, 'gb-cost'),
+      gbars(groups, max, 'gb-cost', charsUpTo(max * 1000)),
       h('ul', { class: 'cfacts' }, R.runs.map((run, i) => h('li', null, R.runs.length === 2 ? h('b', null, `${shortRun(i)}: `) : null,
         `${plural(S[i].allSkipped, 'job')} of ${int(S[i].started)} started`, median(run) !== null ? `, median ${secs(median(run))} each` : '', '.'))));
   }
@@ -3026,13 +3058,13 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
     return { placed, rows: Math.max(1, rows.length) };
   }
   function ticks(span) {
-    const steps = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200];
-    const step = steps.find((s) => span / s <= 7) || 86400;
+    const steps = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 604800];
+    const step = steps.find((s) => span / s <= 7) || 2419200 * Math.ceil(span / 16934400);
     const out = [];
     for (let t = 0; t <= span + 1e-6; t += step) out.push(t);
     return out;
   }
-  const tickLabel = (t) => (t === 0 ? '0' : t < 60 ? `${t} s` : t < 3600 ? `${t / 60} m` : t % 3600 === 0 ? `${t / 3600} h` : `${Math.floor(t / 3600)} h ${Math.round((t % 3600) / 60)} m`);
+  const tickLabel = (t) => (t === 0 ? '0' : t < 60 ? `${t} s` : t < 3600 ? `${t / 60} m` : longText(t));
   function renderTimeline() {
     const run = cur();
     const sec = $('timeline');
@@ -3052,12 +3084,14 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
     } else {
       const span = (run.t1 - run.t0) / 1000;
       const tl = h('div', { class: 'tl' });
-      const axis = h('div', { class: 'axis', 'aria-hidden': 'true' });
-      const grid = h('div', { class: 'grid', 'aria-hidden': 'true' });
       const marks = ticks(span);
+      const axis = h('div', { class: `axis${marks.length > 5 ? ' dense' : ''}`, 'aria-hidden': 'true' });
+      const grid = h('div', { class: 'grid', 'aria-hidden': 'true' });
       marks.forEach((t, k) => {
         const left = `${(t / span) * 100}%`;
-        axis.append(h('span', { class: k === 0 ? 'first' : t / span > 0.97 ? 'last' : null, style: { left } }, tickLabel(t)));
+        const label = tickLabel(t);
+        // A label ends at its tick when half of it would pass the end of a phone's axis.
+        axis.append(h('span', { class: k === 0 ? 'first' : t / span > 1 - 0.012 * label.length ? 'last' : null, style: { left } }, label));
         grid.append(h('i', { style: { left } }));
       });
       const lanes = h('div', { class: 'lanes' }, grid);

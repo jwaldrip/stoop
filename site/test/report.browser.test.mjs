@@ -3,6 +3,9 @@
 // itself: every other request is refused and recorded, so a load from the network fails the test.
 // Each control is exercised and its rows are compared, as exact sets, with sets computed here
 // from the fixture rather than read back from the page.
+//
+// The last test here is of the hosted page for a repository with no report to show: its script, which
+// reads the repository's public runs from GitHub.
 import { test, before, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -1652,6 +1655,84 @@ function thinFills() {
   return thin;
 }
 
+// A report whose every time runs `by` times as long, each moment that much further from the first, and
+// each price worked out again at its own rate, so the page still takes it.
+function stretch(report, by) {
+  const each = (o, f) => { for (const [k, v] of Object.entries(o)) { if (v && typeof v === "object") each(v, f); else f(o, k, v); } };
+  const moment = (v) => typeof v === "string" && /^\d{4}-\d\d-\d\dT/.test(v);
+  let first = Infinity;
+  each(report, (o, k, v) => { if (moment(v)) first = Math.min(first, Date.parse(v)); });
+  each(report, (o, k, v) => {
+    if (moment(v)) o[k] = new Date(first + (Date.parse(v) - first) * by).toISOString().replace(".000Z", "Z");
+    else if (typeof v === "number" && /(^|_)ms$/.test(k)) o[k] = v * by;
+  });
+  for (const { savings } of report.runs) {
+    const cost = savings?.cost;
+    if (!cost) continue;
+    for (const c of cost.classes) c.usd_micros = Number((BigInt(c.realized_ms) * BigInt(c.usd_micros_per_minute)) / 60000n);
+    cost.usd_micros = cost.classes.reduce((a, c) => a + c.usd_micros, 0);
+  }
+  return report;
+}
+
+test("an hour and over reads in mixed units, rounded down to the minute, and a shorter time keeps its precision", async () => {
+  const EDGES = {
+    812: "812 ms", 59400: "59.40 s", 60000: "1 m 00 s", 3599999: "59 m 59 s", 3600000: "1h", 3661000: "1h, 1m", 86399999: "23h, 59m", 86400000: "1d",
+    604800000: "1w", 3364800000: "5w, 3d, 22h, 40m", 3364859999: "5w, 3d, 22h, 40m", 31535999999: "52w, 23h, 59m", 31536000000: "1y", 45446459999: "1y, 23w",
+  };
+  const report = withRun(singleReport(), 0, (r) => {
+    const job = r.jobs.find((j) => j.id === 107);
+    job.commands = Object.keys(EDGES).map((ms, i) => ({ ...job.commands[0], key: key(900 + i), decision: "run", ms: Number(ms), source: "measured" }));
+  });
+  const { cdp, problems } = await open(renderReport(report).html);
+  await click(cdp, '[data-filter="cmd-all"]');
+  const shown = await run(cdp, (keys) => keys.map((k) => document.querySelector(`#rows tr.cmdrow[data-key="${k}"] .c-time`).firstChild.textContent), Object.keys(EDGES).map((_, i) => key(900 + i)));
+  assert.deepEqual(Object.fromEntries(Object.keys(EDGES).map((ms, i) => [ms, shown[i]])), EDGES);
+  assert.deepEqual(problems, []);
+  cdp.close();
+});
+
+test("times of weeks fit beside their bars, and bars on one scale keep one length", async () => {
+  const wide = (width) => ({ width, height: 900, mobile: false });
+  // 58,434 ms of Saved, 57,583 times over, is the 934 h 40 m a badge once showed. Its commands' time is then real
+  // and its run's is not, since no run lasts two years. At 7 and 300 times the run takes under two hours and then
+  // three days, and half of its timeline's labels are of two units.
+  for (const [make, by] of [[comparedReport, 57583], [savingsReport, 57583], [comparedReport, 300], [comparedReport, 7], [comparedReport, 1]]) {
+    const { html } = renderReport(stretch(make(), by));
+    for (const view of [DESKTOP, LAPTOP, wide(1024), wide(800), MOBILE, NARROW]) {
+      const label = `${make.name} times ${by} at ${view.width}`;
+      const { cdp, problems } = await open(html, view);
+      if (make === comparedReport && by === 57583) {
+        const glance = await glanceOf(cdp);
+        assert.deepEqual([glance["compare:0"].text, glance["compare:1"].text], ["5w, 3d, 22h, 40m saved", "15w, 3h, 5m saved"], label);
+      }
+      const found = await run(cdp, () => {
+        const shown = (s) => [...document.querySelectorAll(s)].filter((n) => n.checkVisibility());
+        const widths = (s) => [...new Set(shown(s).map((n) => Math.round(n.getBoundingClientRect().width)))];
+        // A figure's own text against the box that holds it, on either side.
+        const spills = shown(".gl-v .dur, .big > .dur, .vs-v, .gb-v, .ft-v, .rr-v").filter((n) => {
+          const range = document.createRange();
+          range.selectNodeContents(n.querySelector('[aria-hidden="true"]') ?? n);
+          const text = range.getBoundingClientRect();
+          const cell = (n.closest(".gl, .hero-num, .across-sum") && !n.matches(".vs-v") ? n.closest(".gl, .hero-num, .across") : n).getBoundingClientRect();
+          return text.right > cell.right + 1 || text.left < cell.left - 1;
+        }).map((n) => `${n.className}: ${n.textContent}`);
+        const ticks = shown("#timeline .axis span").map((n) => [n.textContent, n.getBoundingClientRect()]);
+        const meet = ticks.slice(1).flatMap(([text, box], i) => (box.left < ticks[i][1].right + 2 ? [`${ticks[i][0]} and ${text}`] : []));
+        return { spills, meet, attempts: widths(".rr-bar"), pairs: widths("#glance .vs-t") };
+      });
+      assert.deepEqual(found.spills, [], `${label}: a time leaves its place`);
+      if (by < 57583) assert.deepEqual(found.meet, [], `${label}: the timeline's labels meet`);
+      for (const kind of ["attempts", "pairs"]) assert.ok(found[kind].length <= 1 && !(found[kind][0] < 40), `${label}: ${kind} are drawn on tracks of ${found[kind]}px`);
+      const m = await run(cdp, measure);
+      assert.ok(m.scrollWidth <= m.vw && !m.offenders.length && !m.clipped.length, `${label}: ${JSON.stringify(m)}`);
+      assert.deepEqual(await run(cdp, chartFit), [], `${label}: chart text collides or leaves its chart`);
+      assert.deepEqual(problems, []);
+      cdp.close();
+    }
+  }
+});
+
 test("desktop, laptop and mobile layouts stay inside the viewport and legible, in light and dark", async () => {
   const views = [
     [singleReport, DESKTOP, false], [singleReport, LAPTOP, false], [singleReport, MOBILE, false],
@@ -1698,4 +1779,78 @@ test("desktop, laptop and mobile layouts stay inside the viewport and legible, i
     assert.deepEqual(problems, []);
     cdp.close();
   }
+});
+
+// The setup page's own markup and policy are checked where Go serves them (reportentry/setup_test.go). Here its
+// script runs over the two elements it needs, and GitHub's answer is given from inside the browser.
+test("the setup page shows a repository's runs only when GitHub calls it public by name, and says what else happened", async () => {
+  const script = readFileSync(new URL("../../collector/internal/reportentry/setup.js", import.meta.url), "utf8");
+  const page = `<!doctype html><meta charset="utf-8"><div id="runs" data-repo="Example/widgets" tabindex="-1"><p role="status"></p></div><script>${script}</script>`;
+  const API = "https://api.github.com/repos/Example/widgets/actions/runs?per_page=10";
+  const ours = { full_name: "example/Widgets", private: false };
+  const runOf = (id, repository, over = {}) => ({ id, name: "CI", display_title: "Fix the build", event: "pull_request", head_branch: "fix/build", run_number: id, status: "completed", conclusion: "success", run_started_at: "2020-02-03T04:05:06Z", html_url: "https://evil.invalid/", repository, ...over });
+  const reply = (body, status = 200, headers = {}) => ({ status, headers: { "access-control-allow-origin": "*", "access-control-expose-headers": "Retry-After, X-RateLimit-Remaining, X-RateLimit-Reset", "content-type": "application/json", ...headers }, body: typeof body === "string" ? body : JSON.stringify(body) });
+  const visit = async (answer) => {
+    const cdp = await newTarget(chrome);
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    const problems = cdp.trackProblems();
+    const requests = await cdp.intercept("*", (request) => (request.url === PAGE ? { status: 200, headers: { "content-type": "text/html" }, body: page } : answer(request)));
+    const loaded = cdp.nextEvent("Page.loadEventFired");
+    await cdp.send("Page.navigate", { url: PAGE });
+    await loaded;
+    const settled = () => cdp.evaluate(`new Promise((done) => { const look = () => (document.getElementById("runs").hasAttribute("aria-busy") ? requestAnimationFrame(look) : done()); look(); })`);
+    const read = () => run(cdp, () => ({
+      said: document.querySelector('[role="status"]').textContent, retry: document.querySelectorAll("#runs button").length, all: document.getElementById("runs").textContent,
+      rows: [...document.querySelectorAll("#runs li")].map((li) => [...li.children].map((n) => (n.href ? `${n.textContent} ${n.href}` : n.textContent))),
+    }));
+    await settled();
+    return { cdp, requests, problems, settled, read };
+  };
+
+  // Its own runs, whatever case GitHub spells the name in. Text stays text, and no address in the answer is used.
+  const good = await visit(() => reply({ total_count: 4648, workflow_runs: [
+    runOf(7, ours, { display_title: HOSTILE, head_branch: "\u202egnp.\u0000exe" }), runOf(8, ours, { display_title: "CI", event: "schedule", status: "queued", conclusion: null }),
+    runOf(9, ours, { conclusion: "constructor" }), runOf(10, { ...ours, private: true }, { display_title: "SECRET" }), runOf(11, { ...ours, full_name: "example/other" }, { display_title: "SECRET" }),
+    runOf(12, { full_name: ours.full_name }, { display_title: "SECRET" }), runOf("13", ours, { display_title: "SECRET" }), null,
+  ] }));
+  const link = "https://github.com/Example/widgets/actions/runs";
+  assert.deepEqual((await good.read()).rows, [
+    [`${HOSTILE} ${link}/7`, "Succeeded", "CI #7 \u00b7 pull request \u00b7 gnp. exe", "3 Feb 2020, 04:05 UTC"],
+    [`CI #8 ${link}/8`, "Queued", "schedule \u00b7 fix/build", "3 Feb 2020, 04:05 UTC"],
+    [`Fix the build ${link}/9`, "Unknown", "CI #9 \u00b7 pull request \u00b7 fix/build", "3 Feb 2020, 04:05 UTC"],
+  ]);
+  assert.equal((await good.read()).said, "The 3 newest of 4,648.");
+  assert.equal(await run(good.cdp, () => window.__pwned ?? document.querySelectorAll("#runs img, #runs b").length), 0);
+  const asked = good.requests.filter((r) => r.url !== PAGE && !r.url.endsWith("/favicon.ico"));
+  assert.deepEqual(asked.map((r) => [r.method, r.url, r.headers.Referer, r.headers.Cookie]), [["GET", API, undefined, undefined]]);
+
+  // Anything else shows no run. A refusal is called a limit only when GitHub marks it as one.
+  for (const [answer, said, retry] of [
+    [() => reply({ total_count: 1, workflow_runs: [runOf(10, { ...ours, private: true }, { display_title: "SECRET" })] }), /didn\u2019t name this repository as public/, 0],
+    [() => reply({ total_count: 0, workflow_runs: [] }), /shows no Actions runs/, 0],
+    [() => reply({}, 404), /doesn\u2019t show a public repository by this name/, 0],
+    [() => reply("", 301, { location: "https://api.github.com/repositories/1/actions/runs" }), /has moved this repository/, 0],
+    [() => reply({}, 403, { "x-ratelimit-remaining": "12" }), /wouldn\u2019t show this repository\u2019s runs/, 0],
+    [() => reply({}, 403, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(Date.UTC(2020, 0, 1, 16, 45) / 1000) }), /limits how often.*after 16:45 UTC\.$/, 1],
+    [() => reply({}, 429), /limits how often.*later\.$/, 1],
+    [() => reply({}, 502), /didn\u2019t answer/, 1],
+    [() => reply("{nope"), /didn\u2019t answer/, 1],
+    [() => null, /didn\u2019t answer/, 1],
+  ]) {
+    const { read, requests, problems } = await visit(answer);
+    const seen = await read();
+    assert.match(seen.said, said);
+    assert.deepEqual([seen.rows, seen.retry, seen.all.includes("SECRET")], [[], retry, false], String(said));
+    assert.equal(requests.filter((r) => r.url === API).length, 1, "a redirect is not followed and nothing is asked twice");
+    assert.deepEqual(problems, []);
+  }
+
+  // Trying again asks once more, and the answer takes the place of the failure.
+  let calls = 0;
+  const again = await visit((request) => (request.url === API && calls++ ? reply({ total_count: 1, workflow_runs: [runOf(7, ours)] }) : null));
+  await run(again.cdp, () => document.querySelector("#runs button").click());
+  await again.settled();
+  const seen = await again.read();
+  assert.deepEqual([calls, seen.rows.length, seen.said, seen.retry, await run(again.cdp, () => document.activeElement.id)], [2, 1, "1 run shown.", 0, "runs"]);
 });

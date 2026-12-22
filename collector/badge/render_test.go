@@ -2,6 +2,7 @@ package badge
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,6 +43,26 @@ func TestGoldenCases(t *testing.T) {
 		})
 	}
 }
+
+func TestDurationValues(t *testing.T) {
+	for _, tc := range []struct {
+		ms   int64
+		want string
+	}{
+		{934*60*60_000 + 40*60_000, "5w, 3d, 22h, 40m saved, 30d"},
+		{365*24*60*60_000 - 1, "52w, 23h, 59m saved, 30d"},
+		{365 * 24 * 60 * 60_000, "1y saved, 30d"},
+		{math.MaxInt64, "292471208y, 35w, 2d, 7h, 12m saved, 30d"},
+	} {
+		for _, kind := range []string{"ci", "local"} {
+			_, got, _, _, err := text(kind, &tc.ms)
+			if err != nil || got != tc.want {
+				t.Errorf("%s %d: got %q (%v), want %q", kind, tc.ms, got, err, tc.want)
+			}
+		}
+	}
+}
+
 func TestWidthTableParity(t *testing.T) {
 	b, err := os.ReadFile("spec.json")
 	if err != nil {

@@ -21,15 +21,17 @@ const (
 )
 
 type reportQuery struct {
-	Source   string `json:"source"`
-	Workflow string `json:"workflow"`
-	Q        string `json:"q"`
-	Gaps     bool   `json:"gaps"`
-	Unpriced bool   `json:"unpriced"`
-	Sort     string `json:"sort"`
-	Dir      string `json:"dir"`
-	Page     int    `json:"-"`
-	Overage  bool   `json:"-"`
+	Source      string `json:"source"`
+	Workflow    string `json:"workflow"`
+	Q           string `json:"q"`
+	Gaps        bool   `json:"gaps"`
+	Interrupted bool   `json:"interrupted,omitempty"`
+	Unpriced    bool   `json:"unpriced"`
+	Sort        string `json:"sort"`
+	Dir         string `json:"dir"`
+	Page        int    `json:"-"`
+	Overage     bool   `json:"-"`
+	LegacyGaps  bool   `json:"-"`
 }
 
 var errReportQuery = errors.New("invalid report query")
@@ -62,11 +64,14 @@ func parseReportQuery(r *http.Request) (reportQuery, error) {
 				id, err := strconv.ParseInt(value, 10, 64)
 				valid = err == nil && id > 0 && id <= maxSafeInteger && strconv.FormatInt(id, 10) == value
 			}
-		case "gaps", "unpriced":
+		case "gaps", "interrupted", "unpriced":
 			valid = value == "1" || value == "0"
-			if key == "gaps" {
+			switch key {
+			case "gaps":
 				q.Gaps = value == "1"
-			} else {
+			case "interrupted":
+				q.Interrupted = value == "1"
+			case "unpriced":
 				q.Unpriced = value == "1"
 			}
 		case "sort":
@@ -135,9 +140,17 @@ func (s reportSearch) matches(run *Run, branch *string) bool {
 	return branch != nil && strings.Contains(strings.ToLower(*branch), s.text)
 }
 
+// A cancelled attempt with a partial record is incomplete, but the interruption alone is not an actionable gap.
+// Unknown timings remain unknown and are kept out of the measured saving.
+func (r *RunRecord) reportInterrupted() bool {
+	s, t := &r.Savings, &r.Totals
+	return r.Run.Conclusion == "cancelled" && t.Partial > 0 &&
+		t.Unavailable+t.Pending+s.Unverified+s.Conflicts == 0
+}
+
 func (r *RunRecord) reportGap() bool {
 	s, t := &r.Savings, &r.Totals
-	return s.Unknown+s.Unverified+s.Conflicts+t.Partial+t.Unavailable+t.Pending > 0
+	return !r.reportInterrupted() && s.Unknown+s.Unverified+s.Conflicts+t.Partial+t.Unavailable+t.Pending > 0
 }
 
 func (r *RunRecord) reportMeasured() bool {
@@ -166,7 +179,8 @@ func (q reportQuery) matchesFilters(r *RunRecord) bool {
 	if q.Workflow != "" && q.Workflow != "all" && strconv.FormatInt(r.Run.WorkflowID, 10) != q.Workflow {
 		return false
 	}
-	return (!q.Gaps || r.reportGap()) && (!q.Unpriced || (r.reportMeasured() && r.Cost.UnpricedMS > 0))
+	return (!q.Gaps || r.reportGap() || (q.LegacyGaps && r.reportInterrupted())) && (!q.Interrupted || r.reportInterrupted()) &&
+		(!q.Unpriced || (r.reportMeasured() && r.Cost.UnpricedMS > 0))
 }
 
 func reportChrono(a, b *Run) int {
@@ -248,40 +262,41 @@ type reportDay struct {
 // Measured, unpaired and left partition the attempts, not the jobs.
 type reportTotals struct {
 	Totals
-	Runs              int            `json:"runs"`
-	Realized          int64          `json:"realized"`
-	Planner           int64          `json:"planner"`
-	Post              int64          `json:"post"`
-	Projected         int64          `json:"projected"`
-	Overlap           int64          `json:"overlap"`
-	Unknown           int64          `json:"unknown"`
-	Unverified        int64          `json:"unverified"`
-	Conflicts         int64          `json:"conflicts"`
-	First             *int64         `json:"first"`
-	Last              *int64         `json:"last"`
-	USD               int64          `json:"usd"`
-	Priced            int64          `json:"priced"`
-	Unpriced          int64          `json:"unpriced"`
-	ProjectedUSD      int64          `json:"pusd"`
-	ProjectedPriced   int64          `json:"ppriced"`
-	ProjectedUnpriced int64          `json:"punpriced"`
-	Gappy             int            `json:"gappy"`
-	UnpricedRuns      int            `json:"unpricedRuns"`
-	Dark              int            `json:"dark"`
-	Attention         int            `json:"attention"`
-	Without           int64          `json:"without"`
-	With              int64          `json:"with"`
-	Matched           int64          `json:"matched"`
-	Unmatched         int64          `json:"unmatched"`
-	Measured          int            `json:"measured"`
-	UnpairedRuns      int            `json:"unpairedRuns"`
-	Left              int            `json:"left"`
-	JobsRecorded      int            `json:"jobs_recorded"`
-	Outcomes          JobOutcomes    `json:"outcomes"`
-	Classes           []RateClass    `json:"classes"`
-	LegacyPricedMS    int64          `json:"legacy_priced_ms"`
-	LegacyUSDMicros   int64          `json:"legacy_usd_micros"`
-	Overage           *reportOverage `json:"overage,omitempty"`
+	Runs              int    `json:"runs"`
+	Realized          int64  `json:"realized"`
+	Planner           int64  `json:"planner"`
+	Post              int64  `json:"post"`
+	Projected         int64  `json:"projected"`
+	Overlap           int64  `json:"overlap"`
+	Unknown           int64  `json:"unknown"`
+	Unverified        int64  `json:"unverified"`
+	Conflicts         int64  `json:"conflicts"`
+	First             *int64 `json:"first"`
+	Last              *int64 `json:"last"`
+	USD               int64  `json:"usd"`
+	Priced            int64  `json:"priced"`
+	Unpriced          int64  `json:"unpriced"`
+	ProjectedUSD      int64  `json:"pusd"`
+	ProjectedPriced   int64  `json:"ppriced"`
+	ProjectedUnpriced int64  `json:"punpriced"`
+	Gappy             int    `json:"gappy"`
+	*InterruptionCounts
+	UnpricedRuns    int            `json:"unpricedRuns"`
+	Dark            int            `json:"dark"`
+	Attention       int            `json:"attention"`
+	Without         int64          `json:"without"`
+	With            int64          `json:"with"`
+	Matched         int64          `json:"matched"`
+	Unmatched       int64          `json:"unmatched"`
+	Measured        int            `json:"measured"`
+	UnpairedRuns    int            `json:"unpairedRuns"`
+	Left            int            `json:"left"`
+	JobsRecorded    int            `json:"jobs_recorded"`
+	Outcomes        JobOutcomes    `json:"outcomes"`
+	Classes         []RateClass    `json:"classes"`
+	LegacyPricedMS  int64          `json:"legacy_priced_ms"`
+	LegacyUSDMicros int64          `json:"legacy_usd_micros"`
+	Overage         *reportOverage `json:"overage,omitempty"`
 }
 
 type reportOverage struct {
@@ -289,8 +304,19 @@ type reportOverage struct {
 	Classes []RateClass `json:"classes"`
 }
 
-func emptyReportTotals() reportTotals {
-	return reportTotals{Classes: []RateClass{}}
+// InterruptionCounts is opt-in on history/2. An older dashboard rejects
+// unknown JSON keys, and includes incomplete cancellations in its gaps.
+type InterruptionCounts struct {
+	Interrupted        int   `json:"interrupted"`
+	InterruptedUnknown int64 `json:"interrupted_unknown"`
+}
+
+func (q reportQuery) emptyTotals() reportTotals {
+	t := reportTotals{Classes: []RateClass{}}
+	if !q.LegacyGaps {
+		t.InterruptionCounts = &InterruptionCounts{}
+	}
+	return t
 }
 
 func addRateClass(classes *[]RateClass, c RateClass) {
@@ -355,6 +381,14 @@ func (t *reportTotals) add(r *RunRecord, overage bool) {
 		t.ProjectedUnpriced += s.ProjectedMS
 	}
 	gap := r.reportGap()
+	if r.reportInterrupted() {
+		if t.InterruptionCounts == nil {
+			gap = true
+		} else {
+			t.Interrupted++
+			t.InterruptedUnknown += s.Unknown
+		}
+	}
 	if gap {
 		t.Gappy++
 		t.Attention++
@@ -495,7 +529,7 @@ func summarize(records []RunRecord, live map[string]labels, query reportQuery, n
 	summary = reportSummary{
 		Today: now.UTC().Unix() / secondsPerDay,
 		Kept:  len(records), Sources: make(map[string]int), Days: []*reportDay{},
-		All: emptyReportTotals(), Last30: emptyReportTotals(),
+		All: query.emptyTotals(), Last30: query.emptyTotals(),
 	}
 	workflows := make(map[int64]*Run)
 	var badgeRun *Run
@@ -537,7 +571,7 @@ func summarize(records []RunRecord, live map[string]labels, query reportQuery, n
 		}
 		d := days[day]
 		if d == nil {
-			d = &reportDay{Day: day, Totals: emptyReportTotals()}
+			d = &reportDay{Day: day, Totals: query.emptyTotals()}
 			days[day] = d
 			summary.Days = append(summary.Days, d)
 		}

@@ -80,9 +80,12 @@
   const period = (w, projects) => isObject(w) && counters(w) && counters(w.developer)
     && isDay(w.from) && isDay(w.to) && w.from <= w.to
     && whole(w.jobs) && whole(w.jobs_skipping) && w.jobs_skipping <= w.jobs && (!projects || whole(w.projects))
+    && (w.planned === undefined || (isObject(w.planned) && isDay(w.planned.from)
+      && w.planned.from >= w.from && w.planned.from <= w.to && whole(w.planned.saved_ms) && w.planned.saved_ms <= w.saved_ms))
     && timing(w) && working(w);
   const stamped = (b) => isObject(b) && b.v === 1 && typeof b.as_of === "string" && Number.isFinite(Date.parse(b.as_of));
-  const totalsShape = (b) => stamped(b) && period(b.last_30_days, true) && period(b.since_launch, false)
+  const totalsShape = (b, requirePlanned) => stamped(b) && period(b.last_30_days, true) && period(b.since_launch, false)
+    && (!requirePlanned || (b.last_30_days.planned !== undefined && b.since_launch.planned !== undefined))
     && typeof b.since_launch.complete === "boolean" && isDay(b.since_launch.complete_from)
     && whole(b.since_launch.unverified_days) && whole(b.since_launch.pending_days);
   // A check that throws on a malformed value counts as a failed check, so the page still settles.
@@ -98,12 +101,18 @@
   // Stoop's own time is a cost, so it rounds up instead.
   function duration(ms, up = false) {
     const cut = up ? Math.ceil : Math.floor;
+    if (ms < 0) return `−${duration(-ms, up)}`;
     if (ms > 0 && ms < 1000) return `${ms}${THIN}ms`;
     if (ms < 60_000) return `${cut(ms / 1000)}${THIN}s`;
     if (ms < 3_600_000) return `${cut(ms / 60_000)}${THIN}min`;
-    const tenths = cut(ms / 360_000);
-    if (tenths < 1000) return `${Math.floor(tenths / 10)}.${tenths % 10}${THIN}h`;
-    return `${count.format(cut(ms / 3_600_000))}${THIN}h`;
+    let minutes = cut(ms / 60_000);
+    const parts = [];
+    for (const [size, unit] of [[525600, "y"], [10080, "w"], [1440, "d"], [60, "h"], [1, "m"]]) {
+      const value = Math.floor(minutes / size);
+      if (value) parts.push(`${count.format(value)}${unit}`);
+      minutes %= size;
+    }
+    return parts.join(", ");
   }
   const many = (n, word) => `${count.format(n)} ${word}${n === 1 ? "" : "s"}`;
   const figures = (v, digits) => new Intl.NumberFormat("en-US", { maximumSignificantDigits: digits }).format(v);
@@ -141,28 +150,46 @@
   const staleSince = (body) => el("p", { class: "asof stale" }, `Refresh failed. The totals below are stale; last successful count was ${moment(body.as_of)}.`);
 
   // A period with no counted jobs has nothing to show.
-  const quiet = (w) => w.jobs === 0;
+  const quiet = (w) => w.jobs === 0 && w.planned !== undefined && w.planned.saved_ms === 0;
 
   const LABEL = { last_30_days: "Last 30 days", since_launch: "Since launch" };
   const OVER = { last_30_days: "in the last 30 days", since_launch: "since launch" };
 
-  // The headline: net time saved over every counted job, which is what a README badge shows for one
-  // repository. A period that saved nothing says so, and by how much Stoop's own time outran it.
+  // Reports already included the planner credit. Show it as part of the net, never add it again.
   function headline(name, w) {
     const net = w.net_saved_ms;
-    const across = `Across ${many(w.jobs, "job")}`;
+    const across = `Across ${many(w.jobs, "reported job")}`;
     const said = [];
     let figure;
     if (net > 0) {
-      const [number, unit] = duration(net).split(THIN);
-      figure = el("p", { class: "fig", style: `--fit:${fit(number, unit)}` }, number, el("span", { class: "unit" }, THIN + unit));
-      said.push(w.overhead_ms > 0 ? `${across}, after taking off ${duration(w.overhead_ms, true)} of Stoop's own overhead.` : `${across}, with no Stoop overhead recorded.`);
+      const text = duration(net);
+      const [number, unit = ""] = text.split(THIN);
+      const parts = unit ? [number, el("span", { class: "unit" }, THIN + unit)]
+        : text.split(", ").flatMap((part, i) => {
+          const match = /^([\d,]+)([ywdhm])$/.exec(part);
+          return [i ? ", " : "", match[1], el("span", { class: "unit" }, match[2])];
+        });
+      figure = el("p", { class: "fig", style: `--fit:${fit(number, unit)}` }, ...parts);
+      if (w.overhead_ms === 0) {
+        said.push(`${across}, with no job overhead recorded.`);
+      } else if (net < 60_000) {
+        said.push(`${across}, after ${count.format(w.overhead_ms)}${THIN}ms of recorded job overhead.`);
+      } else {
+        const ownMinutes = Math.floor(w.saved_ms / 60_000) - Math.floor(net / 60_000);
+        const own = ownMinutes === 0 ? "under 1m" : duration(ownMinutes * 60_000);
+        said.push(`${across}, ${duration(w.saved_ms)} saved before ${own} of recorded job overhead.`);
+      }
     } else {
-      figure = el("p", { class: "fig none" }, "No net saving");
-      if (net < 0) said.push(`${across}, Stoop's overhead exceeded the time saved by ${duration(-net, true)}.`);
+      figure = el("p", { class: "fig none" }, net < 0 ? duration(net, true) : "No net saving");
+      if (net < 0) said.push(`${across}, recorded job overhead exceeded the time saved by ${duration(-net, true)}.`);
       else said.push(w.saved_ms > 0 ? `${across}, Stoop's overhead used all ${duration(w.saved_ms)} saved by stooped checks.` : `${across}, no checks saved time.`);
     }
     if (w.skipped_unknown > 0) said.push(`${many(w.skipped_unknown, "stooped check")} had no recorded time and ${w.skipped_unknown === 1 ? "counts" : "count"} as no saving.`);
+    if (w.planned === undefined) {
+      said.push("Prelaunch savings are unavailable and are not included.");
+    } else {
+      said.push(`Includes ${duration(w.planned.saved_ms)} of prelaunch savings from published reports${w.planned.from > w.from ? `, available from ${date(w.planned.from)}` : ""}.`);
+    }
     return el("div", { class: "net" },
       figure,
       el("p", { class: "of" }, net > 0 ? `net CI time saved ${OVER[name]}` : OVER[name]),
@@ -209,6 +236,8 @@
     if (k.baseline_ms === 0) return unmeasured("zero", `There is no command work to compare for this period: the ${covered} with complete timings recorded none.`);
     const x = share(k);
     const saved = k.baseline_ms - k.work_ms;
+    const ranShown = k.baseline_ms >= 60_000 && saved >= 60_000 && k.work_ms >= 60_000
+      ? (Math.floor(k.baseline_ms / 60_000) - Math.floor(saved / 60_000)) * 60_000 : k.work_ms;
     const fill = (name, parts, ms) => el("span", { class: `fill ${name}`, style: `width:${width(parts, ms)}` });
     const row = (name, label, ms) => el("div", { class: name }, el("dt", null, label), el("dd", null, duration(ms)));
     return {
@@ -217,7 +246,7 @@
         el("p", { class: "rate" }, tenths(x), el("span", { class: "pct" }, "%")),
         el("p", { class: "rate-of" }, `of command work never ran, in the ${covered} with complete timings. Stoop's own time is on neither side.`),
         el("div", { class: "pair", style: `--saved:${width(Number(x), saved)}` },
-          el("dl", null, row("full", "Full", k.baseline_ms), row("ran", "Ran", k.work_ms), row("saved", "Saved", saved)),
+          el("dl", null, row("full", "Full", k.baseline_ms), row("ran", "Ran", ranShown), row("saved", "Saved", saved)),
           el("div", { class: "track", "aria-hidden": "true" }, fill("ran", Number(1000n - x), k.work_ms), fill("saved", Number(x), saved))),
       ],
     };
@@ -225,14 +254,19 @@
 
   // One period: the net time saved and what it comes to, the measured work, then the counts.
   function view(name, w) {
+    if (w.jobs === 0 && w.planned === undefined) {
+      return el("div", { class: "view", "data-period": name },
+        state(`No job reports counted for ${span(w)}. Prelaunch savings are unavailable.`));
+    }
     if (quiet(w)) {
       return el("div", { class: "view", "data-period": name },
-        state(name === "last_30_days" ? `No jobs counted in the last 30 days, ${span(w)}.` : `No jobs counted since launch, ${span(w)}.`));
+        state(name === "last_30_days" ? `No jobs counted in the last 30 days, ${span(w)}.` : `No jobs counted since launch, ${span(w)}.`),
+        w.planned.from > w.from ? el("p", { class: "note" }, `Prelaunch savings are available from ${date(w.planned.from)}.`) : null);
     }
     const row = (label, value, why) => el("div", null, el("dt", null, label), el("dd", null, value), el("dd", { class: "why" }, why));
     const ledger = el("dl", { class: "ledger" },
-      row("Checks", count.format(w.checks), `${count.format(w.skipped)} stooped and ${count.format(w.checks - w.skipped)} ran.`),
-      name === "last_30_days" ? row("Repositories", count.format(w.projects), "That reported during these days, including their first day.") : null,
+      row("Checks", count.format(w.checks), `${count.format(w.skipped)} stooped and ${count.format(w.checks - w.skipped)} ran in reported jobs.`),
+      name === "last_30_days" ? row("Repositories", count.format(w.projects), "That submitted job reports during these days, including their first day.") : null,
       row("Inputs checked", count.format(w.inputs_checked), "Stoop checks recorded inputs before reusing a result."),
       row("Longest unchanged", duration(w.longest_unchanged_s * 1000), "The age of the oldest result Stoop reused."));
     const { kind, parts } = compare(w);
@@ -288,7 +322,7 @@
     const line = document.querySelector('[data-live="tick"]');
     const w = body.last_30_days;
     if (!line) return;
-    if (quiet(w)) {
+    if (w.jobs === 0) {
       line.hidden = true;
       line.replaceChildren();
       return;
@@ -297,12 +331,12 @@
       line.replaceChildren(el("b"), document.createTextNode(""), el("a", { href: "#totals" }, "See the totals"));
     }
     line.firstChild.textContent = `${count.format(w.skipped)} of ${many(w.checks, "check")}`;
-    line.childNodes[1].textContent = ` stooped across ${many(w.jobs, "job")} in the last 30 days. `;
+    line.childNodes[1].textContent = ` stooped across ${many(w.jobs, "reported job")} in the last 30 days. `;
     line.hidden = false;
   }
 
   function totals(region) {
-    const origin = region.dataset.collector;
+    const origin = region.dataset.totals;
     if (!origin) {
       region.dataset.state = "off";
       region.replaceChildren(
@@ -313,7 +347,6 @@
     let selected = "last_30_days";
     let lastGood = null;
     let lastStamp = -Infinity;
-    let lastRead = 0;
     let active = false;
     let refreshOnSettle = false;
     let timer;
@@ -334,23 +367,22 @@
       const answer = await read(origin, "/v1/totals");
       const body = answer.body;
       if (answer.state === "ok") {
-        if (!fits(totalsShape, body)) {
+        if (!fits((value) => totalsShape(value, origin === "https://reports.stoop.build"), body)) {
           answer.state = "unreadable";
         } else {
           const stamp = Date.parse(body.as_of);
-          // Match the deployment check's clock tolerance. Two quick visibility
-          // changes may legitimately read the same second, but a poll may not.
-          if (stamp < started - 60_000 || stamp > Date.now() + 60_000 || stamp < lastStamp ||
-              (stamp === lastStamp && started - lastRead >= 1000)) {
+          // A cached observation is valid while its timestamp remains fresh.
+          if (stamp < started - 60_000 || stamp > Date.now() + 60_000 || stamp < lastStamp) {
             answer.state = "stale";
-          } else if (stamp > lastStamp) {
+          } else {
             lastStamp = stamp;
-            lastRead = started;
           }
         }
       }
       if (answer.state === "ok") {
-        if (quiet(body.last_30_days) && quiet(body.since_launch)) {
+        if (quiet(body.last_30_days) && quiet(body.since_launch)
+            && body.last_30_days.planned.from === body.last_30_days.from
+            && body.since_launch.planned.from === body.since_launch.from) {
           lastGood = null;
           region.dataset.state = "empty";
           region.replaceChildren(state("No reports counted yet."), asOf(body));

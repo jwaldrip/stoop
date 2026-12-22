@@ -186,13 +186,27 @@ func (g *githubClient) Installation(ctx context.Context, repo, repoID string) (s
 		Token string `json:"token"`
 	}
 	body, _ := json.Marshal(map[string]any{"repository_ids": []int64{id}, "permissions": map[string]string{"actions": "read", "metadata": "read"}})
-	if err = g.call(ctx, "POST", g.api+"/app/installations/"+strconv.FormatInt(install.ID, 10)+"/access_tokens", jwt, bytes.NewReader(body), &tok); err != nil || tok.Token == "" {
-		return "", r, errDenied
+	if err = g.call(ctx, "POST", g.api+"/app/installations/"+strconv.FormatInt(install.ID, 10)+"/access_tokens", jwt, bytes.NewReader(body), &tok); err != nil {
+		return "", r, installationReadError(err)
 	}
-	if err = g.call(ctx, "GET", g.api+"/repos/"+repo, tok.Token, nil, &r); err != nil || r.ID <= 0 || r.Owner.ID <= 0 {
-		return "", r, errDenied
+	if tok.Token == "" {
+		return "", r, errGitHubTransient
+	}
+	if err = g.call(ctx, "GET", g.api+"/repos/"+repo, tok.Token, nil, &r); err != nil {
+		return "", r, installationReadError(err)
+	}
+	if r.ID <= 0 || r.Owner.ID <= 0 {
+		return "", r, errGitHubTransient
 	}
 	return strconv.FormatInt(install.ID, 10) + ":" + tok.Token, r, nil
+}
+
+// Only a 404 from the installation lookup itself can withdraw a history.
+func installationReadError(err error) error {
+	if errors.Is(err, errGitHubNotFound) {
+		return errDenied
+	}
+	return err
 }
 
 func (g *githubClient) Run(ctx context.Context, repo, token string, id, attempt int64) (githubRun, error) {

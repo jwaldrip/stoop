@@ -85,17 +85,36 @@ func TestTotalsReading(t *testing.T) {
 	_, page := render(t, reading(nil))
 	text := words(page)
 	wants(t, text,
-		"Net CI time saved in the last 30 days", "380 hours 14 minutes",
-		"saved by stooped checks 500h 30m", "Stoop’s own overhead 120h 16m", "net 380h 14m",
-		"From 5,200 GitHub Actions jobs in 12 repositories, 2 Mar to 31 Mar 2026, UTC. Read 31 Mar 2026, 18:20 UTC.",
-		"Since launch on 10 Jan 2026: 600h 5m net , from 9,000 jobs and 31,000 checks, 12,000 of them stooped. Every day since then is counted.",
+		"Net CI time saved in the last 30 days", "2 weeks, 1 day, 20 hours, 14 minutes",
+		"saved by stooped checks 2w, 6d, 20h, 30m", "Stoop’s own overhead 5d, 16m", "net 2w, 1d, 20h, 14m",
+		"From 5,200 GitHub Actions jobs in 12 repositories, 2 Mar to 31 Mar 2026, UTC. Read 31 Mar 2026, 18:20:05 UTC.",
+		"Since launch on 10 Jan 2026: 3w, 4d, 5m net , from 9,000 jobs and 31,000 checks, 12,000 of them stooped. Every day since then is counted for job metrics.",
 		"41.2% of checks stooped 8,250 stooped 11,750 ran 20,000 checks in all. 3,100 of 5,200 jobs had a check stooped.",
-		"33.3% of command work never ran 299h 59m never ran 600h 1m ran 900h in all, from the 4,000 of 5,200 jobs with complete timings. Gross:",
+		"33.3% of command work never ran 1w, 5d, 11h, 59m never ran 3w, 4d, 1m ran 5w, 2d, 12h in all, from the 4,000 of 5,200 jobs with complete timings. Gross:",
 		"about 2.1 kWh of electricity", "about 940 g CO 2 e", "driving 2.4 miles in a typical car", "Modeled, not metered.", "(5.4 W)", "460 g CO", "about 400 g of CO",
 	)
 	refuses(t, text, "777,", "777111", "had no recorded time", "incomplete", "unavailable")
 	// The blue ends where the net does, and each bar where its share does.
 	wants(t, page, `<rect width="75.97%"`, `<rect width="41.25%"`, `<rect width="33.33%"`)
+}
+
+func TestReportOnlySavingsAndShorterRetention(t *testing.T) {
+	_, page := render(t, reading(func(r *totals.Response) {
+		projects := int64(0)
+		r.Last30 = totals.Window{
+			From: r.Last30.From, To: r.Last30.To, Projects: &projects,
+			Metrics: totals.Metrics{SavedMS: 3_364_800_000, NetSavedMS: 3_364_800_000},
+			Planned: &totals.Planned{From: r.Last30.From, SavedMS: 3_364_800_000},
+		}
+		r.Since.From = "2025-09-01"
+		r.Since.Planned = &totals.Planned{From: "2026-01-01", SavedMS: 3_364_800_000}
+		r.Since.SavedMS += r.Since.Planned.SavedMS
+		r.Since.NetSavedMS += r.Since.Planned.SavedMS
+	}))
+	text := words(page)
+	wants(t, text, "net 5w, 3d, 22h, 40m", "Public and private reports credit 5w, 3d, 22h, 40m",
+		"prelaunch savings only from 1 Jan 2026 on", "about 5 kWh")
+	refuses(t, text, "No jobs counted", "of checks stooped", "of command work never ran")
 }
 
 func TestTotalsSayWhenCountingBeganInsideThe30Days(t *testing.T) {
@@ -105,13 +124,13 @@ func TestTotalsSayWhenCountingBeganInsideThe30Days(t *testing.T) {
 	})
 	_, page := render(t, young)
 	text := words(page)
-	wants(t, text, "in 12 repositories. Read", "Counting began on 20 Mar 2026, so this is also the total since launch. Every day since then is counted.")
+	wants(t, text, "in 12 repositories. Read", "Counting began on 20 Mar 2026, so this is also the total since launch. Every day since then is counted for job metrics.")
 	refuses(t, text, "2 Mar", "Since launch on")
 
 	// A day missing from one count and not the other makes them two totals again.
 	young.Since.Jobs++
 	_, page = render(t, young)
-	wants(t, words(page), "2 Mar to 31 Mar 2026, UTC.", "Since launch on 20 Mar 2026: 380h 14m net")
+	wants(t, words(page), "2 Mar to 31 Mar 2026, UTC.", "Since launch on 20 Mar 2026: 2w, 1d, 20h, 14m net")
 }
 
 func TestTotalsWithoutANetMakeNoClaim(t *testing.T) {
@@ -131,13 +150,13 @@ func TestTotalsWithoutANetMakeNoClaim(t *testing.T) {
 			r.Last30 = totals.Window{From: r.Last30.From, To: r.Last30.To, Projects: &zero, Work: &totals.Work{}}
 			r.Since.Complete, r.Since.CompleteFrom, r.Since.UnverifiedDays, r.Since.PendingDays = false, "2026-02-20", 3, 1
 		}, []string{
-			"No jobs counted", "The 30 days run from 2 Mar to 31 Mar 2026, UTC.", "Since launch on 10 Jan 2026: 600h 5m net",
+			"No jobs counted", "The 30 days run from 2 Mar to 31 Mar 2026, UTC.", "Since launch on 10 Jan 2026: 3w, 4d, 5m net",
 			"The since-launch totals are incomplete: 3 days could not be verified, and 1 day is still being recovered. Days from 20 Feb 2026 on are complete.",
 		}},
 		"nothing counted": {func(r *totals.Response) {
 			r.Last30 = totals.Window{From: r.Last30.From, To: r.Last30.To}
 			r.Since = totals.SinceWindow{Window: totals.Window{From: r.Last30.To, To: r.Last30.To}, Complete: true, CompleteFrom: r.Last30.To}
-		}, []string{"No jobs counted yet", "Read 31 Mar 2026, 18:20 UTC."}},
+		}, []string{"No jobs counted yet", "Read 31 Mar 2026, 18:20:05 UTC."}},
 		"since launch too": {func(r *totals.Response) {
 			r.Last30.Metrics = totals.Metrics{Checks: 1, OverheadMS: 5, NetSavedMS: -5}
 			r.Since.Metrics = totals.Metrics{Checks: 2, OverheadMS: 9, NetSavedMS: -9}
@@ -168,7 +187,7 @@ func TestLossIsDrawnToScale(t *testing.T) {
 			[]string{`<p class="after">`},
 		},
 		"mostly overhead": {
-			86_400_000, 432_000_000, "24h saved by stooped checks 120h Stoop’s own overhead 96h more than was saved",
+			86_400_000, 432_000_000, "1d saved by stooped checks 5d Stoop’s own overhead 4d more than was saved",
 			[]string{own, `<rect width="20.00%"`, `<rect class="over" x="20.00%"`, `<p class="after"><svg width="20.00%"`},
 			[]string{`<p class="on">`},
 		},
@@ -220,7 +239,7 @@ func TestTotalsSayWhatIsMissing(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			_, page := render(t, reading(c.edit))
 			text := words(page)
-			wants(t, text, c.says, "380h 14m", "about 2.1 kWh")
+			wants(t, text, c.says, "2w, 1d, 20h, 14m", "about 2.1 kWh")
 			if strings.Contains(c.says, "ommand work") {
 				refuses(t, text, "never ran")
 			}
@@ -283,15 +302,16 @@ func TestTotalsShownAddUp(t *testing.T) {
 	minutesOf := func(text string) int64 {
 		var m int64
 		negative := strings.HasPrefix(text, "\u2212")
-		for _, p := range strings.Fields(strings.TrimPrefix(text, "\u2212")) {
+		for _, p := range strings.Split(strings.TrimPrefix(text, "\u2212"), ", ") {
 			n, err := strconv.ParseInt(strings.ReplaceAll(p[:len(p)-1], ",", ""), 10, 64)
 			if err != nil {
 				t.Fatalf("%q: %v", text, err)
 			}
-			if p[len(p)-1] == 'h' {
-				n *= 60
+			factor := map[byte]int64{'y': 365 * 1440, 'w': 7 * 1440, 'd': 1440, 'h': 60, 'm': 1}[p[len(p)-1]]
+			if factor == 0 {
+				t.Fatalf("unexpected unit: %q", p)
 			}
-			m += n
+			m += n * factor
 		}
 		if negative {
 			return -m
@@ -326,13 +346,15 @@ func TestTotalsShownAddUp(t *testing.T) {
 
 func TestHeadlineRoundsLikeTheBadge(t *testing.T) {
 	for ms, want := range map[int64]string{
-		1:             "under 1 minute",
-		59_999:        "under 1 minute",
-		60_000:        "1 minute",
-		3_600_000:     "1 hour",
-		3_719_999:     "1 hour 1 minute",
-		86_399_999:    "23 hours 59 minutes",
-		3_600_000_000: "1,000 hours",
+		1:              "under 1 minute",
+		59_999:         "under 1 minute",
+		60_000:         "1 minute",
+		3_600_000:      "1 hour",
+		3_719_999:      "1 hour, 1 minute",
+		86_399_999:     "23 hours, 59 minutes",
+		3_364_800_000:  "5 weeks, 3 days, 22 hours, 40 minutes",
+		3_600_000_000:  "5 weeks, 6 days, 16 hours",
+		31_536_000_000: "1 year",
 	} {
 		if _, long, _ := headline(ms); long != want {
 			t.Errorf("%d ms: %q, want %q", ms, long, want)

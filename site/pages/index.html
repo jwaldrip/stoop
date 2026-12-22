@@ -182,13 +182,13 @@ proof 1 (0s ago):
   <div class="inner">
     <div class="head">
       <h2>CI totals</h2>
-      <p>These totals come from participating GitHub Actions workflows. Jobs report their own timings.</p>
+      <p>These totals include reported GitHub Actions jobs and prelaunch savings from published reports, including private repositories. Jobs report their own timings.</p>
     </div>
-    <div class="board" data-live="totals"{{collector}}><noscript><p>These totals are read with JavaScript.</p></noscript></div>
+    <div class="board" data-live="totals"{{collector}}{{totals}}><noscript><p>These totals are read with JavaScript.</p></noscript></div>
 
     <div class="facts">
       <h3>How the totals are counted.</h3>
-      <div class="fact"><h4>Net time saved</h4><p>When a command stoops, we count its recorded runtime minus the time Stoop took to reuse it. We also deduct Stoop's overhead on commands that ran. Every accepted job counts, including a repository's first day. README badges count the same way.</p></div>
+      <div class="fact"><h4>Net time saved</h4><p>When a command stoops, we count its recorded runtime minus the time Stoop took to reuse it. We deduct recorded job overhead on commands that ran and add prelaunch savings from published reports, counted once. The planner’s runtime is outside this measurement. README badges count reported jobs only.</p></div>
       <div class="fact"><h4>Full, Ran and Saved</h4><p>Full adds the recorded runtimes of commands that stooped to the work that ran. Ran measures the actual command work. Saved is the difference. The comparison excludes runner setup, checkout, Stoop's own time and jobs without complete timings.</p></div>
       <div class="fact"><h4>Electricity and emissions</h4><p>These are estimates, not meter readings. Each net hour counts as one <a href="https://docs.github.com/en/actions/reference/runners/github-hosted-runners">2-vCPU Linux runner</a> at half load: 5.4 W with data center overhead, from <a href="https://www.cloudcarbonfootprint.org/docs/methodology/">Cloud Carbon Footprint's Azure averages</a>. Each kWh counts as 460 g CO2e, rounded from Ember's 2025 world average of 458.29 g, <a href="https://ourworldindata.org/grapher/carbon-intensity-electricity">published by Our World in Data</a>. Actual power and emissions vary by runner, workload and location.</p></div>
       <div class="fact"><h4>Miles in a typical car</h4><p>The US EPA says the average passenger vehicle emits <a href="https://www.epa.gov/greenvehicles/greenhouse-gas-emissions-typical-passenger-vehicle#driving">about 400 g of CO2 per mile</a> from its tailpipe. The distance is the estimated emissions divided by that.</p></div>
@@ -196,10 +196,10 @@ proof 1 (0s ago):
 
     <div class="facts">
       <h3>How reporting works.</h3>
-      <div class="fact"><h4>Reporting controls</h4><p>On GitHub.com, Actions jobs report counts at the end by default. <code>STOOP_REPORT=off</code> or <code>DO_NOT_TRACK=1</code> stops reporting when set on the job and its reporter. Developer machines don't report by default.</p></div>
+      <div class="fact"><h4>Reporting controls</h4><p>Set <code>STOOP_REPORT=off</code> on the job and its reporter to stop job metrics. Set <code>publish: 'off'</code> on the CI report action to stop publishing hosted history. Developer machines don't report by default.</p></div>
       <div class="fact"><h4>Who can report</h4><p>The collector accepts a GitHub Actions OIDC token unless it denies the repository or owner. GitHub verifies the sender, not the measurements. You can check each job's counts in its GitHub log and summary.</p></div>
       <div class="fact"><h4>What Stoop keeps</h4><p>Stoop keeps hashes of repository and job IDs until they expire. It hashes the source job's check-run ID the same way when another workflow sends the report. It discards the token and its claims.</p></div>
-      <div class="fact"><h4>Available today</h4><p>Actions jobs can submit counts and claim badges. Anyone can read the totals or a linked badge. Totals refresh every 15 seconds while the page is visible. Developer reports and deletion are off. <a href="docs/privacy.html">Metrics privacy</a></p></div>
+      <div class="fact"><h4>Available today</h4><p>Actions jobs can submit counts and claim badges. Anyone can read the totals or a linked badge. While this page is visible it checks for updates every 15 seconds. Reports shares a reading for up to 30 seconds. Developer reports and deletion are off. <a href="docs/privacy.html">Metrics privacy</a></p></div>
     </div>
 
     <div class="badges">
