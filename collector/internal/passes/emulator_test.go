@@ -557,7 +557,13 @@ func TestSharedPassEmulators(t *testing.T) {
 		legacy := makeEnv(key, "legacy", repo, "11")
 		put(repo, "11", legacy)
 		legacyRef := db.Collection("repos").Doc(repo).Collection("keys").Doc(key).Collection("passes").Doc(legacy.Signature)
-		if _, err := legacyRef.Update(ctx, []firestore.Update{{Path: "log_verified", Value: firestore.Delete}}); err != nil {
+		witnesses := []Reuse{{Origin: Origin{RunID: "22", RunAttempt: 1, JobID: "23"}, ProofHash: legacy.ProofHash}}
+		producers := []Producer{{Origin: Origin{RunID: "12", RunAttempt: 1}, ProofHash: legacy.ProofHash}}
+		if _, err := legacyRef.Update(ctx, []firestore.Update{
+			{Path: "log_verified", Value: firestore.Delete},
+			{Path: "reuses", Value: witnesses},
+			{Path: "producers", Value: producers},
+		}); err != nil {
 			t.Fatal(err)
 		}
 		before, err := legacyRef.Get(ctx)
@@ -596,12 +602,20 @@ func TestSharedPassEmulators(t *testing.T) {
 		if !got.ExpireAt.Equal(prior.ExpireAt) {
 			t.Fatal("legacy repair extended retention")
 		}
+		if len(got.Producers) != 1 || got.Producers[0] != producers[0] {
+			t.Fatalf("legacy producer changed: %+v", got.Producers)
+		}
 		if contested {
-			if got.Pass.ProofHash != legacy.ProofHash || got.Pass.ContestedBy == nil || got.LogVerified != nil {
+			if got.Pass.ProofHash != legacy.ProofHash || got.Pass.ContestedBy == nil || got.LogVerified != nil || len(got.Reuses) != 1 {
 				t.Fatalf("legacy veto was overwritten: %+v", got)
 			}
-		} else if got.Pass.ProofHash != newHash || got.Pass.Origin.RunID != "44" || got.Pass.ContestedBy != nil || got.LogVerified == nil || !*got.LogVerified {
-			t.Fatalf("legacy proof not repaired: %+v", got)
+		} else {
+			if got.Pass.ProofHash != newHash || got.Pass.Origin.RunID != "44" || got.Pass.ContestedBy != nil || got.LogVerified == nil || !*got.LogVerified || len(got.Reuses) != 0 {
+				t.Fatalf("legacy proof not repaired: %+v", got)
+			}
+			if _, err := candidateFromStored(legacy.Signature, got); err != nil {
+				t.Fatalf("repaired candidate rejected: %v", err)
+			}
 		}
 	}
 	raceA := makeEnv("race-command", "race-a", "100", "51")

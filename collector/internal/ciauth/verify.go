@@ -45,7 +45,7 @@ var (
 
 type Identity struct {
 	Provider                                                                            Provider
-	Tenant, RunID                                                                       string
+	Tenant, RunID, Repository                                                           string
 	RunAttempt                                                                          int64
 	Issuer, Subject, Ref, SHA, Actor, Config, JobID, JobWorkflowRef, WorkflowSHA, Event string
 	ExpiresAt                                                                           int64
@@ -224,7 +224,7 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		if e != nil {
 			return zero, e
 		}
-		return Identity{Provider: GitHub, Tenant: g.RepositoryID, RunID: g.RunID, RunAttempt: attempt, Issuer: iss, Subject: subject, Config: g.WorkflowRef, Ref: g.Ref, SHA: g.SHA, Actor: g.Actor, JobID: g.CheckRunID, JobWorkflowRef: g.JobWorkflowRef, WorkflowSHA: g.WorkflowSHA, Event: g.EventName, ExpiresAt: g.ExpiresAt}, nil
+		return Identity{Provider: GitHub, Tenant: g.RepositoryID, Repository: g.Repository, RunID: g.RunID, RunAttempt: attempt, Issuer: iss, Subject: subject, Config: g.WorkflowRef, Ref: g.Ref, SHA: g.SHA, Actor: g.Actor, JobID: g.CheckRunID, JobWorkflowRef: g.JobWorkflowRef, WorkflowSHA: g.WorkflowSHA, Event: g.EventName, ExpiresAt: g.ExpiresAt}, nil
 	}
 	var provider Provider
 	switch {

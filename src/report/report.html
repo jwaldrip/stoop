@@ -257,6 +257,15 @@ h1.repo { font-size: clamp(1.9rem, 3.1vw, 2.85rem); line-height: 1.06; letter-sp
 .cls li.cls-sum + .cls-sum { margin-top: 0; border-top: 0; }
 .cls-sum + .cls-sum .cls-n { font-weight: 400; }
 .cost-note { margin-top: 0.5rem; font-size: 0.8rem; color: var(--soft); max-width: 40rem; }
+/* What Saved comes to: an everyday distance in a sentence, then the two figures it is worked from. It
+   rests on averages, so it is set quieter than the measured time above it. */
+.worth { margin-top: 1.5rem; padding-top: 0.9rem; border-top: 1px solid var(--rule); }
+.worth h3 { font-size: 1.05rem; line-height: 1.3; }
+.worth-run { min-width: 0; }
+.worth-run .who { font-size: 0.78rem; color: var(--soft); }
+.worth-say { max-width: 34rem; margin-top: 0.1rem; line-height: 1.4; }
+.worth-run .cls-x { margin-top: 0.15rem; }
+.worth-run .cls { margin-top: 0.6rem; }
 .planrow .runner { display: block; margin-top: 0.1rem; font-size: 0.76rem; color: var(--soft); }
 /* Reading notes and formulas wait behind a disclosure, so the figures read first. */
 .how { margin-top: 0.6rem; max-width: 52rem; font-size: 0.84rem; color: var(--soft); }
@@ -564,6 +573,22 @@ table.rows tr.jobrow.expanded > td { background: var(--pale); border-bottom-colo
 .mini i { display: block; height: 100%; }
 .dec { display: inline-flex; align-items: center; gap: 0.4rem; white-space: nowrap; }
 .src { font-size: 0.74rem; color: var(--soft); display: block; }
+/* A leg proven by a replay: the job that replayed the saved result, then the run that did the work, joined.
+   They have the blue of stooped work and the ink of work that ran, as all over the page, and the replay's
+   square is hollow, since nothing ran there. */
+.trail { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.35rem; }
+.trail > li { position: relative; padding-left: 1.2rem; min-width: 0; }
+.trail .sw { position: absolute; left: 0; top: 0.32em; width: 0.7rem; height: 0.7rem; }
+.d-replay { box-shadow: inset 0 0 0 2px var(--skip); }
+.trail > li:first-child::after { content: ""; position: absolute; left: calc(0.35rem - 1px); top: calc(0.32em + 0.7rem); bottom: calc(-0.35rem - 0.32em); width: 2px; background: var(--none-edge); }
+.trail ul { list-style: none; margin: 0; padding: 0; }
+.trail .how { margin-top: 0.1rem; }
+.trail .how-in { margin-top: 0; padding: 0; border: 0; }
+.showing.cites { display: grid; gap: 0.1rem; max-width: 52rem; }
+.cites span { position: relative; padding-left: 1.2rem; }
+.cites .sw { position: absolute; left: 0; top: 0.35em; width: 0.7rem; height: 0.7rem; padding: 0; }
+/* A long caveat wraps in its own column rather than taking width from the leg's name and key. */
+.c-ev .src { max-width: 19rem; }
 .bad { color: var(--fail); }
 .more { margin-top: 0.9rem; }
 
@@ -824,6 +849,15 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
   const COMPARE_KEYS = ['without_ms', 'with_ms', 'matched', 'unmatched'];
   const MAX_PAIR_MS = 4320000000000;
   const MAX_PAIRED = 1000000;
+  // Electricity, emissions and driving are estimated from Saved and three published averages. Nothing
+  // here is metered. The hosted report uses the first two as well.
+  // - A 2 vCPU Linux runner at half load, on Cloud Carbon Footprint's Azure averages with data center
+  //   overhead: 2 x (0.78 + 0.5 x (3.76 - 0.78)) x 1.185 = 5.38 W.
+  // - Ember's 2025 world average for electricity, 458.29 g CO2e per kWh, from Our World in Data.
+  // - The US EPA's average passenger vehicle, about 400 g of CO2 a mile at the tailpipe.
+  const RUNNER_W = 5.4;
+  const GRID_G = 460;
+  const CAR_G = 400;
   const DECISIONS = ['skip', 'run', 'early', 'unknown'];
   const SOURCES = ['measured', 'derived', 'unknown'];
   const STATES = ['active', 'shadow', 'absent', 'unknown'];
@@ -1004,6 +1038,10 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
   const freeCost = (c) => c.priced_ms > 0 && c.unpriced_ms === 0 && c.classes.every((x) => !x.realized_ms || x.usd_micros_per_minute === 0);
   const paidTiny = (c) => c.usd_micros === 0 && c.classes.some((x) => x.realized_ms > 0 && x.usd_micros_per_minute > 0);
   const sum = (list, f) => list.reduce((a, x) => a + (f(x) || 0), 0);
+  // An estimate keeps two significant figures after "about". A positive one too small to show reads as
+  // under the least shown, never as zero.
+  const sig = (v, digits) => new Intl.NumberFormat('en-US', { maximumSignificantDigits: digits }).format(v);
+  const about = (v, unit) => (v < 0.01 ? `under 0.01 ${unit}` : `about ${sig(v, 2)} ${unit}`);
 
   // ---------- validation: the file is untrusted
   const problems = [];
@@ -1039,10 +1077,10 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
     if (!validRepo(doc.repo)) throw new Fatal('The report does not name a valid OWNER/REPO repository.');
     if (!Array.isArray(doc.runs) || doc.runs.length < 1 || doc.runs.length > 2) throw new Fatal('The report must hold one or two runs.');
     const two = doc.runs.length === 2;
-    const runs = doc.runs.map((r, i) => validRun(r, two ? (i === 0 ? 'Baseline' : 'Comparison') : 'Run'));
+    const runs = doc.runs.map((r, i) => validRun(r, two ? (i === 0 ? 'Baseline' : 'Comparison') : 'Run', doc.repo));
     return { repo: doc.repo, runs };
   }
-  function validRun(r, role) {
+  function validRun(r, role, repo) {
     const what = role === 'Run' ? 'run' : `${role.toLowerCase()} run`;
     if (!isObj(r)) throw new Fatal(`The ${what} is not an object.`);
     const id = posInt(r.id);
@@ -1093,7 +1131,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
       seen.add(job.id);
       run.jobs.push(job);
     }
-    run.plan = validPlan(r.plan, where);
+    run.plan = validPlan(r.plan, where, repo, id);
     return run;
   }
   // Every job in the list has one outcome, except that a job GitHub lists as skipped gives way to the
@@ -1287,7 +1325,30 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
       guard: text(c.guard, 240) || null,
     };
   }
-  function validPlan(p, where) {
+  // The original recordings behind a leg that a replay proved: one "run/attempt" for each command that
+  // replayed, in command order, so one run can be named more than once and there are never more of them
+  // than the leg's commands. Stoop writes them only on a leg it tied to this run, one it left out or
+  // would have in shadow mode, beside the log of an earlier job. From any other leg it withholds them,
+  // and marks the leg so its log is not taken for the original's. They are kept as numbers, and every
+  // address is built from those.
+  function validReused(e, state, where, repo, runId) {
+    const bad = (why) => new Fatal(`${where}: a planner decision cites recordings stoop would not write (${why}).`);
+    if (e.reuse_withheld !== undefined && (e.reuse_withheld !== true || e.reused !== undefined)) throw bad('not plainly withheld');
+    if (e.reused === undefined) return null;
+    if (!Array.isArray(e.reused) || !e.reused.length) throw bad('not a list of them');
+    if (!e.would_skip || e.reason !== 'proved' || e.decision !== { active: 'skip', shadow: 'run' }[state]) throw bad('on a leg no proof left out');
+    if (!Array.isArray(e.commands) || e.reused.length > e.commands.length) throw bad('more of them than the leg has commands');
+    const log = evidence(e.log, repo);
+    if (!log || log.run === runId) throw bad('without the log of an earlier job in this repository');
+    return e.reused.map((source) => {
+      const m = typeof source === 'string' ? /^([1-9]\d{0,15})\/([1-9]\d{0,15})$/.exec(source) : null;
+      const id = m && posInt(Number(m[1]));
+      const attempt = m && posInt(Number(m[2]));
+      if (!id || !attempt || id === runId) throw bad('not an earlier run and its attempt');
+      return { id, attempt };
+    });
+  }
+  function validPlan(p, where, repo, runId) {
     if (!isObj(p)) { problem(`${where} has no planner evidence object; shown as unknown.`); return { state: 'unknown', jobs: [], entries: [], warnings: [] }; }
     const state = STATES.includes(p.state) ? p.state : 'unknown';
     if (!STATES.includes(p.state)) problem(`${where} has no known planner state; shown as unknown.`);
@@ -1304,10 +1365,11 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
         continue;
       }
       const commands = e.commands === undefined || e.commands === null ? null : validLegCommands(e.commands, e.would_skip, where);
+      const reused = validReused(e, state, where, repo, runId);
       // The runner a leg asked for prices its time. Older files name only the class of its platform.
       const declared = e.declared_runner_class !== undefined;
       const runner = runnerClass(declared ? e.declared_runner_class : e.runner_class, `${where}: leg ${name}`);
-      entries.push({ job, name, key, decision: e.decision, would_skip: e.would_skip, reason: text(e.reason, 120) || null, log: typeof e.log === 'string' ? e.log : null, commands, runner_class: runner, assumed: !declared && runner !== null });
+      entries.push({ job, name, key, decision: e.decision, would_skip: e.would_skip, reason: text(e.reason, 120) || null, log: typeof e.log === 'string' ? e.log : null, commands, reused, withheld: e.reuse_withheld === true, runner_class: runner, assumed: !declared && runner !== null });
     }
     return { state, jobs, entries, warnings: strings(p.warnings, MAX.list) };
   }
@@ -1934,7 +1996,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
   // ---------- scorecard
   function renderScore() {
     ensureDefs();
-    const kids = [h('h2', { class: 'sr', id: 'score-h' }, 'Scorecard'), glanceBlock(), pendingBanner(), jobsBlock(), R.runs.length === 2 ? acrossBlock() : null, heroBlock(), costBlock(), h('div', { class: 'tiles' }, reuseTile(), ranTile(), plannerTile(), rerunTile())];
+    const kids = [h('h2', { class: 'sr', id: 'score-h' }, 'Scorecard'), glanceBlock(), pendingBanner(), jobsBlock(), R.runs.length === 2 ? acrossBlock() : null, heroBlock(), costBlock(), worthBlock(), h('div', { class: 'tiles' }, reuseTile(), ranTile(), plannerTile(), rerunTile())];
     if (R.cmp) kids.push(betweenLine());
     put($('score'), ...kids);
     $('score').hidden = false;
@@ -2144,6 +2206,46 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
         h('p', null, 'This is an estimate, not a bill. It prices command time saved. A runner that starts can still cost you a full minute. The estimate excludes discounts, included minutes and each provider\u2019s minimum charges and rounding rules.'),
         h('p', null, 'A runner stoop could not identify, such as a self-hosted or larger one, is left out and counted as not priced. Its cost is never guessed.'),
         rates.length ? h('p', null, `Rate table: ${rates.join(', ')}.`) : null));
+  }
+  // ---------- what Saved comes to
+  // Saved as electricity, the emissions of making it, and the distance a typical car drives for as much.
+  // It starts from paired command time only, so a run without pairs, or with nothing saved, has no
+  // estimate. A run saves little, so the units are watt-hours, grams and feet until there are more.
+  function worthBlock() {
+    const cols = R.runs.map((run, i) => {
+      const c = compareOf(run);
+      const saved = c ? c.without_ms - c.with_ms : 0;
+      const col = (value, ...kids) => h('div', { class: 'worth-run', data: { metric: 'worth-saved-ms', run: i, value } },
+        R.runs.length === 2 ? h('p', { class: 'who' }, `${run.role}: ${runTitle(run)}`) : null, kids);
+      if (!saved) {
+        return col('no-estimate', h('p', { class: 'worth-say muted' }, `No estimate: ${!run.comparison ? 'this report has no Full and Ran times' : !c ? 'no command had both times' : 'Full and Ran match, so there is no saving to convert'}.`));
+      }
+      const hours = saved / 3600000;
+      const wh = hours * RUNNER_W;
+      const grams = (wh / 1000) * GRID_G;
+      const miles = grams / CAR_G;
+      const feet = miles * 5280;
+      const power = wh < 1000 ? [wh, 'Wh'] : [wh / 1000, 'kWh'];
+      const mass = grams < 1000 ? [grams, 'g'] : [grams / 1000, 'kg'];
+      const [far, unit] = miles < 0.1 ? [sig(feet, 2), 'feet'] : [sig(miles, 2), 'miles'];
+      const distance = feet < 1 ? 'one\u00a0foot' : `${far}\u00a0${far !== '1' ? unit : unit === 'feet' ? 'foot' : 'mile'}`;
+      const row = (line, label, figure, working) => h('li', { data: { line } },
+        h('span', { class: 'cls-n' }, label), h('span', { class: 'cls-v' }, figure), h('span', { class: 'cls-x' }, working));
+      return col(saved,
+        h('p', { class: 'worth-say' }, `${feet < 1 ? 'Less than' : 'Roughly'} the tailpipe emissions of driving ${distance} in a typical car.`),
+        h('p', { class: 'cls-x' }, `${sig(mass[0], 3)} ${mass[1]} CO2e \u00f7 ${CAR_G} g CO2 per mile, US\u00a0EPA average`),
+        h('ul', { class: 'cls', 'aria-label': 'What the distance is worked from' },
+          row('electricity', 'Electricity', about(power[0], power[1]), `${sig(hours, 3)} h saved \u00d7 ${RUNNER_W} W`),
+          row('emissions', 'Emissions', about(mass[0], `${mass[1]} CO2e`), `${sig(power[0], 3)} ${power[1]} \u00d7 ${GRID_G} g CO2e per kWh`)));
+    });
+    return h('section', { class: 'worth', id: 'worth', 'aria-labelledby': 'worth-h' },
+      h('h3', { id: 'worth-h' }, 'Electricity and emissions avoided, estimated'),
+      h('div', { class: 'hero-nums', style: { '--n': R.runs.length } }, cols),
+      more('How this is estimated, with sources', 'how',
+        h('p', null, `Saved is the paired command time, Full minus Ran. It is multiplied by ${RUNNER_W} W, a 2 vCPU Linux runner at half load with data center overhead, whatever runner the job used. Source: Cloud Carbon Footprint\u2019s Azure averages, cloudcarbonfootprint.org.`),
+        h('p', null, `Each kWh counts as ${GRID_G} g CO2e, rounded from Ember\u2019s 2025 world average of 458.29 g. Source: Our World in Data, ourworldindata.org.`),
+        h('p', null, `A typical car emits about ${CAR_G} g of CO2 a mile from its tailpipe. The grid figure counts other greenhouse gases too, so the distance is a rough match. Source: US EPA, Greenhouse Gas Emissions from a Typical Passenger Vehicle, epa.gov.`),
+        h('p', null, 'These are averages, not a meter reading. They leave out runner start-up, memory, storage and network, and stoop\u2019s own time is not taken off. A different runner or power grid gives a different figure.')));
   }
   // Jobs still running when stoop collected the report, the report's own job among them.
   function pendingBanner() {
@@ -3035,6 +3137,37 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
     ['run', 'Planned to run', 'The planner sent the leg to run, with its reason.'],
     ['all', 'All receipts', 'Every planner decision in the run.'],
   ];
+  // The log behind a leg. A leg that a replay proved names two things: the job that replayed a saved
+  // result, whose log this is, and the run that first recorded it. A leg whose recordings stoop withheld,
+  // or one a started job contradicts, keeps its link and claims neither. In shadow mode nothing was left
+  // out, and the leg says so.
+  const citesReplay = (e) => e.reused !== null && e.link !== null && e.cat !== 'conflict';
+  function legEvidence(run, e) {
+    if (!e.link) return e.badLink ? h('span', { class: 'bad' }, 'Rejected: not this repository\u2019s Actions job') : unknownSpan('none');
+    if (!e.reused && !e.withheld) return link(e.link.href, `Original job log, run ${e.link.run}`);
+    if (!citesReplay(e)) {
+      return [link(e.link.href, `Job log, run ${e.link.run}`),
+        h('span', { class: 'src' }, `Cites a replay, but ${e.cat === 'conflict' ? 'a job with this name started' : 'stoop could not verify this leg'}, so nothing is counted for it.`)];
+    }
+    const n = e.reused.length;
+    const of = e.commands.length;
+    const replayed = of === 1 ? 'Its command was' : `${int(n)} of ${plural(of, 'command')} ${n === 1 ? 'was' : 'were'}`;
+    const sources = new Map();
+    for (const s of e.reused) {
+      const id = `${s.id}/${s.attempt}`;
+      if (!sources.has(id)) sources.set(id, { ...s, n: 0 });
+      sources.get(id).n += 1;
+    }
+    const step = (kind, cls, ...kids) => h('li', { data: { step: kind } }, swatch(cls), kids);
+    const original = (s) => link(runHref(R.repo, s), `run ${s.id}, attempt\u00a0${s.attempt}`);
+    const list = (from, to) => h('ul', null, [...sources.values()].slice(from, to).map((s) => h('li', null, original(s), h('span', { class: 'muted' }, `, ${plural(s.n, 'command')}`))));
+    const others = sources.size - 3;
+    return h('ul', { class: 'trail', data: { replayed: n } },
+      step('replay', 'd-replay', link(e.link.href, `Replay job log, run ${e.link.run}`),
+        h('span', { class: 'src' }, `${replayed} replayed, not run again${run.plan.state === 'shadow' ? '. Shadow only: nothing was left out' : ''}`)),
+      sources.size === 1 ? step('original', 'd-run', 'Original recording: ', original(e.reused[0]))
+        : step('original', 'd-run', 'Original recordings:', list(0, 3), others > 0 ? more(`${int(others)} more`, 'how', list(3)) : null));
+  }
   function renderPlanner() {
     const run = cur();
     const sec = $('planner');
@@ -3057,6 +3190,12 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
       const note = PLAN_CATS.find((c) => c[0] === state.planCat);
       const entries = run.planSets[state.planCat];
       kids.push(tally, h('p', { class: 'showing' }, note[2]));
+      const replays = entries.filter(citesReplay).length;
+      if (replays) {
+        kids.push(h('p', { class: 'showing cites', data: { replays } }, `${plural(replays, 'leg')} here ${replays === 1 ? 'rests' : 'rest'} on a replay.`,
+          h('span', null, swatch('d-replay'), 'Replay job log: an earlier job replayed a saved result and did not run the command again.'),
+          h('span', null, swatch('d-run'), `Original recording: the run that did the work. ${st === 'shadow' ? 'Shadow mode left nothing out, so no time is counted.' : 'Its recorded time is counted once.'}`)));
+      }
       if (entries.length) {
         const priced = Boolean(run.savings && run.savings.cost);
         const table = h('table', { class: 'rows plan' },
@@ -3069,7 +3208,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
             h('td', { 'data-label': 'Key', class: 'c-key key' }, e.key),
             h('td', { class: 'c-dec' }, e.decision === 'skip' ? 'Omit' : e.would_skip ? 'Run (would omit)' : 'Run'),
             h('td', { 'data-label': 'Reason', class: 'c-reason' }, human(e.reason)),
-            h('td', { 'data-label': 'Evidence', class: 'c-ev' }, e.link ? link(e.link.href, `Original job log, run ${e.link.run}`) : e.badLink ? h('span', { class: 'bad' }, 'Rejected: not this repository\u2019s Actions job') : unknownSpan('none')),
+            h('td', { 'data-label': 'Evidence', class: 'c-ev' }, legEvidence(run, e)),
             h('td', { 'data-label': 'In the job list', class: `c-status${e.status === 'conflict' ? ' bad' : ''}` }, STATUS_LABEL[e.status])))));
         kids.push(h('div', { class: 'tablewrap' }, table));
       } else kids.push(h('p', { class: 'empty' }, 'No receipts in this group.'));
@@ -3487,6 +3626,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
       ['Stooped', 'stoop found a pass whose recorded inputs still match, restored its outputs and did not run the command. A job GitHub itself skipped keeps GitHub\u2019s word, skipped.'],
       ['Job outcomes', 'Ran in full, mixed, stooped, not launched or other, counted by stoop when it wrote the report. They are counts of jobs and say nothing about time. A report from before stoop counted them has none.'],
       ['Omitted before a runner started', 'The planner left the leg out of the matrix, so Actions never started a runner for it. Only planner receipts count.'],
+      ['Replay job log, original recording', 'A leg can be left out because an earlier job replayed a saved result and succeeded. The replay job log is that job\u2019s: it did not run those commands again. The original recording is the run attempt that did. The leg counts the originally recorded time once, and the replay adds none. A leg stoop could not verify claims neither.'],
       ['Would stoop, would omit', 'Shadow mode or a shadow planner saw a matching pass and changed nothing. A possibility, never a saving.'],
       ['Every tracked command stooped', 'A runner started and each command stoop tracked stooped. This is not a planner omission.'],
       ['Elapsed and runner time', 'Elapsed is one run\u2019s wall clock. Runner time adds the duration of each job, setup and teardown included, queue time excluded.'],

@@ -59,6 +59,8 @@ func (i *repairIndex) Publish(_ context.Context, _ string, env Envelope, origin 
 			i.old.Pass.Origin = u.Value.(Origin)
 		case "manifest":
 			i.old.Manifest = u.Value.(string)
+		case "reuses":
+			i.old.Reuses = nil
 		case "log_verified":
 			v := u.Value.(bool)
 			i.old.LogVerified = &v
@@ -111,6 +113,21 @@ func TestLogRepairThroughHandler(t *testing.T) {
 			t.Fatalf("status=%d record=%+v", w.Code, i.old)
 		}
 	})
+	t.Run("repair clears witnesses but preserves producers", func(t *testing.T) {
+		old := original
+		old.Reuses = []Reuse{{Origin: Origin{RunID: "8", RunAttempt: 1, JobID: "9"}, ProofHash: oldHash}}
+		old.Producers = []Producer{{Origin: Origin{RunID: "3", RunAttempt: 1}, ProofHash: oldHash}}
+		e := env
+		e.RepairLogless = true
+		w, i := run(e, valid, []byte("log"), old)
+		if w.Code != http.StatusNoContent || len(i.old.Reuses) != 0 ||
+			!reflect.DeepEqual(i.old.Producers, old.Producers) || i.old.Pass.ProofHash != proofHash {
+			t.Fatalf("status=%d record=%+v", w.Code, i.old)
+		}
+		if _, err := candidateFromStored(e.Signature, i.old); err != nil {
+			t.Fatalf("repaired candidate rejected: %v", err)
+		}
+	})
 	t.Run("empty log is confirmed", func(t *testing.T) {
 		e := env
 		e.RepairLogless = true
@@ -120,8 +137,12 @@ func TestLogRepairThroughHandler(t *testing.T) {
 		}
 	})
 	t.Run("ordinary duplicate remains idempotent", func(t *testing.T) {
-		w, i := run(env, valid, []byte("log"), original)
-		if w.Code != 204 || i.old.Pass.ProofHash != oldHash || i.old.Pass.Origin.RunID != "1" || i.old.LogVerified != nil {
+		old := original
+		old.Reuses = []Reuse{{Origin: Origin{RunID: "8", RunAttempt: 1, JobID: "9"}, ProofHash: oldHash}}
+		old.Producers = []Producer{{Origin: Origin{RunID: "3", RunAttempt: 1}, ProofHash: oldHash}}
+		w, i := run(env, valid, []byte("log"), old)
+		if w.Code != 204 || i.old.Pass.ProofHash != oldHash || i.old.Pass.Origin.RunID != "1" || i.old.LogVerified != nil ||
+			!reflect.DeepEqual(i.old.Reuses, old.Reuses) || !reflect.DeepEqual(i.old.Producers, old.Producers) {
 			t.Fatalf("status=%d record=%+v", w.Code, i.old)
 		}
 	})

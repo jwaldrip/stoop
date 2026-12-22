@@ -31,6 +31,10 @@ impl Fixture {
         command
     }
     fn new() -> Self {
+        Self::with_two_commands(false)
+    }
+
+    fn with_two_commands(two_commands: bool) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "stoop-verify-{}-{}",
             std::process::id(),
@@ -62,7 +66,7 @@ impl Fixture {
             "{}",
             String::from_utf8_lossy(&remote.stderr)
         );
-        fs::write(dir.join(WORKFLOW), r#"name: CI
+        let workflow = r#"name: CI
 on: push
 jobs:
   stoop-plan:
@@ -86,7 +90,13 @@ jobs:
           matrix: ${{ toJSON(matrix) }}
       - run: cargo test
         shell: stoop sh {0}
-"#).unwrap();
+"#;
+        let workflow = if two_commands {
+            format!("{workflow}      - run: cargo check\n        shell: stoop sh {{0}}\n")
+        } else {
+            workflow.to_owned()
+        };
+        fs::write(dir.join(WORKFLOW), workflow).unwrap();
         fs::write(
             dir.join("universe.json"),
             r#"{"include":[{"part":"a"},{"part":"b"},{"part":"c"}]}"#,
@@ -238,6 +248,106 @@ fn accepts_no_partial_and_whole_omission() {
         assert_eq!(report["ok"], true);
         assert_eq!(report["jobs"][0]["universe"], 3);
         assert_eq!(report["omitted"].as_array().unwrap().len(), skipped);
+    }
+}
+
+#[test]
+fn repeated_reuse_sources_survive_verification_for_two_commands() {
+    let mut f = Fixture::with_two_commands(true);
+    f.state(1);
+    let mut report = f.report();
+    let job = report["jobs"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|job| job["id"] == "test")
+        .unwrap();
+    let leg = &mut job["legs"][0];
+    // Actions publishes a compact report. Only the checked workflow has the slots.
+    assert!(leg.get("commands").is_none());
+    leg["reused"] = json!(["98/1", "98/1"]);
+    f.set_report(report);
+    let output = f.verify();
+    assert_eq!(code(&output), 0, "{}", message(&output));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["omitted"][0]["reused"], json!(["98/1", "98/1"]));
+    assert_eq!(
+        result["omitted"][0]["log"],
+        "https://github.com/example/project/actions/runs/99/job/123"
+    );
+}
+
+#[test]
+fn a_compact_one_command_plan_cannot_claim_two_reuses() {
+    let mut f = Fixture::new();
+    f.state(1);
+    let mut report = f.report();
+    let job = report["jobs"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|job| job["id"] == "test")
+        .unwrap();
+    job["legs"][0]["reused"] = json!(["98/1", "98/1"]);
+    f.set_report(report);
+    let output = f.verify();
+    assert_eq!(code(&output), 1, "{}", message(&output));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(result["omitted"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn invalid_reuse_sources_never_appear_as_omissions() {
+    for invalid in [
+        json!([]),
+        json!(["01/1"]),
+        json!(["98/1", "0/1"]),
+        json!(["101/1"]),
+        json!(["98/1", "98/1", "98/1"]),
+        json!(null),
+    ] {
+        let mut f = Fixture::with_two_commands(true);
+        f.state(1);
+        let mut report = f.report();
+        let job = report["jobs"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|job| job["id"] == "test")
+            .unwrap();
+        job["legs"][0]["reused"] = invalid;
+        f.set_report(report);
+        let output = f.verify();
+        assert_eq!(code(&output), 1, "{}", message(&output));
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(result["omitted"].as_array().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn reuse_requires_the_actual_command_slots() {
+    for commands in [
+        json!(null),
+        json!([]),
+        json!(["forged", "commands"]),
+        json!(["one"]),
+    ] {
+        let mut f = Fixture::with_two_commands(true);
+        f.state(1);
+        let mut report = f.report();
+        let job = report["jobs"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|job| job["id"] == "test")
+            .unwrap();
+        job["legs"][0]["reused"] = json!(["98/1", "98/1"]);
+        job["legs"][0]["commands"] = commands;
+        f.set_report(report);
+        let output = f.verify();
+        assert_eq!(code(&output), 1, "{}", message(&output));
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(result["omitted"].as_array().unwrap().is_empty());
     }
 }
 

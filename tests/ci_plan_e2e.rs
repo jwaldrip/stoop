@@ -31,6 +31,8 @@ struct ManagedFixture {
     pr_envelope: Option<Value>,
     extra_producers: BTreeMap<String, Vec<Value>>,
     extra_candidates: BTreeMap<String, Vec<Value>>,
+    reuses: BTreeMap<String, Vec<Value>>,
+    recorded_checkouts: BTreeMap<String, Value>,
     blobs: BTreeMap<String, (String, u64)>,
     withheld_blob: Option<String>,
     scenario: String,
@@ -94,6 +96,8 @@ impl ManagedFixture {
             let mut origin = json!({"run_id":"10","run_attempt":1});
             if scenario == "wrong-origin" || repeated {
                 origin["run_id"] = json!("11");
+            } else if scenario == "reuse-current-original" {
+                origin["run_id"] = json!("99");
             }
             let contested = if scenario == "contested"
                 || (changed && matches!(scenario, "contest-after-fetch" | "throttle-then-contest"))
@@ -130,6 +134,45 @@ impl ManagedFixture {
                 "content": content,
                 "producers": producers,
             });
+            if let Some(reuses) = self.reuses.get(key) {
+                let mut reuses = reuses.clone();
+                match scenario {
+                    "reuse-no-witness" => reuses.clear(),
+                    "reuse-vanished-after-fetch" if changed => reuses.clear(),
+                    "reuse-origin-after-fetch" if changed => reuses[0]["origin"]["run_id"] = json!("12"),
+                    "reuse-checkout-after-fetch" if changed => reuses[0]["checkout"]["job_id"] = json!("22"),
+                    "reuse-wrong-origin" => reuses[0]["origin"]["run_id"] = json!("12"),
+                    "reuse-wrong-attempt" => reuses[0]["origin"]["run_attempt"] = json!(2),
+                    "reuse-wrong-job" => reuses[0]["checkout"]["job_id"] = json!("22"),
+                    "reuse-wrong-sha" => reuses[0]["checkout"]["sha"] = json!("b".repeat(40)),
+                    "reuse-wrong-hash" => reuses[0]["proof_hash"] = json!("a".repeat(64)),
+                    _ => {}
+                }
+                candidate["reuses"] = json!(reuses);
+            }
+            if let Some(checkout) = self.recorded_checkouts.get(key) {
+                let mut checkout = checkout.clone();
+                match scenario {
+                    "reuse-no-recorded-checkout" => {}
+                    "reuse-wrong-recorded-sha" => {
+                        checkout["sha"] = json!("c".repeat(40));
+                        candidate["recorded_checkout"] = checkout;
+                    }
+                    "reuse-malformed-recorded-job" => {
+                        checkout["job_id"] = json!("0");
+                        candidate["recorded_checkout"] = checkout;
+                    }
+                    "reuse-malformed-recorded-sha" => {
+                        checkout["sha"] = json!("not-a-checkout");
+                        candidate["recorded_checkout"] = checkout;
+                    }
+                    "reuse-recorded-after-fetch" if changed => {
+                        checkout["sha"] = json!("c".repeat(40));
+                        candidate["recorded_checkout"] = checkout;
+                    }
+                    _ => candidate["recorded_checkout"] = checkout,
+                }
+            }
             if let Some(checkout) = &self.pr_checkout {
                 let mut checkout = checkout.clone();
                 match scenario {
@@ -423,6 +466,10 @@ fn managed_relay(
                     None => continue,
                 },
                 "pathsets" => json!({"type":"pathsets", "pathsets":[], "next_cursor":null}),
+                "find" if state.scenario == "runtime-replay" => {
+                    let page = state.page(request["key"].as_str().unwrap(), 0);
+                    json!({"type":"found", "passes":page["candidates"]})
+                }
                 "find" => json!({"type":"found", "passes":[]}),
                 "blob_put" => {
                     assert_eq!(request["offset"], 0);
@@ -475,9 +522,12 @@ fn managed_relay(
                     json!({"type":"queued", "instance_id":"0123456789abcdef0123456789abcdef"})
                 }
                 "use" => {
+                    let replay = request["replay"] == true;
                     state.uses.push(request);
                     if state.scenario == "use-unavailable" {
                         json!({"type":"error", "code":"unavailable", "message":"usage refused by fixture"})
+                    } else if replay {
+                        json!({"type":"replay_queued", "instance_id":"0123456789abcdef0123456789abcdef"})
                     } else {
                         json!({"type":"ok"})
                     }
@@ -727,6 +777,7 @@ case "$6" in
   /rate_limit) if [ -f "$HOME/zero-rate-limit" ]; then printf '{"resources":{"core":{"limit":5000,"remaining":0}}}\n'; else printf '{"resources":{"core":{"limit":5000,"remaining":5000}}}\n'; fi; exit 0;;
   */actions/jobs/20/logs) if [ -f "$HOME/old-gh" ]; then [ -z "$7" ] || exit 2; else [ "$7" = --allow-escape-sequences ] || exit 2; fi; name=log;;
   */actions/jobs/21/logs) if [ -f "$HOME/old-gh" ]; then [ -z "$7" ] || exit 2; else [ "$7" = --allow-escape-sequences ] || exit 2; fi; name=log11;;
+  */actions/jobs/130/logs) if [ -f "$HOME/old-gh" ]; then [ -z "$7" ] || exit 2; else [ "$7" = --allow-escape-sequences ] || exit 2; fi; name=log130;;
   */actions/runs/3[0-8]/attempts/1/jobs\?*) id=${6##*/runs/}; name=jobs${id%%/*};;
   */actions/runs/3[0-8]) name=run${6##*/};;
   */actions/runs/11/attempts/[12]/jobs\?*) name=jobs11;;
@@ -1010,6 +1061,391 @@ exec cat "$HOME/$name"
         assert_eq!(state.candidate_reads, 0);
     }
 
+    // Run 31 replays the original hosted pass. Its receipt and the service's
+    // separate witness, not a newly published recording, authorize the next
+    // plan even when run 10 is outside the returned history.
+    {
+        let original_runs = fs::read(dir.0.join("runs")).unwrap();
+        let original_jobs = fs::read(dir.0.join("jobs")).unwrap();
+        let original_workflow = fs::read_to_string(root.join(path)).unwrap();
+        fs::write(
+            root.join(path),
+            format!("{original_workflow}\n# revised workflow\n"),
+        )
+        .unwrap();
+        let reuse_sha = commit();
+        managed_state.lock().unwrap().begin_plan("runtime-replay");
+        let replay = stoop()
+            .env("STOOP_STORE", dir.0.join("replay-store"))
+            .env("STOOP_PASS_SEALED", "1")
+            .env("STOOP_PASS_MODE", "on")
+            .env("STOOP_PASS", &managed_socket)
+            .env("GITHUB_JOB", "test")
+            .env("GITHUB_RUN_ID", "31")
+            .env("GITHUB_RUN_ATTEMPT", "1")
+            .env("GITHUB_CHECK_RUN_ID", "21")
+            .env("GITHUB_SHA", &reuse_sha)
+            .env("GITHUB_WORKFLOW_SHA", &reuse_sha)
+            .arg("sh")
+            .arg(dir.0.join("script"))
+            .output()
+            .unwrap();
+        let replay_stderr = String::from_utf8(replay.stderr).unwrap();
+        assert!(replay.status.success(), "{replay_stderr}");
+        assert_eq!(replay.stdout, b"checked\n");
+        let reuse_line = replay_stderr
+            .lines()
+            .find(|line| line.starts_with("stoop: ci-reuse-v1 "))
+            .unwrap_or_else(|| panic!("{replay_stderr}"))
+            .to_owned();
+        assert!(!replay_stderr.contains("stoop: ci-pass-v1 "));
+        let envelope = {
+            let mut state = managed_state.lock().unwrap();
+            assert!(state.uses.iter().any(|use_| use_["replay"] == true));
+            let envelope = state.envelopes[key].clone();
+            state.reuses.insert(
+                key.to_owned(),
+                vec![json!({
+                    "origin":{"run_id":"31","run_attempt":1},
+                    "proof_hash":envelope["proof_hash"],
+                    "checkout":{"sha":reuse_sha,"job_id":"21"}
+                })],
+            );
+            state
+                .recorded_checkouts
+                .insert(key.to_owned(), json!({"sha":old,"job_id":"20"}));
+            envelope
+        };
+        assert_eq!(
+            reuse_line,
+            format!(
+                "stoop: ci-reuse-v1 test {reuse_sha} {key} {} -",
+                receipt.split_ascii_whitespace().nth(5).unwrap()
+            )
+        );
+        let mut replay_run: Value =
+            serde_json::from_slice(&fs::read(dir.0.join("run")).unwrap()).unwrap();
+        replay_run["id"] = json!(31);
+        replay_run["head_sha"] = json!(reuse_sha);
+        replay_run["conclusion"] = json!("success");
+        fs::write(dir.0.join("run31"), replay_run.to_string()).unwrap();
+        fs::write(
+            dir.0.join("runs"),
+            json!({"total_count":1,"workflow_runs":[replay_run]}).to_string(),
+        )
+        .unwrap();
+        let mut replay_jobs: Value = serde_json::from_slice(&original_jobs).unwrap();
+        replay_jobs["jobs"][0]["id"] = json!(21);
+        replay_jobs["jobs"][0]["run_id"] = json!(31);
+        replay_jobs["jobs"].as_array_mut().unwrap().truncate(1);
+        replay_jobs["total_count"] = json!(1);
+        fs::write(dir.0.join("jobs31"), replay_jobs.to_string()).unwrap();
+        let replay_log = dir.0.join("log11");
+        let line = format!("2026-01-01T00:00:00.001Z {reuse_line}\n");
+        fs::write(&replay_log, &line).unwrap();
+        let replay_plan = |scenario: &str| {
+            fs::write(dir.0.join("gh-calls"), "").unwrap();
+            let result = managed_command(scenario, &reuse_sha)
+                .args(["--format", "github"])
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let output = fs::read_to_string(dir.0.join("managed-result")).unwrap();
+            let report: Value = serde_json::from_str(
+                output
+                    .lines()
+                    .find_map(|line| line.strip_prefix("report="))
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(managed_state.lock().unwrap().uses.is_empty(), "{scenario}");
+            report
+        };
+        let hit = replay_plan("batch");
+        assert_eq!(hit["skip"], ",test,", "{hit}");
+        assert_eq!(hit["jobs"][0]["legs"][0]["reason"], "proved");
+        assert_eq!(hit["jobs"][0]["legs"][0]["reused"], json!(["10/1"]));
+        assert_eq!(
+            hit["jobs"][0]["legs"][0]["log"],
+            "https://github.com/example/project/actions/runs/31/job/21"
+        );
+        let calls = fs::read_to_string(dir.0.join("gh-calls")).unwrap();
+        assert!(!calls.contains("/actions/runs/10"), "{calls}");
+        assert!(!calls.contains("/actions/jobs/20/logs"), "{calls}");
+        assert!(calls.contains("/actions/jobs/21/logs"), "{calls}");
+
+        // This pass was actually recorded by the planning run, not merely
+        // relabeled as one. The replay witness must not launder it.
+        let previous_producer = {
+            let mut state = managed_state.lock().unwrap();
+            state.begin_plan("force-miss");
+            state.second_envelope.take().expect("run 11 recording")
+        };
+        let current_record = stoop()
+            .env("STOOP_STORE", dir.0.join("current-origin-store"))
+            .env("STOOP_PASS_SEALED", "1")
+            .env("STOOP_PASS_MODE", "on")
+            .env("STOOP_PASS", &managed_socket)
+            .env("GITHUB_JOB", "test")
+            .env("GITHUB_RUN_ID", "99")
+            .env("GITHUB_RUN_ATTEMPT", "1")
+            .env("GITHUB_SHA", &reuse_sha)
+            .env("GITHUB_WORKFLOW_SHA", &reuse_sha)
+            .arg("sh")
+            .arg(dir.0.join("script"))
+            .output()
+            .unwrap();
+        let current_stderr = String::from_utf8(current_record.stderr).unwrap();
+        assert!(current_record.status.success(), "{current_stderr}");
+        let current_receipt = current_stderr
+            .lines()
+            .find(|line| line.starts_with("stoop: ci-pass-v1 "))
+            .unwrap_or_else(|| panic!("{current_stderr}"));
+        assert_eq!(current_receipt.split_ascii_whitespace().nth(4), Some(key));
+        let current_digest = current_receipt.split_ascii_whitespace().nth(5).unwrap();
+        {
+            let mut state = managed_state.lock().unwrap();
+            let current = state
+                .second_envelope
+                .replace(previous_producer)
+                .expect("current-run recording");
+            state.reuses.insert(
+                key.to_owned(),
+                vec![json!({
+                    "origin":{"run_id":"31","run_attempt":1},
+                    "proof_hash":current["proof_hash"],
+                    "checkout":{"sha":reuse_sha,"job_id":"21"}
+                })],
+            );
+            state
+                .recorded_checkouts
+                .insert(key.to_owned(), json!({"sha":reuse_sha,"job_id":"25"}));
+            state.envelopes.insert(key.to_owned(), current);
+        }
+        fs::write(
+            &replay_log,
+            format!("2026-01-01T00:00:00.001Z stoop: ci-reuse-v1 test {reuse_sha} {key} {current_digest} -\n"),
+        )
+        .unwrap();
+        let current_origin = replay_plan("reuse-current-original");
+        assert_eq!(current_origin["skip"], ",", "{current_origin}");
+        {
+            let mut state = managed_state.lock().unwrap();
+            state.envelopes.insert(key.to_owned(), envelope.clone());
+            state.reuses.insert(
+                key.to_owned(),
+                vec![json!({
+                    "origin":{"run_id":"31","run_attempt":1},
+                    "proof_hash":envelope["proof_hash"],
+                    "checkout":{"sha":reuse_sha,"job_id":"21"}
+                })],
+            );
+            state
+                .recorded_checkouts
+                .insert(key.to_owned(), json!({"sha":old,"job_id":"20"}));
+        }
+        // An original PR's two authenticated checkout bindings must agree.
+        assert_eq!(pr_receipt.split_ascii_whitespace().nth(4), Some(key));
+        let pr_digest = pr_receipt.split_ascii_whitespace().nth(5).unwrap();
+        {
+            let mut state = managed_state.lock().unwrap();
+            let hash = state.pr_envelope.as_ref().unwrap()["proof_hash"].clone();
+            state.pr_checkout = Some(json!({"sha":old,"job_id":"20"}));
+            state
+                .recorded_checkouts
+                .insert(key.to_owned(), json!({"sha":old,"job_id":"20"}));
+            state.reuses.insert(
+                key.to_owned(),
+                vec![json!({
+                    "origin":{"run_id":"31","run_attempt":1},
+                    "proof_hash":hash,
+                    "checkout":{"sha":reuse_sha,"job_id":"21"}
+                })],
+            );
+        }
+        fs::write(
+            &replay_log,
+            format!("2026-01-01T00:00:00.001Z stoop: ci-reuse-v1 test {reuse_sha} {key} {pr_digest} -\n"),
+        )
+        .unwrap();
+        let pr_control = replay_plan("batch");
+        assert_eq!(pr_control["skip"], ",test,", "{pr_control}");
+        managed_state
+            .lock()
+            .unwrap()
+            .recorded_checkouts
+            .insert(key.to_owned(), json!({"sha":old,"job_id":"23"}));
+        let pr_mismatch = replay_plan("batch");
+        assert_eq!(pr_mismatch["skip"], ",", "{pr_mismatch}");
+        {
+            let mut state = managed_state.lock().unwrap();
+            state.pr_checkout = None;
+            state
+                .recorded_checkouts
+                .insert(key.to_owned(), json!({"sha":old,"job_id":"20"}));
+            state.reuses.insert(
+                key.to_owned(),
+                vec![json!({
+                    "origin":{"run_id":"31","run_attempt":1},
+                    "proof_hash":envelope["proof_hash"],
+                    "checkout":{"sha":reuse_sha,"job_id":"21"}
+                })],
+            );
+        }
+        fs::write(&replay_log, &line).unwrap();
+
+        for scenario in [
+            "reuse-no-witness",
+            "wrong-origin",
+            "reuse-wrong-origin",
+            "reuse-wrong-attempt",
+            "reuse-wrong-job",
+            "reuse-wrong-sha",
+            "reuse-wrong-hash",
+            "reuse-no-recorded-checkout",
+            "reuse-wrong-recorded-sha",
+            "reuse-malformed-recorded-job",
+            "reuse-malformed-recorded-sha",
+            "reuse-vanished-after-fetch",
+            "reuse-origin-after-fetch",
+            "reuse-checkout-after-fetch",
+            "reuse-recorded-after-fetch",
+            "changed-proof-after-fetch",
+            "batch-expired",
+            "batch-veto",
+            "batch-changed-content",
+        ] {
+            let result = replay_plan(scenario);
+            assert_eq!(result["skip"], ",", "{scenario}: {result}");
+            assert!(
+                result["jobs"][0]["legs"][0].get("reused").is_none(),
+                "{scenario}"
+            );
+        }
+        for (name, bad_line) in [
+            ("wrong job", reuse_line.replacen(" test ", " other ", 1)),
+            (
+                "wrong sha",
+                reuse_line.replacen(&reuse_sha, &"d".repeat(40), 1),
+            ),
+            (
+                "wrong command",
+                reuse_line.replacen(key, &format!("sh-{}", "e".repeat(20)), 1),
+            ),
+            (
+                "wrong proof",
+                reuse_line.replacen(
+                    receipt.split_ascii_whitespace().nth(5).unwrap(),
+                    &format!("p-{}", "f".repeat(32)),
+                    1,
+                ),
+            ),
+            ("old receipt", receipt.to_owned()),
+            ("missing receipt", String::new()),
+        ] {
+            fs::write(
+                &replay_log,
+                format!("2026-01-01T00:00:00.001Z {bad_line}\n"),
+            )
+            .unwrap();
+            let result = replay_plan("batch");
+            assert_eq!(result["skip"], ",", "{name}: {result}");
+        }
+        // Run 30 lies between the original recording and the replay. Both a
+        // confirmed contradiction and an unreadable outcome must veto reuse.
+        fs::write(&replay_log, &line).unwrap();
+        let original_run: Value =
+            serde_json::from_slice(&fs::read(dir.0.join("run")).unwrap()).unwrap();
+        let mut failed_run: Value =
+            serde_json::from_slice(&fs::read(dir.0.join("run")).unwrap()).unwrap();
+        failed_run["id"] = json!(30);
+        failed_run["head_sha"] = json!(reuse_sha);
+        failed_run["conclusion"] = json!("failure");
+        fs::write(dir.0.join("run30"), failed_run.to_string()).unwrap();
+        fs::write(
+            dir.0.join("jobs30"),
+            json!({"total_count":1,"jobs":[{
+                "id":130,"run_id":30,"run_attempt":1,"name":"test",
+                "status":"completed","conclusion":"failure",
+                "steps":[{"number":3,"name":"Check input","status":"completed","conclusion":"failure"}]
+            }]}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.0.join("runs"),
+            json!({"total_count":3,"workflow_runs":[replay_run,failed_run,original_run]})
+                .to_string(),
+        )
+        .unwrap();
+        let intervening_log = dir.0.join("log130");
+        fs::write(
+            &intervening_log,
+            format!(
+                "2026-01-01T00:00:00.001Z stoop: run {key}: no pass\n\
+                 2026-01-01T00:00:00.002Z stoop: ci-fail-v1 {}\n",
+                json!({"key":key,"signature":envelope["signature"]})
+            ),
+        )
+        .unwrap();
+        let contradicted = replay_plan("batch");
+        assert_eq!(contradicted["skip"], ",", "{contradicted}");
+        assert!(fs::read_to_string(dir.0.join("gh-calls"))
+            .unwrap()
+            .contains("/actions/jobs/130/logs"));
+        fs::remove_file(&intervening_log).unwrap();
+        let unresolved = replay_plan("batch");
+        assert_eq!(unresolved["skip"], ",", "{unresolved}");
+        assert!(fs::read_to_string(dir.0.join("gh-calls"))
+            .unwrap()
+            .contains("/actions/jobs/130/logs"));
+        fs::write(
+            dir.0.join("runs"),
+            json!({"total_count":1,"workflow_runs":[replay_run]}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(replay_plan("batch")["skip"], ",test,");
+
+        fs::write(
+            &replay_log,
+            format!(
+                "{line}2026-01-01T00:00:00.002Z stoop: ci-fail-v1 {}\n",
+                json!({"key":key,"signature":envelope["signature"]})
+            ),
+        )
+        .unwrap();
+        assert_eq!(replay_plan("batch")["skip"], ",");
+        fs::write(&replay_log, &line).unwrap();
+        replay_jobs["jobs"][0]["id"] = json!(22);
+        fs::write(dir.0.join("jobs31"), replay_jobs.to_string()).unwrap();
+        assert_eq!(replay_plan("batch")["skip"], ",");
+        replay_jobs["jobs"][0]["id"] = json!(21);
+        replay_jobs["jobs"][0]["steps"] = json!([]);
+        fs::write(dir.0.join("jobs31"), replay_jobs.to_string()).unwrap();
+        assert_eq!(replay_plan("batch")["skip"], ",");
+        replay_jobs["jobs"][0]["steps"] = json!([{
+            "number":3,"name":"Check input","status":"completed","conclusion":"failure"
+        }]);
+        fs::write(dir.0.join("jobs31"), replay_jobs.to_string()).unwrap();
+        assert_eq!(replay_plan("batch")["skip"], ",");
+        assert_eq!(plan(&reuse_sha, false)["skip"], ","); // no hosted witness
+        assert_eq!(managed_state.lock().unwrap().envelopes[key], envelope);
+        {
+            let mut state = managed_state.lock().unwrap();
+            state.reuses.clear();
+            state.recorded_checkouts.clear();
+        }
+        fs::write(dir.0.join("runs"), original_runs).unwrap();
+        fs::write(dir.0.join("jobs"), original_jobs).unwrap();
+        fs::write(root.join(path), original_workflow).unwrap();
+        next = commit();
+        for name in ["run31", "jobs31", "log11", "run30", "jobs30"] {
+            fs::remove_file(dir.0.join(name)).unwrap();
+        }
+    }
     // The summary already contains a positive decision, but GitHub cannot
     // consume it because writing the scheduler outputs failed.
     let failed = managed_command("write-failed", &next)
@@ -1761,6 +2197,12 @@ exec cat "$HOME/$name"
 
 #[cfg(target_os = "linux")]
 #[test]
+fn dynamic_reuse_witnesses_omit_only_matching_legs() {
+    dynamic_fixture("reuse");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn dynamic_recorded_proofs_select_partial_then_full_and_reject_changed_leg() {
     dynamic_fixture("recorded");
 }
@@ -2288,9 +2730,18 @@ exec cat "$HOME/$name"
             assert_eq!(leg["key"], row["key"]);
             assert_eq!(leg["decision"], row["decision"]);
             assert_eq!(leg["log"], row["log"]);
+            assert_eq!(leg.get("reused"), row.get("reused"));
             assert_eq!(receipt["what_if"], false);
             if row["would_skip"] == true {
                 assert!(leg["commands"][0]["ms"].is_u64(), "{leg}");
+                if mode == "reuse" && row.get("reused").is_some() {
+                    let state = managed_state.lock().unwrap();
+                    let key = expected_uses[position]["key"].as_str().unwrap();
+                    assert_eq!(
+                        leg["commands"][0]["ms"],
+                        state.envelopes[key]["duration_ms"]
+                    );
+                }
                 if mode == "overlap" {
                     assert_eq!(leg["commands"][0]["key"], expected_uses[position]["key"]);
                 }
@@ -2318,6 +2769,185 @@ exec cat "$HOME/$name"
             .map(|s| serde_json::from_str::<Value>(s).unwrap());
         (report, emitted)
     };
+    if mode == "reuse" {
+        let mut replay_run: Value =
+            serde_json::from_slice(&fs::read(dir.0.join("run")).unwrap()).unwrap();
+        replay_run["id"] = json!(11);
+        fs::write(dir.0.join("run11"), replay_run.to_string()).unwrap();
+        fs::write(
+            dir.0.join("runs"),
+            json!({"total_count":1,"workflow_runs":[replay_run]}).to_string(),
+        )
+        .unwrap();
+        write_history("jobs11", 11, 30, legs.len());
+        for (index, leg) in legs.iter().enumerate() {
+            managed_state.lock().unwrap().begin_plan("runtime-replay");
+            let id = leg["leg"]["id"].as_str().unwrap();
+            let replay = stoop()
+                .env("STOOP_STORE", dir.0.join(format!("reuse-store-{index}")))
+                .env("STOOP_PASS_SEALED", "1")
+                .env("STOOP_PASS_MODE", "on")
+                .env("STOOP_PASS", &managed_socket)
+                .env("GITHUB_JOB", "test")
+                .env("GITHUB_RUN_ID", "11")
+                .env("GITHUB_RUN_ATTEMPT", "1")
+                .env("GITHUB_CHECK_RUN_ID", (30 + index).to_string())
+                .env("GITHUB_EVENT_NAME", "merge_group")
+                .env("GITHUB_SHA", &old)
+                .env("GITHUB_WORKFLOW_SHA", &old)
+                .env("STOOP_MATRIX", json!(id).to_string())
+                .env("STOOP_MATRIX_CONTEXT", leg.to_string())
+                .arg("sh")
+                .arg(dir.0.join("script"))
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8(replay.stderr).unwrap();
+            assert!(replay.status.success(), "{stderr}");
+            assert_eq!(replay.stdout, b"checked\n");
+            let receipt = stderr
+                .lines()
+                .find(|line| line.starts_with("stoop: ci-reuse-v1 "))
+                .unwrap_or_else(|| panic!("{stderr}"));
+            let key = expected_uses[index]["key"].as_str().unwrap();
+            let mut state = managed_state.lock().unwrap();
+            assert!(state.uses.iter().any(|use_| use_["replay"] == true));
+            let hash = state.envelopes[key]["proof_hash"].clone();
+            state.reuses.insert(
+                key.to_owned(),
+                vec![json!({
+                    "origin":{"run_id":"11","run_attempt":1},
+                    "proof_hash":hash,
+                    "checkout":{"sha":old,"job_id":(30 + index).to_string()}
+                })],
+            );
+            state.recorded_checkouts.insert(
+                key.to_owned(),
+                json!({"sha":old,"job_id":(20 + index).to_string()}),
+            );
+            fs::write(
+                dir.0.join(format!("log{}", 30 + index)),
+                format!("2026-01-01T00:00:00.001Z {receipt}\n"),
+            )
+            .unwrap();
+        }
+        managed_state.lock().unwrap().begin_plan("batch");
+        let (full, emitted) = plan(&legs, false, Some(&managed_socket));
+        assert_eq!(full["skip"], ",test,", "{full}");
+        assert!(emitted.is_none());
+        assert_eq!(
+            last_reach.borrow().as_ref().unwrap()["commands"]["eligible"],
+            3
+        );
+        assert_eq!(
+            last_reach.borrow().as_ref().unwrap()["revalidation"]["omitted_commands"],
+            3
+        );
+        for (index, row) in full["jobs"][0]["legs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(row["decision"], "skip");
+            assert_eq!(row["reused"], json!(["10/1"]));
+            assert_eq!(
+                row["log"],
+                format!(
+                    "https://github.com/example/project/actions/runs/11/job/{}",
+                    30 + index
+                )
+            );
+        }
+        assert!(managed_state.lock().unwrap().uses.is_empty());
+
+        // The same plan can revalidate a new recording alongside reuses.
+        let leg = &legs[1];
+        let id = leg["leg"]["id"].as_str().unwrap();
+        let key = expected_uses[1]["key"].as_str().unwrap();
+        managed_state.lock().unwrap().begin_plan("force-miss");
+        let recorded = stoop()
+            .env("STOOP_STORE", dir.0.join("reuse-mixed-recording"))
+            .env("STOOP_PASS_SEALED", "1")
+            .env("STOOP_PASS_MODE", "on")
+            .env("STOOP_PASS", &managed_socket)
+            .env("GITHUB_JOB", "test")
+            .env("GITHUB_RUN_ID", "11")
+            .env("GITHUB_RUN_ATTEMPT", "1")
+            .env("GITHUB_EVENT_NAME", "merge_group")
+            .env("GITHUB_SHA", &old)
+            .env("GITHUB_WORKFLOW_SHA", &old)
+            .env("STOOP_MATRIX", json!(id).to_string())
+            .env("STOOP_MATRIX_CONTEXT", leg.to_string())
+            .arg("sh")
+            .arg(dir.0.join("script"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(recorded.stderr).unwrap();
+        assert!(recorded.status.success(), "{stderr}");
+        let recorded_line = stderr
+            .lines()
+            .find(|line| line.starts_with("stoop: ci-pass-v2 "))
+            .unwrap_or_else(|| panic!("{stderr}"));
+        let saved_log = fs::read(dir.0.join("log31")).unwrap();
+        fs::write(
+            dir.0.join("log31"),
+            format!("2026-01-01T00:00:00.001Z {recorded_line}\n"),
+        )
+        .unwrap();
+        let mixed_use = {
+            let mut state = managed_state.lock().unwrap();
+            let new = state.second_envelope.take().unwrap();
+            state.extra_producers.insert(
+                key.to_owned(),
+                vec![json!({
+                    "origin":{"run_id":"11","run_attempt":1},
+                    "proof_hash":new["proof_hash"]
+                })],
+            );
+            use_request(&new)
+        };
+        managed_state.lock().unwrap().begin_plan("batch");
+        let (mixed, emitted) = plan(&legs, false, Some(&managed_socket));
+        assert_eq!(mixed["skip"], ",test,", "{mixed}");
+        assert!(emitted.is_none());
+        assert_eq!(
+            last_reach.borrow().as_ref().unwrap()["revalidation"]["omitted_commands"],
+            3
+        );
+        assert_eq!(mixed["jobs"][0]["legs"][0]["reused"], json!(["10/1"]));
+        assert!(mixed["jobs"][0]["legs"][1].get("reused").is_none());
+        assert_eq!(mixed["jobs"][0]["legs"][2]["reused"], json!(["10/1"]));
+        assert_eq!(managed_state.lock().unwrap().uses, [mixed_use]);
+        {
+            let mut state = managed_state.lock().unwrap();
+            state.extra_producers.remove(key);
+        }
+        fs::write(dir.0.join("log31"), saved_log).unwrap();
+
+        // One leg's receipt cannot authenticate another leg, even when their
+        // jobs and original recordings all succeeded.
+        let bad = fs::read(dir.0.join("log30")).unwrap();
+        let good = fs::read(dir.0.join("log31")).unwrap();
+        fs::write(dir.0.join("log31"), bad).unwrap();
+        managed_state.lock().unwrap().begin_plan("batch");
+        let (partial, emitted) = plan(&legs, false, Some(&managed_socket));
+        assert_eq!(partial["skip"], ",", "{partial}");
+        assert_eq!(emitted.unwrap()["include"], json!([legs[1]]));
+        assert_eq!(
+            last_reach.borrow().as_ref().unwrap()["revalidation"]["omitted_commands"],
+            2
+        );
+        assert_eq!(partial["jobs"][0]["legs"][0]["reused"], json!(["10/1"]));
+        assert!(partial["jobs"][0]["legs"][1].get("reused").is_none());
+        assert_eq!(partial["jobs"][0]["legs"][2]["reused"], json!(["10/1"]));
+        assert!(managed_state.lock().unwrap().uses.is_empty());
+        fs::write(dir.0.join("log31"), good).unwrap();
+        drop(UnixStream::connect(&managed_socket).unwrap());
+        managed_worker.join().unwrap();
+        drop(UnixStream::connect(&socket).unwrap());
+        worker.join().unwrap();
+        return;
+    }
     if mode == "refused" {
         let calls = dir.0.join("gh-calls");
         for (scenario, count, logs) in [

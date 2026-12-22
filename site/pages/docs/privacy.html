@@ -54,17 +54,18 @@
 </dl>
 
 <h2 id="totals">How the homepage counts savings</h2>
-<p>The <a href="../#totals">homepage</a> counts checks over the last 30 UTC days and since launch. The time comparison includes only jobs that reported both totals. Each period shows how many qualified.</p>
+<p>The <a href="../#totals">homepage</a> shows net CI time saved over the last 30 UTC days and since launch. Like the README badge, it counts every accepted job and deducts Stoop's own overhead. The electricity and emissions estimates use positive net hours, an average draw of 5.4 W per runner and 460 g CO2e per kWh. Stoop collects no meter readings.</p>
+<p>The separate command comparison includes only jobs that reported both totals. Each period shows how many qualified.</p>
 <ol class="steps">
   <li><strong>Full.</strong> Add the runtimes of commands that ran and the recorded durations of commands that stooped. For an early exit, use at least the time the command already ran.</li>
-  <li><strong>Ran.</strong> Add the command work that actually ran. A skip contributes zero. Neither side includes lookup, restore or replay time.</li>
+  <li><strong>Ran.</strong> Add the command work that actually ran. A command that stooped before it started contributes zero. Neither side includes lookup, restore or replay time.</li>
   <li><strong>Saved.</strong> Subtract Ran from Full. Divide the difference by Full for the percentage. With no positive baseline, the page shows no percentage.</li>
 </ol>
 <p>The global figures come from reporting jobs. Only individual run reports can also count work the planner prevented from starting.</p>
 <p>Parallel commands each contribute their own time. A workflow with two jobs running side by side can save more command time than the clock on the workflow shows.</p>
 <h3 id="refresh">When the figures change</h3>
 <p>The page reads <code>/v1/totals</code> on load, 15 seconds after each response while visible, and when you return. It shows when the collector counted the results and marks the last reading stale if a refresh fails.</p>
-<p>The request carries no cookies or credentials. The collector sends <code>no-store</code> for totals and badges, but an intermediary can ignore that directive.</p>
+<p>As you near the README badge, the page also requests Stoop's own badge from the collector. Neither request carries cookies or credentials. The collector sends <code>no-store</code> for totals and badges, but an intermediary can ignore that directive.</p>
 <h3 id="badge-access">Who can read a badge?</h3>
 <p>Anyone with the unlisted <code>/b/&lt;address&gt;.svg</code> link can see net time saved, even for a private repository. The image includes today. An unknown address gives the same image as a repository with no reports.</p>
 <p>Eligible CI jobs claim a badge with a token for <code>https://metrics.stoop.build</code>. With <code>claim: true</code>, the reporter masks the address in logs and uploads the <code>stoop-badge</code> artifact for one day. Remove that setting once the image is in your README.</p>

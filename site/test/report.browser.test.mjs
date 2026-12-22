@@ -7,12 +7,13 @@ import { test, before, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { findChrome, launchChrome, newTarget } from "./support/chrome.mjs";
-import { COMPARE_PAIRS, HOSTILE, HOSTILE_FAMILY, PRICED, REPO, TEMPLATE, classRow, comparedReport, comparisonReport, costOf, historicalReport, key, missingReport, pricedReport, publicReport, renderReport, savingsReport, singleReport, zeroReport } from "./support/report.mjs";
+import { COMPARE_PAIRS, HOSTILE, HOSTILE_FAMILY, PRICED, REPLAY, REPO, TEMPLATE, classRow, comparedReport, comparisonReport, costOf, historicalReport, key, missingReport, pricedReport, publicReport, renderReport, replayReport, savingsReport, singleReport, zeroReport } from "./support/report.mjs";
 
 const PAGE = "http://report.invalid/report.html";
 const DESKTOP = { width: 1440, height: 900, mobile: false };
 const LAPTOP = { width: 1100, height: 800, mobile: false };
 const MOBILE = { width: 390, height: 844, mobile: true };
+const NARROW = { width: 320, height: 700, mobile: true };
 // The sizes a link preview is taken at: 600 by 315 CSS pixels, and a reader that draws the same
 // 600 by 315 device pixels at twice the density, which leaves a 300 by 157 CSS viewport.
 const PREVIEW = { width: 600, height: 315, mobile: false, scale: 2 };
@@ -213,6 +214,8 @@ test("a single run loads nothing, keeps hostile text as text and links only to t
     // A file from before stoop priced runner time reads as not priced, never as free.
     "cost-usd-micros:0": { value: "not-in-report" },
     "unpriced-ms:0": { value: "not-in-report" },
+    // Its older time saved has no Full and Ran pairs, so no electricity or emissions are claimed from it.
+    "worth-saved-ms:0": { value: "no-estimate" },
     "skipped:0": { value: "7", of: "19" },
     "runner-s:0": { value: "2947", jobs: "14", of: "14" },
     "omitted:0": { value: "3" },
@@ -1245,6 +1248,146 @@ test("the map, the timeline and the planner open the records they name", async (
   cdp.close();
 });
 
+// The Evidence cell of each planner leg shown: its lines as they are read, its marked steps and its links.
+const evidenceOf = async (cdp, plan) => {
+  await click(cdp, `[data-plan="${plan}"]`);
+  return run(cdp, () => Object.fromEntries([...document.querySelectorAll("#planner tr.planrow")].map((r) => {
+    const cell = r.querySelector(".c-ev");
+    return [r.dataset.key, { lines: cell.innerText.replace(/\u00a0/g, " ").split("\n").filter(Boolean), steps: [...cell.querySelectorAll("[data-step]")].map((s) => s.dataset.step), hrefs: [...cell.querySelectorAll("a")].map((a) => a.getAttribute("href")) }];
+  })));
+};
+const citesOf = (cdp) => run(cdp, () => document.querySelector("#planner .cites")?.innerText.split("\n").filter(Boolean) ?? null);
+const UNVERIFIED = ["Job log, run 9100000001", "Cites a replay, but stoop could not verify this leg, so nothing is counted for it."];
+const actions = (path) => `https://github.com/${REPO}/actions/runs/${path}`;
+
+test("a leg proven by a replay names the replay job and each original recording once, and one stoop withheld claims neither", async () => {
+  for (const view of [DESKTOP, MOBILE]) {
+    const { cdp, problems } = await open(renderReport(replayReport()).html, view);
+    const legs = await evidenceOf(cdp, "omitted");
+    // The note above the table is the key to the two marks beside the evidence.
+    assert.deepEqual(await citesOf(cdp), ["2 legs here rest on a replay.", "Replay job log: an earlier job replayed a saved result and did not run the command again.", "Original recording: the run that did the work. Its recorded time is counted once."]);
+    // Both commands of leg-5 replayed the one recording: two commands, and the run is named once.
+    assert.deepEqual(legs["leg-5"], {
+      lines: ["Replay job log, run 9100000001", "2 of 2 commands were replayed, not run again", "Original recording: run 9099999990, attempt 1"],
+      steps: ["replay", "original"], hrefs: [actions("9100000001/job/9200000005"), actions("9099999990/attempts/1")],
+    });
+    // Two of leg-6's three commands replayed, from two recordings.
+    assert.deepEqual(legs["leg-6"], {
+      lines: ["Replay job log, run 9100000001", "2 of 3 commands were replayed, not run again", "Original recordings:", "run 9099999990, attempt 1, 1 command", "run 9099999984, attempt 3, 1 command"],
+      steps: ["replay", "original"], hrefs: [actions("9100000001/job/9200000006"), actions("9099999990/attempts/1"), actions("9099999984/attempts/3")],
+    });
+    // A leg proven by the job that did the work reads as it always has.
+    assert.deepEqual(legs["leg-d"], { lines: ["Original job log, run 9100000001"], steps: [], hrefs: [actions("9100000001/job/9200000007")] });
+    // Stoop withheld leg-p, which it could not verify, and leg-b, as a job named build started. Each keeps
+    // its link, claims no replay, and is not passed off as the original job's log.
+    assert.deepEqual(legs["leg-p"], { lines: UNVERIFIED, steps: [], hrefs: [actions("9100000001/job/9200000008")] });
+    assert.deepEqual((await evidenceOf(cdp, "conflict"))["leg-b"], { lines: ["Job log, run 9100000001", "Cites a replay, but a job with this name started, so nothing is counted for it."], steps: [], hrefs: [actions("9100000001/job/9200000004")] });
+    assert.equal(await citesOf(cdp), null, "no key where no replay is claimed");
+    // The three verified legs' recorded times, 52,000 + 15,000 + 3,000 ms, once each.
+    assert.equal((await markers(cdp))["planner-ms:0"].value, "70000");
+    // A shadow planner left nothing out, and its leg says so.
+    await click(cdp, '.runswitch button[data-run="1"]');
+    const shadow = await evidenceOf(cdp, "would");
+    assert.deepEqual(shadow["leg-e"], {
+      lines: ["Replay job log, run 9100000001", "Its command was replayed, not run again. Shadow only: nothing was left out", "Original recording: run 9099999990, attempt 1"],
+      steps: ["replay", "original"], hrefs: [actions("9100000001/job/9200000010"), actions("9099999990/attempts/1")],
+    });
+    assert.deepEqual((await citesOf(cdp)).filter((_, i) => i !== 1), ["1 leg here rests on a replay.", "Original recording: the run that did the work. Shadow mode left nothing out, so no time is counted."]);
+    assert.deepEqual(problems, []);
+    cdp.close();
+  }
+  // Commands recorded in five runs: three are listed, and the rest wait behind a count.
+  const many = await open(renderReport(withRun(replayReport(), 0, (r) => {
+    const leg = r.plan.entries.find((e) => e.key === "leg-6");
+    leg.commands = [1, 2, 3, 4, 5].map((n) => ({ key: key(200 + n), ms: 3000 }));
+    leg.reused = [1, 2, 3, 4, 5].map((n) => `90000000${n}0/1`);
+  })).html);
+  const five = (await evidenceOf(many.cdp, "omitted"))["leg-6"];
+  assert.deepEqual(five.lines.slice(1), ["5 of 5 commands were replayed, not run again", "Original recordings:", ...[1, 2, 3].map((n) => `run 90000000${n}0, attempt 1, 1 command`), "2 more"]);
+  assert.equal(five.hrefs.length, 6, "the replay job and all five recordings are linked");
+  assert.deepEqual(many.problems, []);
+  many.cdp.close();
+});
+
+test("a replay is never claimed where the run contradicts it, stoop held the leg apart, or only a saved label says so", async () => {
+  const { cdp, problems } = await open(renderReport(withRun(replayReport(), 0, (r) => {
+    const [five, six] = ["leg-5", "leg-6"].map((k) => r.plan.entries.find((e) => e.key === k));
+    // A job with leg-5's name started after all.
+    r.jobs.find((j) => j.id === 107).name = five.name;
+    // A label saved in a file is not evidence of anything, and a rerun keeps the legs it could not tie to it apart.
+    delete six.reused;
+    Object.assign(six, { reuse_withheld: true, log_label: "Verified by hand" });
+    r.plan.unverified_entries = [{ ...six, name: "test (held)", key: "leg-held" }];
+  })).html);
+  const legs = await evidenceOf(cdp, "all");
+  assert.deepEqual([legs["leg-5"].steps, legs["leg-5"].lines], [[], ["Job log, run 9100000001", "Cites a replay, but a job with this name started, so nothing is counted for it."]]);
+  assert.deepEqual([legs["leg-6"].steps, legs["leg-6"].lines], [[], UNVERIFIED]);
+  assert.equal(await citesOf(cdp), null);
+  assert.doesNotMatch(await run(cdp, () => document.body.innerText), /leg-held|test \(held\)|Verified by hand/);
+  assert.deepEqual(problems, []);
+  cdp.close();
+  // A shadow leg stoop withheld is held to the same words.
+  const shadow = await open(renderReport(withRun(replayReport(), 1, (r) => {
+    const leg = r.plan.entries.find((e) => e.key === "leg-e");
+    delete leg.reused;
+    leg.reuse_withheld = true;
+  })).html);
+  await click(shadow.cdp, '.runswitch button[data-run="1"]');
+  assert.deepEqual((await evidenceOf(shadow.cdp, "would"))["leg-e"], { lines: UNVERIFIED, steps: [], hrefs: [actions("9100000001/job/9200000010")] });
+  assert.deepEqual(shadow.problems, []);
+  shadow.cdp.close();
+});
+
+test("Saved comes to electricity, emissions and a driving distance, worked in the open, and to nothing where nothing was saved", async () => {
+  const worth = (cdp) => cdp.evaluate(`(() => { const seen = ${SEEN}; return [...document.querySelectorAll("#worth .worth-run")].map((n) => [n.dataset.value, ...[...n.querySelectorAll(".worth-say, .worth-run > .cls-x, li > *")].map(seen)]); })()`);
+  for (const view of [DESKTOP, MOBILE]) {
+    const { cdp, problems } = await open(renderReport(replayReport()).html, view);
+    // 76,434 ms is 0.0212 h: 0.115 Wh, 0.0527 g and 0.7 of a foot. 157,740 ms is 0.0438 h: 0.237 Wh, 0.109 g and 1.4 feet.
+    assert.deepEqual(await worth(cdp), [
+      ["76434", "Less than the tailpipe emissions of driving one foot in a typical car.", "0.0527 g CO2e \u00f7 400 g CO2 per mile, US EPA average",
+        "Electricity", "about 0.11 Wh", "0.0212 h saved \u00d7 5.4 W", "Emissions", "about 0.053 g CO2e", "0.115 Wh \u00d7 460 g CO2e per kWh"],
+      ["157740", "Roughly the tailpipe emissions of driving 1.4 feet in a typical car.", "0.109 g CO2e \u00f7 400 g CO2 per mile, US EPA average",
+        "Electricity", "about 0.24 Wh", "0.0438 h saved \u00d7 5.4 W", "Emissions", "about 0.11 g CO2e", "0.237 Wh \u00d7 460 g CO2e per kWh"],
+    ]);
+    // The averages are named with their sources, as text: the report links nowhere new.
+    const how = await run(cdp, () => { const d = document.querySelector("#worth details.how"); const closed = !d.open; d.open = true; return { closed, text: d.innerText, links: document.querySelectorAll("#worth a").length }; });
+    assert.ok(how.closed);
+    assert.equal(how.links, 0);
+    for (const said of [/Cloud Carbon Footprint/, /Our World in Data/, /US EPA, Greenhouse Gas Emissions from a Typical Passenger Vehicle/, /averages, not a meter reading/]) assert.match(how.text, said);
+    assert.deepEqual(problems, []);
+    cdp.close();
+  }
+  const only = (comparison, saved) => withRun({ ...comparedReport(), runs: comparedReport().runs.slice(0, 1) }, 0, (r) => {
+    r.comparison = comparison;
+    Object.assign(r.savings, { realized_ms: saved, planner_ms: 0, post_launch_ms: saved, projected_ms: 0, cost: null });
+  });
+  const saving = (ms) => only({ without_ms: ms + 1000, with_ms: 1000, matched: 2, unmatched: 0 }, ms);
+  const distance = (far) => `Roughly the tailpipe emissions of driving ${far} in a typical car.`;
+  for (const [report, value, say, electricity, emissions] of [
+    // A positive figure too small to show is never zero.
+    [saving(1), "1", "Less than the tailpipe emissions of driving one foot in a typical car.", "under 0.01 Wh", "under 0.01 g CO2e"],
+    [saving(3600000), "3600000", distance("33 feet"), "about 5.4 Wh", "about 2.5 g CO2e"],
+    // 200 h is 1.08 kWh, 497 g and 1.24 miles. 483.1 h is 1.2 kg, the three miles of the EPA's figure.
+    [saving(720000000), "720000000", distance("1.2 miles"), "about 1.1 kWh", "about 500 g CO2e"],
+    [saving(1739130435), "1739130435", distance("3 miles"), "about 2.6 kWh", "about 1.2 kg CO2e"],
+  ]) {
+    const { cdp } = await open(renderReport(report).html, MOBILE);
+    const [[ms, sentence, , , watts, , , mass]] = await worth(cdp);
+    assert.deepEqual([ms, sentence, watts, mass], [value, say, electricity, emissions]);
+    cdp.close();
+  }
+  for (const [report, why] of [
+    [only({ without_ms: 1000, with_ms: 1000, matched: 2, unmatched: 0 }, 0), "Full and Ran match, so there is no saving to convert"],
+    [only({ without_ms: 0, with_ms: 0, matched: 0, unmatched: 3 }, 0), "no command had both times"],
+    // Time saved without pairs, and a shadow projection, are not Saved.
+    [savingsReport(), "this report has no Full and Ran times"],
+  ]) {
+    const { cdp } = await open(renderReport(report).html);
+    for (const col of await worth(cdp)) assert.deepEqual(col, ["no-estimate", `No estimate: ${why}.`]);
+    cdp.close();
+  }
+});
+
 test("a comparison matches only scope and key pairs unique in both runs", async () => {
   const report = comparisonReport();
   const { cdp, problems } = await open(renderReport(report).html);
@@ -1341,6 +1484,19 @@ test("a file that cannot be read says so and shows nothing else", async () => {
       (e) => ({ ...e, commands: [{ key: key(21), ms: -1 }] }),
       (e) => ({ ...e, commands: [{ key: key(21) }] }),
     ].map((edit) => [{}, withRun(savingsReport(), 0, (r) => { r.plan.entries[0] = edit(r.plan.entries[0]); }), /planner decision lists commands stoop would not write/]),
+    // Original recordings stoop would not cite, or cites where no replay can be. No address is built from them.
+    ...[
+      // Another shape, a number past the ones a page can hold exactly, or the run being reported.
+      { reused: null }, { reused: [] }, { reused: [1] }, { reused: ["0/1"] }, { reused: ["01/1"] }, { reused: ["1/1/2"] }, { reused: [HOSTILE] }, { reused: ["9007199254740993/1"] }, { reused: ["9100000002/1"] },
+      // More of them than the leg has commands to replay, or no commands at all.
+      { reused: ["1/1", "2/1", "3/1"] }, { commands: null }, { commands: [] },
+      // Withheld and cited at once, or withheld in a word stoop does not use.
+      { reuse_withheld: true }, { reused: undefined, reuse_withheld: false },
+      // A leg no proof left out, and a log that is not an earlier job's in this repository.
+      { decision: "run" }, { reason: "changed input" },
+      { log: null }, { log: "https://evil.example/actions/runs/1/job/2" }, { log: `${REPLAY.log}?x=1` }, { log: "https://github.com/example/other/actions/runs/1/job/2" }, { log: actions("9100000002/job/104") },
+    ].map((over) => [{}, withRun(replayReport(), 0, (r) => { const i = r.plan.entries.findIndex((e) => e.key === "leg-5"); r.plan.entries[i] = { ...r.plan.entries[i], ...over }; }), /planner decision cites recordings stoop would not write/]),
+    [{}, withRun(replayReport(), 1, (r) => { r.plan.entries.find((e) => e.key === "leg-e").decision = "skip"; }), /planner decision cites recordings stoop would not write/],
     // A runner cost stoop would not write: the page never repairs or re-prices it.
     ...[
       (c) => ({ ...c, rates: "stoop-rates/0" }),
@@ -1483,6 +1639,19 @@ function measure() {
   return { scrollWidth: document.documentElement.scrollWidth, vw, offenders: offenders.slice(0, 10), clipped: clipped.slice(0, 10), contrast: contrast.slice(0, 10) };
 }
 
+// Bars whose fill is shorter than the track it lies in: a stripe that reads as half a bar.
+function thinFills() {
+  const tall = (el) => el.getBoundingClientRect().height;
+  const thin = [];
+  for (const [fill, track] of [[".vs-f", ".vs-t"], [".gb-f", ".gb-t"], [".sb-in > i", ".sb"], [".tc-f", ".tc-t"], [".fl-f", ".fl-t"]]) {
+    for (const f of document.querySelectorAll(fill)) {
+      const t = f.closest(track) ?? f.parentElement.querySelector(track);
+      if (tall(f) < tall(t) - 0.5) thin.push(`${f.getAttribute("class")} ${tall(f)} of ${tall(t)}`);
+    }
+  }
+  return thin;
+}
+
 test("desktop, laptop and mobile layouts stay inside the viewport and legible, in light and dark", async () => {
   const views = [
     [singleReport, DESKTOP, false], [singleReport, LAPTOP, false], [singleReport, MOBILE, false],
@@ -1492,6 +1661,7 @@ test("desktop, laptop and mobile layouts stay inside the viewport and legible, i
     [pricedReport, DESKTOP, false], [pricedReport, LAPTOP, true], [pricedReport, MOBILE, false], [pricedReport, MOBILE, true],
     [comparedReport, DESKTOP, true], [comparedReport, LAPTOP, false], [comparedReport, MOBILE, false], [comparedReport, MOBILE, true],
     [historicalReport, DESKTOP, false], [historicalReport, MOBILE, true],
+    [replayReport, DESKTOP, false], [replayReport, LAPTOP, true], [replayReport, MOBILE, true], [replayReport, NARROW, false],
   ];
   for (const [make, view, dark] of views) {
     const { cdp, problems } = await open(renderReport(make()).html, view, { dark });
@@ -1506,6 +1676,7 @@ test("desktop, laptop and mobile layouts stay inside the viewport and legible, i
       assert.deepEqual(m.clipped, [], `${label}, ${stage}: clipped text`);
       assert.deepEqual(m.contrast, [], `${label}, ${stage}: low contrast text`);
       assert.deepEqual(await run(cdp, chartFit), [], `${label}, ${stage}: chart text collides or leaves its chart`);
+      assert.deepEqual(await run(cdp, thinFills), [], `${label}, ${stage}: a bar is not as tall as its track`);
     };
     await check("a job record open");
     await click(cdp, "#fampanel .go:last-child");

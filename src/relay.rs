@@ -1283,7 +1283,7 @@ struct CachedPathsets {
     next_cursor: Option<String>,
 }
 
-type UseIdentity = (String, String, String);
+type UseIdentity = (String, String, String, bool);
 
 struct Server {
     instance_id: String,
@@ -1427,14 +1427,20 @@ fn use_queue(
     let progress = Arc::clone(progress);
     std::thread::spawn(move || {
         while let Ok(identity) = rx.recv() {
-            let (key, signature, proof_hash) = identity.as_ref();
-            let _ = service.api(
-                "POST",
-                "/v1/passes:use",
-                json!({"key":key, "signature":signature, "proof_hash":proof_hash}),
-                // The service has a 25-second deadline for protecting shared files.
-                Instant::now() + Duration::from_secs(25),
-            );
+            let (key, signature, proof_hash, replay) = identity.as_ref();
+            // The fallback shares the original budget and only follows an explicit 400.
+            let deadline = Instant::now() + Duration::from_secs(25);
+            let mut body = json!({"key":key, "signature":signature, "proof_hash":proof_hash});
+            if *replay {
+                body["replay"] = Value::Bool(true);
+            }
+            let result = service.api("POST", "/v1/passes:use", body.clone(), deadline);
+            if *replay && matches!(result, Ok((400, _))) {
+                body.as_object_mut()
+                    .expect("use body is an object")
+                    .remove("replay");
+                let _ = service.api("POST", "/v1/passes:use", body, deadline);
+            }
             if let Ok(mut counts) = progress.counts.lock() {
                 // A later skip may refresh this proof again, even if this delivery failed.
                 counts.uses_in_flight.remove(&identity);
@@ -1447,6 +1453,16 @@ fn use_queue(
 }
 
 fn enqueue_use(server: &Server, key: String, signature: String, proof_hash: String) -> Response {
+    enqueue_use_with_replay(server, key, signature, proof_hash, false)
+}
+
+fn enqueue_use_with_replay(
+    server: &Server,
+    key: String,
+    signature: String,
+    proof_hash: String,
+    replay: bool,
+) -> Response {
     if key.is_empty()
         || key.len() > 250
         || !signature.strip_prefix("s-").is_some_and(valid_hash)
@@ -1460,7 +1476,7 @@ fn enqueue_use(server: &Server, key: String, signature: String, proof_hash: Stri
     if counts.stopping {
         return failure("unavailable", "relay is stopping");
     }
-    let identity = (key, signature, proof_hash);
+    let identity = (key, signature, proof_hash, replay);
     if !counts.uses_in_flight.contains(&identity) {
         if counts.pending() >= USE_QUEUE_LIMIT as u64 {
             return failure("unavailable", "use queue limit exceeded");
@@ -1472,8 +1488,14 @@ fn enqueue_use(server: &Server, key: String, signature: String, proof_hash: Stri
         counts.uses_in_flight.insert(identity);
         counts.uses_queued += 1;
     }
-    Response::Queued {
-        instance_id: server.instance_id.clone(),
+    if replay {
+        Response::ReplayQueued {
+            instance_id: server.instance_id.clone(),
+        }
+    } else {
+        Response::Queued {
+            instance_id: server.instance_id.clone(),
+        }
     }
 }
 
@@ -1794,7 +1816,20 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
             key,
             signature,
             proof_hash,
-        } => enqueue_use(server, key, signature, proof_hash),
+            replay,
+        } => {
+            if replay
+                && (!managed_origin(&server.service.origin)
+                    || server.service.sealed.is_none()
+                    || !matches!(server.service.credentials.as_ref(), Some(Auth::Github(_))))
+            {
+                enqueue_use(server, key, signature, proof_hash)
+            } else if replay {
+                enqueue_use_with_replay(server, key, signature, proof_hash, true)
+            } else {
+                enqueue_use(server, key, signature, proof_hash)
+            }
+        }
         Request::Contradict { key, signature } => {
             if let Ok(mut cache) = server.pathsets.lock() {
                 cache.retain(|(cached, _), _| cached != &key);
@@ -2826,6 +2861,35 @@ mod tests {
         assert_eq!(server.budget.lock().unwrap().bytes, 1);
         drop(replacement);
         assert_eq!(server.budget.lock().unwrap().bytes, 0);
+    }
+
+    #[test]
+    fn replay_use_falls_back_once_only_on_explicit_400() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = fixture(format!("http://{}", listener.local_addr().unwrap()));
+        let pass = envelope();
+        assert!(matches!(
+            enqueue_use_with_replay(&server, pass.key, pass.signature, pass.proof_hash, true),
+            Response::ReplayQueued { .. }
+        ));
+        let service = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            assert_eq!(request_body(&read_request(&mut first))["replay"], true);
+            first
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            let (mut second, _) = listener.accept().unwrap();
+            assert!(request_body(&read_request(&mut second))
+                .get("replay")
+                .is_none());
+            second
+                .write_all(b"HTTP/1.1 204 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        assert_eq!(flush(&server, 3000), flushed(&server, 0, 0, 0, 0, 0));
+        service.join().unwrap();
     }
 
     #[test]
