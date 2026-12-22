@@ -224,6 +224,7 @@ type reportSummary struct {
 	ByBranch      []*reportGroup    `json:"by_branch"`
 	GroupCounts   reportGroupCounts `json:"group_counts"`
 	BadgeSnapshot *BadgeSnapshot    `json:"badge_snapshot"`
+	BadgeLive     *bool             `json:"badge_live,omitempty"`
 }
 
 type reportWorkflow struct {

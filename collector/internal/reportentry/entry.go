@@ -1,4 +1,4 @@
-// Package reportentry serves the signed-out landing pages. Neither variant
+// Package reportentry serves the signed-out landing pages. None of them
 // accepts a handle or repository, or needs to look up a visitor's data.
 package reportentry
 
@@ -37,32 +37,48 @@ const legacy = `<div class="entry-nav">
 <a href="https://reports.stoop.build/">Find a repository report</a>
 </div>`
 
-const chooser = `<div class="entry-nav">
-<h1>Open a CI report</h1>
-<p>Enter a repository that publishes Stoop reports. Public reports open directly. For a private report, sign in with a GitHub account that can read its Actions runs.</p>
+// lookup is the way to one repository's report: a named repository, never a list of them.
+const lookup = `<p>Enter a repository that publishes Stoop reports. Public reports open directly. For a private report, sign in with a GitHub account that can read its Actions runs.</p>
 <form action="/" method="get">
 <label for="repo">GitHub owner and repository</label>
 <input id="repo" name="repo" type="text" required autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="owner/repository">
 <button type="submit">Open report</button>
-</form>
+</form>`
+
+const chooser = `<div class="entry-nav">
+<h1>Open a CI report</h1>
+` + lookup + `
 </div>`
 
 var (
 	badgePage, directoryPage []byte
-	policy                   string
+	policy                   = contentPolicy(css)
 )
 
 func init() {
-	styleHash := sha256.Sum256([]byte(css))
-	policy = "default-src 'none'; style-src 'sha256-" + base64.StdEncoding.EncodeToString(styleHash[:]) + "'; img-src data:; base-uri 'none'; frame-ancestors 'none'; form-action "
-	base := strings.NewReplacer(
-		"__ENTRY_STYLE__", css,
+	base := dress(css)
+	badgePage = []byte(strings.Replace(base, "__ENTRY_NAV__", legacy, 1))
+	directoryPage = []byte(strings.Replace(base, "__ENTRY_NAV__", chooser, 1))
+}
+
+// dress is the page around a stylesheet: the bar, the icon and the plate, all inline.
+func dress(style string) string {
+	return strings.NewReplacer(
+		"__ENTRY_STYLE__", style,
 		"__ENTRY_ICON__", IconData(),
 		"__ENTRY_PHOTO__", base64.StdEncoding.EncodeToString(photo),
 		"__ENTRY_LOGO__", strings.ReplaceAll(logo, `fill="#15181c"`, `fill="currentColor"`),
 	).Replace(page)
-	badgePage = []byte(strings.Replace(base, "__ENTRY_NAV__", legacy, 1))
-	directoryPage = []byte(strings.Replace(base, "__ENTRY_NAV__", chooser, 1))
+}
+
+// lookupTargets is where the lookup may lead. A browser holds the whole chain of redirects to the form's
+// policy, and for a private report the chain ends at GitHub's sign-in.
+const lookupTargets = "'self' https://github.com"
+
+// contentPolicy allows that one stylesheet and inline images. The caller adds where forms may go.
+func contentPolicy(style string) string {
+	sum := sha256.Sum256([]byte(style))
+	return "default-src 'none'; style-src 'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'; img-src data:; base-uri 'none'; frame-ancestors 'none'; form-action "
 }
 
 // Serve keeps the old link independent of whether its repository exists.
@@ -70,14 +86,18 @@ func init() {
 func Serve(w http.ResponseWriter, directory bool) {
 	body, form := badgePage, "'none'"
 	if directory {
-		body, form = directoryPage, "'self'"
+		body, form = directoryPage, lookupTargets
 	}
+	headers(w, policy+form)
+	_, _ = w.Write(body)
+}
+
+func headers(w http.ResponseWriter, policy string) {
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
-	h.Set("Content-Security-Policy", policy+form)
+	h.Set("Content-Security-Policy", policy)
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("X-Robots-Tag", "noindex, nofollow")
-	_, _ = w.Write(body)
 }

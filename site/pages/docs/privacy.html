@@ -61,7 +61,7 @@
   <li><strong>Ran.</strong> Add the command work that actually ran. A command that stooped before it started contributes zero. Neither side includes lookup, restore or replay time.</li>
   <li><strong>Saved.</strong> Subtract Ran from Full. Divide the difference by Full for the percentage. With no positive baseline, the page shows no percentage.</li>
 </ol>
-<p>The global figures come from reporting jobs. Only individual run reports can also count work the planner prevented from starting.</p>
+<p>The <a href="https://reports.stoop.build/">global report</a> uses the same public totals. It lists no repositories. Only individual run reports can also count work the planner prevented from starting.</p>
 <p>Parallel commands each contribute their own time. A workflow with two jobs running side by side can save more command time than the clock on the workflow shows.</p>
 <h3 id="refresh">When the figures change</h3>
 <p>The page reads <code>/v1/totals</code> on load, 15 seconds after each response while visible, and when you return. It shows when the collector counted the results and marks the last reading stale if a refresh fails.</p>
@@ -89,6 +89,7 @@
   <li>Only with <code>publish-commands: 'true'</code>: individual decisions, timings and a truncated, repository-specific hash of each command key. These hashes link repeated commands. Anyone who guesses a key and knows the repository ID can check the guess.</li>
 </ul>
 <p>The payload excludes raw command keys, scripts, file paths, logs and output. Set <code>DO_NOT_TRACK=1</code> on the reporter to block publication. <code>STOOP_REPORT=off</code> controls job metrics separately.</p>
+<p>After checking access to the repository's Actions history, Reports sends the numeric repository ID to Metrics to read the current badge figure. Metrics returns net time saved, the job count and when it read them. Reports keeps your GitHub token out of that request. The badge address and database access stay with Metrics.</p>
 <p>Reports expire after 90 days. Physical deletion by Firestore can lag expiry. Stopping publication leaves earlier reports in place.</p>
 
 <h2 id="passes">Shared passes</h2>

@@ -321,8 +321,11 @@ function goRender(fixtures) {
 }
 const fixtures = {};
 for (const mode of ["public", "private"]) {
-  const service = reportBackend({ repo: REPO, mode, rows: kept[mode], now: NOW });
-  fixtures[`${mode}-history`] = service.view();
+  // Like the fictional runs, the repository-wide reading is illustrative.
+  // A report's filtered command times cannot supply a net badge reading.
+  const badge = { as_of: NOW, jobs: 512, net_saved_ms: 162779999 };
+  const service = reportBackend({ repo: REPO, mode, rows: kept[mode], now: NOW, badge });
+  fixtures[`${mode}-history`] = service.page();
   for (const r of kept[mode]) fixtures[`${mode}-run-${r.run.id}-${r.run.attempt}`] = service.attempt(keyOf(r));
 }
 const rendered = goRender(fixtures);
