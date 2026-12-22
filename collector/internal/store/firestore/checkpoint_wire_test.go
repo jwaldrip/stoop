@@ -167,34 +167,91 @@ func TestAggregateUsesOneSnapshot(t *testing.T) {
 	}
 }
 
+// A serial scan cannot pass this barrier. Check the snapshot and the
+// number of requests, not how quickly the emulator happens to respond.
+func overlappingStore(t *testing.T, want int, fail bool) *Store {
+	t.Helper()
+	ready := make(chan struct{})
+	ids := transactionIDs{before: func(ctx context.Context, n int) error {
+		if n == want {
+			close(ready)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ready:
+			if fail && n == 1 {
+				return status.Error(codes.FailedPrecondition, "index unavailable")
+			}
+			return nil
+		}
+	}}
+	client := wireClient(t, grpc.WithStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+		stream, err := streamer(ctx, desc, cc, method, opts...)
+		if err != nil {
+			return nil, err
+		}
+		return observingStream{ClientStream: stream, ids: &ids}, nil
+	}))
+	t.Cleanup(func() {
+		ids.mu.Lock()
+		defer ids.mu.Unlock()
+		if len(ids.values) != want {
+			t.Fatalf("got %d simultaneous reads, want %d", len(ids.values), want)
+		}
+		for _, id := range ids.values {
+			if len(id) == 0 || !bytes.Equal(id, ids.values[0]) {
+				t.Fatal("reads used different transactions")
+			}
+		}
+	})
+	return NewForEmulator(client)
+}
+
+func TestBadgeSumsReadsOverlap(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fail=%v", fail), func(t *testing.T) {
+			db := overlappingStore(t, 4, fail)
+			at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+			days := make([]string, 30)
+			for i := range days {
+				days[i] = at.AddDate(0, 0, i).Format("2006-01-02")
+			}
+			if err := db.Update(context.Background(), func(tx store.Tx) error {
+				for i, day := range days {
+					n := int64(i + 1)
+					job := store.Job{
+						ID: day, PKey: "p", Source: store.CI, Day: day, Established: true, Seq: 1, AcceptedAt: at, ExpireAt: at.AddDate(0, 0, 35),
+						Counters: schema.Counters{Checks: 1, Skipped: 1, SavedMS: n, LargestSavedMS: n, OverheadMS: 1},
+					}
+					if err := tx.PutJob(job); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			got, err := db.Sums(ctx, store.Filter{PKey: "p", Source: store.CI, Days: days})
+			if fail {
+				if !errors.Is(err, store.ErrIndexMissing) || got != (store.Sums{}) {
+					t.Fatalf("missing index returned %+v, %v", got, err)
+				}
+				return
+			}
+			if err != nil || got != (store.Sums{Jobs: 30, SavedMS: 465, OverheadMS: 30}) {
+				t.Fatalf("badge totals: got %+v, %v", got, err)
+			}
+		})
+	}
+}
+
 func TestGlobalAggregateReadsOverlap(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(fmt.Sprintf("fail=%v", fail), func(t *testing.T) {
-			// A serial scan cannot pass this barrier. Use the transaction deadline
-			// instead of making assertions about emulator speed.
-			ready := make(chan struct{})
-			ids := transactionIDs{before: func(ctx context.Context, n int) error {
-				if n == 7 {
-					close(ready)
-				}
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-ready:
-					if fail && n == 1 {
-						return status.Error(codes.FailedPrecondition, "index unavailable")
-					}
-					return nil
-				}
-			}}
-			client := wireClient(t, grpc.WithStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
-				stream, err := streamer(ctx, desc, cc, method, opts...)
-				if err != nil {
-					return nil, err
-				}
-				return observingStream{ClientStream: stream, ids: &ids}, nil
-			}))
-			db := NewForEmulator(client)
+			db := overlappingStore(t, 7, fail)
 			now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
 			counters := schema.Counters{Checks: 1, Skipped: 1, SavedMS: 10, LargestSavedMS: 10, OverheadMS: 2}
 			timed := store.Timed{Jobs: 1, Checks: 1, SavedMS: 10, OverheadMS: 2, BaselineMS: 20}
@@ -205,16 +262,6 @@ func TestGlobalAggregateReadsOverlap(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			got, err := db.Aggregate(ctx, store.Filter{Source: store.CI, Days: []string{job.Day}})
-			ids.mu.Lock()
-			defer ids.mu.Unlock()
-			if len(ids.values) != 7 {
-				t.Fatalf("got %d simultaneous reads, want five aggregates and two maxima: %v", len(ids.values), err)
-			}
-			for _, id := range ids.values {
-				if len(id) == 0 || !bytes.Equal(id, ids.values[0]) {
-					t.Fatal("global reads used different transactions")
-				}
-			}
 			if fail {
 				if !errors.Is(err, store.ErrIndexMissing) || got != (store.Agg{}) {
 					t.Fatalf("missing index returned %+v, %v", got, err)
