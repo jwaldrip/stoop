@@ -259,7 +259,7 @@ fn env(layers: [&Value; 3], leg: &Value) -> Result<BTreeMap<String, String>, Str
     Ok(vars)
 }
 
-fn display_name(id: &str, job: &Value, leg: &Value) -> Result<String, String> {
+pub(super) fn display_name(id: &str, job: &Value, leg: &Value) -> Result<String, String> {
     let name = if let Some(name) = job.get("name") {
         scalar(name, leg)?
     } else if let Some(axes) = leg.as_object().filter(|o| !o.is_empty()) {

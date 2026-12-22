@@ -3001,6 +3001,9 @@ fn execute(o: &Options) -> Result<Plan, String> {
                 .map(|(_, leg)| leg.name.as_str())
                 .collect::<BTreeSet<_>>()
         });
+        let planner = eligible.as_ref().and_then(|_| {
+            model::display_name(&o.plan, &workflow.root["jobs"][&o.plan], &json!({})).ok()
+        });
         let history = match timing.github.measure(Instant::now, || {
             history::recent(
                 &repo,
@@ -3009,7 +3012,10 @@ fn execute(o: &Options) -> Result<Plan, String> {
                 o.max_age,
                 deadline,
                 &github,
-                eligible.as_ref().filter(|names| !names.is_empty()),
+                eligible.as_ref().map(|legs| history::Planned {
+                    legs,
+                    planner: planner.as_deref(),
+                }),
             )
         }) {
             Ok(history) => history,
