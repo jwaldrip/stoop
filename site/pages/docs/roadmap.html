@@ -16,7 +16,10 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.21.27</h2>
+<h2 id="shipped">Released in 0.21.28</h2>
+<p>When the merge queue leaves a job out, the push to main can now find the original pull request beyond the usual eight runs. The planner checks the same evidence and any newer failures before it leaves the job out again.</p>
+
+<h2 id="release-0-21-27">Released in 0.21.27</h2>
 <p>Managed sharing needs a valid <code>scope</code>. The setup command catches missing or invalid literal scopes even when it cannot plan the job. The action warns when a scope expression produces an unusable name, and runs the checks locally.</p>
 <p>Pass and output relays now run outside the checkout. On macOS, a relay left in the project folder could prevent Stoop from tracing any later command in the job.</p>
 
