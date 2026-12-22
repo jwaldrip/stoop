@@ -3675,6 +3675,7 @@ test("Saved is a bar of its own, as tall as Full and Ran, from the end of one to
     assert.equal(new Set(b.names.map((n) => n.tone)).size, 2, label);
     assert.ok(b.names.every((n) => n.px >= 13), label);
     await shotOf(cdp, `split-${view.width}${dark ? "-dark" : ""}`, "#compare");
+    await chrome.closePages();
   }
   // Each bar has its value. Where the badge leads, Saved is no more than that. Where it has nothing to say, and on a
   // run's own page, Saved is the large figure under the bars as well.
@@ -3682,11 +3683,15 @@ test("Saved is a bar of its own, as tall as Full and Ran, from the end of one to
   const values = (rows) => [sumOf(rows, "without_ms"), sumOf(rows, "with_ms"), realized(rows)];
   const larger = (cdp) => run(cdp, () => !document.getElementById("figure").hidden);
   assert.deepEqual([(await barsOf(lead.cdp, "#compare")).values, await larger(lead.cdp)], [values(ROWS.live), false]);
-  const older = await open(pages.history);
-  assert.deepEqual([(await barsOf(older.cdp, "#compare")).values, await larger(older.cdp)], [values(ALL), true]);
+  await chrome.closePages();
   const own = await open(pages.single, ADDRESS.single);
   assert.deepEqual([(await barsOf(own.cdp, "#compare")).values, await larger(own.cdp)], [values([SINGLE]), true]);
   assert.equal(await textOf(own.cdp, "compare-scope"), "", "one run needs no word for which runs");
+  await chrome.closePages();
+  // Keep the page receiving the click active: press waits for animation
+  // frames, which Chrome can suspend after another target opens.
+  const older = await open(pages.history);
+  assert.deepEqual([(await barsOf(older.cdp, "#compare")).values, await larger(older.cdp)], [values(ALL), true]);
   // The same bar in an opened run, where a part with nothing in it is a measured zero and still has its name.
   const r = paged(SORTED).find((x) => isMeasured(x) && x.savings.post_launch_ms > 0 && x.savings.planner_ms === 0);
   await press(older.cdp, `#rows tr.run[data-key="${keyOf(r)}"] .toggle`);
@@ -3695,6 +3700,7 @@ test("Saved is a bar of its own, as tall as Full and Ran, from the end of one to
   assert.ok(Math.abs(small.saved[0].height - small.ran.height) <= 0.5);
   assert.deepEqual(small.names.map((n) => [n.name, n.time]), [["Commands stooped", small.names[0].time], ["Jobs not launched", "0 s"]]);
   assert.deepEqual([small.names[0].ms, small.values], [r.savings.post_launch_ms, [r.comparison.without_ms, r.comparison.with_ms, r.savings.realized_ms]]);
+  await chrome.closePages();
   // Nothing saved draws no part and names none, and its value is a measured zero.
   const zero = await open(pages.zeroAlone);
   assert.deepEqual(await run(zero.cdp, () => [document.querySelectorAll("#compare .gain, #compare .parts").length, document.querySelector("#compare .sv .pval").textContent]), [0, "0 s"]);
