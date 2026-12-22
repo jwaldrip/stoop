@@ -19,6 +19,7 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/identity"
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
 	"github.com/jwaldrip/stoop/collector/internal/reportentry"
+	"github.com/jwaldrip/stoop/collector/internal/totals"
 )
 
 type verifier interface {
@@ -33,6 +34,7 @@ type Handler struct {
 	ClientID                       string
 	Owners                         map[string]struct{}
 	Repositories                   map[string]string // repository ID to owner ID
+	metrics                        *metricsReader
 	mu                             sync.Mutex
 	limits                         map[string]window
 }
@@ -157,7 +159,11 @@ func (h *Handler) entry(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusSeeOther)
 		return
 	}
-	reportentry.Serve(w, true)
+	var data *totals.Response
+	if h.metrics != nil {
+		data = h.metrics.publicTotals(r.Context())
+	}
+	reportentry.ServeTotals(w, data)
 }
 
 var errPublicViewBudget = errors.New("anonymous report request budget exhausted")
@@ -596,6 +602,7 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 	var next string
 	var labelMap map[string]labels
 	var report *reportView
+	var badgeResult <-chan badgeRead
 	if id != 0 {
 		record, e := h.Store.Get(r.Context(), repo, id, attempt)
 		if e != nil {
@@ -666,6 +673,13 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 				return
 			}
 			report = &reportView{Schema: "stoop.hosted.history/2", Repo: name, Mode: repo.Mode, Query: query}
+			if !isJSON && h.metrics != nil {
+				if enrich {
+					ch := make(chan badgeRead, 1)
+					badgeResult = ch
+					go func() { ch <- h.metrics.repositoryBadge(r.Context(), repo.ID) }()
+				}
+			}
 		}
 		recent := make(map[historyIdentity]githubRun, len(first.Runs))
 		for _, run := range first.Runs {
@@ -717,6 +731,18 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 	var data any
 	if report != nil {
 		report.Rows = rows
+		if !isJSON && h.metrics != nil {
+			live := false
+			report.Summary.BadgeLive = &live
+		}
+		if badgeResult != nil {
+			result := <-badgeResult
+			if result.ok {
+				live := true
+				report.Summary.BadgeLive = &live
+				report.Summary.BadgeSnapshot = result.snapshot
+			}
+		}
 		data = *report
 	} else {
 		legacy := historyData{Schema: "stoop.hosted.history/1", Repo: name, Mode: repo.Mode, Rows: rows}

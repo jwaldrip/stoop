@@ -1,0 +1,174 @@
+
+/* The totals over every repository. These rules follow the chooser's own in one element, so the bar, the
+   form and the plate are its. One drawing carries the page: the ledge, as long as the time stooped checks
+   saved, blue as far as the net and pale where Stoop's own time comes off. The headline stands on it, the
+   city hangs under it with the estimate over its lights, and each share stands on a bar in the same two
+   tones: blue is what Stoop saved or left out, pale is the rest. */
+:root {
+  --post: #5b81a3;
+  --ran: #b9c8d6;
+  --gap: #7d8d9c;
+  --pad: max(var(--gut), calc((100% - 1240px) / 2 + var(--gut)));
+}
+@media (prefers-color-scheme: dark) { :root { --post: #7ea3c3; --ran: #384957; --gap: #8a9bab; } }
+
+.entry-bar, .foot { padding-inline: var(--pad); }
+.vh { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+#report-entry.all { display: block; max-width: none; }
+.sheet {
+  display: grid; align-content: start;
+  grid-template-columns: [page] var(--pad) [text] minmax(0, 1fr) [end] var(--pad) [edge];
+  grid-template-rows: repeat(5, auto) 12rem auto;
+}
+.sheet > * { grid-column: text / end; }
+.sheet > .ledge, .sheet > .entry-art, .sheet > .power { grid-column: page / edge; }
+.sheet h2 { margin: 0; font: 600 1.5rem/1.15 var(--display); text-wrap: balance; }
+.sheet p { margin: 0; }
+.sheet .note { color: var(--soft); font-size: 0.875rem; line-height: 1.5; }
+.entry sub { font-size: 0.72em; line-height: 0; vertical-align: -0.2em; }
+
+/* The headline. Each class says how many digits it has, so the figure fills its column and never leaves
+   it, whichever of the serifs the reader has. The sliver under it keeps the feet of the digits clear of
+   the ledge; a comma hangs lower, so it stands on its tail. */
+.net { container-type: inline-size; margin: 0; padding-top: clamp(1.75rem, 4.4vw, 3.5rem); font: 600 1rem/1 var(--display); }
+.said { display: block; font-size: clamp(1.5rem, 2.5vw, 2.15rem); line-height: 1.12; text-wrap: balance; }
+.fig {
+  --digit: 0.64;
+  display: block; margin-top: clamp(1.1rem, 2vw, 1.8rem); padding-bottom: max(0.036em, 4px); white-space: nowrap;
+  font-size: min(12rem, calc(100cqi / (var(--digits, 9) * var(--digit) + var(--comma, 0) * 0.3 + 0.78)));
+  line-height: 0.8; letter-spacing: -0.015em; word-spacing: -0.09em; font-variant-numeric: lining-nums; text-box: trim-both cap alphabetic;
+}
+.u { font-size: 0.44em; letter-spacing: 0; margin-left: 0.04em; }
+.d1 { --digits: 1; }
+.d2 { --digits: 2; }
+.d3 { --digits: 3; }
+.d4 { --digits: 4; }
+.d5 { --digits: 5; }
+.d6 { --digits: 6; }
+.d7 { --digits: 7; }
+.d8 { --digits: 8; }
+.comma { --comma: 1; padding-bottom: 0.19em; }
+.none .fig { font-size: clamp(2.6rem, 6.4vw, 5.6rem); line-height: 1; word-spacing: 0; white-space: normal; text-box: none; padding-bottom: 0.12em; }
+
+.ledge svg, .bar { display: block; }
+.ledge, .bar { background: var(--ran); box-shadow: inset 0 0 0 1px var(--gap); }
+.ledge { position: relative; z-index: 1; height: clamp(2.5rem, 4.6vw, 4.25rem); box-shadow: inset 0 0 0 1px var(--gap), 0 1.1rem 1.6rem -1rem rgb(10 13 16 / 0.6); }
+.ledge::after { content: ""; position: absolute; inset: auto 0 0; height: 4px; background: rgb(10 13 16 / 0.2); }
+.ledge rect, .bar rect { fill: var(--post); }
+.ledge .seam, .bar .seam { fill: var(--ink); }
+.ledge > span { position: absolute; inset: 0 auto 0 var(--pad); display: flex; align-items: center; color: #0a0d10; font-size: 1.0625rem; font-weight: 600; }
+.ledge svg svg { display: none; }
+.ledge text { fill: var(--ink); font-size: 0.9375rem; font-variant-numeric: tabular-nums; }
+.ledge tspan:first-child { font-weight: 600; }
+.ledge .beside text { fill: #0a0d10; }
+.ledge line { stroke: #0a0d10; stroke-width: 2; }
+/* With no net, Stoop's own time is the longer: the ledge is as long as that and stops where it does, and
+   what stooped checks saved lies along the top of it, from one zero. The part that runs past is the heavier.
+   Both carry their names in the text column, so the figures need no key; a blue too short for its own has it
+   follow. How much more goes at the far end, or wraps out of sight when there is no room. The ledge ends
+   with the text, so its share of the window is not the page's, and the text column is worked out from that. */
+.sheet > .loss { grid-column-end: end; }
+.loss {
+  --pad: max(var(--gut), calc(100% - 1240px + 2 * var(--gut)));
+  height: clamp(4.25rem, 6vw, 5.4rem); background: none; box-shadow: 0 1.1rem 1.6rem -1rem rgb(10 13 16 / 0.6);
+}
+.loss .own { fill: var(--ran); }
+.loss .over { fill: var(--rule); }
+.loss::after { content: none; }
+.names { position: absolute; inset: 0; display: grid; grid-template-rows: 1fr 1fr; gap: 4%; align-items: center; font-size: 0.9375rem; line-height: 1.5; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.names p { display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: 1.5rem; height: 1.5em; padding: 0 0.9rem 0 var(--pad); overflow: hidden; }
+.names .on { color: #0a0d10; }
+.names .after { flex-wrap: nowrap; justify-content: flex-start; column-gap: 0.75rem; padding: 0; overflow: visible; }
+.after svg { flex: none; min-width: calc(var(--pad) - 0.75rem); }
+.names b { font-weight: 600; }
+.none ~ .reading dt::before { display: none; }
+@media (max-width: 760px) { .names .long { display: none; } }
+@media (max-width: 380px) { .names { font-size: 0.875rem; } }
+/* With no jobs there is nothing to draw: a line for the plate to hang from. */
+.bare { height: 2px; background: var(--rule); box-shadow: none; }
+.bare::after { content: none; }
+
+/* The same three lengths in figures, each keyed by the piece of ledge it is. */
+.reading { padding: 1.5rem 0 1.7rem; }
+.sum { display: grid; grid-template-columns: auto minmax(0, 1fr); margin: 0 0 1.3rem; }
+.sum > div { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; align-items: center; padding: 0.22rem 0; }
+.sum dt { order: 1; display: flex; align-items: center; gap: 0.65rem; padding-left: 1rem; line-height: 1.3; }
+.sum dt::before { content: ""; flex: none; width: 1.9rem; height: 0.7rem; background: var(--ran); box-shadow: inset 0 0 0 1px var(--gap); }
+.sum .whole dt::before { background: linear-gradient(90deg, var(--post) 65%, var(--ran) 0); box-shadow: none; }
+.sum .left dt::before { background: var(--post); box-shadow: none; }
+.sum dd { margin: 0; text-align: right; white-space: nowrap; font-size: 1.1875rem; font-weight: 500; font-variant-numeric: tabular-nums; }
+.sum .own dd::before { content: "\2212\2009"; }
+.sum .left { margin-top: 0.2rem; padding-top: 0.42rem; border-top: 1px solid var(--rule); }
+.sum .left dd::before { content: "=\2009"; }
+.none ~ .reading .left dd::before { content: "=\2002"; }
+.sum .left dt, .sum .left dd { font-weight: 600; }
+.covers { color: var(--soft); font-size: 0.9375rem; line-height: 1.5; }
+.covers p + p { margin-top: 0.45rem; }
+.covers .since { color: var(--ink); font-size: 1rem; }
+.covers b { font-weight: 600; }
+
+.sheet > .entry-nav { display: grid; gap: 0.85rem; align-self: auto; max-width: none; padding: 1.4rem 0 1.9rem; border-top: 1px solid var(--line); }
+.sheet .entry-nav form { margin: 0; padding: 0; border: 0; }
+.sheet .entry-nav p { order: 1; max-width: none; font-size: 0.875rem; line-height: 1.5; }
+
+.work { padding: 1.5rem 0 2.2rem; border-top: 1px solid var(--line); }
+.work ul { margin: 0; padding: 0; list-style: none; }
+.work li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.5rem 1rem; padding-top: 1.7rem; }
+.share, .bar, .work li .note { grid-column: 1 / -1; }
+.share { font-size: 1.0625rem; line-height: 1.15; }
+.share b { margin-right: 0.3rem; font: 600 clamp(2.6rem, 3.6vw, 3.25rem)/0.8 var(--display); font-variant-numeric: lining-nums; }
+.bar { margin-top: 0.15rem; }
+.out, .ran { font-size: 0.9375rem; font-variant-numeric: tabular-nums; }
+.out { font-weight: 500; }
+.ran { white-space: nowrap; color: var(--soft); }
+.work > .note { padding-top: 1.2rem; }
+
+/* The estimate, over the foot of the plate. The shade is on the words, so it is as tall as they are. */
+.sheet > .entry-art { grid-row: 6 / span 2; order: 0; min-height: 0; aspect-ratio: auto; }
+.power {
+  grid-row: 7; position: relative; padding: 5rem var(--pad) 1.8rem; color: #dde4ea;
+  background: linear-gradient(to top, rgb(12 17 22 / 0.93), rgb(12 17 22 / 0.86) calc(100% - 5.5rem), rgb(12 17 22 / 0));
+}
+.power h2 { color: #f3f6f8; }
+.sheet .power .note { color: #b4c0cb; }
+.comes { font-size: 1.125rem; line-height: 1.5; }
+.sheet .comes { margin: 0.65rem 0 0.75rem; }
+.comes b { color: #f3f6f8; font-weight: 600; white-space: nowrap; }
+.foot { display: flex; flex-wrap: wrap; gap: 0.4rem 1.5rem; justify-content: space-between; padding-block: 1.1rem 1.4rem; border-top: 1px solid var(--line); color: var(--soft); font-size: 0.875rem; }
+.foot p { display: flex; flex-wrap: wrap; gap: 0.2rem 1.1rem; margin: 0; }
+.entry-nav .gone { padding: 0.65rem 0.9rem; border: 1px solid var(--line); border-left: 3px solid var(--gap); background: var(--sheet); color: var(--ink); }
+
+@media (min-width: 960px) {
+  .sheet {
+    --in: clamp(1.75rem, 3.6vw, 3.25rem);
+    grid-template-columns: [page] var(--pad) [text] minmax(0, 5fr) [five] minmax(0, 2fr) [seven] minmax(0, 5fr) [end] var(--pad) [edge];
+    grid-template-rows: auto auto auto 1fr auto;
+  }
+  /* The gutter beside it takes up the slack of the widest digits. */
+  .fig { --digit: 0.58; }
+  .sheet > .net { grid-area: 1 / text / auto / seven; align-self: end; }
+  .sheet > .entry-nav { grid-area: 1 / seven / auto / end; align-self: end; padding: 2.5rem 0 1.5rem var(--in); border: 0; }
+  .sheet > .ledge { grid-area: 2 / page / auto / edge; }
+  .sheet > .loss { grid-column-end: end; }
+  .ledge svg svg { display: block; }
+  .names { font-size: 1.0625rem; }
+  .comes { font-size: 1.25rem; }
+  .sheet > .entry-art { grid-area: 3 / page / span 3 / five; }
+  .sheet > .reading { grid-area: 3 / five / auto / end; padding-left: var(--in); }
+  .sheet > .work { grid-area: 4 / five / span 2 / end; margin-left: var(--in); }
+  .sheet > .power { grid-area: 5 / page / auto / five; padding-right: var(--in); }
+}
+
+/* The tones are the drawing, so they stay when the reader's own colours replace the page's. */
+@media (forced-colors: active) { .ledge, .bar, .sum dt::before { forced-color-adjust: none; } }
+
+/* On paper: the figures and their bars, without the plate or the way to another report. */
+@media print {
+  .entry-bar, .foot { padding-inline: 0; }
+  .sheet { display: block; }
+  .sheet > .entry-nav { display: none; }
+  .ledge, .bar, .sum dt::before { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+  .work { break-inside: avoid; }
+  .power { padding: 1.2rem 0 0; border-top: 1px solid #000; background: none; }
+  .power, .power h2, .comes b, .covers, .covers .since, .ran, .foot, .sheet .note, .sheet .power .note { color: #000; }
+}

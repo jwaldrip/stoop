@@ -1,0 +1,65 @@
+{{with .}}<main id="report-entry" class="all">
+<article class="sheet">
+<h1 class="net{{if .None}} none{{end}}"><span class="said">{{.Said}}</span>
+{{if .None}}<span class="fig">{{.None}}</span>{{else}}<span class="fig {{.Fit}}" aria-hidden="true">{{range $i, $part := .Net}}{{if $i}} {{end}}{{$part.N}}<span class="u">{{$part.Unit}}</span>{{end}}</span><span class="vh">{{.NetLong}}</span>{{end}}</h1>
+{{if .Loss}}<div class="ledge loss" aria-hidden="true"><svg width="100%" height="100%" focusable="false"><rect width="{{.Loss.Saved}}" height="48%"/><rect class="seam" x="{{.Loss.Saved}}" width="2" height="48%" transform="translate(-2)"/>
+<rect class="own" y="52%" width="{{.Loss.Own}}" height="48%"/>{{if .Loss.More}}<rect class="over" x="{{.Loss.Saved}}" y="52%" width="100%" height="48%"/><rect class="seam" x="{{.Loss.Saved}}" y="100%" width="100%" height="4" transform="translate(0 -4)"/>{{end}}<rect class="seam" x="{{.Loss.Own}}" y="52%" width="2" height="48%" transform="translate(-2)"/></svg>
+<div class="names">
+{{if .Loss.After}}<p class="after"><svg width="{{.Loss.Saved}}" height="1" focusable="false"></svg>{{else}}<p class="on">{{end}}<span><b>{{.Sum.Saved}}</b> saved<span class="long"> by stooped checks</span></span></p>
+<p><span><b>{{.Sum.Own}}</b><span class="long"> Stoop’s own</span> overhead</span>{{with .Loss.More}} <span><b>{{.}}</b> more<span class="long"> than was saved</span></span>{{end}}</p>
+</div></div>
+{{else}}<div class="ledge{{if .None}} bare{{end}}" aria-hidden="true"><svg width="100%" height="100%" focusable="false">{{if .Kept}}<rect width="{{.Kept}}" height="100%"/><rect class="seam" x="{{.Kept}}" width="2" height="100%"/>
+{{if eq .NameOwn "inside"}}<svg x="{{.Kept}}"><text y="50%"><tspan x="18" dy="-0.3em">{{.Sum.Own}}</tspan><tspan x="18" dy="1.3em">Stoop’s own overhead</tspan></text></svg>
+{{else if .NameOwn}}<svg class="beside" x="{{.Kept}}" overflow="visible"><text y="50%" text-anchor="end"><tspan x="-30" dy="-0.3em">{{.Sum.Own}}</tspan><tspan x="-30" dy="1.3em">Stoop’s own overhead</tspan></text><line x1="-22" x2="8" y1="50%" y2="50%"/></svg>
+{{end}}{{end}}</svg>{{if .NameNet}}<span>net</span>{{end}}</div>
+{{end}}<div class="reading">
+{{with .Sum}}<dl class="sum">
+<div class="whole"><dt>saved by stooped checks</dt><dd>{{.Saved}}</dd></div>
+<div class="own"><dt>Stoop’s own overhead</dt><dd>{{.Own}}</dd></div>
+<div class="left"><dt>net</dt><dd>{{.Net}}</dd></div>
+</dl>
+{{end}}<div class="covers">
+<p>{{with .From}}{{.}} {{end}}Read {{.Read}}.</p>
+{{with .Since}}<p class="since">{{if .Same}}Counting began on {{.Launch}}, so this is also the total since launch.{{else}}<b>Since launch on {{.Launch}}: {{.Net}}</b>, from {{.Jobs}} and {{.Checks}}, {{.OfChecks}} of them stooped.{{end}} {{with $.Gaps}}{{.}}{{else}}Every day since then is counted.{{end}}</p>
+{{end}}{{with .Untimed}}<p>{{.}}</p>
+{{end}}</div>
+</div>
+<div class="entry-nav">
+<h2>Open a CI report</h2>
+__ENTRY_LOOKUP__
+</div>
+{{if or .Rows .Unmeasured}}<div class="work">
+<h2>What ran, and what Stoop left out</h2>
+{{with .Rows}}<ul>
+{{range .}}<li>
+<p class="share"><b>{{.Share}}</b> {{.Of}}</p>
+<svg class="bar" width="100%" height="14" aria-hidden="true" focusable="false"><rect width="{{.Width}}" height="100%"/><rect class="seam" x="{{.Width}}" width="2" height="100%"/></svg>
+<p class="out">{{.Out}}</p>
+<p class="ran">{{.Ran}}</p>
+{{with .Note}}<p class="note">{{.}}</p>
+{{end}}</li>
+{{end}}</ul>
+{{end}}{{with .Unmeasured}}<p class="note">{{.}}</p>
+{{end}}</div>
+{{end}}__ENTRY_PLATE__
+<div class="power">
+<h2>Estimated electricity and emissions</h2>
+{{with .Estimate}}<p class="comes">The net time comes to <b>{{.Electricity}}</b> of electricity and <b>{{.Emissions}} CO<sub>2</sub>e</b>. That is roughly the tailpipe emissions of driving <b>{{.Miles}}</b> in a typical car.</p>
+<p class="note">Modeled, not metered. Each net hour counts as a 2-vCPU Linux runner at half load (__ENTRY_WATTS__ W), each kWh as __ENTRY_GRID__ g CO<sub>2</sub>e and each mile as about __ENTRY_CAR__ g of CO<sub>2</sub>, the US EPA’s figure for a typical passenger vehicle. Actual power and emissions vary by runner, workload and location.</p>
+{{else}}<p class="note">With no net time saved, there is nothing to estimate.</p>
+{{end}}</div>
+</article>
+</main>
+<footer class="foot">
+<p>Jobs report their own timings. GitHub verifies the sender, not the measurements.</p>
+<p><a href="https://stoop.build/#totals">How the totals are counted</a> <a href="https://stoop.build/docs/privacy.html">What is collected</a></p>
+</footer>
+{{else}}<main id="report-entry">
+<div class="entry-nav">
+<h1>Open a CI report</h1>
+<p class="gone">The totals across all repositories are unavailable right now. You can still open a repository’s report.</p>
+__ENTRY_LOOKUP__
+</div>
+__ENTRY_PLATE__
+</main>
+{{end}}
