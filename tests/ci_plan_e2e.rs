@@ -314,7 +314,15 @@ fn plan_reach(stderr: &str, report: &Value) -> Option<Value> {
         assert_eq!(count(row, "reached"), reached);
         assert_eq!(count(row, "eligible"), reached + stopped);
     }
+    let first = &reach["first_pass"];
     let second = &reach["second_pass"];
+    assert_eq!(
+        count(first, "legs"),
+        count(&reach["legs"], "reached") + count(second, "unreached")
+    );
+    let commands = &reach["commands"];
+    assert!((count(commands, "reached")..=count(commands, "eligible"))
+        .contains(&count(first, "commands")));
     assert!(count(second, "legs") <= count(&reach["legs"], "eligible"));
     assert!(count(second, "unreached") <= count(second, "legs"));
     assert!(
@@ -1868,6 +1876,9 @@ jobs:
         with:
           scope: test
           matrix: ${{{{ toJSON(matrix.leg.id) }}}}
+      - name: Read the container ID
+        shell: bash
+        run: docker inspect -f '{{{{.State.Pid}}}}' emulator
       - name: Check input
         shell: stoop sh {{0}}
         run: |
@@ -2834,6 +2845,7 @@ exec cat "$HOME/$name"
             &[&before_stop],
         );
         assert_eq!(reach["second_pass"], json!({"legs":1,"unreached":1}));
+        assert_eq!(reach["first_pass"], json!({"legs":16,"commands":16}));
         assert_eq!(reach["legs"]["unreached"]["service"], legs.len() - 15);
 
         fs::write(
@@ -2906,6 +2918,7 @@ exec cat "$HOME/$name"
             assert_eq!(reach["github"]["used"], cap);
             assert_eq!(reach["github"]["cap"], cap);
             assert_eq!(reach["second_pass"], json!({"legs":7,"unreached":5}));
+            assert_eq!(reach["first_pass"], json!({"legs":24,"commands":24}));
             assert_eq!(managed_state.lock().unwrap().blob_reads, 16);
             for i in [0, 1, 5, 6, 7] {
                 assert_eq!(

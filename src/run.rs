@@ -12162,6 +12162,10 @@ mod reason_override_tests {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/descriptors.rs"]
+mod test_descriptors;
+
+#[cfg(test)]
 mod launch_state_tests {
     use super::*;
 
@@ -12169,7 +12173,10 @@ mod launch_state_tests {
         if std::env::var_os("STOOP_LAUNCH_STATE_TEST_CHILD").is_some() {
             return false;
         }
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        // Cargo's jobserver pipes are not inputs to the command under test.
+        test_descriptors::isolate(&mut command);
+        let child = command
             .args(["--exact", name, "--nocapture"])
             .env("STOOP_LAUNCH_STATE_TEST_CHILD", "1")
             .output()
@@ -13062,6 +13069,8 @@ mod discovery_scan_tests {
             remote: None,
         };
         assert!(crate::outputs_relay::Client::peer().is_some());
+        crate::overlay::launch::peer_stop_inputs().expect("isolated test descriptors");
+        assert!(peer::race::Race::eligible(&cx));
         let result = lookup_until(&cx, &key(), 5).unwrap();
         assert!(
             result.why.contains("read 16 of 17 shared recordings"),

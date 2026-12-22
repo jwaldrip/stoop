@@ -892,21 +892,22 @@ fn valid_setup_action_ref(kind: &str, reference: &str) -> bool {
         || (reference.len() == 40 && reference.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+// Only `${{` opens an Actions expression. Other braces in shell text,
+// including a tool's own templates, are literal.
+fn setup_literal_tail(mut text: &str) -> Option<&str> {
+    while let Some((_, rest)) = text.split_once("${{") {
+        let (expr, tail) = rest.split_once("}}")?;
+        if !safe_setup_expression(expr) {
+            return None;
+        }
+        text = tail;
+    }
+    Some(text)
+}
+
 fn setup_value_safe(value: &Value) -> bool {
     match value {
-        Value::String(s) => {
-            let mut remaining = s.as_str();
-            while let Some((_, rest)) = remaining.split_once("${{") {
-                let Some((expr, tail)) = rest.split_once("}}") else {
-                    return false;
-                };
-                if !safe_setup_expression(expr) {
-                    return false;
-                }
-                remaining = tail;
-            }
-            !remaining.contains("}}")
-        }
+        Value::String(s) => setup_literal_tail(s).is_some(),
         Value::Array(a) => a.iter().all(setup_value_safe),
         Value::Object(m) => m.values().all(setup_value_safe),
         _ => true,
@@ -930,7 +931,7 @@ fn setup_condition_false(condition: &Value, leg: &Value) -> bool {
     } else {
         (false, expr)
     };
-    if expr.contains(['&', '|', '(', ')', '[', ']']) {
+    if expr.contains(['&', '|', '(', ')', '[', ']', '{', '}']) {
         return false;
     }
     let (path, comparison) = if let Some((left, right)) = expr.split_once(" == ") {
@@ -1093,11 +1094,13 @@ fn neutral_steps(
         } else {
             setup_value_safe(step)
         };
+        // A condition is itself an expression, not a shell template.
         if !optional_lookup
             && (!values_safe
-                || step["if"]
-                    .as_str()
-                    .is_some_and(|s| !safe_setup_expression(s)))
+                || step["if"].as_str().is_some_and(|s| {
+                    !safe_setup_expression(s)
+                        || setup_literal_tail(s).is_none_or(|tail| tail.contains("}}"))
+                }))
         {
             for leg in legs.iter_mut() {
                 if !setup_condition_false(&step["if"], &leg.value) {
@@ -1849,6 +1852,32 @@ mod tests {
     }
 
     #[test]
+    fn tool_templates_are_literal_but_embedded_actions_expressions_are_checked() {
+        for text in [
+            "docker inspect -f '{{.State.Pid}}' emulator",
+            r#"echo '{"a":{"b":1}}'"#,
+            "{{.A}} ${{ matrix.leg.id }} {{.B}}",
+            r#"{{index . "${{ matrix.leg.id }}"}}"#,
+        ] {
+            assert!(setup_value_safe(&json!(text)), "{text}");
+        }
+        for text in [
+            "{{.A}} ${{ github.ref }}",
+            "${{ github.ref }} {{.A}}",
+            "{{index . '${{ needs.build.outputs.ref }}'}}",
+            "${{ 'a }} b' }}",
+            "${{ format('{{0}}', matrix.leg.id) }}",
+            "{{.A}} ${{ matrix.leg.id }",
+        ] {
+            assert!(!setup_value_safe(&json!(text)), "{text}");
+        }
+        assert!(!setup_condition_false(
+            &json!("${{ matrix.a }} ${{ matrix.b }}"),
+            &json!({"a":false, "b":true})
+        ));
+    }
+
+    #[test]
     fn dynamic_legs_keep_individual_reasons_and_context() {
         let text = r#"
 on: pull_request
@@ -2190,6 +2219,30 @@ jobs:
                 .unwrap()
                 .reason
                 .is_some()
+        );
+        for (setup, refused) in [
+            ("docker inspect -f '{{.State.Pid}}' emulator", false),
+            ("echo '${{ github.ref }}' '{{.State.Pid}}'", true),
+        ] {
+            let variant = text.replace("run: echo setup", &format!("run: {setup}"));
+            let w = crate::gha::workflow::parse(".github/workflows/test.yml", &variant).unwrap();
+            let entries =
+                planning_inventory(&w, "planner", &supplied, None, &runners, &neutral).unwrap();
+            let unit = entries.iter().find(|entry| entry.id == "unit").unwrap();
+            assert_eq!(
+                unit.legs[0].unresolved.as_deref(),
+                refused.then_some("setup depends on run context")
+            );
+            assert!(unit.legs[4].unresolved.is_none());
+        }
+        let extra = text.replace("if: ${{ matrix.leg.setup }}", "if: ${{ always() }} }}");
+        let w = crate::gha::workflow::parse(".github/workflows/test.yml", &extra).unwrap();
+        let entries =
+            planning_inventory(&w, "planner", &supplied, None, &runners, &neutral).unwrap();
+        let unit = entries.iter().find(|entry| entry.id == "unit").unwrap();
+        assert_eq!(
+            unit.legs[0].unresolved.as_deref(),
+            Some("setup depends on run context")
         );
         let scoped_setup = text.replace("        shell: bash\n        run: echo setup",
             "        shell: bash\n        env:\n          BASE: ${{ github.ref }}\n        run: echo setup");

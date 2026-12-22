@@ -651,8 +651,15 @@ impl Counts {
     }
 }
 
+#[derive(Default, serde::Serialize)]
+struct FirstPass {
+    legs: usize,
+    commands: usize,
+}
+
 #[derive(Default)]
 struct Reach {
+    first_pass: FirstPass,
     legs: Counts,
     commands: Counts,
     local: Duration,
@@ -696,6 +703,7 @@ impl Reach {
         };
         let mut line = json!({
             "legs":counts(legs), "commands":counts(commands), "keys":Lookup::default().reach(),
+            "first_pass":FirstPass::default(),
             "second_pass":{"legs":0,"unreached":0},
             "revalidation":{"legs":0,"kept":0,"stopped":0,"vetoed":0,"omitted_commands":0},
         });
@@ -714,12 +722,19 @@ impl Reach {
     ) -> Option<Decision> {
         let reached = self.legs.reached;
         self.legs.record(1, &gate, &decision);
+        let settled = self.legs.reached != reached;
+        let commands = visit.leg.commands.len();
+        // Each leg settles once. Looking for an older source means the first
+        // pass finished, even when its continuation ran out of requests.
+        if older || settled {
+            self.first_pass.legs += 1;
+            self.first_pass.commands += commands;
+        }
         if older {
             self.older += 1;
-            self.older_unreached += usize::from(self.legs.reached == reached);
+            self.older_unreached += usize::from(!settled);
         }
-        self.commands
-            .record(visit.leg.commands.len(), &gate, &decision);
+        self.commands.record(commands, &gate, &decision);
         Some(decision)
     }
 }
@@ -2538,6 +2553,7 @@ fn execute(o: &Options) -> Result<Plan, String> {
         let counts = &plan.report["pass_lookup"];
         plan.reach = Some(json!({
             "legs":reach.legs, "commands":reach.commands,
+            "first_pass":reach.first_pass,
             "second_pass":{"legs":reach.older,"unreached":reach.older_unreached},
             "keys":sources.lookup.reach(), "github":sources.github.usage(reach.unused),
             "service":{"index_requests":counts["discovery_requests"],"index_pages":counts["discovery_pages"],"blobs":line.blob_gets},
@@ -3169,9 +3185,31 @@ jobs:
         assert_eq!(line["commands"]["eligible"], 5);
         assert_eq!(line["commands"]["unreached"]["github_requests"], 5);
         assert_eq!(line["commands"]["reached"], 0);
+        assert_eq!(line["first_pass"], json!({"legs":0,"commands":0}));
         assert!(line.get("github").is_none());
         let line = Reach::no_history(&entries, "unavailable", Instant::now(), None);
         assert_eq!(line["legs"]["unreached"]["wall"], 4);
+    }
+
+    #[test]
+    fn an_unfinished_older_search_keeps_the_whole_legs_first_pass() {
+        let mut entries = inventory();
+        for leg in &mut entries[0].legs[..2] {
+            leg.commands.push("another".into());
+        }
+        let mut reach = Reach::default();
+        for visit in managed_order(&entries, &[]) {
+            let reason = if visit.index < 2 {
+                "GitHub request budget exhausted"
+            } else {
+                "input-changed"
+            };
+            let _ = reach.record(&visit, Gate::Proof, Err(reason.into()), visit.index == 0);
+        }
+        assert_eq!(reach.commands.eligible, 7);
+        assert_eq!(reach.commands.reached, 3);
+        assert_eq!(reach.first_pass.legs, 4);
+        assert_eq!(reach.first_pass.commands, 5);
     }
 
     #[test]

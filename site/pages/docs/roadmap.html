@@ -20,6 +20,7 @@
 <ul>
   <li>On Linux, commands eligible for an early exit can start while Stoop checks older recordings. A new pass gets priority. Stoop checks it again before using it.</li>
   <li>Stoop stops reading a recording's files at the first difference. The GitHub planner avoids looking up older recordings with the same list of files when that list requires a check on disk.</li>
+  <li>The planner recognizes literal template braces in setup commands. Its log distinguishes jobs that never got a first check from jobs where the search for an older pass stopped early.</li>
 </ul>
 
 <h2 id="release-0-21-22">Released in 0.21.22</h2>
