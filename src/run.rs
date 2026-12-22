@@ -2029,6 +2029,7 @@ pub(crate) struct Report {
     pub(crate) reason_code: &'static str,
     pub(crate) origin: Option<crate::pass::Origin>,
     pub(crate) queued_instance: Option<String>,
+    pub(crate) replayed: Option<String>,
     pub(crate) queue_failed: bool,
     pub(crate) contested: bool,
 }
@@ -2059,6 +2060,7 @@ struct Runtime {
     matched: Option<u64>,
     matched_signature: Option<String>,
     matched_shared_hash: Option<String>,
+    replayed_log: bool,
     failure_signature: Option<String>,
     hook_mode: bool,
     pass_unauthenticated: bool,
@@ -2759,7 +2761,28 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
             runtime.matched_shared_hash.as_deref(),
             crate::pass::Client::configured(),
         ) {
-            let _ = client.record_use(&outcome.key, signature, hash);
+            let eligible = runtime.replayed_log
+                && !always
+                && !full
+                && env_switch("GITHUB_ACTIONS", true)
+                && outcome.key.strip_prefix("sh-").is_some_and(|hex| {
+                    hex.len() == 20
+                        && hex
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                });
+            if eligible {
+                if matches!(
+                    client.record_replay(&outcome.key, signature, hash),
+                    Ok(true)
+                ) {
+                    if let How::Skipped { proof, .. } = &outcome.how {
+                        runtime.report.replayed = Some(proof.clone());
+                    }
+                }
+            } else {
+                let _ = client.record_use(&outcome.key, signature, hash);
+            }
         }
     }
     if runtime.launched || matches!(runtime.report.decision, Some(Decision::Skipped)) {
@@ -4428,6 +4451,21 @@ impl LookupControl {
 
 // The proof digest deliberately excludes the replay log. An unavailable
 // recording must not disqualify another run of the same inputs with a live log.
+// The p-digest excludes the log, so it cannot identify the exact hosted blob.
+fn shared_source_id(proof: &Proof) -> String {
+    blake3::hash(&serde_json::to_vec(proof).expect("proof serializes"))
+        .to_hex()
+        .to_string()
+}
+
+fn discard_shared_proofs(
+    proofs: &mut Vec<Proof>,
+    shared_origins: &mut HashMap<String, SharedSource>,
+) {
+    proofs.retain(|proof| !shared_origins.contains_key(&shared_source_id(proof)));
+    shared_origins.clear();
+}
+
 fn replay_id(proof: &Proof) -> (String, Option<String>) {
     (
         proof.digest(),
@@ -4930,7 +4968,11 @@ fn lookup_inner(
             let id = replay_id(proof);
             #[cfg(target_os = "linux")]
             {
-                if let Some(source) = result.shared_origins.get(&id.0).filter(|_| _retry_transfer) {
+                if let Some(source) = result
+                    .shared_origins
+                    .get(&shared_source_id(proof))
+                    .filter(|_| _retry_transfer)
+                {
                     replay_misses.push((proof.signature(key), source.proof_hash.clone()));
                 }
                 remember_scan();
@@ -4944,7 +4986,9 @@ fn lookup_inner(
             let log = log_candidate(
                 cx,
                 &proof,
-                result.shared_origins.contains_key(&proof.digest()),
+                result
+                    .shared_origins
+                    .contains_key(&shared_source_id(&proof)),
                 deadline,
             );
             match log {
@@ -4970,7 +5014,7 @@ fn lookup_inner(
             let plan = restore_candidate(cx, key, &proof, deadline);
             let missing = matches!(plan, Err(crate::outputs::RestoreError::MissingCas(_)));
             #[cfg(unix)]
-            let source = result.shared_origins.get(&proof.digest());
+            let source = result.shared_origins.get(&shared_source_id(&proof));
             #[cfg(unix)]
             let plan = match (plan, source) {
                 (Err(crate::outputs::RestoreError::MissingCas(_)), Some(source)) => (|| {
@@ -5037,7 +5081,7 @@ fn lookup_inner(
                 let proof = &result.lookup.proofs[index];
                 // Do not hold the restore-store lock across a service call or probe.
                 let restoring = result.lookup.restore.take().is_some();
-                let source = result.shared_origins.get(&proof.digest());
+                let source = result.shared_origins.get(&shared_source_id(proof));
                 let verified = (|| -> Result<(), String> {
                     if let Some(client) = crate::pass::Client::configured() {
                         if let Some((pathset, content)) = proof.shared_index() {
@@ -5149,7 +5193,7 @@ fn lookup_inner(
             if let Some(index) = result.lookup.hit_idx {
                 let proof = &result.lookup.proofs[index];
                 // Retain the exact blob we verified, not the local proof digest.
-                let source = result.shared_origins.remove(&proof.digest());
+                let source = result.shared_origins.remove(&shared_source_id(proof));
                 #[cfg(unix)]
                 {
                     scan_report.hit = source.is_some();
@@ -6603,7 +6647,7 @@ fn lookup_worker(
                     let source = if shared_origins.is_empty() {
                         None
                     } else {
-                        shared_origins.get(&p.digest())
+                        shared_origins.get(&shared_source_id(p))
                     };
                     if let Some((pathset, content)) = p.shared_index() {
                         let signature = p.signature(key);
@@ -6703,7 +6747,7 @@ fn lookup_worker(
                         // candidates have already failed this worker's checks.
                         start = proofs.len();
                         probe_now = None;
-                        shared_origins.insert(proof.digest(), source);
+                        shared_origins.insert(shared_source_id(&proof), source);
                         proofs.push(proof);
                         continue;
                     }
@@ -6784,8 +6828,7 @@ fn lookup_worker(
         }
         #[cfg(unix)]
         if !shared_origins.is_empty() {
-            proofs.retain(|proof| !shared_origins.contains_key(&proof.digest()));
-            shared_origins.clear();
+            discard_shared_proofs(&mut proofs, &mut shared_origins);
         }
         match merge_remote_proofs(key, &bytes, &mut proofs) {
             Ok(true) => {
@@ -7041,8 +7084,13 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     );
                 }
                 if !explain {
-                    if let Some(body) = log.take().filter(|body| !body.is_empty()) {
-                        if !o.quiet {
+                    let mut replayed_log = o.capture_log
+                        && hook.is_none()
+                        && p.log.as_ref().is_some_and(|record| {
+                            record.object.is_none() && record.validate().is_ok()
+                        });
+                    if let Some(body) = log.take() {
+                        if !body.is_empty() && !o.quiet {
                             eprintln!(
                                 "stoop: replaying the log recorded {}",
                                 ago(p.log.as_ref().map_or(p.created, |log| log.created))
@@ -7057,8 +7105,16 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                         .is_err()
                         {
                             RUNTIME.with(|runtime| runtime.borrow_mut().matched_shared_hash = None);
+                        } else {
+                            replayed_log = o.capture_log
+                                && hook.is_none()
+                                && p.log.as_ref().is_some_and(|record| {
+                                    record.validate().is_ok() && record.elided == 0
+                                })
+                                && body.elided_at.is_none();
                         }
                     }
+                    RUNTIME.with(|runtime| runtime.borrow_mut().replayed_log = replayed_log);
                 }
                 return Outcome {
                     status: 0,
@@ -10503,7 +10559,9 @@ mod tests {
             let candidate = crate::pass::Candidate {
                 pass,
                 pr_checkout: None,
+                recorded_checkout: None,
                 producers: Vec::new(),
+                reuses: Vec::new(),
                 pathset: crate::pass::PathsetRef {
                     id: pathset.id,
                     blob_hash: path_hash,
@@ -12797,7 +12855,9 @@ mod discovery_scan_tests {
                         contested_by: None,
                     },
                     pr_checkout: None,
+                    recorded_checkout: None,
                     producers: Vec::new(),
+                    reuses: Vec::new(),
                     pathset: crate::pass::PathsetRef {
                         id: pathset.id,
                         blob_hash,
@@ -14530,6 +14590,41 @@ mod log_lookup_tests {
         );
         assert_eq!(hit.hit_idx, Some(0), "{}", hit.why);
         assert!(hit.log.is_none());
+    }
+
+    #[test]
+    fn sync_fallback_discards_hosted_proofs_even_when_their_digest_matches_local() {
+        let work = Fixture::new("fallback-source-identity");
+        let local = work.proof(Some(crate::log::LogRef::empty(now())));
+        let mut hosted = local.clone();
+        hosted.log.as_mut().unwrap().object = Some("a".repeat(64));
+        assert_eq!(local.digest(), hosted.digest());
+        let mut proofs = vec![local.clone(), hosted.clone()];
+        let mut origins = HashMap::from([(
+            shared_source_id(&hosted),
+            SharedSource {
+                origin: crate::pass::Origin {
+                    run_id: "42".into(),
+                    run_attempt: 1,
+                },
+                proof_hash: "b".repeat(64),
+                output_packs: None,
+            },
+        )]);
+        discard_shared_proofs(&mut proofs, &mut origins);
+        assert_eq!(proofs.len(), 1);
+        assert_eq!(shared_source_id(&proofs[0]), shared_source_id(&local));
+        assert!(origins.is_empty());
+    }
+
+    #[test]
+    fn hosted_source_identity_includes_the_log_excluded_by_the_proof_digest() {
+        let work = Fixture::new("source-identity");
+        let first = work.proof(Some(crate::log::LogRef::empty(now())));
+        let mut second = first.clone();
+        second.log.as_mut().unwrap().object = Some("a".repeat(64));
+        assert_eq!(first.digest(), second.digest());
+        assert_ne!(shared_source_id(&first), shared_source_id(&second));
     }
 
     #[test]

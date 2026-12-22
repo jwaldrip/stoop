@@ -144,18 +144,22 @@ test("bad input resolves with an error object that names the valid choices, with
 
 test("following next_offset in the page rebuilds the long CI page exactly", async () => {
   const { cdp } = await openPage("docs/cli.html");
-  const parts = [];
-  let offset = 0;
-  for (let turn = 0; turn < 60; turn++) {
-    const out = await callTool(cdp, "read_page", { path: "docs/ci.md", offset });
-    parts.push(out.markdown);
-    assert.ok(serialised(out) <= LIMITS.output, "each window fits the budget");
-    if (!out.truncated) break;
-    assert.ok(Number.isInteger(out.next_offset), "a truncated window names where to continue");
-    offset = out.next_offset;
-  }
   const twin = readFileSync(join(SITE_DIR, "docs", "ci.md"), "utf8");
-  assert.equal(parts.join(""), twin.slice(twin.indexOf("\n\n") + 2));
+  const body = twin.slice(twin.indexOf("\n\n") + 2);
+  let offset = 0;
+  while (offset < body.length) {
+    const out = await callTool(cdp, "read_page", { path: "docs/ci.md", offset });
+    assert.ok(serialised(out) <= LIMITS.output, "each window fits the budget");
+    assert.equal(out.total_chars, body.length);
+    assert.equal(out.offset, offset);
+    assert.ok(out.markdown.length > 0, "each window advances");
+    const end = offset + out.markdown.length;
+    assert.equal(out.markdown, body.slice(offset, end));
+    assert.equal(out.truncated, end < body.length);
+    if (out.truncated) assert.equal(out.next_offset, end);
+    offset = end;
+  }
+  assert.equal(offset, body.length);
   cdp.close();
 });
 
