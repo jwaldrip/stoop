@@ -6,6 +6,7 @@
 <meta name="robots" content="noindex, nofollow">
 <meta name="color-scheme" content="light dark">
 <title>__DASHBOARD_REPO__ · stoop reports</title>
+<link rel="icon" type="image/png" sizes="32x32" href="__DASHBOARD_ICON__">
 <style>__DASHBOARD_STYLE__</style>
 </head>
 <body data-mode="__DASHBOARD_MODEKEY__">
@@ -56,9 +57,10 @@
         </div>
       </div>
       <div class="tiles" id="tiles" hidden>
-        <div class="tile t-cost">
+        <div class="tile t-cost" id="cost-tile">
           <h2 class="tile-k">Estimated cost saved</h2>
-          <p class="figure"><span class="big" id="cost" data-metric="cost-usd-micros"></span></p>
+          <p class="figure" id="cost-first" hidden><span class="big" id="cost-overage" data-metric="cost-overage-usd-micros"></span> <span class="at">With Namespace at overage rates</span></p>
+          <p class="figure" id="cost-figure"><span class="big" id="cost" data-metric="cost-usd-micros"></span> <span class="at" id="cost-at" hidden>With Namespace at prepaid rates</span></p>
           <p class="unit"><span id="cost-note"></span> <a id="cost-how" href="#pricing" hidden>How it adds up</a></p>
           <span class="meter" id="cost-meter" aria-hidden="true"></span>
         </div>
@@ -200,18 +202,24 @@
 
   <section class="pricing" id="pricing" aria-labelledby="pricing-h" hidden>
     <h2 id="pricing-h">How the cost adds up</h2>
+    <p class="section-note" id="pricing-note" hidden>A report cannot tell which Namespace rate applied, so it prices the same minutes at both. Once a plan's included minutes are used, read the overage figures. Either way this is command time at published rates, not an invoice.</p>
     <p class="covers" id="pricing-covers"></p>
     <div class="pricing-grid">
       <div class="split" id="pricing-sum"></div>
       <div class="split sheet">
         <table class="split-table rate-table">
           <caption>Published rates, per minute</caption>
-          <thead><tr><th scope="col">Runner size</th><th scope="col" class="n">Private repository</th><th scope="col" class="n">Public repository</th></tr></thead>
+          <thead><tr><th scope="col">Namespace runner</th><th scope="col" class="n">Overage</th><th scope="col" class="n">Prepaid</th></tr></thead>
           <tbody>
-            <tr><th scope="row">Namespace Linux amd64 2x4 <span class="sub">2 vCPU, 4 GB, prepaid rate</span></th><td class="n">$0.002</td><td class="n">$0.002</td></tr>
-            <tr><th scope="row">Namespace Linux amd64 4x8 <span class="sub">4 vCPU, 8 GB, prepaid rate</span></th><td class="n">$0.004</td><td class="n">$0.004</td></tr>
-            <tr><th scope="row">Namespace Linux amd64 8x16 <span class="sub">8 vCPU, 16 GB, prepaid rate</span></th><td class="n">$0.008</td><td class="n">$0.008</td></tr>
+            <tr><th scope="row">Namespace Linux amd64 2x4 <span class="sub">2 vCPU, 4 GB, 2 units a minute</span></th><td class="n">$0.003</td><td class="n">$0.002</td></tr>
+            <tr><th scope="row">Namespace Linux amd64 4x8 <span class="sub">4 vCPU, 8 GB, 4 units a minute</span></th><td class="n">$0.006</td><td class="n">$0.004</td></tr>
+            <tr><th scope="row">Namespace Linux amd64 8x16 <span class="sub">8 vCPU, 16 GB, 8 units a minute</span></th><td class="n">$0.012</td><td class="n">$0.008</td></tr>
           </tbody>
+        </table>
+        <p class="more-note">Namespace prices a unit at $0.0015 in overage, past the minutes a plan includes, and at $0.001 prepaid.</p>
+        <table class="split-table rate-table">
+          <caption class="vh">Published rates for GitHub-hosted and other runners, per minute</caption>
+          <thead><tr><th scope="col">GitHub-hosted runner</th><th scope="col" class="n">Private repository</th><th scope="col" class="n">Public repository</th></tr></thead>
           <tbody>
             <tr><th scope="row">GitHub-hosted Linux x64</th><td class="n">$0.006</td><td class="n">free</td></tr>
             <tr><th scope="row">GitHub-hosted Linux arm64</th><td class="n">$0.005</td><td class="n">free</td></tr>
@@ -224,7 +232,7 @@
             <tr><th scope="row">Any other runner</th><td class="n">not priced</td><td class="n">not priced</td></tr>
           </tbody>
         </table>
-        <p class="more-note">Sources: <a class="ext" href="https://namespace.so/pricing#shape-unit-minutes">Namespace prepaid rates<svg viewBox="0 0 10 10" aria-hidden="true" focusable="false"><path d="M3 1.5h5.5V7M8.5 1.5 1.5 8.5"/></svg></a> and <a class="ext" href="https://docs.github.com/en/billing/reference/actions-runner-pricing">GitHub runner rates<svg viewBox="0 0 10 10" aria-hidden="true" focusable="false"><path d="M3 1.5h5.5V7M8.5 1.5 1.5 8.5"/></svg></a>. This is rate sheet stoop-rates/2. A run attempt keeps the amount it was published with, so an older one can follow an earlier sheet.</p>
+        <p class="more-note">Sources: <a class="ext" href="https://namespace.so/pricing#shape-unit-minutes">Namespace rates<svg viewBox="0 0 10 10" aria-hidden="true" focusable="false"><path d="M3 1.5h5.5V7M8.5 1.5 1.5 8.5"/></svg></a> and <a class="ext" href="https://docs.github.com/en/billing/reference/actions-runner-pricing">GitHub runner rates<svg viewBox="0 0 10 10" aria-hidden="true" focusable="false"><path d="M3 1.5h5.5V7M8.5 1.5 1.5 8.5"/></svg></a>. A run attempt is published on rate sheet stoop-rates/2, with Namespace at prepaid rates, and keeps that amount, so an older one can follow an earlier sheet. Its overage amount is worked out as the report is read.</p>
       </div>
     </div>
   </section>
@@ -250,7 +258,7 @@
         <div><dt>Full, Ran and Saved</dt><dd>Full is the command work a run would have done in full: each command's own duration when it ran, the recorded duration a stooped command relied on, and the recorded durations of commands in jobs the planner did not launch. Ran is the command work that actually ran: a command that ran counts the same on both sides, a stooped one counts nothing, and an early exit counts the part it ran. Saved is Full minus Ran. Stoop's own checking, restoring and replay is counted on neither side. Only commands with both timings count; the rest are listed as not paired, never as zero. These are summed command times, not job or workflow wall time. Saved is gross: Stoop's own time is not taken off it.</dd></div>
         <div><dt>Stooped</dt><dd>A command is stooped when Stoop held a recorded pass for it and did not run it again. Saved has two parts: the time of commands stooped inside jobs that launched, and the time of commands in jobs that were never launched. A run GitHub itself skipped keeps GitHub's word for it.</dd></div>
         <div><dt>Jobs by outcome</dt><dd>Jobs are counted one by one, never from time. Ran in full is a successful job with a complete record whose commands all ran. Stooped is one whose commands were all stooped, so its runner started and repeated none of the work. Mixed is a successful job with some of each, or with an early exit. Not launched is a job the planner left out, so no runner started for it. Other is the rest, such as jobs that failed, were cancelled, have an incomplete record or ran no Stoop command. Run attempts published before outcomes were recorded carry none, and are listed as not recorded, never as zero.</dd></div>
-        <div><dt>Estimated cost saved</dt><dd>An estimate, not a bill. Each part of Saved is priced on the size of the runner it belongs to, at the published per-minute rate, then added up. For a job the planner left out no runner started, so the size is the one its workflow declares. GitHub-hosted runners are free for public repositories and priced at GitHub's list rate for private ones. Namespace runners are priced at their prepaid rate. Self-hosted, larger and unrecognised runners are left unpriced, and older records, which carry no Full and Ran timings, are left out. Records published before runner sizes were kept show their amount whole, with no size guessed for it. A positive estimate under a hundredth of a cent shows as less than that, and an estimate of $0 may be a free rate or rounding. Included minutes, discounts and per-job rounding are not modelled.</dd></div>
+        <div><dt>Estimated cost saved</dt><dd>An estimate, not a bill. Each part of Saved is priced on the size of the runner it belongs to, at the published per-minute rate, then added up. For a job the planner left out no runner started, so the size is the one its workflow declares. GitHub-hosted runners are free for public repositories and priced at GitHub's list rate for private ones. Namespace runners are priced twice: at overage rates, which apply past the minutes a plan includes, and at prepaid rates. A report cannot tell which one applied, so it shows both, overage first, and puts runs in cost order by the overage amount. Self-hosted, larger and unrecognised runners are left unpriced, and older records, which carry no Full and Ran timings, are left out. Records published before runner sizes were kept show their amount whole, with no size guessed for it, so it is the same in both. A positive estimate under a hundredth of a cent shows as less than that, and an estimate of $0 may be a free rate or rounding. Included minutes, discounts and per-job rounding are not modelled.</dd></div>
         <div data-shadow hidden><dt>Historical shadow estimate</dt><dd>Some older records hold an estimate from a planner setting Stoop no longer has: what it would have left out of runs whose jobs ran anyway. It appears only when such records are in view, on its own, and is never added to Saved. A command it would have left out that was also stooped inside its job is counted once, as stooped.</dd></div>
         <div><dt>Zero and unknown</dt><dd>A run shows 0 s Saved when its paired commands all ran. A run with no command that has both timings is not measured, and shows Not measured instead of 0 s: its commands stay counted as not paired. When no run in view was measured, the totals, the breakdowns, the daily chart, the cost and the energy say so rather than showing zero, and so does a breakdown line or a day whose runs measured nothing. Time that is unknown is left out of every total rather than counted as zero, and only that time: the rest of its job and run still counts. Older records carry no Full and Ran timings: their own figures stay in their details, and they are counted as left out of the totals.</dd></div>
         <div><dt>Untimed commands and partly read jobs</dt><dd>Even a successful command can lack a timing. Stoop counts only work with both timings, whether the command ran, stopped early, was stooped or belonged to a job left out. Incomplete logs and conflicting or unverified planner records can leave gaps. The rest of the run still counts. A missing price affects only the cost estimate.</dd></div>

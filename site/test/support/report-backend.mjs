@@ -17,6 +17,8 @@ export function reportBackend({ repo, mode, rows, now }) {
   const COUNTED = ["jobs", "tracked", "partial", "unavailable", "untracked", "not_run", "pending", "commands", "skipped", "ran", "exited_early", "failed", "command_ms", "lookup_ms", "runner_ms"];
   const SUMMED = ["runs", "realized", "planner", "post", "projected", "overlap", "unknown", "unverified", "conflicts", "usd", "priced", "unpriced", "pusd", "ppriced", "punpriced", "gappy",
     "unpricedRuns", "dark", "attention", "without", "with", "matched", "unmatched", "measured", "unpairedRuns", "left", "jobs_recorded", "legacy_priced_ms", "legacy_usd_micros"];
+  // What Namespace charges past the minutes a plan includes, in millionths of a dollar a minute (overageV2, schema.go).
+  const OVERAGE = { "namespace-linux-amd64-2x4": 3000, "namespace-linux-amd64-4x8": 6000, "namespace-linux-amd64-8x16": 12000 };
   const today = Math.floor(now / 86400);
   const keyOf = (r) => `${r.run.id}/${r.run.attempt}`;
   const chrono = (a, b) => a.run.started_at - b.run.started_at || a.run.attempt - b.run.attempt || a.run.id - b.run.id;
@@ -27,6 +29,15 @@ export function reportBackend({ repo, mode, rows, now }) {
   const gap = (r) => r.savings.unknown + r.savings.unverified + r.savings.conflicts + r.totals.partial + r.totals.unavailable + r.totals.pending > 0;
   const passes = (r, q) => (q.source === "all" || r.run.ref_kind === q.source) && (q.workflow === "all" || String(r.run.workflow_id) === q.workflow) &&
     (!q.gaps || gap(r)) && (!q.unpriced || (measured(r) && r.cost.unpriced_ms > 0));
+  // One attempt's Namespace sizes at those rates, each rounded down on its own, and how much more they come to. Null for
+  // an attempt with none: one with no size recorded keeps its amount, and is not priced again.
+  function overageOf(r) {
+    if (!measured(r) || r.cost.rates !== "stoop-rates/2") return null;
+    const sizes = (r.breakdown?.classes ?? []).filter((x) => x.class in OVERAGE);
+    if (!sizes.length) return null;
+    const classes = sizes.map((x) => ({ ...x, usd_micros_per_minute: OVERAGE[x.class], usd_micros: Number((BigInt(x.realized_ms) * BigInt(OVERAGE[x.class])) / 60000n) }));
+    return { added: classes.reduce((a, x) => a + x.usd_micros, 0) - sizes.reduce((a, x) => a + x.usd_micros, 0), classes };
+  }
   // A search looks at the run number, the pull request, the start of the commit and the branch name.
   const wanted = (raw) => raw.trim().toLowerCase().replace(/^#/, "");
   function found(r, text, branch) {
@@ -40,7 +51,17 @@ export function reportBackend({ repo, mode, rows, now }) {
     ...Object.fromEntries([...COUNTED, ...SUMMED].map((k) => [k, 0])), first: null, last: null,
     outcomes: { full: 0, stooped: 0, mixed: 0, not_launched: 0, other: 0 }, classes: [],
   });
-  function add(t, r) {
+  // Amounts are added as they came, each already rounded down, and never priced again.
+  function merge(classes, x) {
+    const held = classes.find((y) => y.class === x.class && y.usd_micros_per_minute === x.usd_micros_per_minute);
+    if (held) {
+      held.realized_ms += x.realized_ms;
+      held.usd_micros += x.usd_micros;
+    } else classes.push({ ...x });
+    classes.sort((a, b) => order(a.class, b.class) || a.usd_micros_per_minute - b.usd_micros_per_minute);
+  }
+  // over: the attempt's sizes at overage rates, or null when it has none or the reader did not ask.
+  function add(t, r, over) {
     const { totals: j, savings: s } = r;
     const at = r.run.started_at;
     t.first = t.runs ? Math.min(t.first, at) : at;
@@ -96,18 +117,14 @@ export function reportBackend({ repo, mode, rows, now }) {
       t.legacy_usd_micros += r.cost.usd_micros;
       return;
     }
-    // Amounts are added as they were published, each already rounded down, and never priced again.
-    for (const x of r.breakdown.classes ?? []) {
-      const held = t.classes.find((y) => y.class === x.class && y.usd_micros_per_minute === x.usd_micros_per_minute);
-      if (held) {
-        held.realized_ms += x.realized_ms;
-        held.usd_micros += x.usd_micros;
-      } else t.classes.push({ ...x });
-    }
-    t.classes.sort((a, b) => order(a.class, b.class) || a.usd_micros_per_minute - b.usd_micros_per_minute);
+    for (const x of r.breakdown.classes ?? []) merge(t.classes, x);
+    if (!over) return;
+    t.overage ??= { added: 0, classes: [] };
+    t.overage.added += over.added;
+    for (const x of over.classes) merge(t.overage.classes, x);
   }
   // The lines of a breakdown: most saved first, and those that measured nothing last.
-  function grouped(list, keyIn) {
+  function grouped(list, keyIn, overIn) {
     const groups = new Map();
     for (const r of list) {
       const key = keyIn(r);
@@ -125,6 +142,8 @@ export function reportBackend({ repo, mode, rows, now }) {
       g.planner += r.savings.planner_ms;
       g.usd += r.cost.usd_micros;
       g.priced += r.cost.priced_ms;
+      const over = overIn(r);
+      if (over) g.overage_added = (g.overage_added ?? 0) + over.added;
     }
     const rank = (g) => (g.measured ? g.realized : -1);
     const lines = [...groups.values()].sort((a, b) => rank(b) - rank(a) || b.runs - a.runs || b.last - a.last || order(a.key, b.key));
@@ -132,20 +151,23 @@ export function reportBackend({ repo, mode, rows, now }) {
   }
 
   // One answer: every total the filters leave, and the page of runs asked for. A page past the end is the last one.
-  function view(asked = {}) {
+  // overage: whether it says what Namespace time comes to at overage rates, and orders cost by that. The page itself
+  // always does; data.json does for a reader that asks.
+  function view(asked = {}, overage = true) {
     const q = { ...blank(), ...asked };
     const text = wanted(q.q);
     const kept = rows.filter((r) => passes(r, q));
     const list = kept.filter((r) => found(r, text, r.branch));
+    const over = (r) => (overage ? overageOf(r) : null);
     const all = none();
     const last30 = none();
     const days = new Map();
     for (const r of list) {
-      add(all, r);
+      add(all, r, over(r));
       const day = Math.floor(r.run.started_at / 86400);
-      if (day >= today - 29 && day <= today) add(last30, r);
+      if (day >= today - 29 && day <= today) add(last30, r, over(r));
       if (!days.has(day)) days.set(day, none());
-      add(days.get(day), r);
+      add(days.get(day), r, over(r));
     }
     const newest = rows.slice().sort(chrono).reverse();
     const sources = {};
@@ -155,13 +177,13 @@ export function reportBackend({ repo, mode, rows, now }) {
     workflows.sort((a, b) => order(label(a), label(b)) || a.id - b.id);
     let reading = null;
     for (const r of newest) if (r.badge_snapshot && (reading === null || r.badge_snapshot.as_of > reading.as_of)) reading = r.badge_snapshot;
-    const source = grouped(list, (r) => r.run.ref_kind);
-    const workflow = grouped(list, (r) => r.run.workflow_id);
-    const pr = grouped(list, (r) => r.run.pr_number);
-    const branch = grouped(list, (r) => (r.run.ref_kind === "branch" && r.branch ? r.branch : null));
+    const source = grouped(list, (r) => r.run.ref_kind, over);
+    const workflow = grouped(list, (r) => r.run.workflow_id, over);
+    const pr = grouped(list, (r) => r.run.pr_number, over);
+    const branch = grouped(list, (r) => (r.run.ref_kind === "branch" && r.branch ? r.branch : null), over);
     // Nothing priced, or nothing measured, sorts below a measured zero. Ties are newest first, either way round.
     const value = (r) => (!measured(r) ? -1 : q.sort === "saved" ? r.savings.realized_ms
-      : r.cost.priced_ms > 0 || (r.savings.realized_ms === 0 && r.savings.unknown === 0) ? r.cost.usd_micros : -1);
+      : r.cost.priced_ms > 0 || (r.savings.realized_ms === 0 && r.savings.unknown === 0) ? r.cost.usd_micros + (over(r)?.added ?? 0) : -1);
     const way = q.dir === "asc" ? 1 : -1;
     const sorted = list.slice().sort((a, b) => (q.sort === "started" ? way * chrono(a, b) : way * (value(a) - value(b)) || -chrono(a, b)));
     const pages = Math.max(1, Math.ceil(sorted.length / PAGE_SIZE));
@@ -218,14 +240,15 @@ export function reportBackend({ repo, mode, rows, now }) {
     }
     return q;
   }
-  // data.json: the report for a page, and the older cursor-less shape for a machine that asks for nothing.
-  function answer(search, header = null) {
+  // data.json: the report for a page, and the older cursor-less shape for a machine that asks for nothing. rates: the
+  // x-stoop-rates header, or null from a reader that sends none and gets the answer it always had.
+  function answer(search, header = null, rates = null) {
     if (!new URLSearchParams(search).has("view")) {
       const newest = view();
       return { status: 200, body: { schema: "stoop.hosted.history/1", repo, mode, rows: newest.rows, next: newest.pages > 1 ? "more" : null } };
     }
-    const q = parse(search, header);
-    return q === null ? { status: 400, body: null } : { status: 200, body: view(q) };
+    const q = rates === null || rates === "overage" ? parse(search, header) : null;
+    return q === null ? { status: 400, body: null } : { status: 200, body: view(q, rates === "overage") };
   }
   // One attempt's own page.
   const attempt = (key) => ({ schema: "stoop.hosted.history/1", repo, mode, rows: rows.filter((r) => keyOf(r) === key), next: null });

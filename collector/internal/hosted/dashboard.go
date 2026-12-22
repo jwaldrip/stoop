@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+
+	"github.com/jwaldrip/stoop/collector/internal/reportentry"
 )
 
 // The hosted dashboard is one HTML page assembled from embedded files. Its style and script are
@@ -313,8 +315,9 @@ func dashboardCursor(s string) bool {
 	return true
 }
 
-// dashboardBuild fills the page's fixed tokens once: the stylesheet and script, the inlined lockup,
-// and the fog plate. The tokens left are the per-request REPO, MODE, MODEKEY, BASE and DATA.
+// dashboardBuild fills the page's fixed tokens once: the stylesheet and script, the tab icon, the
+// inlined lockup, and the fog plate. The tokens left are the per-request REPO, MODE, MODEKEY, BASE
+// and DATA.
 func dashboardBuild() (dashboardPage, error) {
 	read := func(name string) (string, error) {
 		b, err := dashboardFiles.ReadFile(name)
@@ -349,6 +352,7 @@ func dashboardBuild() (dashboardPage, error) {
 	fixed := map[string]string{
 		"STYLE":  css,
 		"SCRIPT": js,
+		"ICON":   reportentry.IconData(),
 		"LOGO":   dashboardInlineLogo(logo),
 		"FOG":    base64.StdEncoding.EncodeToString(fog),
 	}
@@ -383,7 +387,7 @@ func dashboardBuild() (dashboardPage, error) {
 		template = rest[end+2:]
 	}
 	page.segments = append(page.segments, dashboardSegment{text: literal.String()})
-	for _, once := range []string{"STYLE", "SCRIPT", "DATA", "FOG"} {
+	for _, once := range []string{"STYLE", "SCRIPT", "ICON", "DATA", "FOG"} {
 		if used[once] != 1 {
 			return dashboardPage{}, fmt.Errorf("dashboard: token %s used %d times", once, used[once])
 		}

@@ -187,6 +187,7 @@ fn render(out: &mut impl Write, data: &Value, json: bool) -> io::Result<()> {
                 data,
                 &mut serde_json::Serializer::with_formatter(&mut *out, Embedded),
             )?,
+            "ICON" => asset(out, include_bytes!("../../assets/favicon-32.png"))?,
             "LOGO" => out.write_all(include_bytes!("../../assets/stoop-logo-on-light.svg"))?,
             "MONO" => asset(
                 out,

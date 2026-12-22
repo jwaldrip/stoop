@@ -29,6 +29,7 @@ type reportQuery struct {
 	Sort     string `json:"sort"`
 	Dir      string `json:"dir"`
 	Page     int    `json:"-"`
+	Overage  bool   `json:"-"`
 }
 
 var errReportQuery = errors.New("invalid report query")
@@ -91,6 +92,13 @@ func parseReportQuery(r *http.Request) (reportQuery, error) {
 			return reportQuery{}, errReportQuery
 		}
 	}
+	rates := r.Header.Values("X-Stoop-Rates")
+	if len(rates) > 1 || (len(rates) == 1 && rates[0] != "overage") {
+		return reportQuery{}, errReportQuery
+	}
+	if len(rates) == 1 {
+		q.Overage = true
+	}
 	return q, nil
 }
 
@@ -136,6 +144,21 @@ func (r *RunRecord) reportMeasured() bool {
 	return r.V == 2 && r.Comparison != nil && r.Comparison.Matched > 0
 }
 
+func (r *RunRecord) overageAdded() (int64, bool) {
+	if !r.reportMeasured() || r.Cost == nil || r.Cost.Rates != "stoop-rates/2" || r.Breakdown == nil {
+		return 0, false
+	}
+	var added int64
+	var ok bool
+	for _, row := range r.Breakdown.Classes {
+		if rate, known := overageV2[row.Class]; known {
+			added += row.RealizedMS*rate/60000 - row.USDMicros
+			ok = true
+		}
+	}
+	return added, ok
+}
+
 func (q reportQuery) matchesFilters(r *RunRecord) bool {
 	if q.Source != "" && q.Source != "all" && r.Run.RefKind != q.Source {
 		return false
@@ -160,6 +183,10 @@ func (q reportQuery) value(r *RunRecord) int64 {
 		return r.Savings.RealizedMS
 	}
 	if r.Cost.PricedMS > 0 || (r.Savings.RealizedMS == 0 && r.Savings.Unknown == 0) {
+		if q.Overage {
+			added, _ := r.overageAdded()
+			return r.Cost.USDMicros + added
+		}
 		return r.Cost.USDMicros
 	}
 	return -1
@@ -220,60 +247,66 @@ type reportDay struct {
 // Measured, unpaired and left partition the attempts, not the jobs.
 type reportTotals struct {
 	Totals
-	Runs              int         `json:"runs"`
-	Realized          int64       `json:"realized"`
-	Planner           int64       `json:"planner"`
-	Post              int64       `json:"post"`
-	Projected         int64       `json:"projected"`
-	Overlap           int64       `json:"overlap"`
-	Unknown           int64       `json:"unknown"`
-	Unverified        int64       `json:"unverified"`
-	Conflicts         int64       `json:"conflicts"`
-	First             *int64      `json:"first"`
-	Last              *int64      `json:"last"`
-	USD               int64       `json:"usd"`
-	Priced            int64       `json:"priced"`
-	Unpriced          int64       `json:"unpriced"`
-	ProjectedUSD      int64       `json:"pusd"`
-	ProjectedPriced   int64       `json:"ppriced"`
-	ProjectedUnpriced int64       `json:"punpriced"`
-	Gappy             int         `json:"gappy"`
-	UnpricedRuns      int         `json:"unpricedRuns"`
-	Dark              int         `json:"dark"`
-	Attention         int         `json:"attention"`
-	Without           int64       `json:"without"`
-	With              int64       `json:"with"`
-	Matched           int64       `json:"matched"`
-	Unmatched         int64       `json:"unmatched"`
-	Measured          int         `json:"measured"`
-	UnpairedRuns      int         `json:"unpairedRuns"`
-	Left              int         `json:"left"`
-	JobsRecorded      int         `json:"jobs_recorded"`
-	Outcomes          JobOutcomes `json:"outcomes"`
-	Classes           []RateClass `json:"classes"`
-	LegacyPricedMS    int64       `json:"legacy_priced_ms"`
-	LegacyUSDMicros   int64       `json:"legacy_usd_micros"`
+	Runs              int            `json:"runs"`
+	Realized          int64          `json:"realized"`
+	Planner           int64          `json:"planner"`
+	Post              int64          `json:"post"`
+	Projected         int64          `json:"projected"`
+	Overlap           int64          `json:"overlap"`
+	Unknown           int64          `json:"unknown"`
+	Unverified        int64          `json:"unverified"`
+	Conflicts         int64          `json:"conflicts"`
+	First             *int64         `json:"first"`
+	Last              *int64         `json:"last"`
+	USD               int64          `json:"usd"`
+	Priced            int64          `json:"priced"`
+	Unpriced          int64          `json:"unpriced"`
+	ProjectedUSD      int64          `json:"pusd"`
+	ProjectedPriced   int64          `json:"ppriced"`
+	ProjectedUnpriced int64          `json:"punpriced"`
+	Gappy             int            `json:"gappy"`
+	UnpricedRuns      int            `json:"unpricedRuns"`
+	Dark              int            `json:"dark"`
+	Attention         int            `json:"attention"`
+	Without           int64          `json:"without"`
+	With              int64          `json:"with"`
+	Matched           int64          `json:"matched"`
+	Unmatched         int64          `json:"unmatched"`
+	Measured          int            `json:"measured"`
+	UnpairedRuns      int            `json:"unpairedRuns"`
+	Left              int            `json:"left"`
+	JobsRecorded      int            `json:"jobs_recorded"`
+	Outcomes          JobOutcomes    `json:"outcomes"`
+	Classes           []RateClass    `json:"classes"`
+	LegacyPricedMS    int64          `json:"legacy_priced_ms"`
+	LegacyUSDMicros   int64          `json:"legacy_usd_micros"`
+	Overage           *reportOverage `json:"overage,omitempty"`
+}
+
+type reportOverage struct {
+	Added   int64       `json:"added"`
+	Classes []RateClass `json:"classes"`
 }
 
 func emptyReportTotals() reportTotals {
 	return reportTotals{Classes: []RateClass{}}
 }
 
-func (t *reportTotals) addClass(c RateClass) {
+func addRateClass(classes *[]RateClass, c RateClass) {
 	// A class can have several historical rates. Sum the amounts already
 	// rounded down by each publisher, never price the combined duration.
-	i, found := slices.BinarySearchFunc(t.Classes, c, func(a, b RateClass) int {
+	i, found := slices.BinarySearchFunc(*classes, c, func(a, b RateClass) int {
 		return cmp.Or(cmp.Compare(a.Class, b.Class), cmp.Compare(a.USDMicrosPerMinute, b.USDMicrosPerMinute))
 	})
 	if !found {
-		t.Classes = slices.Insert(t.Classes, i, c)
+		*classes = slices.Insert(*classes, i, c)
 		return
 	}
-	t.Classes[i].RealizedMS += c.RealizedMS
-	t.Classes[i].USDMicros += c.USDMicros
+	(*classes)[i].RealizedMS += c.RealizedMS
+	(*classes)[i].USDMicros += c.USDMicros
 }
 
-func (t *reportTotals) add(r *RunRecord) {
+func (t *reportTotals) add(r *RunRecord, overage bool) {
 	at := r.Run.StartedAt
 	if t.Runs == 0 {
 		first, last := at, at
@@ -359,7 +392,22 @@ func (t *reportTotals) add(r *RunRecord) {
 		t.LegacyUSDMicros += r.Cost.USDMicros
 	} else {
 		for _, class := range r.Breakdown.Classes {
-			t.addClass(class)
+			addRateClass(&t.Classes, class)
+			if overage && r.Cost.Rates == "stoop-rates/2" {
+				if rate, known := overageV2[class.Class]; known {
+					usd := class.RealizedMS * rate / 60000
+					if t.Overage == nil {
+						t.Overage = &reportOverage{Classes: []RateClass{}}
+					}
+					t.Overage.Added += usd - class.USDMicros
+					addRateClass(&t.Overage.Classes, RateClass{
+						Class:              class.Class,
+						USDMicrosPerMinute: rate,
+						RealizedMS:         class.RealizedMS,
+						USDMicros:          usd,
+					})
+				}
+			}
 		}
 	}
 }
@@ -372,22 +420,23 @@ type reportGroupCounts struct {
 }
 
 type reportGroup struct {
-	Key       string `json:"key"`
-	Runs      int    `json:"runs"`
-	Realized  int64  `json:"realized"`
-	Planner   int64  `json:"planner"`
-	Projected int64  `json:"projected"`
-	Unknown   int64  `json:"unknown"`
-	Last      int64  `json:"last"`
-	Queue     int    `json:"queue"`
-	USD       int64  `json:"usd"`
-	Priced    int64  `json:"priced"`
-	Measured  int    `json:"measured"`
+	Key          string `json:"key"`
+	Runs         int    `json:"runs"`
+	Realized     int64  `json:"realized"`
+	Planner      int64  `json:"planner"`
+	Projected    int64  `json:"projected"`
+	Unknown      int64  `json:"unknown"`
+	Last         int64  `json:"last"`
+	Queue        int    `json:"queue"`
+	USD          int64  `json:"usd"`
+	Priced       int64  `json:"priced"`
+	Measured     int    `json:"measured"`
+	OverageAdded *int64 `json:"overage_added,omitempty"`
 }
 
 type reportGroups[K string | int64] map[K]*reportGroup
 
-func (groups reportGroups[K]) add(key K, r *RunRecord) {
+func (groups reportGroups[K]) add(key K, r *RunRecord, added int64, hasOverage bool) {
 	g := groups[key]
 	if g == nil {
 		g = &reportGroup{Key: fmt.Sprint(key)}
@@ -406,6 +455,12 @@ func (groups reportGroups[K]) add(key K, r *RunRecord) {
 		g.Planner += r.Savings.PlannerMS
 		g.USD += r.Cost.USDMicros
 		g.Priced += r.Cost.PricedMS
+		if hasOverage {
+			if g.OverageAdded == nil {
+				g.OverageAdded = new(int64)
+			}
+			*g.OverageAdded += added
+		}
 	}
 }
 
@@ -474,10 +529,10 @@ func summarize(records []RunRecord, live map[string]labels, query reportQuery, n
 			continue
 		}
 		matches = append(matches, r)
-		summary.All.add(r)
+		summary.All.add(r, query.Overage)
 		day := run.StartedAt / secondsPerDay
 		if day >= summary.Today-29 && day <= summary.Today {
-			summary.Last30.add(r)
+			summary.Last30.add(r, query.Overage)
 		}
 		d := days[day]
 		if d == nil {
@@ -485,16 +540,21 @@ func summarize(records []RunRecord, live map[string]labels, query reportQuery, n
 			days[day] = d
 			summary.Days = append(summary.Days, d)
 		}
-		d.Totals.add(r)
-		bySource.add(run.RefKind, r)
-		byWorkflow.add(run.WorkflowID, r)
+		d.Totals.add(r, query.Overage)
+		var added int64
+		var hasOverage bool
+		if query.Overage {
+			added, hasOverage = r.overageAdded()
+		}
+		bySource.add(run.RefKind, r, added, hasOverage)
+		byWorkflow.add(run.WorkflowID, r, added, hasOverage)
 		if run.PRNumber != nil {
-			byPR.add(*run.PRNumber, r)
+			byPR.add(*run.PRNumber, r, added, hasOverage)
 		}
 		if l.Branch != nil && *l.Branch != "" {
 			summary.Labeled++
 			if run.RefKind == "branch" {
-				byBranch.add(*l.Branch, r)
+				byBranch.add(*l.Branch, r, added, hasOverage)
 			}
 		}
 	}

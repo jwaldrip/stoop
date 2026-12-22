@@ -15,7 +15,7 @@
 // formatting change shows up here. One test builds the offline copy, which names no collector. The Pages
 // workflow uploads whatever the site tests leave in _site, so the hooks build the published site
 // before and after the tests, and the last hook checks that it names the collector.
-import { test, before, after } from "node:test";
+import { test, before, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -55,6 +55,7 @@ before(async () => {
   chrome = await launchChrome(findChrome());
   site = await serveSite(SITE_DIR);
 });
+afterEach(() => chrome?.closePages());
 after(async () => {
   await site?.close();
   await chrome?.close();
@@ -651,8 +652,13 @@ test("an older count cannot replace the last good one during rollout", async () 
 });
 
 test("failed refresh retains visibly stale values, recovers, and paused or empty clears them", async () => {
-  const good = fixture("totals-populated.json");
-  const replies = [json(good), bare(503), json(good), bare(410), json(good), json(fixture("totals-empty.json"))];
+  // Reusing the first timestamp only works if all refreshes fit within
+  // one second. Each successful poll returns a new collector reading.
+  const reading = (as_of, name = "totals-populated.json") => json(JSON.stringify({ ...JSON.parse(fixture(name)), as_of }));
+  const replies = [
+    reading("2026-12-03T18:20:05Z"), bare(503), reading("2026-12-03T18:20:15Z"),
+    bare(410), reading("2026-12-03T18:20:25Z"), reading("2026-12-03T18:20:35Z", "totals-empty.json"),
+  ];
   const { cdp, requests, problems } = await openHome(() => replies.shift(), { clock: true });
   const advance = async (expected) => {
     const previous = requests.length;
@@ -674,7 +680,9 @@ test("failed refresh retains visibly stale values, recovers, and paused or empty
   assert.equal(await numbersShown(cdp), false);
   assert.equal(await cdp.evaluate(`document.querySelector('[data-live="tick"]').hidden`), true);
   await advance("ready");
+  assert.match(await textOf(cdp, '[data-live="totals"]'), /18:20:25 UTC/);
   await advance("empty");
+  assert.match(await textOf(cdp, '[data-live="totals"]'), /18:20:35 UTC/);
   assert.equal(await numbersShown(cdp), false);
   assert.equal(await cdp.evaluate(`document.querySelector('[data-live="tick"]').hidden`), true);
   assert.deepEqual(problems, []);
