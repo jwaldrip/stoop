@@ -777,6 +777,7 @@ case "$6" in
   /rate_limit) if [ -f "$HOME/zero-rate-limit" ]; then printf '{"resources":{"core":{"limit":5000,"remaining":0}}}\n'; else printf '{"resources":{"core":{"limit":5000,"remaining":5000}}}\n'; fi; exit 0;;
   */actions/jobs/20/logs) if [ -f "$HOME/old-gh" ]; then [ -z "$7" ] || exit 2; else [ "$7" = --allow-escape-sequences ] || exit 2; fi; name=log;;
   */actions/jobs/21/logs) if [ -f "$HOME/old-gh" ]; then [ -z "$7" ] || exit 2; else [ "$7" = --allow-escape-sequences ] || exit 2; fi; name=log11;;
+  */actions/jobs/140/logs) if [ -f "$HOME/hint-503" ]; then printf '{"message":"Service Unavailable","status":"503"}\n'; exit 1; fi; name=log140;;
   */actions/jobs/1[34][0-9]/logs) if [ -f "$HOME/old-gh" ]; then [ -z "$7" ] || exit 2; else [ "$7" = --allow-escape-sequences ] || exit 2; fi; id=${6##*/jobs/}; name=log${id%/*};;
   */actions/runs/3[0-9]/attempts/1/jobs\?*) id=${6##*/runs/}; name=jobs${id%%/*};;
   */actions/runs/3[0-9]) name=run${6##*/};;
@@ -1645,6 +1646,13 @@ exec cat "$HOME/$name"
                 .unwrap()
                 .contains("/actions/runs/10/"));
         }
+        fs::write(dir.0.join("hint-503"), "").unwrap();
+        fs::write(dir.0.join("gh-calls"), "").unwrap();
+        let unavailable = managed_plan("pr-merged", &next);
+        assert_eq!(unavailable["skip"], ",");
+        let calls = fs::read_to_string(dir.0.join("gh-calls")).unwrap();
+        assert_eq!(calls.matches("/actions/jobs/140/logs").count(), 1);
+        fs::remove_file(dir.0.join("hint-503")).unwrap();
         fs::write(dir.0.join("current"), &original_current).unwrap();
         fs::write(dir.0.join("merge-group"), "").unwrap();
     }

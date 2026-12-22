@@ -805,9 +805,24 @@ struct GitHubPages<'a> {
     deadline: Instant,
 }
 
+// A queue hint is optional. Spend one request at most and leave the rest
+// of the discovery window for verifying ordinary sources.
+fn hint_deadline(now: Instant, end: Instant) -> Instant {
+    now + (end.saturating_duration_since(now) / 4).min(Duration::from_secs(5))
+}
+
 impl Pages for GitHubPages<'_> {
     fn planner_log(&mut self, repo: &str, id: u64) -> Option<String> {
-        job_log(repo, id, self.deadline, self.budget).ok()
+        let now = Instant::now();
+        let deadline = hint_deadline(now, self.deadline);
+        if deadline <= now {
+            return None;
+        }
+        job_log_with(repo, id, |endpoint| {
+            self.budget
+                .request_as(&self.budget.logs, || get(endpoint, deadline, true))
+        })
+        .ok()
     }
 
     fn one(&mut self, endpoint: &str) -> Result<Value, String> {
@@ -1157,16 +1172,15 @@ fn recent_with(
                     }
                     let inert = attempt == 1 && super::cancelled_before_assignment(job);
                     observe(name, inert);
-                    // A leg's optional window ends at its cited run. Every
-                    // newer outcome in that window can still veto the job.
+                    // Only cited jobs add sources. Retain every other row
+                    // for vetoes, including those between a newer replay
+                    // and the command that originally produced its pass.
                     let source = if cited_only {
-                        let Some(&Citation { run, job }) = citations.get(name) else {
-                            continue;
-                        };
-                        if run != id && seen_runs.contains(&run) {
-                            continue;
-                        }
-                        run == id && job == job_id
+                        citations.get(name)
+                            == Some(&Citation {
+                                run: id,
+                                job: job_id,
+                            })
                     } else {
                         extended_to.is_none_or(|target| target == id)
                     };
@@ -1263,7 +1277,17 @@ fn recent_with(
                             && same_workflow(r)
                             && sha(r).as_deref() == Ok(wanted)
                     })
-                } else if let Some(queue) = queue_run.filter(|_| !tail.is_empty()) {
+                } else if let (Some(queue), Some(planned)) = (queue_run, scope.planned) {
+                    // Each extra run can add a veto log for every eligible
+                    // leg, including replays with much older origins. Don't
+                    // pursue a hint whose fan-out alone could exceed the cap.
+                    let depth =
+                        scope.budget.remaining().saturating_sub(1) as usize / planned.legs.len();
+                    let tail = &tail[..tail.len().min(depth)];
+                    if tail.is_empty() {
+                        finished = true;
+                        break 'pages;
+                    }
                     citations =
                         queue_sources(&mut fetch, repo, queue, &scope, &out).unwrap_or_default();
                     let usable = |r: &Value| {
@@ -1276,8 +1300,7 @@ fn recent_with(
                                 .is_some_and(|t| t >= cutoff)
                     };
                     citations.retain(|_, source| {
-                        seen_runs.contains(&source.run)
-                            || tail.iter().any(|r| r["id"] == source.run && usable(r))
+                        tail.iter().any(|r| r["id"] == source.run && usable(r))
                     });
                     cited_only = true;
                     tail.iter()
@@ -1311,18 +1334,6 @@ fn recent_with(
     }
     if !finished {
         return Err("GitHub history exceeds page limit".into());
-    }
-    // Try the same source on the first pass. A missing or superseded
-    // citation never promotes a different job or discards a newer outcome.
-    citations.retain(|&name, source| {
-        out.iter().any(|row| {
-            row.name == name && row.run_id == source.run && row.job_id == source.job && row.success
-        })
-    });
-    for row in &mut out {
-        if let Some(c) = citations.get(row.name.as_str()) {
-            row.success &= row.run_id == c.run && row.job_id == c.job;
-        }
     }
     Ok(out)
 }
@@ -3587,9 +3598,15 @@ mod tests {
         let pr = tests.last().unwrap();
         assert!(pr.success && pr.run_id == 10 && pr.sha.is_empty());
         assert_eq!(pr.pr_head, Some("a".repeat(40)));
-        assert!(tests[..8].iter().all(|j| !j.success && !j.inert));
-        assert_eq!(tests[7].run_id, 19);
-        assert_eq!(rows.iter().filter(|j| j.name == "lint").count(), 8);
+        assert!(tests[..7].iter().all(|j| j.success));
+        assert_eq!(
+            (tests[7].run_id, tests[7].success, tests[7].inert),
+            (19, false, false)
+        );
+        let lint: Vec<_> = rows.iter().filter(|j| j.name == "lint").collect();
+        assert_eq!(lint.len(), 9);
+        assert!(lint[..8].iter().all(|j| j.success));
+        assert!(!lint[8].success && !lint[8].inert);
 
         // No log read if the queue supplied every eligible leg.
         let budget = Budget::with_cap(true, 400);
@@ -3656,7 +3673,26 @@ mod tests {
     }
 
     #[test]
-    fn queue_citations_stop_each_legs_search_at_its_own_source() {
+    fn queue_hint_is_optional_and_cannot_take_the_entire_window() {
+        let now = Instant::now();
+        for remaining in [0, 1, 4, 30, 225] {
+            let end = now + Duration::from_secs(remaining);
+            let hint = hint_deadline(now, end);
+            assert!(hint <= end);
+            assert!(hint - now <= Duration::from_secs(5));
+            assert_eq!(hint == end, remaining == 0);
+        }
+        let f = merged_pr_history(9);
+        let eligible = BTreeSet::from(["lint", "test (linux)"]);
+        // 20 reads for the ordinary eight sources leave the exact half-cap
+        // reserve. Neither a hint nor its extension may spend it.
+        let budget = Budget::with_cap(true, 40);
+        let rows = run_scoped(&f, 100_000, &budget, Some(&eligible)).unwrap();
+        assert_eq!((rows.len(), budget.remaining()), (16, 20));
+    }
+
+    #[test]
+    fn queue_citations_keep_the_ordinary_sources_and_every_intervening_veto() {
         let mut f = merged_pr_history(14);
         let endpoint = format!("/repos/{REPO}/actions/jobs/200/logs");
         let eligible = BTreeSet::from(["lint", "test (linux)", "test (mac)"]);
@@ -3671,8 +3707,8 @@ mod tests {
         assert_eq!(rows.len(), 16);
         assert!(rows.iter().any(|r| r.job_id == 317 && r.success));
 
-        // Only the second leg needs the run at position 14. The first
-        // leg still sees its eight-run window, the second every veto.
+        // Only the second leg needs position 14 as a candidate. A failure
+        // after the first leg's replay must still reach replay_interval.
         for id in 11..=24 {
             if id == 12 {
                 continue;
@@ -3688,6 +3724,9 @@ mod tests {
         }
         hints.push_str(&queue_hint("test (mac)", 24, 524));
         f.insert(endpoint, json!(hints));
+        let after_replay =
+            format!("/repos/{REPO}/actions/runs/20/attempts/1/jobs?per_page=50&page=1");
+        f.get_mut(&after_replay).unwrap()["jobs"][1]["conclusion"] = json!("failure");
         let budget = Budget::with_cap(true, 400);
         let rows = read(&f, &budget);
         assert_eq!(budget.remaining(), 367);
@@ -3697,12 +3736,33 @@ mod tests {
                 .map(|r| (r.job_id, r.success))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(by_name("lint").len(), 8);
-        assert_eq!(by_name("test (linux)").len(), 7);
+        let lint = by_name("lint");
+        assert_eq!(lint.len(), 14);
+        assert!(lint[..8].iter().all(|(_, success)| *success));
+        assert!(lint[8..].iter().all(|(_, success)| !*success));
+        let linux = by_name("test (linux)");
+        assert_eq!(linux.len(), 13);
+        assert!(linux[..7].iter().all(|(_, success)| *success));
+        assert!(linux[7..].iter().all(|(_, success)| !*success));
+        assert!(rows
+            .iter()
+            .any(|j| j.job_id == 320 && !j.success && !j.inert));
         let mac = by_name("test (mac)");
         assert_eq!(mac.len(), 13);
         assert_eq!(mac.last(), Some(&(524, true)));
-        assert!(mac[..12].iter().all(|(_, success)| !*success));
+        assert!(mac[..7].iter().all(|(_, success)| *success));
+        assert!(mac[7..12].iter().all(|(_, success)| !*success));
+
+        // A wide inventory can't afford a six-run extension. Keep the
+        // ordinary candidates; don't fetch a partial chain to the target.
+        let names: Vec<_> = (0..162).map(|n| format!("other-{n}")).collect();
+        let mut wide = eligible.clone();
+        wide.extend(names.iter().map(String::as_str));
+        let budget = Budget::with_cap(true, 400);
+        let rows = run_scoped(&f, 100_000, &budget, Some(&wide)).unwrap();
+        assert_eq!(budget.remaining(), 379);
+        assert!(rows.iter().all(|j| j.run_id <= 18));
+        assert!(rows.iter().any(|j| j.job_id == 317 && j.success));
     }
 
     #[test]

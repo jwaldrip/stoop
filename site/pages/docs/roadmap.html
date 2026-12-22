@@ -17,7 +17,7 @@
 </dl>
 
 <h2 id="shipped">Released in 0.21.29</h2>
-<p>When a push follows the merge queue, Stoop can find the exact job the queue used. A check that needs an older recording no longer makes every other check search further back.</p>
+<p>When a push follows the merge queue, Stoop can use the queue's job links to find older recordings. It keeps newer candidates and limits how much history it reads for a large set of checks.</p>
 
 <h2 id="release-0-21-28">Released in 0.21.28</h2>
 <p>When the merge queue leaves a job out, the push to main can now find the original pull request beyond the usual eight runs. The planner checks the same evidence and any newer failures before it leaves the job out again.</p>
