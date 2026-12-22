@@ -905,6 +905,11 @@ fn setup_literal_tail(mut text: &str) -> Option<&str> {
     Some(text)
 }
 
+// Conditions are expressions themselves, including on optional setup steps.
+fn safe_setup_condition(s: &str) -> bool {
+    safe_setup_expression(s) && setup_literal_tail(s).is_some_and(|tail| !tail.contains("}}"))
+}
+
 fn setup_value_safe(value: &Value) -> bool {
     match value {
         Value::String(s) => setup_literal_tail(s).is_some(),
@@ -931,7 +936,8 @@ fn setup_condition_false(condition: &Value, leg: &Value) -> bool {
     } else {
         (false, expr)
     };
-    if expr.contains(['&', '|', '(', ')', '[', ']', '{', '}']) {
+    if expr.contains(['&', '|', '(', ')', '[', ']']) || expr.contains("${{") || expr.contains("}}")
+    {
         return false;
     }
     let (path, comparison) = if let Some((left, right)) = expr.split_once(" == ") {
@@ -1018,7 +1024,7 @@ fn optional_lookup_step(job: &Value, step: &Value) -> bool {
         })
         || step["if"]
             .as_str()
-            .is_some_and(|s| !safe_setup_expression(s))
+            .is_some_and(|s| !safe_setup_condition(s))
     {
         return false;
     }
@@ -1094,13 +1100,11 @@ fn neutral_steps(
         } else {
             setup_value_safe(step)
         };
-        // A condition is itself an expression, not a shell template.
         if !optional_lookup
             && (!values_safe
-                || step["if"].as_str().is_some_and(|s| {
-                    !safe_setup_expression(s)
-                        || setup_literal_tail(s).is_none_or(|tail| tail.contains("}}"))
-                }))
+                || step["if"]
+                    .as_str()
+                    .is_some_and(|s| !safe_setup_condition(s)))
         {
             for leg in legs.iter_mut() {
                 if !setup_condition_false(&step["if"], &leg.value) {
@@ -1875,6 +1879,15 @@ mod tests {
             &json!("${{ matrix.a }} ${{ matrix.b }}"),
             &json!({"a":false, "b":true})
         ));
+        let comparison = json!("${{ matrix.leg.kind == '{special}' }}");
+        assert!(setup_condition_false(
+            &comparison,
+            &json!({"leg":{"kind":"normal"}})
+        ));
+        assert!(!setup_condition_false(
+            &comparison,
+            &json!({"leg":{"kind":"{special}"}})
+        ));
     }
 
     #[test]
@@ -2279,6 +2292,18 @@ jobs:
             .find(|entry| entry.id == "unit")
             .unwrap();
         assert!(optional_unit.reason.is_none() && optional_unit.legs[0].unresolved.is_none());
+        let malformed = optional.replace(
+            "if: ${{ vars.APP_ID != '' }}",
+            "if: ${{ vars.APP_ID != '' }} }}",
+        );
+        let w = crate::gha::workflow::parse(".github/workflows/test.yml", &malformed).unwrap();
+        let entries =
+            planning_inventory(&w, "planner", &supplied, None, &runners, &neutral).unwrap();
+        let unit = entries.iter().find(|entry| entry.id == "unit").unwrap();
+        assert_eq!(
+            unit.reason.as_deref(),
+            Some("conditional or non-blocking step")
+        );
         let bad_optional = optional.replace(
             "          permission-actions: read",
             "          permission-actions: write",
