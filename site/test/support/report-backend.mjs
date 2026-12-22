@@ -7,10 +7,13 @@
 // dashboard.js. reportBackend takes no import and names nothing outside itself, so the preview can carry its source
 // into its own document.
 //
-//   rows: every kept record, as the service stores it, with the branch and workflow name GitHub gives it now, or
-//         null where GitHub gives none.
-//   now:  the service's clock, in Unix seconds.
-export function reportBackend({ repo, mode, rows, now }) {
+//   rows:  every kept record, as the service stores it, with the branch and workflow name GitHub gives it now, or
+//          null where GitHub gives none.
+//   now:   the service's clock, in Unix seconds.
+//   badge: what Stoop Metrics says of the README badge when the page asks for its report (metrics.go): its reading, null
+//          when no CI job has reported, or false when it does not answer. Left out, the service has no such reader, as
+//          an older one has none, and its page says nothing of it.
+export function reportBackend({ repo, mode, rows, now, badge }) {
   const PAGE_SIZE = 20;
   const GROUPS = 8;
   const MAX_SAFE = Number.MAX_SAFE_INTEGER;
@@ -201,11 +204,20 @@ export function reportBackend({ repo, mode, rows, now }) {
       unlabeled: text === "" ? 0 : kept.filter((r) => !r.branch && !found(r, text, null)).length,
     };
   }
+  // The report as its own page carries it. Only there does it say whether its badge reading is the current one: what
+  // Stoop Metrics answered takes the place of the newest one published, which stays when it did not answer. data.json
+  // never says so, and carries the published one alone.
+  function opened(first) {
+    if (badge === undefined) return first;
+    const { badge_snapshot: published, ...summary } = first.summary;
+    return { ...first, summary: { ...summary, badge_snapshot: badge === false ? published : badge, badge_live: badge !== false } };
+  }
+  const page = (asked = {}) => opened(view(asked));
   // The page an older bookmark opens: from its place in the history, newest first, to the end of the page it is on.
   function placed(offset) {
-    const page = Math.min(1 + Math.floor(offset / PAGE_SIZE), Math.max(1, Math.ceil(rows.length / PAGE_SIZE)));
-    const whole = view({ page });
-    return { ...whole, rows: whole.rows.slice(offset - (page - 1) * PAGE_SIZE), offset };
+    const at = Math.min(1 + Math.floor(offset / PAGE_SIZE), Math.max(1, Math.ceil(rows.length / PAGE_SIZE)));
+    const whole = page({ page: at });
+    return { ...whole, rows: whole.rows.slice(offset - (at - 1) * PAGE_SIZE), offset };
   }
 
   // A choice as the service reads it, from an address's query and the search header, or null when it refuses it. The
@@ -252,5 +264,5 @@ export function reportBackend({ repo, mode, rows, now }) {
   }
   // One attempt's own page.
   const attempt = (key) => ({ schema: "stoop.hosted.history/1", repo, mode, rows: rows.filter((r) => keyOf(r) === key), next: null });
-  return { view, placed, parse, answer, attempt };
+  return { view, page, placed, parse, answer, attempt };
 }

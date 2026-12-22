@@ -409,11 +409,11 @@ func TestDashboardWrapsWhatTheFiltersName(t *testing.T) {
 	}
 }
 
-// Saved is gross, with Stoop's own time left on. The one figure the page may call net is the README badge as a CI
-// report read it, which arrives only in a record's badge_snapshot, so only the script's section that draws that
-// reading says the word: the notes, the stylesheet and the rest of the script never do. Go cannot run the script,
-// so site/test/hosted-dashboard.browser.test.mjs checks the drawn page: with no reading loaded nothing says net,
-// and with one only the reading does.
+// Saved is gross, with Stoop's own time left on. The one figure the page may call net is the README badge's, which
+// Stoop Metrics works out and the page never does, so only the script's section that draws it says the word: the
+// notes, the stylesheet and the rest of the script never do. Go cannot run the script, so
+// site/test/hosted-dashboard.browser.test.mjs checks the drawn page: with no figure nothing says net, and with one
+// only that figure does.
 func TestDashboardSaysNetOnlyOfTheBadgeReading(t *testing.T) {
 	net := regexp.MustCompile(`(?i)\bnet\b`)
 	for _, name := range []string{"dashboard.html", "dashboard.css"} {
@@ -427,9 +427,9 @@ func TestDashboardSaysNetOnlyOfTheBadgeReading(t *testing.T) {
 	}
 	js, _ := dashboardFiles.ReadFile("dashboard.js")
 	src := string(js)
-	start := strings.Index(src, "\n  // ---------- the README badge, as a CI report read it ----------\n")
+	start := strings.Index(src, "\n  // ---------- the README badge ----------\n")
 	if start < 0 {
-		t.Fatal("script has no section for the README badge reading")
+		t.Fatal("script has no section for the README badge")
 	}
 	length := strings.Index(src[start+1:], "\n  // ---------- ")
 	if length < 0 {
@@ -446,7 +446,67 @@ func TestDashboardSaysNetOnlyOfTheBadgeReading(t *testing.T) {
 		inside++
 	}
 	if inside == 0 {
-		t.Error("the README badge section never says net, so the reading is not named for what it is")
+		t.Error("the README badge section never says net, so the figure is not named for what it is")
+	}
+}
+
+// Only the page's own report says whether its badge figure is the current one, and only when the service asked Stoop
+// Metrics. The script takes that key from its first answer alone, under the name the service gives it, and refuses it
+// anywhere else, so the key is left out, never null, when nothing was asked.
+func TestDashboardSaysWhetherTheBadgeFigureIsCurrent(t *testing.T) {
+	js, _ := dashboardFiles.ReadFile("dashboard.js")
+	src := string(js)
+	field, ok := reflect.TypeOf(reportSummary{}).FieldByName("BadgeLive")
+	if !ok || field.Tag.Get("json") != "badge_live,omitempty" {
+		t.Fatalf("the summary's badge_live is %q", field.Tag.Get("json"))
+	}
+	for _, want := range []string{
+		`const LIVE_KEY = "badge_live";`,
+		"const told = opening && isObject(s) && Object.hasOwn(s, LIVE_KEY);",
+		`(told && typeof s[LIVE_KEY] !== "boolean")`,
+		"validSummary(h.summary, mode === null)",
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("script no longer says %s", want)
+		}
+	}
+	rows := []historyRow{{RunRecord: dashboardTestRecord(9001, "public")}}
+	query := reportQuery{Source: "all", Workflow: "all", Sort: "started", Dir: "desc", Page: 1}
+	read := &BadgeSnapshot{AsOf: 1797768000, Jobs: 340, NetSavedMS: 162779999}
+	for name, tc := range map[string]struct {
+		live *bool
+		read *BadgeSnapshot
+		want string
+	}{
+		"current":       {new(true), read, `"badge_snapshot":{"as_of":1797768000,"jobs":340,"net_saved_ms":162779999},"badge_live":true`},
+		"no job":        {new(true), nil, `"badge_snapshot":null,"badge_live":true`},
+		"not current":   {new(false), read, `"badge_snapshot":{"as_of":1797768000,"jobs":340,"net_saved_ms":162779999},"badge_live":false`},
+		"not available": {new(false), nil, `"badge_snapshot":null,"badge_live":false`},
+		"never asked":   {nil, nil, `"badge_snapshot":null}`},
+	} {
+		view := reportFixtureView(rows, "example/widgets", "public", query, time.Unix(rows[0].Run.StartedAt, 0))
+		view.Summary.BadgeLive, view.Summary.BadgeSnapshot = tc.live, tc.read
+		_, page := dashboardRender(t, view)
+		if _, _, island := dashboardInline(t, page); !strings.Contains(island, tc.want) {
+			t.Errorf("%s: the island lacks %s: %s", name, tc.want, island)
+		}
+	}
+}
+
+// The energy, the emissions and the drive are worked out from the same averages everywhere Stoop shows them, and the
+// page names each one's source in its notes, as words and never as an address it could load.
+func TestDashboardNamesItsEnergyAverages(t *testing.T) {
+	js, _ := dashboardFiles.ReadFile("dashboard.js")
+	for _, want := range []string{"const ENERGY_W = 5.4;", "const GRID_G = 460;", "const CAR_G = 400;"} {
+		if !strings.Contains(string(js), want) {
+			t.Errorf("script no longer says %s", want)
+		}
+	}
+	page, _ := dashboardFiles.ReadFile("dashboard.html")
+	for _, want := range []string{"Cloud Carbon Footprint", "Our World in Data", "US EPA's estimate for the tailpipe of a typical passenger vehicle (epa.gov/greenvehicles)", "Nothing here was metered."} {
+		if !strings.Contains(string(page), want) {
+			t.Errorf("the notes no longer say %q", want)
+		}
 	}
 }
 

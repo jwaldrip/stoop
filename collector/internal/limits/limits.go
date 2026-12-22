@@ -12,11 +12,12 @@ type bucket struct {
 	limit  float64
 }
 type Limiter struct {
-	mu                           sync.Mutex
-	auth, delete, badges, totals bucket
-	now                          func() time.Time
-	pending                      int
-	changed                      chan struct{}
+	mu                                          sync.Mutex
+	auth, delete, badges, totals, serviceBadges bucket
+	serviceAuth                                 bucket
+	now                                         func() time.Time
+	pending, servicePending                     int
+	changed, serviceChanged                     chan struct{}
 }
 
 func New(now func() time.Time) *Limiter {
@@ -25,11 +26,13 @@ func New(now func() time.Time) *Limiter {
 	}
 	t := now()
 	return &Limiter{
-		now:    now,
-		auth:   bucket{30, t, 30},
-		delete: bucket{30, t, 30},
-		badges: bucket{300, t, 300},
-		totals: bucket{300, t, 300},
+		now:           now,
+		auth:          bucket{30, t, 30},
+		delete:        bucket{30, t, 30},
+		badges:        bucket{300, t, 300},
+		totals:        bucket{300, t, 300},
+		serviceBadges: bucket{300, t, 300},
+		serviceAuth:   bucket{60, t, 60},
 	}
 }
 
@@ -95,6 +98,44 @@ func (l *Limiter) FinishAuth(verified bool) {
 		l.changed = nil
 	}
 }
-func (l *Limiter) Delete() bool { return l.take(&l.delete) }
-func (l *Limiter) Badge() bool  { return l.take(&l.badges) }
-func (l *Limiter) Totals() bool { return l.take(&l.totals) }
+
+// ServiceAuth has a separate budget from GitHub authentication. Every
+// verification consumes one token, and at most 60 can be in flight.
+func (l *Limiter) ServiceAuth(ctx context.Context) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for ctx.Err() == nil {
+		if l.servicePending < 60 {
+			if !l.takeLocked(&l.serviceAuth) {
+				return false
+			}
+			l.servicePending++
+			return true
+		}
+		if l.serviceChanged == nil {
+			l.serviceChanged = make(chan struct{})
+		}
+		changed := l.serviceChanged
+		l.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		}
+		l.mu.Lock()
+	}
+	return false
+}
+
+func (l *Limiter) FinishServiceAuth() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.servicePending--
+	if l.serviceChanged != nil {
+		close(l.serviceChanged)
+		l.serviceChanged = nil
+	}
+}
+func (l *Limiter) Delete() bool       { return l.take(&l.delete) }
+func (l *Limiter) Badge() bool        { return l.take(&l.badges) }
+func (l *Limiter) Totals() bool       { return l.take(&l.totals) }
+func (l *Limiter) ServiceBadge() bool { return l.take(&l.serviceBadges) }

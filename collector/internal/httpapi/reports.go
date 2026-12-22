@@ -29,6 +29,7 @@ type Handler struct {
 	ClaimVerifier            TokenVerifier
 	DeleteVerifier           TokenVerifier
 	ReportVerifier           TokenVerifier
+	BadgeServiceVerifier     ServiceTokenVerifier
 	ReportPolicy             *ReportPolicy
 	Store                    store.Store
 	Key                      []byte
@@ -129,6 +130,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
 	}()
+	if r.URL.Path == "/v1/repository-badge" {
+		h.repositoryBadge(w, r)
+		return
+	}
 	if r.URL.Path == "/v1/claim" || r.URL.Path == "/v1/delete" {
 		if (r.URL.Path == "/v1/claim" && !h.ClaimRouteAccepted) || (r.URL.Path == "/v1/delete" && !h.AuthRoutesAccepted) {
 			w.WriteHeader(http.StatusGone)

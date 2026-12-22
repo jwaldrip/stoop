@@ -1,8 +1,9 @@
 "use strict";
 // stoop reports. The first answer arrives in the page's own JSON island: what all the kept run attempts add up to,
-// and one page of them. The service works out every total, filter, search, order and page. This script checks each
-// answer against its closed shape, holds one answer at a time and draws it. A choice the reader makes asks the same
-// path's data.json once, and the answer takes the place of what was drawn. Everything is drawn with DOM and SVG
+// one page of them, and the figure the repository's README badge shows. The service works out every total, filter,
+// search, order and page. This script checks each answer against its closed shape, holds one answer at a time and
+// draws it. A choice the reader makes asks the same path's data.json once, and the answer takes the place of what was
+// drawn, all but the badge's figure, which stays as the page opened with it. Everything is drawn with DOM and SVG
 // nodes, never markup strings. The page's fragment ("#ledger?source=merge_queue&page=2") holds the section in view
 // and the choice, so a drilldown or a page of runs is a link the browser's Back button undoes. The fragment never
 // leaves the browser, and a search goes to the service in a header, never in an address.
@@ -66,6 +67,10 @@
   const OVERAGE_KEYS = ["added", "classes"];
   const GROUP_NUMBERS = ["runs", "realized", "planner", "projected", "unknown", "last", "queue", "usd", "priced", "measured"];
   const SUMMARY_KEYS = ["today", "kept", "labeled", "sources", "workflows", "all", "last30", "days", "by_source", "by_workflow", "by_pr", "by_branch", "group_counts", "badge_snapshot"];
+  // The page itself, and never an answer to a question, may also say what its badge_snapshot is: true when Stoop
+  // Metrics gave the README badge's current figure as the page opened, with null for no reported job, and false when it
+  // did not, so the reading is the newest one a CI report published. An older service says neither.
+  const LIVE_KEY = "badge_live";
   const REPORT_KEYS = ["schema", "repo", "mode", "rows", "page", "pages", "query", "summary", "unlabeled"];
   // What a reader can choose: the service's own query, and which page of its answer.
   const QUERY_KEYS = ["source", "workflow", "q", "gaps", "unpriced", "sort", "dir"];
@@ -89,8 +94,11 @@
   //   added, so nothing is counted twice.
   // - The grid is Ember's 2025 world lifecycle intensity of electricity, 458.29 g CO2e per kWh, as
   //   published by Our World in Data (ourworldindata.org/grapher/carbon-intensity-electricity), so 460.
+  // - A mile is the US EPA's typical passenger vehicle, about 400 g of CO2 from its tailpipe
+  //   (www.epa.gov/greenvehicles/greenhouse-gas-emissions-typical-passenger-vehicle).
   const ENERGY_W = 5.4;
   const GRID_G = 460;
+  const CAR_G = 400;
   // The runner sizes with a published rate, named as the reporter names them (src/report/price.rs), each with its
   // rate for a private repository in millionths of a dollar a minute. They name a size, and check that a record's own
   // amounts follow the sheet it says it was priced on. Namespace has two rates: rate is the prepaid one, which records
@@ -293,8 +301,10 @@
         g.planner <= g.realized && g.priced <= g.realized && g.measured <= g.runs && g.queue <= g.runs && (!over || (most !== null && g.priced > 0 && isInt(g.overage_added, 0, most)));
     });
   const isNumber = (k) => k !== "all" && isWorkflow(k);
-  function validSummary(s) {
-    if (!exactly(s, SUMMARY_KEYS) || !isSum(s.today) || !isSum(s.kept)) return false;
+  // opening: this is the answer the page came with, the only one that may say whether the badge's figure is current.
+  function validSummary(s, opening) {
+    const told = opening && isObject(s) && Object.hasOwn(s, LIVE_KEY);
+    if (!exactly(s, told ? [...SUMMARY_KEYS, LIVE_KEY] : SUMMARY_KEYS) || (told && typeof s[LIVE_KEY] !== "boolean") || !isSum(s.today) || !isSum(s.kept)) return false;
     if (!isObject(s.sources) || !Object.entries(s.sources).every(([k, n]) => REFS.includes(k) && isSum(n))) return false;
     if (!Array.isArray(s.workflows) || !s.workflows.every((w) => exactly(w, ["id", "name"]) && isInt(w.id, 1, MAX_ID) && isLabel(w.name))) return false;
     const repriced = isObject(s.all) && Object.hasOwn(s.all, "overage");
@@ -314,11 +324,11 @@
   // offset: only on the page an older link opens. That link names a place in the history, not a page, so its list
   // starts there and runs to the end of the page that place is on.
   // The pages hold every attempt in view and the list holds every one its page has, so "Runs 21 to 40 of 124" is
-  // never said of a list that is short.
+  // never said of a list that is short. mode: null for the answer the page came with, which sets it.
   function validReport(h, repo, mode) {
     const placed = isObject(h) && Object.hasOwn(h, "offset");
     if (!exactly(h, placed ? [...REPORT_KEYS, "offset"] : REPORT_KEYS) || !validHead(h, REPORT_SCHEMA, repo, mode)) return false;
-    if (!isSum(h.unlabeled) || !exactly(h.query, QUERY_KEYS) || !isQuery(h.query) || !validSummary(h.summary)) return false;
+    if (!isSum(h.unlabeled) || !exactly(h.query, QUERY_KEYS) || !isQuery(h.query) || !validSummary(h.summary, mode === null)) return false;
     const { runs } = h.summary.all;
     if (h.pages !== Math.max(1, Math.ceil(runs / PAGE_SIZE)) || !isInt(h.page, 1, h.pages)) return false;
     if (placed && (!isInt(h.offset, 0, runs) || h.page !== Math.min(1 + Math.floor(h.offset / PAGE_SIZE), h.pages))) return false;
@@ -460,7 +470,16 @@
   // and the only thing drawn from; there is none on a run attempt's page.
   const only = attemptPage ? first.rows[0] : null;
   const single = only ? keyOf(only) : null;
-  let view = only ? null : first;
+  // The README badge's figure stands apart from everything a choice changes, so it is taken out of each answer: badge
+  // holds the one the page opened with, and nothing drawn from a later answer can put another in its place. live: true
+  // for the current figure, false when it could not be read, and null from an older service, which does not say.
+  function withoutBadge(answer) {
+    delete answer.summary.badge_snapshot;
+    delete answer.summary[LIVE_KEY];
+    return answer;
+  }
+  let badge = only ? null : { live: first.summary[LIVE_KEY] ?? null, reading: first.summary.badge_snapshot };
+  let view = only ? null : withoutBadge(first);
   // asked: the choice whose answer is on its way. turn numbers the questions, so an answer to an earlier one is
   // dropped whatever order they come back in, and stopper cancels it.
   let asked = null;
@@ -749,7 +768,7 @@
       if (!response.ok) return { why: `the server answered ${response.status}.` };
       const answer = await response.json().catch(() => null);
       // The answer has to be to the question asked: the service clamps a page past the end, and changes nothing else.
-      if (validReport(answer, repo, mode) && !Object.hasOwn(answer, "offset") && QUERY_KEYS.every((k) => answer.query[k] === want[k])) return { answer };
+      if (validReport(answer, repo, mode) && !Object.hasOwn(answer, "offset") && QUERY_KEYS.every((k) => answer.query[k] === want[k])) return { answer: withoutBadge(answer) };
       return { why: "the answer did not match the expected format." };
     } catch {
       return { why: "the connection failed. Check it, then try again." };
@@ -950,21 +969,29 @@
         return sv("rect", { x: ((day - start) * slot + slot * 0.12).toFixed(2), y: (H - h).toFixed(2), width: Math.max(0.8, slot * 0.76).toFixed(2), height: h.toFixed(2) });
       })));
   }
-  // Two bars on one zero and one scale: Full, the command work in full, and Ran, the work that ran. The dashed span
-  // past the end of Ran is Saved, and the line along its foot splits it into commands stooped and jobs not launched.
+  // Full, the command work in full, and Ran, the work that ran, on one zero and one scale. Saved is what is left: a bar
+  // as tall as theirs from the end of Ran to the end of Full, in its two parts, commands stooped and then jobs not
+  // launched. The line under it names each part in the same order, with its time.
   function pairBars(full, ran, planner, { ids = {}, small = false } = {}) {
     const top = Math.max(full, ran, 1);
     // A positive time always leaves a sliver, so a small Ran figure is still drawn.
     const w = (v) => `${v > 0 ? Math.max(0.6, (v / top) * 100) : 0}%`;
-    const row = (cls, label, v, id, extra) => el("div", { class: `pr ${cls}` },
+    const row = (cls, label, v, id, bar) => el("div", { class: `pr ${cls}` },
       el("span", { class: "pl", text: label }),
-      el("span", { class: "pt", "aria-hidden": "true" }, el("span", { class: "pf", vars: { "--w": w(v) } }), extra),
+      el("span", { class: "pt", "aria-hidden": "true" }, bar),
       el("span", { class: "pval num", id: id ?? null, title: exact(v), data: { ms: v }, text: dur(v) }));
+    const bar = (v) => el("span", { class: "pf", vars: { "--w": w(v) } });
     const saved = full - ran;
-    const gap = saved > 0 ? el("span", { class: "gain", vars: { "--a": w(ran), "--b": w(full), "--split": `${((saved - planner) / saved) * 100}%` } }) : null;
+    const parts = saved > 0 ? [["stooped", "Commands stooped", saved - planner], ["not_launched", "Jobs not launched", planner]] : [];
+    const gain = parts.length ? el("span", { class: "gain", vars: { "--a": w(ran), "--b": w(full) } },
+      parts.filter(([, , v]) => v > 0).map(([kind, , v]) => el("span", { class: `k-${kind}`, vars: { "--w": `${(v / saved) * 100}%` } }))) : null;
     return el("div", { class: `pair${small ? " small" : ""}` },
-      row("wo", "Full", full, ids.full, null),
-      row("wi", "Ran", ran, ids.ran, gap));
+      row("wo", "Full", full, ids.full, bar(full)),
+      row("wi", "Ran", ran, ids.ran, bar(ran)),
+      row("sv", "Saved", saved, null, gain),
+      gain ? el("dl", { class: "parts" }, parts.map(([kind, label, v]) => el("div", null,
+        el("dt", null, el("span", { class: `sw k-${kind}`, "aria-hidden": "true" }), label),
+        el("dd", { class: "num", title: exact(v), data: { part: kind, ms: v }, text: dur(v) })))) : null);
   }
   const ofFull = (saved, full) => (full > 0 ? `${pct(saved, full)} of Full` : "");
   const pairedText = (matched, unmatched) => `${count(matched)} of ${plural(matched + unmatched, "command")} paired`;
@@ -1002,6 +1029,15 @@
     byId("jobs-cover").textContent = known ? recordedText(t) : !t.runs ? "No run attempt matches the filters." : single ? "Not recorded: this attempt carries no job outcomes." : NO_OUTCOMES;
   }
 
+  // Beside the name of the comparison: which run attempts it adds up, and that it is gross. The figure over it covers
+  // the whole repository's last 30 days, so neither is read as the other.
+  function inView(t) {
+    if (single || !t.runs) return "";
+    const { kept } = view.summary;
+    return filtering(view.query) ? `Gross, for the ${count(t.runs)} of ${plural(kept, "kept run attempt")} the filters match`
+      : `Gross, for ${t.runs === 1 ? "the 1 kept run attempt" : `all ${count(t.runs)} kept run attempts`}, ${span(t.first, t.last)}`;
+  }
+
   // The rows the totals cover: how many attempts, when they started, the filters held, and how far they reach. An
   // attempt published after the service answered is in none of them. A search also looks in branch names, which come
   // from GitHub as the page is read, so an attempt GitHub gave no name for could not be searched.
@@ -1037,7 +1073,7 @@
       box.replaceChildren();
       return;
     }
-    const { today, last30: t, badge_snapshot: reading } = view.summary;
+    const { today, last30: t } = view.summary;
     const left = t.runs - t.measured;
     let what;
     if (!t.runs) what = filtering(view.query) ? `${NO_MATCH}.` : "no run attempts started.";
@@ -1047,10 +1083,10 @@
       const out = left ? `; ${left === 1 ? "1 has" : `${count(left)} have`} no command with both timings and ${left === 1 ? "is" : "are"} left out` : "";
       what = [el("span", { id: "window-saved", class: "num", title: exact(t.realized), data: { ms: t.realized }, text: dur(t.realized) }), ` saved, gross, from ${basis}${out}.`];
     }
-    // With a badge reading, the line under this one shows its figure and says how it differs.
+    // Where the page opens with what the badge shows, that says what the badge measures.
     box.replaceChildren(...[
       el("p", null, el("b", { text: `Last ${WINDOW_DAYS} UTC days` }), `, ${span((today - (WINDOW_DAYS - 1)) * DAY, today * DAY)}: `, what, " ", filterStatement()),
-      reading === null
+      !badgeKnown()
         ? el("p", { id: "badge-note", text: "The README badge is a different measurement: saved time after Stoop's own overhead is taken off, from Stoop Metrics, over CI jobs only." })
         : null,
     ].filter(Boolean));
@@ -1059,8 +1095,11 @@
     const shown = Boolean(only) || view.summary.kept > 0;
     byId("tiles").hidden = !shown;
     byId("compare").hidden = !shown;
-    byId("figure").hidden = !shown;
+    // The badge's figure is the large one where there is one, and Saved is then no more than the value of its own bar.
+    // On one attempt's page, and from an older service with nothing to say of the badge, Saved leads.
+    byId("figure").hidden = !shown || (badgeKnown() && t.measured > 0);
     byId("compare").dataset.state = t.measured ? "paired" : "none";
+    byId("compare-scope").textContent = inView(t);
     byId("compare-bars").replaceChildren(...(t.measured ? [pairBars(t.without, t.with, t.planner, { ids: { full: "cmp-full", ran: "cmp-ran" } })] : []));
     const saved = byId("saved");
     saved.textContent = t.measured ? dur(t.realized) : "Not measured";
@@ -1130,38 +1169,69 @@
     kids(scope, spaced(parts));
   }
 
-  // ---------- the README badge, as a CI report read it ----------
-  // A version 2 record may carry the README badge as the CI job that published it read it from Stoop Metrics: the
-  // whole repository's CI jobs over the 30 UTC days that end on the day it was read, net of Stoop's own overhead.
-  // Readings overlap one another, so they are never added together, and the filters never apply to one: the band
-  // shows the newest reading any kept attempt carries, as the service picked it, in the badge's own steps. With no
-  // reading it shows nothing at all, never a zero, and nothing else on the page calls a figure net.
+  // ---------- the README badge ----------
+  // The first saving on the page is the one the repository's README badge shows: all its CI jobs over 30 UTC days, net
+  // of Stoop's own overhead. It is Stoop Metrics' figure, never worked out here from the gross ones, which cover the
+  // run attempts in view, and nothing else on the page calls a figure net. It is drawn once, as the page opens, and no
+  // filter, order or page asks for it again.
+  //   current: Stoop Metrics gave it as the page opened.
+  //   none:    it answered, and no CI job has reported. The badge says the same.
+  //   dated:   the current one could not be read, or an older service never asked. This is the newest reading a CI
+  //            report published, under its date, set smaller, and never called current. Readings overlap one another, so
+  //            they are never added together.
+  //   missing: the current one could not be read and no kept attempt carries a reading, so there is no figure.
+  // From an older service with no reading there is nothing to say, so there is no block, and never a zero.
+  const badgeKnown = () => badge !== null && (badge.live !== null || badge.reading !== null);
   // The badge's steps (collector/badge/render.go), so the page and the badge say the same: no net saving at or
   // below zero, under a minute below 60 s, and above that whole minutes, rounded down. Whole-number steps keep the
-  // rounding exact across the safe range.
-  function readingFigure(ms) {
-    if (ms <= 0) return "no net saving";
-    if (ms < 60000) return "under 1 minute saved, net";
+  // rounding exact across the safe range. A duration comes as its parts, each a number and its unit.
+  function badgeSteps(ms) {
+    if (ms <= 0) return "No net saving";
+    if (ms < 60000) return "Under 1 minute";
     const minutes = (ms - (ms % 60000)) / 60000;
     const m = minutes % 60;
     const h = (minutes - m) / 60;
-    return `${[h ? `${count(h)} h` : null, m ? `${m} m` : null].filter(Boolean).join(" ")} saved, net`;
+    return [h ? [count(h), "h"] : null, m ? [String(m), "m"] : null].filter(Boolean);
   }
   function renderReading() {
     const box = byId("reading");
-    const b = only ? null : view.summary.badge_snapshot;
-    box.hidden = b === null;
-    if (b === null) {
+    box.hidden = !badgeKnown();
+    if (box.hidden) {
       box.replaceChildren();
       return;
     }
-    const ms = b.net_saved_ms;
-    const day = dayOf(b.as_of);
+    const { live, reading: b } = badge;
+    const state = b === null ? (live ? "none" : "missing") : live ? "current" : "dated";
+    box.dataset.state = state;
+    const day = b && dayOf(b.as_of);
+    const at = b && `${stamp(b.as_of, true)} UTC`;
+    const when = {
+      current: "Current as of ", none: "Read as this page opened", missing: "Not read as this page opened",
+      dated: live === null ? "Read on " : "Not current, read on ",
+    }[state];
+    const steps = b === null ? (live ? "No reports yet" : "Not available") : badgeSteps(b.net_saved_ms);
+    const word = typeof steps === "string";
+    // How many characters the figure has, for the style to fit it to the room there is.
+    const size = { "--n": String(word ? steps.length : steps.flat().join(" ").length) };
+    const figure = word ? steps : spaced(steps.map(([n, unit]) => el("span", { class: "part" }, n, " ", el("i", { text: unit }))));
+    const over = b && (state === "current" ? `in the last ${WINDOW_DAYS} UTC days` : `in the ${WINDOW_DAYS} UTC days to ${dayText(day, true)}`);
+    // With no run attempt kept there are no filters and no figures under this one to speak of.
+    const below = view.summary.kept > 0;
+    const jobs = b && `across ${plural(b.jobs, "CI job")} that reported to Stoop Metrics`;
+    const whole = `over the whole repository, with Stoop's own overhead taken off.${below ? " The filters below do not change it." : ""}`;
+    const why = {
+      current: b && `${capital(jobs)} ${span((day - (WINDOW_DAYS - 1)) * DAY, day * DAY)}, ${whole}`,
+      none: `Stoop Metrics has no CI job to count for this repository in the last ${WINDOW_DAYS} UTC days. The README badge says the same.`,
+      dated: `${live === null ? "" : "The current figure could not be read as this page opened. "}This is the newest reading a CI report here published, ${jobs}, ${whole} The README badge may show another figure.`,
+      missing: `The current figure could not be read as this page opened, and no CI report kept here carries an earlier one.${below ? " The figures below do not depend on it." : ""}`,
+    }[state];
     box.replaceChildren(
-      el("p", null, el("b", { text: "README badge" }), `, read by a CI report on ${stamp(b.as_of, true)} UTC: `,
-        el("span", { id: "reading-saved", class: "num", title: exact(ms), data: { ms }, text: readingFigure(ms) }),
-        `, across ${plural(b.jobs, "CI job")} ${span((day - (WINDOW_DAYS - 1)) * DAY, day * DAY)}.`),
-      el("p", null, el("b", { text: "Net:" }), " Stoop's own overhead is taken off, and the badge covers the whole repository, so the filters do not apply. This is the newest reading in the kept run attempts."));
+      el("div", { class: "plaque" }, el("h2", { text: "README badge" }), el("p", null, when, at && el("span", { class: "part", text: at }))),
+      el("div", { class: "read" },
+        el("p", { class: `read-fig${word ? " word" : ""}`, vars: size }, b === null ? figure
+          : el("span", { id: "reading-saved", class: "num", title: exact(b.net_saved_ms), data: { ms: b.net_saved_ms } }, figure)),
+        b === null ? null : el("p", { class: "read-of", text: b.net_saved_ms > 0 ? `saved, net, ${over}` : over }),
+        el("p", { class: "read-why", text: why })));
   }
 
   // ---------- the strip: the sections, and the filters when there are any ----------
@@ -1655,6 +1725,9 @@
       el("dd", null, result === null ? null : el("span", { class: "res", text: result }), el("span", { class: result === null ? "none" : formula ? "how formula" : "how", text: how })));
   }
   const kwhOf = (ms) => ((ms / HOUR_MS) * ENERGY_W) / 1000;
+  // A scale to picture: how far a typical car goes on the same grams, to two significant figures like the lines above it.
+  const milesText = (v) => (v === 0 ? "0\u00a0miles" : v < 0.01 ? "<0.01\u00a0miles" : `about\u00a0${sig(v, 2)}\u00a0${sig(v, 2) === "1" ? "mile" : "miles"}`);
+  const massText = (g) => (Number(g.toPrecision(3)) >= 1000 ? `${sig(g / 1000, 3)} kg` : `${sig(g, 3)} g`);
   // Only measured Saved is figured, so the totals above and these move together with the filters.
   // Older runs and commands without both timings add nothing, and say so.
   function renderWorth(t) {
@@ -1673,17 +1746,20 @@
     if (t.measured) {
       const hours = hoursOf(t.realized);
       const energy = kwhOf(t.realized);
+      const grams = energy * GRID_G;
       lines.push(
         sumLine("Saved", `${hours}\u00a0h`, `${dur(t.realized)} across ${plural(t.measured, "measured run")} in view${leftOut}`),
         sumLine("Energy", kwhText(energy), `${hours} h × ${ENERGY_W} W ÷ 1,000`, { formula: true }),
-        sumLine("Carbon", co2Text(energy * GRID_G), `${sig(energy, 3)} kWh × ${GRID_G} g CO2e/kWh`, { formula: true }));
+        sumLine("Carbon", co2Text(grams), `${sig(energy, 3)} kWh × ${GRID_G} g CO2e/kWh`, { formula: true }),
+        sumLine("Same as driving", milesText(grams / CAR_G), `${massText(grams)} ÷ ${CAR_G} g CO2 a mile from a typical car's tailpipe`, { formula: true }));
     } else {
       // Runs whose commands could not be paired measured nothing, and the commands left without both timings
       // are still named beside it, as they are when other runs were measured. Never 0 h, 0 kWh or 0 g.
       lines.push(
         sumLine("Saved", null, `Not measured: no Full and Ran timings in view${t.unpairedRuns ? leftOut : ""}`),
         sumLine("Energy", null, "Not estimated: no measured Saved in view"),
-        sumLine("Carbon", null, "Not estimated: no measured Saved in view"));
+        sumLine("Carbon", null, "Not estimated: no measured Saved in view"),
+        sumLine("Same as driving", null, "Not estimated: no measured Saved in view"));
     }
     if (t.projected > 0) {
       const energy = kwhOf(t.projected);
@@ -1948,7 +2024,7 @@
       return box;
     }
     box.append(pairBars(c.without_ms, c.with_ms, r.savings.planner_ms, { small: true }),
-      el("p", { class: "cmp-line" }, el("b", { text: `Saved ${dur(r.savings.realized_ms)}` }), ` ${ofFull(r.savings.realized_ms, c.without_ms)}. ${pairedText(c.matched, c.unmatched)}.`));
+      el("p", { class: "cmp-line", text: `${c.without_ms > 0 ? `Saved is ${ofFull(r.savings.realized_ms, c.without_ms)}. ` : ""}${pairedText(c.matched, c.unmatched)}.` }));
     return box;
   }
   function evidenceFacts(s) {
@@ -2250,7 +2326,6 @@
     byId("filters").hidden = Boolean(only) || !has || !base;
     renderBand(t, only ? [] : view.summary.days);
     renderWindow();
-    renderReading();
     renderCovers(t);
     if (!only) {
       renderFilterOptions();
@@ -2342,6 +2417,7 @@
         fit.disconnect();
         list.disconnect();
         view = null;
+        badge = null;
         // The address can hold a search, so it goes with the report.
         history.replaceState(null, "", location.pathname);
         byId("stoop-data")?.remove();
@@ -2383,6 +2459,7 @@
   // The first answer came with the page, so nothing is asked for unless the address names a choice of its own.
   const start = readHash();
   renderHeading();
+  renderReading();
   drawAll();
   showState();
   measureCharts();

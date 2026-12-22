@@ -43,6 +43,39 @@ func TestAuthWaitsForOutstandingVerification(t *testing.T) {
 	})
 }
 
+func TestServiceAuthWaitsForInflightAndHonorsCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		l := New(func() time.Time { return now })
+		for range 60 {
+			if !l.ServiceAuth(t.Context()) {
+				t.Fatal("service authentication refused early")
+			}
+		}
+		now = now.Add(time.Minute)
+		done := make(chan bool, 1)
+		ctx, cancel := context.WithCancel(t.Context())
+		go func() { done <- l.ServiceAuth(ctx) }()
+		synctest.Wait()
+		if len(done) != 0 {
+			t.Fatal("exceeded service concurrency limit")
+		}
+		cancel()
+		if <-done {
+			t.Fatal("canceled service waiter admitted")
+		}
+		go func() { done <- l.ServiceAuth(t.Context()) }()
+		synctest.Wait()
+		l.FinishServiceAuth()
+		if !<-done {
+			t.Fatal("service completion did not release concurrency")
+		}
+		for range 60 {
+			l.FinishServiceAuth()
+		}
+	})
+}
+
 func TestIndependentBucketsAndRefill(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	l := New(func() time.Time { return now })
@@ -56,6 +89,13 @@ func TestIndependentBucketsAndRefill(t *testing.T) {
 				return false
 			}
 			l.FinishAuth(false)
+			return true
+		}},
+		{"service auth", 60, func() bool {
+			if !l.ServiceAuth(t.Context()) {
+				return false
+			}
+			l.FinishServiceAuth()
 			return true
 		}},
 		{"delete", 30, l.Delete},

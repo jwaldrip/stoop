@@ -130,10 +130,12 @@ func run() error {
 			return errors.New("cannot initialize datastore")
 		}
 		defer db.Close()
-		handler, e = hosted.NewHandler(hosted.NewStore(db), oidc.New("https://reports.stoop.build/v1/runs"), gh, cfg.key, cfg.client, cfg.owners, cfg.repositories, cfg.publish, cfg.views)
+		reports, e := hosted.NewHandler(hosted.NewStore(db), oidc.New("https://reports.stoop.build/v1/runs"), gh, cfg.key, cfg.client, cfg.owners, cfg.repositories, cfg.publish, cfg.views)
 		if e != nil {
 			return errors.New("invalid session configuration")
 		}
+		reports.EnableMetrics()
+		handler = reports
 	}
 	server := &http.Server{Addr: net.JoinHostPort("", cfg.port), Handler: handler, ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10, ErrorLog: log.New(io.Discard, "", 0), DisableGeneralOptionsHandler: true}
 	done := make(chan error, 1)

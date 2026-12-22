@@ -54,7 +54,7 @@
 </dl>
 
 <h2 id="totals">How the homepage counts savings</h2>
-<p>The <a href="../#totals">homepage</a> counts checks over the last 30 UTC days and since launch. The time comparison includes only jobs that reported both totals. Each period shows how many qualified.</p>
+<p>The <a href="../#totals">homepage</a> and the <a href="https://reports.stoop.build/">global report</a> show combined CI figures for the last 30 UTC days and since launch. The time comparison includes only jobs that reported both totals. Each period shows how many qualified. Estimates of electricity and emissions use average runner power and grid emissions. The public totals contain no repository list.</p>
 <ol class="steps">
   <li><strong>Full.</strong> Add the runtimes of commands that ran and the recorded durations of commands that stooped. For an early exit, use at least the time the command already ran.</li>
   <li><strong>Ran.</strong> Add the command work that actually ran. A skip contributes zero. Neither side includes lookup, restore or replay time.</li>
@@ -88,6 +88,7 @@
   <li>Only with <code>publish-commands: 'true'</code>: individual decisions, timings and a truncated, repository-specific hash of each command key. These hashes link repeated commands. Anyone who guesses a key and knows the repository ID can check the guess.</li>
 </ul>
 <p>The payload excludes raw command keys, scripts, file paths, logs and output. Set <code>DO_NOT_TRACK=1</code> on the reporter to block publication. <code>STOOP_REPORT=off</code> controls job metrics separately.</p>
+<p>After checking access to the repository's Actions history, Reports sends the numeric repository ID to Metrics to read the current badge figure. Metrics returns net time saved, the job count and when it read them. Reports keeps your GitHub token out of that request. The badge address and database access stay with Metrics.</p>
 <p>Reports expire after 90 days. Physical deletion by Firestore can lag expiry. Stopping publication leaves earlier reports in place.</p>
 
 <h2 id="passes">Shared passes</h2>

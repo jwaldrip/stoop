@@ -418,10 +418,14 @@ const MIX = {
   before: edge(7400000008, FIRST * 86400 - 3600, 44000),
   tomorrow: edge(7400000009, (TODAY + 1) * 86400 + 60, 11000),
 };
-// The README badge as a CI report read it (badge_snapshot): when it was read, how many CI jobs it counted, and its
-// signed figure in milliseconds, carried by the attempt whose report read it. Readings overlap, so the page shows
-// the newest one kept and never adds them up.
-const withReading = (r, asOf, ms, jobs = 340) => ({ ...r, badge_snapshot: { as_of: asOf, jobs, net_saved_ms: ms } });
+// A reading of the README badge: when it was read, how many CI jobs it counted, and its signed figure in milliseconds.
+// Stoop Metrics gives the service the current one as a page opens, and a CI report may have published an older one with
+// its attempt (badge_snapshot). Readings overlap, so the page shows one of them and never adds them up.
+const reading = (asOf, ms, jobs = 340) => ({ as_of: asOf, jobs, net_saved_ms: ms });
+const withReading = (r, asOf, ms, jobs) => ({ ...r, badge_snapshot: reading(asOf, ms, jobs) });
+// The current one, read a minute before the service's clock: 45 h 12 m and all but a millisecond of the next minute, a
+// figure that no attempt here published, so a published one drawn in its place shows.
+const CURRENT_BADGE = reading(NOW_S - 60, 162779999, 512);
 // 1 h 12 m and a second, read two minutes before the service's clock, beside attempts that carry none.
 const READ = withReading(MIX.paired[0], NOW_S - 120, 4321000);
 // Three readings. The newest is on an attempt that started earlier than another's, and it is neither the largest
@@ -437,15 +441,14 @@ const READING_DEEP = Array.from({ length: 25 }, (_, i) => edge(7800000001 + i, i
   .map((r, i) => (i === 0 ? withReading(r, NOW_S - 10 * 86400, 600000, 120) : i === 22 ? withReading(r, NOW_S - 600, 7559999, 412) : r));
 // The README badge's own cases, and the value each one draws (collector/badge/cases.json and golden/*.svg).
 const BADGE_DIR = join(ROOT, "collector", "badge");
-const BADGE_CASES = JSON.parse(readFileSync(join(BADGE_DIR, "cases.json"), "utf8")).filter((c) => c.kind === "ci" && c.net_ms !== null).map((c) => ({
-  name: c.name, ms: c.net_ms,
-  value: [...readFileSync(join(BADGE_DIR, "golden", `${c.name}.svg`), "utf8").matchAll(/lengthAdjust="spacing">([^<]*)<\/text>/g)][1][1],
-}));
-// The badge's steps at their edges and at the ends of the safe range, as the page words them.
+const drawnBy = (name) => [...readFileSync(join(BADGE_DIR, "golden", `${name}.svg`), "utf8").matchAll(/lengthAdjust="spacing">([^<]*)<\/text>/g)][1][1];
+const BADGE_CASES = JSON.parse(readFileSync(join(BADGE_DIR, "cases.json"), "utf8")).filter((c) => c.kind === "ci" && c.net_ms !== null)
+  .map((c) => ({ name: c.name, ms: c.net_ms, value: drawnBy(c.name) }));
+// The badge's steps at their edges and at the ends of the safe range, as the page words them: down to whole minutes,
+// never to the nearest one.
 const READING_EDGES = {
-  1: "under 1 minute saved, net", 59999: "under 1 minute saved, net", 60000: "1 m saved, net", 3599999: "59 m saved, net",
-  3600000: "1 h saved, net", 7559999: "2 h 5 m saved, net", 90061000: "25 h 1 m saved, net",
-  [Number.MAX_SAFE_INTEGER]: "2,501,999,792 h 59 m saved, net", [-1]: "no net saving", [-Number.MAX_SAFE_INTEGER]: "no net saving",
+  1: "Under 1 minute", 59999: "Under 1 minute", 60000: "1 m", 119999: "1 m", 3599999: "59 m", 3600000: "1 h", 7559999: "2 h 5 m", 90061000: "25 h 1 m",
+  [Number.MAX_SAFE_INTEGER]: "2,501,999,792 h 59 m", 0: "No net saving", [-1]: "No net saving", [-Number.MAX_SAFE_INTEGER]: "No net saving",
 };
 // Breakdown lines and days whose runs measured nothing, beside ones that did: a run of another workflow and two runs
 // of one pull request with no command that has both timings, and a measured zero.
@@ -493,8 +496,9 @@ const GITHUB = [["github-linux-x64", 1200000], ["github-linux-arm64", 480000]]
 // Two runs of 50 ms each on one Namespace size. Each is worth 1 and 2 millionths of a dollar once it is rounded down.
 const FLOORS = [0, 1].map((i) => edge(7970000001 + i, inWindow(9 + i), 50, { sizes: { "namespace-linux-amd64-2x4": null }, price: undefined }));
 
-// ---------- the reports: one answer of the service for each set of runs, as the page's own data island carries it
-const report = (rows, choice = {}, { repo = REPO, mode = "public" } = {}) => reportBackend({ repo, mode, rows, now: NOW_S }).view(choice);
+// ---------- the reports: one answer of the service for each set of runs, as the page's own data island carries it.
+// badge: what Stoop Metrics answered as the page opened, or nothing from a service that never asks it.
+const report = (rows, choice = {}, { repo = REPO, mode = "public", badge } = {}) => reportBackend({ repo, mode, rows, now: NOW_S, badge }).page(choice);
 const attempt = (r, { repo = REPO } = {}) => ({ schema: "stoop.hosted.history/1", repo, mode: r.mode, rows: [r], next: null });
 const ROWS = {
   history: ALL,
@@ -532,12 +536,26 @@ const ROWS = {
   zeroBeside: [MIX.zero, MIX.unpaired[0]],
   // Nothing counted in the one comparison there is.
   emptyComparison: [emptyRun(7700000001, inWindow(3))],
+  // Saved whose emissions come to 1,200 g and to 400 g: ms × 5.4 W ÷ 3,600,000,000 × 460 g.
+  threeMiles: [edge(7980000001, inWindow(3), 1739130435)],
+  oneMile: [edge(7980000002, inWindow(3), 579710145)],
   // The breakdown changes order with a filter.
   flip: FLIP,
   // Amounts too small to add before they are rounded.
   floors: FLOORS,
   // Long names in the filters.
   longNames: [namedRun(7500000001, inWindow(4), 12000, 505, LONG, LONG), namedRun(7500000002, inWindow(9), 15000, 505, LONG, LONG), namedRun(7500000003, inWindow(6), 9000, 101, "CI", "main")],
+  // The current badge figure over two pages of runs whose own readings are older and lower, and the same runs when no CI
+  // job has reported, and when the current one could not be read.
+  live: READING_DEEP,
+  liveNone: READING_DEEP,
+  lost: READING_DEEP,
+  // Not read, with no reading published either.
+  missing: MIX.paired,
+  // Nothing published yet, in a repository whose badge has a figure, or none, or could not be read.
+  liveEmpty: [],
+  noneEmpty: [],
+  missingEmpty: [],
   // A badge reading beside attempts that carry none, an older record among them.
   readingSaved: [READ, MIX.paired[1], ...MIX.unpaired, MIX.older],
   // A reading of exactly zero, and one below it.
@@ -548,11 +566,17 @@ const ROWS = {
   // A breakdown line and a day whose runs measured nothing, beside lines and days that did, a measured zero among them.
   whereMixed: [...MIX.paired, MIX.zero, WHERE.release, ...WHERE.pr],
 };
-for (const c of BADGE_CASES) ROWS[`badge-${c.name}`] = [withReading(MIX.paired[0], NOW_S - 60, c.ms), MIX.paired[1]];
-for (const ms of Object.keys(READING_EDGES)) ROWS[`reading${ms}`] = [withReading(MIX.paired[0], NOW_S - 60, Number(ms)), MIX.paired[1]];
+// What Stoop Metrics answered as each of these pages opened: a reading, null when no CI job has reported, and false when
+// it did not answer. Every other page comes from a service that never asks. The badge's own cases each stand over a run
+// that published another figure.
+const BADGES = { live: CURRENT_BADGE, liveNone: null, lost: false, missing: false, liveEmpty: CURRENT_BADGE, noneEmpty: null, missingEmpty: false };
+for (const [name, ms] of [...BADGE_CASES.map((c) => [`badge-${c.name}`, c.ms]), ...Object.keys(READING_EDGES).map((ms) => [`reading${ms}`, Number(ms)])]) {
+  ROWS[name] = [withReading(MIX.paired[0], NOW_S - 7200, 600000), MIX.paired[1]];
+  BADGES[name] = reading(NOW_S - 60, ms);
+}
 const FIXTURES = {
-  ...Object.fromEntries(Object.entries(ROWS).map(([name, rows]) => [name, report(rows)])),
-  private: report(PRIVATE, {}, { mode: "private" }),
+  ...Object.fromEntries(Object.entries(ROWS).map(([name, rows]) => [name, report(rows, {}, { badge: BADGES[name] })])),
+  private: report(PRIVATE, {}, { mode: "private", badge: CURRENT_BADGE }),
   priced: report(PRICED, {}, { mode: "private" }),
   github: report(GITHUB, {}, { mode: "private" }),
   reserved: report(SORTED.slice(0, 12), {}, { repo: RESERVED_REPO }),
@@ -560,6 +584,7 @@ const FIXTURES = {
   queried: report(ALL, { source: "pull_request", page: 2 }),
   // The page an older bookmark opens: from its place in the history to the end of the page it is on, and past the end.
   placed: reportBackend({ repo: REPO, mode: "public", rows: ALL, now: NOW_S }).placed(30),
+  livePlaced: reportBackend({ repo: REPO, mode: "public", rows: READING_DEEP, now: NOW_S, badge: CURRENT_BADGE }).placed(5),
   pastEnd: reportBackend({ repo: REPO, mode: "public", rows: SORTED.slice(0, 40), now: NOW_S }).placed(40),
   // The same, part way down the only page there is.
   placedOnly: reportBackend({ repo: REPO, mode: "public", rows: SORTED.slice(0, 15), now: NOW_S }).placed(5),
@@ -577,6 +602,7 @@ const ADDRESS = {
   single: runAt(HISTORY, SINGLE), reservedRun: runAt(RESERVED, SORTED[3]), readingRun: runAt(HISTORY, READ), unmeasuredRun: runAt(HISTORY, MIX.unpaired[0]),
   pricedRun: runAt(HISTORY, PRICED[1]), olderRun: runAt(HISTORY, FIXTURES.olderRun.rows[0]), reserved: RESERVED,
   queried: `${HISTORY}?source=pull_request&page=2`, placed: `${HISTORY}?before=c2-older`, pastEnd: `${HISTORY}?before=c9-older`, placedOnly: `${HISTORY}?before=c1-older`,
+  livePlaced: `${HISTORY}?before=c3-older`,
 };
 // Questions put to the mock service and to the Go rollup alike: every filter, order, search and page, on their own and
 // together, over runs of every kind. Each is asked twice, by a reader that wants overage and by one from before it.
@@ -624,16 +650,19 @@ const searched = (rows, text) => {
 const untimedOf = (rows) => rows.reduce((a, r) => a + r.savings.unknown, 0);
 const projectedOf = (rows) => rows.reduce((a, r) => a + r.savings.projected_ms, 0);
 // Energy and carbon at the page's two averages, figured here from the fixtures: Saved hours × 5.4 W ÷
-// 1,000, then × 460 g CO2e per kWh, to two significant figures after "about". Each figure is held on one
-// line by no-break spaces (NB).
+// 1,000, then × 460 g CO2e per kWh, to two significant figures after "about". The drive is those grams at the US EPA's
+// 400 g of CO2 a mile. Each figure is held on one line by no-break spaces (NB).
 const NB = "\u00a0";
 const ENERGY_W = 5.4;
 const GRID_G = 460;
+const CAR_G = 400;
 const sig = (v, n) => new Intl.NumberFormat("en-US", { maximumSignificantDigits: n }).format(v);
 const kwhOf = (ms) => ((ms / 3600000) * ENERGY_W) / 1000;
 const kwhText = (v) => (v === 0 ? `0${NB}kWh` : v < 0.0001 ? `<0.0001${NB}kWh` : `about${NB}${sig(v, 2)}${NB}kWh`);
 const co2Text = (g) => (g === 0 ? `0${NB}g${NB}CO2e` : g < 0.01 ? `<0.01${NB}g${NB}CO2e`
   : Number(g.toPrecision(2)) >= 1000 ? `about${NB}${sig(g / 1000, 2)}${NB}kg${NB}CO2e` : `about${NB}${sig(g, 2)}${NB}g${NB}CO2e`);
+const milesText = (v) => (v === 0 ? `0${NB}miles` : v < 0.01 ? `<0.01${NB}miles` : `about${NB}${sig(v, 2)}${NB}${sig(v, 2) === "1" ? "mile" : "miles"}`);
+const TAILPIPE = "÷ 400 g CO2 a mile from a typical car's tailpipe";
 const hoursText = (ms) => (ms > 0 && ms < 36000 ? sig(ms / 3600000, 3) : new Intl.NumberFormat("en-US", { maximumFractionDigits: 4 }).format(ms / 3600000));
 // The energy statement as drawn: each label with its figure (null when there is none) and how it was made.
 const sumsOf = (cdp) => run(cdp, () => Object.fromEntries([...document.querySelectorAll("#sums > div")].map((d) => [
@@ -1006,10 +1035,23 @@ async function leaveChart(cdp) {
 }
 // The y of a series at an x it has a vertex for, within the rounding the chart draws with.
 const yAt = (vertices, x) => vertices.find(([vx]) => Math.abs(vx - x) <= 0.051)?.[1] ?? null;
-// The README badge reading as drawn, line by line.
-const readingLines = (cdp) => run(cdp, () => [...document.querySelectorAll("#reading p")].map((p) => p.textContent));
-// What the reading says of itself, after its figure: Stoop's overhead, the whole repository, and which reading it is.
-const READING_SCOPE = "Net: Stoop's own overhead is taken off, and the badge covers the whole repository, so the filters do not apply. This is the newest reading in the kept run attempts.";
+// The README badge's figure as drawn: which case the page says it is, the plate's words, the figure with its exact value,
+// what it covers, and the reasons under it. Null where the page says nothing of the badge.
+const badgeOf = (cdp) => run(cdp, () => {
+  const box = document.getElementById("reading");
+  if (box.hidden) return null;
+  const figure = document.getElementById("reading-saved");
+  return {
+    state: box.dataset.state, plate: [...box.querySelectorAll(".plaque h2, .plaque p")].map((n) => n.textContent), figure: box.querySelector(".read-fig").textContent,
+    ms: figure?.dataset.ms ?? null, title: figure?.title ?? null, of: box.querySelector(".read-of")?.textContent ?? null, why: box.querySelector(".read-why").textContent,
+  };
+});
+const WHOLE = "over the whole repository, with Stoop's own overhead taken off. The filters below do not change it.";
+// The current figure over the runs of live and private: the README badge's number and nothing an attempt published.
+const CURRENT_DRAWN = {
+  state: "current", plate: ["README badge", "Current as of 20 Dec 2026, 11:59 UTC"], figure: "45 h 12 m", ms: "162779999", title: "162,779,999 ms", of: "saved, net, in the last 30 UTC days",
+  why: `Across 512 CI jobs that reported to Stoop Metrics from 21 Nov to 20 Dec 2026, ${WHOLE}`,
+};
 const NET = /\bnet\b/i;
 const NO_FILTERS = "No filters: all branches and workflows.";
 const plain = (status, body) => ({ status, headers: { "content-type": "text/plain" }, body });
@@ -1075,7 +1117,7 @@ test("the first answer draws the whole report, and the page asks for nothing", a
   assert.equal(await msOf(cdp, "#cmp-ran"), sumOf(ALL, "with_ms"));
   // Saved is exactly Full minus Ran, the one time figure in the headline.
   assert.equal(await msOf(cdp, "#saved"), sumOf(ALL, "without_ms") - sumOf(ALL, "with_ms"));
-  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#compare .pl")].map((l) => l.textContent)), ["Full", "Ran"]);
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#compare .pl")].map((l) => l.textContent)), ["Full", "Ran", "Saved"]);
   const widths = await run(cdp, () => [...document.querySelectorAll("#compare .pf")].map((f) => Math.round(f.getBoundingClientRect().width)));
   assert.ok(widths[0] > widths[1] && widths[1] > 0, `common scale: ${widths}`);
   assert.equal(await textOf(cdp, "cmp-cover"),
@@ -1925,8 +1967,8 @@ test("a run opens with its links, jobs, evidence and command timing", async () =
   assert.deepEqual(detail.heads, ["Command digest", "Outcome", "Full", "Ran", "Saved"]);
   assert.deepEqual(["Stooped", "Ran", "Exited early", "Unknown"].filter((w) => !detail.timing.includes(w)), []);
   assert.ok(r.commands.some((c) => !Object.hasOwn(c, "without_ms")) && detail.timing.includes("not paired"));
-  // The run's own comparison sits above its facts, on its own scale.
-  assert.deepEqual(detail.own, [r.comparison.without_ms, r.comparison.with_ms]);
+  // The run's own comparison sits above its facts, on its own scale: Full, Ran and Saved.
+  assert.deepEqual(detail.own, [r.comparison.without_ms, r.comparison.with_ms, r.savings.realized_ms]);
   await shot(cdp, "history-run-open");
   // Without command detail, or with an empty list, the panel says which.
   for (const [other, words] of [[ALL[95], /published command detail, and it listed no commands/], [ALL[96], /Command detail was not published/]]) {
@@ -2650,23 +2692,24 @@ test("a long workflow name or branch search stays inside the headline, the state
   await clean(cdp, problems, logged, requests, live.allowed);
 });
 
-// Saved and everything figured from it is gross. The README badge reading is the one figure that is net, so a page
-// says the word only inside that reading, and only when an attempt kept carries one; a run's own page shows none,
-// whatever its attempt carries.
-test("a page says net only in the README badge reading, and only when a kept attempt carries one", async () => {
+// Saved and everything figured from it is gross. The README badge's figure is the one that is net, so a page says the
+// word only of it, and only where there is one; a run's own page shows none, whatever its attempt carries.
+test("a page says net only of the README badge's figure, and only where it has one", async () => {
   let shown = 0;
   for (const name of Object.keys(pages)) {
     const { cdp, problems } = await open(pages[name], ADDRESS[name] ?? HISTORY);
-    const carried = Boolean(FIXTURES[name].summary?.badge_snapshot);
-    assert.equal(await run(cdp, () => document.getElementById("reading").hidden), !carried, name);
+    const { badge_snapshot: carried = null, badge_live: told } = FIXTURES[name].summary ?? {};
+    assert.equal(await run(cdp, () => document.getElementById("reading").hidden), carried === null && told === undefined, name);
     if (carried) {
       shown += 1;
       assert.match(await textOf(cdp, "reading"), NET, name);
       assert.doesNotMatch(await wordsOf(cdp, "#reading"), NET, name);
     } else assert.doesNotMatch(await wordsOf(cdp), NET, name);
     assert.deepEqual(problems, [], name);
+    // Every page there is, one at a time: dozens open at once leave the browser too busy to answer.
+    await chrome.closePages();
   }
-  assert.ok(shown >= BADGE_CASES.length, `${shown} pages showed a reading`);
+  assert.ok(shown >= BADGE_CASES.length, `${shown} pages showed a figure`);
 });
 
 test("energy and carbon need no input: measured Saved at two averages, apart from the shadow, storing nothing", async () => {
@@ -2675,20 +2718,23 @@ test("energy and carbon need no input: measured Saved at two averages, apart fro
   assert.equal(await run(cdp, () => document.querySelectorAll("#worth input, #worth select, #worth textarea, #worth button, #s-watts, #s-grid, .field-error").length), 0);
   // The averages are named beside the figures, and their sources and arithmetic in the notes.
   const assumptions = await run(cdp, () => document.getElementById("assume").innerText);
-  assert.match(assumptions, /2-vCPU.*half load.*5\.4\sW.*460\sg\sCO2e per kWh/);
+  assert.match(assumptions, /2-vCPU.*half load.*5\.4\sW.*460\sg\sCO2e per kWh.*US EPA's typical passenger vehicle, about 400\sg\sCO2 a mile/);
   const method = await textOf(cdp, "method");
-  for (const part of ["Cloud Carbon Footprint", "1.185", "Ember's 2025", "458.29 g CO2e per kWh", "Our World in Data"]) {
+  for (const part of ["Cloud Carbon Footprint", "1.185", "Ember's 2025", "458.29 g CO2e per kWh", "Our World in Data", "about 400 g of CO2 a mile, the US EPA's estimate", "epa.gov/greenvehicles", "Nothing here was metered."]) {
     assert.ok(method.includes(part), part);
   }
   // Every figure is Saved from measured records only, over every run kept: older records and untimed commands add nothing.
   const ms = realized(ALL);
   const kwh = kwhOf(ms);
   let s = await sumsOf(cdp);
-  assert.deepEqual(Object.keys(s), ["Saved", "Energy", "Carbon", "Historical shadow estimate"]);
+  assert.deepEqual(Object.keys(s), ["Saved", "Energy", "Carbon", "Same as driving", "Historical shadow estimate"]);
   assert.equal(s.Saved[0], `${hoursText(ms)}${NB}h`);
   assert.match(s.Saved[1], new RegExp(` across ${measured(ALL).length} measured runs in view; left out: ${ALL.length - compared(ALL).length} older runs, ${untimedOf(ALL)} untimed commands$`));
   assert.deepEqual(s.Energy, [kwhText(kwh), `${hoursText(ms)} h × 5.4 W ÷ 1,000`]);
   assert.deepEqual(s.Carbon, [co2Text(kwh * GRID_G), `${sig(kwh, 3)} kWh × 460 g CO2e/kWh`]);
+  // The drive is those same grams at 400 to the mile: a scale to picture, worked from the line above it.
+  assert.ok(kwh * GRID_G < 1000);
+  assert.deepEqual(s["Same as driving"], [milesText((kwh * GRID_G) / CAR_G), `${sig(kwh * GRID_G, 3)} g ${TAILPIPE}`]);
   // Rounded, not wrong: the figure drawn is within two significant figures of the arithmetic.
   const drawn = Number(s.Energy[0].replace(`about${NB}`, "").replace(`${NB}kWh`, ""));
   assert.ok(kwh > 0.0001 && Math.abs(drawn - kwh) / kwh <= 0.05, `${s.Energy[0]} for ${kwh} kWh`);
@@ -2701,12 +2747,15 @@ test("energy and carbon need no input: measured Saved at two averages, apart fro
   const queued = ALL.filter((r) => r.run.ref_kind === "merge_queue");
   s = await sumsOf(cdp);
   assert.ok(queued.length > 0 && realized(queued) !== ms);
-  assert.deepEqual([s.Energy[0], s.Carbon[0]], [kwhText(kwhOf(realized(queued))), co2Text(kwhOf(realized(queued)) * GRID_G)]);
+  const least = kwhOf(realized(queued)) * GRID_G;
+  assert.deepEqual([s.Energy[0], s.Carbon[0], s["Same as driving"][0]], [kwhText(kwhOf(realized(queued))), co2Text(least), milesText(least / CAR_G)]);
+  assert.notEqual(milesText(least / CAR_G), milesText((kwh * GRID_G) / CAR_G), "the drive moves with the filter");
   // A measured zero is 0, energy and carbon too, even beside commands without both timings.
   await setField(cdp, "#f-source", "all");
   await setField(cdp, "#f-query", ALL[105].run.head_sha.slice(0, 8));
   s = await sumsOf(cdp);
-  assert.deepEqual([s.Saved, s.Energy, s.Carbon], [[`0${NB}h`, "0 s across 1 measured run in view"], [`0${NB}kWh`, "0 h × 5.4 W ÷ 1,000"], [`0${NB}g${NB}CO2e`, "0 kWh × 460 g CO2e/kWh"]]);
+  assert.deepEqual([s.Saved, s.Energy, s.Carbon, s["Same as driving"]],
+    [[`0${NB}h`, "0 s across 1 measured run in view"], [`0${NB}kWh`, "0 h × 5.4 W ÷ 1,000"], [`0${NB}g${NB}CO2e`, "0 kWh × 460 g CO2e/kWh"], [`0${NB}miles`, `0 g ${TAILPIPE}`]]);
   await setField(cdp, "#f-query", ALL[110].run.head_sha.slice(0, 8));
   s = await sumsOf(cdp);
   assert.deepEqual([s.Saved, s.Energy[0], s.Carbon[0]], [[`0${NB}h`, "0 s across 1 measured run in view; left out: 2 untimed commands"], `0${NB}kWh`, `0${NB}g${NB}CO2e`]);
@@ -2718,6 +2767,11 @@ test("energy and carbon need no input: measured Saved at two averages, apart fro
   await clean(cdp, problems, logged, requests, live.allowed);
   await shot(cdp, "history-worth");
   await shotOf(cdp, "worth-close-desktop", "#worth");
+  // Past a kilogram, and at one mile exactly: 1,200 g is three miles, and 400 g is one, never "1 miles".
+  const far = await sumsOf((await open(pages.threeMiles)).cdp);
+  assert.deepEqual([far.Carbon[0], far["Same as driving"]], [`about${NB}1.2${NB}kg${NB}CO2e`, [`about${NB}3${NB}miles`, `1.2 kg ${TAILPIPE}`]]);
+  const one = await sumsOf((await open(pages.oneMile)).cdp);
+  assert.deepEqual(one["Same as driving"], [`about${NB}1${NB}mile`, `400 g ${TAILPIPE}`]);
 });
 
 // The page opens on the falcon in the fog and ends on its branch, once it has gone: the same photograph, turned round
@@ -2952,8 +3006,8 @@ test("older records with no Full and Ran are left out and say so, never as zero"
   assert.equal(await run(cdp, () => document.querySelector(".tally [data-metric='left-runs']").textContent), String(rows.length));
   // With no measured Saved in view, energy and carbon are not estimated, never 0.
   const s = await sumsOf(cdp);
-  assert.deepEqual([s.Saved, s.Energy, s.Carbon], [[null, "Not measured: no Full and Ran timings in view"],
-    [null, "Not estimated: no measured Saved in view"], [null, "Not estimated: no measured Saved in view"]]);
+  assert.deepEqual([s.Saved, s.Energy, s.Carbon, s["Same as driving"]], [[null, "Not measured: no Full and Ran timings in view"],
+    [null, "Not estimated: no measured Saved in view"], [null, "Not estimated: no measured Saved in view"], [null, "Not estimated: no measured Saved in view"]]);
   // Each older record keeps its own figure in its details, apart from the totals.
   await press(cdp, "#rows tr.run .toggle");
   assert.match(await run(cdp, () => document.querySelector("tr.detail .old h4").textContent), /^Older measure, not counted$/);
@@ -2985,6 +3039,7 @@ test("runs with no command that has both timings are not measured: the totals, t
     Saved: [null, "Not measured: no Full and Ran timings in view; left out: 6 untimed commands"],
     Energy: [null, "Not estimated: no measured Saved in view"],
     Carbon: [null, "Not estimated: no measured Saved in view"],
+    "Same as driving": [null, "Not estimated: no measured Saved in view"],
   });
   // Nothing above the runs reads as a measured zero.
   assert.doesNotMatch(await run(cdp, () => ["top", "worth"].map((id) => document.getElementById(id).textContent).join(" ")), /\b0 s\b|\$0\.00(?!\d)|\b0\s*h\b|\b0\s*kWh\b|\b0\s*g\s*CO2e/);
@@ -3045,6 +3100,7 @@ test("a measured zero is still zero, alone and beside a run with no paired comma
     Saved: [`0${NB}h`, "0 s across 1 measured run in view"],
     Energy: [`0${NB}kWh`, "0 h × 5.4 W ÷ 1,000"],
     Carbon: [`0${NB}g${NB}CO2e`, "0 kWh × 460 g CO2e/kWh"],
+    "Same as driving": [`0${NB}miles`, `0 g ${TAILPIPE}`],
   });
   assert.equal(await run(alone.cdp, () => document.querySelectorAll("#plot-runs .m-old").length), 0, "a measured zero draws no hollow mark");
   assert.deepEqual(await rowOf(alone.cdp, keyOf(zero)), { pair: "Full 5.0 s, Ran 5.0 s", cost: "Est. cost $0.00", saved: "0 s", figure: true, note: null });
@@ -3062,6 +3118,7 @@ test("a measured zero is still zero, alone and beside a run with no paired comma
     Saved: [`0${NB}h`, "0 s across 1 measured run in view; left out: 3 untimed commands"],
     Energy: [`0${NB}kWh`, "0 h × 5.4 W ÷ 1,000"],
     Carbon: [`0${NB}g${NB}CO2e`, "0 kWh × 460 g CO2e/kWh"],
+    "Same as driving": [`0${NB}miles`, `0 g ${TAILPIPE}`],
   });
   assert.deepEqual(await rowOf(beside.cdp, keyOf(zero)), { pair: "Full 5.0 s, Ran 5.0 s", cost: "Est. cost $0.00", saved: "0 s", figure: true, note: null });
   assert.deepEqual(await rowOf(beside.cdp, keyOf(MIX.unpaired[0])), { pair: "Not paired", cost: "Est. cost Not measured", saved: "Not measured", figure: false, note: "3 untimed, left out" });
@@ -3090,6 +3147,7 @@ test("a comparison with nothing counted in it measures nothing either, and is ne
     Saved: [null, "Not measured: no Full and Ran timings in view"],
     Energy: [null, "Not estimated: no measured Saved in view"],
     Carbon: [null, "Not estimated: no measured Saved in view"],
+    "Same as driving": [null, "Not estimated: no measured Saved in view"],
   });
 });
 
@@ -3118,6 +3176,7 @@ test("a tiny priced estimate never reads as $0.00, and a zero estimate is never 
   const s = await sumsOf(tiny.cdp);
   assert.deepEqual([s.Saved, s.Energy[0], s.Carbon[0]], [[`0.0000833${NB}h`, "300 ms across 1 measured run in view"], `<0.0001${NB}kWh`, `<0.01${NB}g${NB}CO2e`]);
   assert.equal(s.Energy[1], "0.0000833 h × 5.4 W ÷ 1,000");
+  assert.deepEqual(s["Same as driving"], [`<0.01${NB}miles`, `0.000207 g ${TAILPIPE}`]);
   const free = await open(pages.free);
   await clean(free.cdp, free.problems, free.logged, free.requests);
   assert.equal(await textOf(free.cdp, "cost"), "$0.00");
@@ -3153,11 +3212,13 @@ test("commands without both timings stay flagged as evidence gaps, never as a pr
     assert.deepEqual([row.saved, row.note, row.gaps], [r.savings.realized_ms, `${r.savings.unknown} untimed, left out`, `${r.savings.unknown} untimed · 1 of ${r.totals.jobs} jobs not fully read`]);
     assert.match(row.cost, /^\$0\.0[0-9]+$/);
   }
-  // 20 minutes of measured Saved: 1/3 h × 5.4 W is 1.8 Wh, and 0.0018 kWh × 460 g per kWh is 0.828 g.
+  // 20 minutes of measured Saved: 1/3 h × 5.4 W is 1.8 Wh, 0.0018 kWh × 460 g per kWh is 0.828 g, and that is about 11
+  // feet at 400 g a mile, so under the smallest drive the page names.
   assert.deepEqual(await sumsOf(cdp), {
     Saved: [`0.3333${NB}h`, `20 m across ${n} measured runs in view; left out: ${untimed} untimed commands`],
     Energy: [`about${NB}0.0018${NB}kWh`, "0.3333 h × 5.4 W ÷ 1,000"],
     Carbon: [`about${NB}0.83${NB}g${NB}CO2e`, "0.0018 kWh × 460 g CO2e/kWh"],
+    "Same as driving": [`<0.01${NB}miles`, `0.828 g ${TAILPIPE}`],
   });
   const said = await run(cdp, () => `${document.getElementById("main").textContent} ${[...document.querySelectorAll("[title]")].map((x) => x.title).join(" ")}`);
   assert.doesNotMatch(said, /skips? or omissions?|untimed skips?|skips? untimed|untimed stooped/i);
@@ -3348,101 +3409,340 @@ test("between a phone and a full page every part of a run stays on the screen un
   await shotOf(cdp, "runs-close-tablet", "#ledger");
 });
 
-// ---------- the README badge, as a CI report read it
-// The badge's value in the page's words: the same steps and the same numbers, with the page's spacing and digit
-// grouping, and "net" where the badge names its 30 days.
-function pageWords(value) {
+// ---------- the README badge
+// The badge's value as the page draws it: the same steps and the same numbers, with the page's spacing and digit
+// grouping. What the badge says after it, "saved, 30d", the page says on the line under the figure.
+function pageFigure(value) {
   const v = value.replace(/, 30d$/, "");
-  if (v === "no net saving") return v;
-  if (v === "under 1m saved") return "under 1 minute saved, net";
+  if (v === "no net saving") return ["No net saving", "in the last 30 UTC days"];
+  if (v === "under 1m saved") return ["Under 1 minute", "saved, net, in the last 30 UTC days"];
   const m = /^(?:([0-9]+)h)?(?: ?([0-9]+)m)? saved$/.exec(v);
   assert.ok(m && (m[1] || m[2]), `the badge drew ${value}`);
-  return `${[m[1] ? `${fmtN(Number(m[1]))} h` : null, m[2] ? `${m[2]} m` : null].filter(Boolean).join(" ")} saved, net`;
+  return [[m[1] ? `${fmtN(Number(m[1]))} h` : null, m[2] ? `${m[2]} m` : null].filter(Boolean).join(" "), "saved, net, in the last 30 UTC days"];
 }
-const readingOf = (cdp) => run(cdp, () => {
-  const s = document.getElementById("reading-saved");
-  return s ? { text: s.textContent, ms: s.dataset.ms, title: s.title } : null;
-});
 
-test("the README badge reading says what the badge says, in the badge's own steps", async () => {
-  // Every case the badge's own tests draw, read back from the golden SVG: the page says the same figure.
+test("the first figure is the README badge's own, in the badge's own steps", async () => {
+  // Every case the badge's own tests draw, read back from the golden SVG: the page says the same figure, and not the
+  // one a run here published.
   assert.ok(BADGE_CASES.length >= 9 && BADGE_CASES.some((c) => c.ms === 0) && BADGE_CASES.some((c) => c.ms < 0), "the badge's cases include zero and below");
   for (const c of BADGE_CASES) {
     const { cdp, problems } = await open(pages[`badge-${c.name}`]);
-    assert.deepEqual(await readingOf(cdp), { text: pageWords(c.value), ms: String(c.ms), title: `${fmtN(c.ms)} ms` }, `${c.name}: the badge drew ${c.value}`);
+    const b = await badgeOf(cdp);
+    assert.deepEqual([b.state, b.figure, b.of], ["current", ...pageFigure(c.value)], `${c.name}: the badge drew ${c.value}`);
+    assert.deepEqual([b.ms, b.title], [String(c.ms), `${fmtN(c.ms)} ms`], c.name);
     assert.deepEqual(problems, [], c.name);
+    await chrome.closePages();
   }
   // The steps at their edges and at the ends of the safe range: rounded down to whole minutes, never up.
-  for (const [ms, words] of Object.entries(READING_EDGES)) {
+  for (const [ms, figure] of Object.entries(READING_EDGES)) {
     const { cdp, problems } = await open(pages[`reading${ms}`]);
-    assert.deepEqual(await readingOf(cdp), { text: words, ms, title: `${fmtN(Number(ms))} ms` }, ms);
+    const b = await badgeOf(cdp);
+    assert.deepEqual([b.figure, b.of, b.ms, b.title], [figure, `${Number(ms) > 0 ? "saved, net, " : ""}in the last 30 UTC days`, ms, `${fmtN(Number(ms))} ms`], ms);
     assert.deepEqual(problems, [], ms);
+    await chrome.closePages();
   }
-  // A reading of exactly zero and one below it are no saving: a reading, never a figure left blank.
-  const zero = await open(pages.readingZero);
-  await clean(zero.cdp, zero.problems, zero.logged, zero.requests);
-  assert.deepEqual(await readingLines(zero.cdp), [
-    "README badge, read by a CI report on 20 Dec 2026, 11:58 UTC: no net saving, across 340 CI jobs from 21 Nov to 20 Dec 2026.", READING_SCOPE,
-  ]);
-  assert.deepEqual(await readingOf(zero.cdp), { text: "no net saving", ms: "0", title: "0 ms" });
-  const below = await open(pages.readingNegative);
-  assert.deepEqual(await readingOf(below.cdp), { text: "no net saving", ms: "-300", title: "-300 ms" });
-  // The gross figures beside it are the same as with no reading at all.
-  assert.equal(await exactOf(below.cdp, "#saved"), realized(ROWS.readingNegative));
-  await shotOf(zero.cdp, "reading-zero", "#top");
+  // No reported job has no figure at all, never a zero, in the badge's own words.
+  assert.equal(drawnBy("ci-no-reports"), "no reports yet");
+  assert.equal((await badgeOf((await open(pages.liveNone)).cdp)).figure.toLowerCase(), drawnBy("ci-no-reports"));
 });
 
-test("the reading is the whole repository's newest, apart from the gross figures, whatever the filters or the page", async () => {
-  const rows = ROWS.readingSaved;
-  assert.equal(rows.filter((r) => r.badge_snapshot).length, 1);
-  const { cdp, live, problems, logged, requests } = await openLive("readingSaved");
-  await clean(cdp, problems, logged, requests);
-  const lines = ["README badge, read by a CI report on 20 Dec 2026, 11:58 UTC: 1 h 12 m saved, net, across 340 CI jobs from 21 Nov to 20 Dec 2026.", READING_SCOPE];
-  assert.deepEqual(await readingLines(cdp), lines);
-  assert.equal(await msOf(cdp, "#reading-saved"), 4321000);
-  assert.equal(await exactOf(cdp, "#reading-saved"), 4321000);
-  // The gross figures are as they were, and the 30 day line stays gross: the reading under it says how it differs,
-  // so the line no longer repeats that the badge is a different measurement.
-  assert.equal(await exactOf(cdp, "#saved"), realized(rows));
-  assert.equal(await textOf(cdp, "saved-note"), "Saved, gross");
-  assert.deepEqual(await windowLines(cdp), [`${WINDOW}55 s saved, gross, from 2 of 5 run attempts; 3 have no command with both timings and are left out. ${NO_FILTERS}`]);
-  // Only the reading says net, and it names no run, link or handle of its own.
-  assert.match(await textOf(cdp, "reading"), NET);
-  assert.doesNotMatch(await wordsOf(cdp, "#reading"), NET);
-  assert.equal(await run(cdp, () => document.querySelectorAll("#reading a, #reading button, #reading [tabindex]").length), 0);
-  assert.doesNotMatch(await textOf(cdp, "reading"), new RegExp(`${READ.run.id}|https?:|/`));
-  // The filters change the gross figures and never the reading, even when nothing matches them.
-  await setField(cdp, "#f-source", "merge_queue");
-  assert.deepEqual(await windowLines(cdp), [`${WINDOW}no run attempt matches the filters. Filters: Merge queue.`]);
-  assert.deepEqual(await readingLines(cdp), lines);
-  await setField(cdp, "#f-source", "all");
-  await setField(cdp, "#f-gaps", true);
-  assert.ok(!(await keysShown(cdp)).includes(keyOf(READ)), "the attempt that carries the reading is filtered out");
-  assert.deepEqual(await readingLines(cdp), lines);
-  assert.equal(await msOf(cdp, "#reading-saved"), 4321000);
-  assert.equal(live.wire.length, 3);
-  await shotOf(cdp, "reading-saved", "#top");
-  // Three readings: the newest is shown alone, never added to the others.
-  const three = await open(pages.readingNewest);
-  assert.deepEqual(await readingLines(three.cdp), [
-    "README badge, read by a CI report on 20 Dec 2026, 11:00 UTC: 2 h 5 m saved, net, across 412 CI jobs from 21 Nov to 20 Dec 2026.", READING_SCOPE,
-  ]);
-  assert.equal(await msOf(three.cdp, "#reading-saved"), 7559999);
-  // The newest is on a run the second page lists, and the first answer already has it.
-  const deep = await openLive("readingDeep");
-  const newer = READING_DEEP[22];
-  assert.ok(!(await keysShown(deep.cdp)).includes(keyOf(newer)), "its run is on the second page");
-  const found = ["README badge, read by a CI report on 20 Dec 2026, 11:50 UTC: 2 h 5 m saved, net, across 412 CI jobs from 21 Nov to 20 Dec 2026.", READING_SCOPE];
-  assert.deepEqual(await readingLines(deep.cdp), found);
-  assert.equal(deep.live.wire.length, 0);
-  await go(deep.cdp, "next");
-  assert.ok((await keysShown(deep.cdp)).includes(keyOf(newer)));
-  assert.deepEqual(await readingLines(deep.cdp), found);
-  // A run's own page shows none, whatever its attempt carries.
+test("a current figure, no reports, a figure that could not be read and an older service are never taken for each other", async () => {
+  const none = { state: "none", plate: ["README badge", "Read as this page opened"], figure: "No reports yet", ms: null, title: null, of: null,
+    why: "Stoop Metrics has no CI job to count for this repository in the last 30 UTC days. The README badge says the same." };
+  // The newest reading published is on a run the second page lists. It is drawn under its date and as no more than that.
+  const dated = { state: "dated", figure: "2 h 5 m", ms: "7559999", title: "7,559,999 ms", of: "saved, net, in the 30 UTC days to 20 Dec 2026" };
+  const newest = `This is the newest reading a CI report here published, across 412 CI jobs that reported to Stoop Metrics, ${WHOLE} The README badge may show another figure.`;
+  const lost = { ...dated, plate: ["README badge", "Not current, read on 20 Dec 2026, 11:50 UTC"], why: `The current figure could not be read as this page opened. ${newest}` };
+  const missing = { state: "missing", plate: ["README badge", "Not read as this page opened"], figure: "Not available", ms: null, title: null, of: null,
+    why: "The current figure could not be read as this page opened, and no CI report kept here carries an earlier one. The figures below do not depend on it." };
+  const inks = {};
+  for (const [name, want] of Object.entries({ live: CURRENT_DRAWN, private: CURRENT_DRAWN, livePlaced: CURRENT_DRAWN, liveNone: none, lost, missing, readingDeep: { ...dated, plate: ["README badge", "Read on 20 Dec 2026, 11:50 UTC"], why: newest } })) {
+    const { cdp, problems, logged, requests } = await open(pages[name], ADDRESS[name] ?? HISTORY);
+    await clean(cdp, problems, logged, requests);
+    assert.deepEqual(await badgeOf(cdp), want, name);
+    // Only a current figure is called current, wherever a reader looks, and only the line under a 30 day figure of its
+    // own says the last 30 days. The window line below says of itself that it is gross.
+    const block = await textOf(cdp, "reading");
+    assert.equal(/Current as of\b/.test(block), want.state === "current", name);
+    if (want.state === "dated") assert.doesNotMatch(block, /last 30/, name);
+    // It names no run and leads nowhere: there is nothing in it to press.
+    assert.equal(await run(cdp, () => document.querySelectorAll("#reading a, #reading button, #reading [tabindex]").length), 0, name);
+    // What the page says once at the top it does not say again beside the 30 day line.
+    assert.equal(await run(cdp, () => document.getElementById("badge-note")), null, name);
+    inks[name] = await run(cdp, () => {
+      const plate = getComputedStyle(document.querySelector(".plaque"), "::before");
+      return { size: parseFloat(getComputedStyle(document.querySelector(".read-fig")).fontSize), plate: plate.backgroundColor, seam: plate.borderRightColor };
+    });
+    await shotOf(cdp, `badge-${name}`, "#top");
+  }
+  // A figure that is not current looks it: half the size or less, on a grey plate with no yellow seam.
+  for (const name of ["lost", "readingDeep", "missing"]) {
+    assert.ok(inks[name].size <= inks.live.size * 0.6, `${name}: ${inks[name].size}px beside ${inks.live.size}px`);
+    assert.notEqual(inks[name].plate, inks.live.plate, name);
+    assert.notEqual(inks[name].seam, inks.live.seam, name);
+  }
+  assert.equal(inks.live.seam, "rgb(240, 196, 25)", "the badge's own yellow");
+  assert.deepEqual([inks.liveNone.plate, inks.liveNone.seam], [inks.live.plate, inks.live.seam], "that nothing has reported is a current answer");
+  // An older service with no reading says nothing of the badge at the top, and what the badge measures by the 30 day line.
+  const older = await open(pages.history);
+  assert.equal(await badgeOf(older.cdp), null);
+  assert.equal((await windowLines(older.cdp)).at(-1), BADGE);
+  // Three published readings: the newest is shown alone, never added to the others, whatever run carries it.
+  const three = await badgeOf((await open(pages.readingNewest)).cdp);
+  assert.deepEqual([three.plate[1], three.figure, three.ms], ["Read on 20 Dec 2026, 11:00 UTC", "2 h 5 m", "7559999"]);
+  // Nothing published yet: the badge can still have a figure, and there are no filters or figures below it to speak of.
+  for (const [name, figure] of [["liveEmpty", "45 h 12 m"], ["noneEmpty", "No reports yet"], ["missingEmpty", "Not available"]]) {
+    const { cdp, problems, logged, requests } = await open(pages[name]);
+    await clean(cdp, problems, logged, requests);
+    const b = await badgeOf(cdp);
+    assert.equal(b.figure, figure, name);
+    assert.doesNotMatch(b.why, /below/, name);
+    assert.deepEqual(await run(cdp, () => ["nothing", "compare", "tiles", "filters"].map((id) => document.getElementById(id).hidden)), [false, true, true, true], name);
+  }
+  // A run's own page keeps to the run, whatever its attempt carries.
   const own = await open(pages.readingRun, ADDRESS.readingRun);
-  assert.equal(await run(own.cdp, () => document.getElementById("reading").hidden), true);
-  assert.deepEqual(await readingLines(own.cdp), []);
+  assert.equal(await badgeOf(own.cdp), null);
   assert.doesNotMatch(await wordsOf(own.cdp), NET);
+});
+
+test("the badge's figure stays as the page opened with it, whatever is filtered, sorted or paged, and asks for nothing", async () => {
+  // Every answer to a question carries the newest reading a run published, as an older service's page would show it.
+  for (const [name, want] of [["live", CURRENT_DRAWN], ["liveNone", null], ["lost", null], ["missing", null]]) {
+    const { cdp, live, problems, logged, requests } = await openLive(name);
+    const drawn = await badgeOf(cdp);
+    if (want) assert.deepEqual(drawn, want);
+    assert.equal(live.wire.length, 0, `${name}: nothing is asked for on opening`);
+    // The answers do carry another figure, so a page that drew what they carry would show it.
+    if (name !== "missing") assert.deepEqual(live.view({ source: "branch" }).summary.badge_snapshot, reading(NOW_S - 600, 7559999, 412));
+    // The same words, in the very nodes the page opened with: nothing here is drawn a second time.
+    await run(cdp, () => { window.__badge = [...document.querySelectorAll("#reading, #reading *")]; });
+    const steady = async (what) => {
+      assert.deepEqual(await badgeOf(cdp), drawn, `${name}: ${what}`);
+      assert.equal(await run(cdp, () => window.__badge.every((n) => n.isConnected)), true, `${name}: ${what} drew it again`);
+    };
+    await setField(cdp, "#f-source", "branch");
+    await steady("a filter");
+    await setField(cdp, "#f-source", "merge_queue");
+    assert.match(await scopeOf(cdp), /^No run attempt matches the filters\./);
+    await steady("a filter nothing matches");
+    await press(cdp, "#f-clear");
+    await answered(cdp);
+    await steady("no filter");
+    await press(cdp, "#runs .sort[data-sort='saved']");
+    await answered(cdp);
+    await steady("another order");
+    if (name !== "missing") {
+      await go(cdp, "next");
+      await steady("another page");
+    }
+    await run(cdp, () => history.back());
+    await quiet(200);
+    await answered(cdp);
+    await steady("going back");
+    assert.ok(live.wire.length >= 5 && live.wire.every((w) => w.url.startsWith(`${HISTORY}/data.json?view=report&`)), `${name}: only the runs were asked for: ${live.asked()}`);
+    await clean(cdp, problems, logged, requests, live.allowed);
+  }
+  // A page of runs redraws the runs and nothing over them: the figure that came apart from the totals is not a change.
+  const { cdp } = await openLive("live");
+  await run(cdp, () => { window.__drawn = [...document.querySelectorAll("#top *, #overview *, #worth *")].filter((n) => n.localName !== "option"); });
+  await go(cdp, "next");
+  assert.equal(await run(cdp, () => window.__drawn.every((n) => n.isConnected)), true, "nothing over the runs was drawn again");
+  // While a filter's answer is on its way the figures it will change step back, and this one, which it will not, stays.
+  const held = await openLive("live", { url: `${HISTORY}#ledger?source=branch`, hold: true });
+  await quiet(400);
+  assert.deepEqual(await run(held.cdp, () => [".lead", ".scoped", "#reading"].map((s) => getComputedStyle(document.querySelector(s)).opacity)), ["0.5", "0.5", "1"]);
+  await run(held.cdp, () => window.__release());
+  await answered(held.cdp);
+  // The gross figures beside it are the same as with no badge at all, and stay gross.
+  const plainPage = await open(pages.readingDeep);
+  const beside = await open(pages.live);
+  for (const id of ["compare", "tiles", "scope", "window", "tally", "sums"]) assert.equal(await textOf(beside.cdp, id), await textOf(plainPage.cdp, id), id);
+  assert.match(await textOf(beside.cdp, "compare-scope"), /^Gross, for all 25 kept run attempts, from [0-9]+ Dec to [0-9]+ Dec 2026$/);
+  assert.match((await windowLines(beside.cdp))[0], / saved, gross, /);
+  assert.equal(await textOf(beside.cdp, "saved-note"), "Saved, gross");
+});
+
+test("signing out takes the badge's figure with the report", async () => {
+  const { cdp } = await open(pages.private, HISTORY, DESKTOP, { answer: (r) => (r.url === `${ORIGIN}/auth/logout` ? { status: 303, headers: { location: "/" }, body: "" } : null) });
+  assert.deepEqual(await badgeOf(cdp), CURRENT_DRAWN);
+  await press(cdp, "#signout");
+  await until(cdp, () => /You are signed out/.test(document.getElementById("main").textContent));
+  assert.doesNotMatch(await wordsOf(cdp), /45 h|162,?779|README badge/);
+});
+
+test("the badge's figure leads the page: first, largest, clear of the falcon, and never cut off", async () => {
+  // A figure as long as the badge can draw, and the longest reasons, on every kind of screen, in the page's faces and in
+  // wider ones.
+  const long = `reading${Number.MAX_SAFE_INTEGER}`;
+  const full = [];
+  for (const [name, view, wide, dark] of [
+    ["live", DESKTOP], ["live", DESKTOP, true, true], ["live", { width: 1920, height: 1080, mobile: false }], ["live", { width: 2560, height: 1440, mobile: false }], ["live", { width: 1001, height: 900, mobile: false }, true], ["live", { width: 1000, height: 900, mobile: false }],
+    ["live", { width: 768, height: 1024, mobile: false }, true], ["live", MOBILE], ["live", MOBILE, false, true], ["live", SMALL], ["live", SMALL, true], [long, DESKTOP, true], [long, SMALL, true],
+    ["lost", DESKTOP], ["lost", MOBILE], ["lost", SMALL, true, true], ["liveNone", SMALL, true], ["missing", SMALL, true], ["missing", { width: 820, height: 1180, mobile: false }],
+  ]) {
+    const { cdp, problems, logged, requests } = await open(pages[name], HISTORY, view, { dark });
+    if (wide) await wideFaces(cdp);
+    const label = `${name} at ${view.width}${wide ? " in wide faces" : ""}${dark ? " in the dark" : ""}`;
+    const m = await run(cdp, () => {
+      const at = (s) => document.querySelector(s).getBoundingClientRect();
+      const size = (n) => parseFloat(getComputedStyle(n).fontSize);
+      const figure = document.querySelector(".read-fig");
+      // The words of the headline, line by line. A display face has room over and under its digits that no ink reaches,
+      // so the figure is as tall as its own line.
+      const tall = figure.getBoundingClientRect();
+      const lines = [];
+      const walk = document.createTreeWalker(document.getElementById("reading"), NodeFilter.SHOW_TEXT);
+      while (walk.nextNode()) {
+        const r = document.createRange();
+        r.selectNodeContents(walk.currentNode);
+        const large = figure.contains(walk.currentNode);
+        if (!walk.currentNode.textContent.trim()) continue;
+        lines.push(...[...r.getClientRects()].filter((b) => b.width > 1).map((b) => ({ on: walk.currentNode.parentElement.closest(".plaque") ? "plate" : "page", said: walk.currentNode.textContent.trim().slice(0, 24),
+          left: b.left, right: b.right, top: large ? Math.max(b.top, tall.top) : b.top, bottom: large ? Math.min(b.bottom, tall.bottom) : b.bottom })));
+      }
+      // The falcon in the photograph, which spans 145 to 250 across it and 98 to 288 down, wherever the page puts it.
+      const img = document.querySelector(".band .plate img");
+      const box = img.getBoundingClientRect();
+      const [px, py] = getComputedStyle(img).objectPosition.split(" ").map((v) => parseFloat(v) / 100);
+      const s = Math.max(box.width / 800, box.height / 533);
+      const [ox, oy] = [(800 * s - box.width) * px, (533 * s - box.height) * py];
+      const falcon = { left: box.right - (250 * s - ox), right: box.right - (145 * s - ox), top: box.top + 98 * s - oy, bottom: box.top + 288 * s - oy };
+      const meets = (a, b) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
+      const plate = at(".plaque");
+      // The plate's cut, 8 across for 20 down from its right end at the foot, less the yellow along it.
+      const seam = parseFloat(getComputedStyle(document.querySelector(".plaque"), "::before").borderRightWidth);
+      const cut = (y) => plate.right - seam - (plate.bottom - y) * 0.4;
+      return {
+        flipped: getComputedStyle(img).transform.startsWith("matrix(-1"), falcon, screen: document.documentElement.clientWidth,
+        order: [at("h1").bottom, at("#reading").top, at("#reading").bottom, at("#lede").top, at("#compare").top],
+        figure: size(figure), others: Math.max(...[...document.querySelectorAll("#compare *, #tiles *, .scoped *")].filter((n) => n.getClientRects().length && n.childElementCount === 0 && n.textContent.trim()).map(size)),
+        overFalcon: [...lines.filter((l) => meets(l, falcon)).map((l) => l.said), ...[".plaque", "#compare", "#tiles .tile"].filter((s) => meets(at(s), falcon))],
+        pastCut: lines.filter((l) => l.on === "plate" && l.right > cut(l.top)).map((l) => `${l.said} ${Math.round(l.right)} > ${Math.round(cut(l.top))}`),
+        met: lines.flatMap((a, i) => lines.slice(i + 1).filter((b) => meets(a, b)).map((b) => `${a.said} / ${b.said}`)),
+        off: lines.filter((l) => l.left < -0.5 || l.right > document.documentElement.clientWidth + 0.5).map((l) => l.said),
+        cutOff: [...document.querySelectorAll("#reading, #reading *")].filter((n) => n.scrollWidth > n.clientWidth + 1 && getComputedStyle(n).display !== "inline").map((n) => n.className),
+        small: [...document.querySelectorAll("#reading *")].filter((n) => n.childElementCount === 0 && size(n) < 12).map((n) => n.textContent),
+      };
+    });
+    assert.deepEqual(m.order, m.order.slice().sort((a, b) => a - b), `${label}: under the name and over everything gross`);
+    if (name === "live") assert.ok(m.figure >= m.others * 2, `${label}: ${m.figure}px over figures of up to ${m.others}px`);
+    if (name === "live" && view.width >= DESKTOP.width) full.push(m.figure);
+    assert.ok(m.flipped && m.falcon.right <= m.screen + 0.5, `${label}: the falcon looks in at it, whole: ${JSON.stringify(m.falcon)}`);
+    assert.deepEqual([m.overFalcon, m.pastCut, m.met, m.off, m.cutOff, m.small], [[], [], [], [], [], []], label);
+    const o = await overflow(cdp);
+    assert.deepEqual([o.page <= o.vw, o.out], [true, []], `${label}: the page scrolls sideways`);
+    await clean(cdp, problems, logged, requests);
+    await shotOf(cdp, `lead-${name}-${view.width}${wide ? "-wide" : ""}${dark ? "-dark" : ""}`, "#top");
+    await chrome.closePages();
+  }
+  assert.equal(new Set(full).size, 1, `a wider screen does not make it smaller: ${full}`);
+});
+
+// The comparison's bars as drawn: each one's box, Saved's two parts with their tone, and the names under them.
+const barsOf = (cdp, host) => run(cdp, (h) => {
+  const box = (n) => { const r = n.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, height: r.height, width: r.width }; };
+  const tone = (n) => getComputedStyle(n).backgroundColor;
+  const pair = document.querySelector(`${h} .pair`);
+  return {
+    full: box(pair.querySelector(".wo .pf")), ran: box(pair.querySelector(".wi .pf")), track: box(pair.querySelector(".sv .pt")),
+    saved: [...pair.querySelectorAll(".sv .gain > span")].map((n) => ({ ...box(n), tone: tone(n), line: getComputedStyle(n).borderStyle })),
+    names: [...pair.querySelectorAll(".parts > div")].map((d) => ({ name: d.querySelector("dt").textContent, ms: Number(d.querySelector("dd").dataset.ms), title: d.querySelector("dd").title, time: d.querySelector("dd").textContent, tone: tone(d.querySelector(".sw")), px: parseFloat(getComputedStyle(d).fontSize) })),
+    values: [...pair.querySelectorAll(".pval")].map((n) => Number(n.dataset.ms)),
+  };
+}, host);
+test("Saved is a bar of its own, as tall as Full and Ran, from the end of one to the end of the other, with both its parts named", async () => {
+  const part = (key) => measured(ALL).reduce((a, r) => a + r.savings[key], 0);
+  const parts = [["Commands stooped", part("post_launch_ms")], ["Jobs not launched", part("planner_ms")]];
+  assert.ok(parts.every(([, ms]) => ms > 0));
+  for (const [view, dark] of [[DESKTOP], [DESKTOP, true], [{ width: 1024, height: 900, mobile: false }], [MOBILE], [SMALL]]) {
+    const { cdp } = await open(pages.history, HISTORY, view, { dark });
+    const b = await barsOf(cdp, "#compare");
+    const label = `at ${view.width}${dark ? " in the dark" : ""}`;
+    // Nothing is dashed or a fraction of a bar: both parts are as tall as the bars above them.
+    assert.equal(b.saved.length, 2, label);
+    for (const s of b.saved) assert.ok(Math.abs(s.height - b.ran.height) <= 0.5 && Math.abs(s.top - b.track.top) <= 0.5 && s.line === "none", `${label}: ${s.height}px of ${b.ran.height}px`);
+    assert.ok(Math.abs(b.full.height - b.ran.height) <= 0.5, label);
+    // It starts where Ran ends and stops where Full does, with a hair of ground between its parts.
+    const [stooped, never] = b.saved;
+    assert.ok(Math.abs(stooped.left - b.ran.right) <= 1 && Math.abs(never.right - b.full.right) <= 1, `${label}: ${stooped.left} to ${never.right} against ${b.ran.right} to ${b.full.right}`);
+    assert.ok(never.left - stooped.right >= 1, `${label}: the two parts run together`);
+    // Each is as wide as its share of Saved, less that hair.
+    const room = stooped.width + never.width;
+    assert.ok(Math.abs(stooped.width / room - parts[0][1] / (parts[0][1] + parts[1][1])) <= 0.02, `${label}: ${stooped.width} of ${room}`);
+    // Under it, in the same order, the name of each part, its time, and its own tone.
+    assert.deepEqual(b.names.map(({ name, ms, title }) => [name, ms, title]), parts.map(([name, ms]) => [name, ms, `${fmtN(ms)} ms`]), label);
+    assert.deepEqual(b.names.map((n) => n.tone), b.saved.map((s) => s.tone), `${label}: a name in another tone than its part`);
+    assert.equal(new Set(b.names.map((n) => n.tone)).size, 2, label);
+    assert.ok(b.names.every((n) => n.px >= 13), label);
+    await shotOf(cdp, `split-${view.width}${dark ? "-dark" : ""}`, "#compare");
+  }
+  // Each bar has its value. Where the badge leads, Saved is no more than that. Where it has nothing to say, and on a
+  // run's own page, Saved is the large figure under the bars as well.
+  const lead = await open(pages.live);
+  const values = (rows) => [sumOf(rows, "without_ms"), sumOf(rows, "with_ms"), realized(rows)];
+  const larger = (cdp) => run(cdp, () => !document.getElementById("figure").hidden);
+  assert.deepEqual([(await barsOf(lead.cdp, "#compare")).values, await larger(lead.cdp)], [values(ROWS.live), false]);
+  const older = await open(pages.history);
+  assert.deepEqual([(await barsOf(older.cdp, "#compare")).values, await larger(older.cdp)], [values(ALL), true]);
+  const own = await open(pages.single, ADDRESS.single);
+  assert.deepEqual([(await barsOf(own.cdp, "#compare")).values, await larger(own.cdp)], [values([SINGLE]), true]);
+  assert.equal(await textOf(own.cdp, "compare-scope"), "", "one run needs no word for which runs");
+  // The same bar in an opened run, where a part with nothing in it is a measured zero and still has its name.
+  const r = paged(SORTED).find((x) => isMeasured(x) && x.savings.post_launch_ms > 0 && x.savings.planner_ms === 0);
+  await press(older.cdp, `#rows tr.run[data-key="${keyOf(r)}"] .toggle`);
+  const small = await barsOf(older.cdp, "tr.detail");
+  assert.equal(small.saved.length, 1);
+  assert.ok(Math.abs(small.saved[0].height - small.ran.height) <= 0.5);
+  assert.deepEqual(small.names.map((n) => [n.name, n.time]), [["Commands stooped", small.names[0].time], ["Jobs not launched", "0 s"]]);
+  assert.deepEqual([small.names[0].ms, small.values], [r.savings.post_launch_ms, [r.comparison.without_ms, r.comparison.with_ms, r.savings.realized_ms]]);
+  // Nothing saved draws no part and names none, and its value is a measured zero.
+  const zero = await open(pages.zeroAlone);
+  assert.deepEqual(await run(zero.cdp, () => [document.querySelectorAll("#compare .gain, #compare .parts").length, document.querySelector("#compare .sv .pval").textContent]), [0, "0 s"]);
+});
+
+test("a filter says beside the comparison which runs it adds up", async () => {
+  const { cdp } = await openLive("history");
+  const scope = () => textOf(cdp, "compare-scope");
+  assert.match(await scope(), /^Gross, for all 124 kept run attempts, from 2 Nov to 30 Dec 2026$/);
+  await setField(cdp, "#f-source", "merge_queue");
+  const queued = ALL.filter((r) => r.run.ref_kind === "merge_queue").length;
+  assert.equal(await scope(), `Gross, for the ${queued} of 124 kept run attempts the filters match`);
+  await setField(cdp, "#f-query", "no-such-branch");
+  assert.equal(await scope(), "");
+});
+
+test("only the page itself may say whether its badge figure is current, and only with yes or no", async () => {
+  const REFUSAL = "This report's data did not match the expected format, so nothing is shown.";
+  const good = report(MIX.paired, {}, { badge: CURRENT_BADGE });
+  assert.equal(good.summary.badge_live, true);
+  const say = (value, more = {}) => ({ ...good, summary: { ...good.summary, badge_live: value, ...more } });
+  for (const [name, body] of Object.entries({
+    "null": say(null), "a word": say("true"), "a number": say(1), "a list": say([]), "an object": say({ live: true }),
+    "a reading outside its shape": say(true, { badge_snapshot: { ...CURRENT_BADGE, handle: "private" } }), "a reading of no jobs": say(true, { badge_snapshot: reading(1, 0, 0) }),
+    "no reading beside it": (({ badge_snapshot: _, ...summary }) => ({ ...good, summary }))(good.summary),
+    "another field of its own": say(true, { badge_read_at: NOW_S }), "a field beside the report's": { ...good, badge_live: true },
+    "on a run": { ...good, rows: [{ ...good.rows[0], badge_live: true }, good.rows[1]] },
+  })) {
+    const { cdp, problems } = await open(mirror(body));
+    assert.deepEqual(problems, [], name);
+    assert.equal(await textOf(cdp, "main"), REFUSAL, name);
+    await chrome.closePages();
+  }
+  // On one attempt's own page there is nowhere to say it.
+  const { cdp: own } = await open(mirror({ ...FIXTURES.single, badge_live: true }), ADDRESS.single);
+  assert.equal(await textOf(own, "main"), REFUSAL);
+  // Said as it should be, yes and no, each is drawn, so each refusal above is the shape's.
+  for (const [body, state] of [[good, "current"], [say(true, { badge_snapshot: null }), "none"], [say(false), "dated"], [say(false, { badge_snapshot: null }), "missing"]]) {
+    const { cdp } = await open(mirror(body));
+    assert.equal((await badgeOf(cdp)).state, state);
+  }
+  // An answer to a question never says it. One that does is not the service's, and what is drawn stays.
+  const loose = report(READING_DEEP, { source: "branch" }, { badge: reading(NOW_S, 1) });
+  const { cdp, live } = await openLive("live", { reply: () => ({ status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(loose) }) });
+  await setField(cdp, "#f-source", "branch");
+  assert.equal(live.wire.length, 1);
+  assert.match((await noticeOf(cdp))?.words ?? "the answer was taken", /the answer did not match the expected format/);
+  assert.deepEqual(await badgeOf(cdp), CURRENT_DRAWN);
 });
 
 test("a badge reading outside the service's closed shape is refused, as the service refuses it", async () => {
@@ -3480,7 +3780,8 @@ test("a badge reading outside the service's closed shape is refused, as the serv
   for (const reading of [{ as_of: 1, jobs: 1, net_saved_ms: 0 }, { as_of: 253402300799, jobs: Number.MAX_SAFE_INTEGER, net_saved_ms: -Number.MAX_SAFE_INTEGER }]) {
     const { cdp, problems } = await open(mirror(report([{ ...MIX.paired[0], badge_snapshot: reading }, MIX.paired[1]])));
     assert.deepEqual(problems, []);
-    assert.deepEqual(await readingOf(cdp), { text: "no net saving", ms: String(reading.net_saved_ms), title: `${fmtN(reading.net_saved_ms)} ms` });
+    const b = await badgeOf(cdp);
+    assert.deepEqual([b.state, b.figure, b.ms, b.title], ["dated", "No net saving", String(reading.net_saved_ms), `${fmtN(reading.net_saved_ms)} ms`]);
   }
 });
 
@@ -3690,20 +3991,3 @@ test("the daily chart draws Saved from the first measured day, keeps a shadow li
   await shotOf(small.cdp, "trend-shadow-only-small", "#chart-days");
 });
 
-test("the reading and its reasons fit a 320 px screen", async () => {
-  for (const [name, dark] of [["readingDeep", false], ["readingSaved", false], ["readingDeep", true]]) {
-    const { cdp, problems, logged, requests } = await open(pages[name], HISTORY, SMALL, { dark });
-    await wideFaces(cdp);
-    assert.equal((await readingLines(cdp)).length, 2, name);
-    assert.deepEqual(await spill(cdp, "#reading p, #scope, #window p"), [], `${name}: text leaves its box`);
-    const o = await overflow(cdp);
-    assert.ok(o.page <= o.vw, `${name}: the page scrolls sideways: ${o.page} > ${o.vw}; ${o.out.join("; ")}`);
-    assert.deepEqual(o.out, [], `${name}: elements leave the screen`);
-    assert.equal(await run(cdp, () => [...document.querySelectorAll("#reading, #reading *")].filter((el) => parseFloat(getComputedStyle(el).fontSize) < 12).length), 0, `${name}: text below 12px`);
-    assert.equal(await run(cdp, () => document.getElementById("top").scrollWidth <= document.getElementById("top").clientWidth), true, `${name}: the band cuts something off`);
-    await clean(cdp, problems, logged, requests);
-    await shotOf(cdp, `reading-small-${name}${dark ? "-dark" : ""}`, "#top");
-  }
-  const wide = await open(pages.readingDeep, HISTORY, DESKTOP, { dark: true });
-  await shotOf(wide.cdp, "reading-desktop-dark", "#top");
-});

@@ -27,6 +27,9 @@
   --none: #d4dce3;
   --photo: none;
   --perch: contrast(1.25) brightness(0.93);
+  --looking: contrast(1.5) brightness(0.92);
+  --plaque: #15181c;
+  --keyline: transparent;
   --display: "Bodoni Moda", "Bodoni 72", "Didot", "Bodoni MT", serif;
   --text: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
@@ -58,6 +61,9 @@
     --none: #24303a;
     --photo: brightness(0.62) saturate(0.85) hue-rotate(-6deg);
     --perch: contrast(1.25) brightness(0.4) saturate(0.85) hue-rotate(-6deg);
+    --looking: contrast(1.45) brightness(0.52) saturate(0.85) hue-rotate(-6deg);
+    --plaque: #06090b;
+    --keyline: #5a6878;
   }
 }
 
@@ -140,9 +146,10 @@ button { cursor: pointer; }
 [data-mode="private"] .mode::before { background: var(--deep); }
 .repo-link { overflow-wrap: anywhere; }
 
-/* The head: the repository over the site's fog plate (the falcon on its branch, looking in), then the
-   three figures a reader came for, each one line with a short qualifier. */
+/* The head: the repository over the site's fog plate, then the figure its README badge shows, and under it, smaller,
+   what the run attempts in view add up to. Where the badge has nothing to say, those lead at their full size. */
 .band {
+  --big: clamp(2.2rem, 4vw, 3.3rem); --big-word: clamp(1.5rem, 2.4vw, 2rem); --big-tile: clamp(1.9rem, 3vw, 2.6rem); --second: 1.35rem;
   position: relative; isolation: isolate; overflow: hidden;
   display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.9rem;
   padding: clamp(1.1rem, 2.4vw, 1.8rem) var(--pad) clamp(0.9rem, 1.8vw, 1.3rem); background: var(--pale); border-bottom: 1px solid var(--line);
@@ -152,20 +159,62 @@ button { cursor: pointer; }
   -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 42%); mask-image: linear-gradient(90deg, transparent 0, #000 42%);
 }
 .band .plate img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: 28% 36%; filter: var(--photo); }
+.band h1 { max-width: 46rem; font-size: clamp(1.7rem, 3.2vw, 2.5rem); overflow-wrap: anywhere; text-wrap: balance; }
 .intro { max-width: 46rem; }
-.intro h1 { font-size: clamp(1.7rem, 3.2vw, 2.5rem); overflow-wrap: anywhere; text-wrap: balance; }
-.lede { margin: 0.35rem 0 0; font-size: 0.9375rem; color: var(--soft); max-width: 34em; }
+.reading[hidden] + .intro { margin-top: -0.55rem; }
+.lede { margin: 0; font-size: 0.9375rem; color: var(--soft); max-width: 34em; }
+@media (min-width: 1001px) { .reading:not([hidden]) + .intro, .reading:not([hidden]) + .intro .lede { max-width: none; } }
 .run-context { display: flex; flex-wrap: wrap; gap: 0.3rem 1.2rem; margin: 0.6rem 0 0; padding: 0; list-style: none; font-size: 0.875rem; }
 .run-context li { overflow-wrap: anywhere; }
-/* Full and Ran: two bars on one zero and one scale. Full is only an outline, the work there would have been, and
-   Ran is the pale bar of work that ran. The dashed span after it is Saved, with a line along its foot split into
-   the time stooped and the time never launched. */
+/* The README badge's figure, set the way the badge is drawn: a malar-black plate cut on the stoop's slant (8 across in
+   20 down), the cere's yellow along the cut, then the figure. It stands clear of everything else in the fog, with the
+   photograph turned round so that the falcon looks in at it. A figure that is not current is smaller, in slate, with a
+   grey seam, so it is never taken for one that is. */
+.band:has(.reading:not([hidden])) { --big: clamp(1.6rem, 2.3vw, 2rem); --big-word: clamp(1.25rem, 1.7vw, 1.45rem); --big-tile: clamp(1.4rem, 1.8vw, 1.6rem); --second: 1.1rem; }
+.reading {
+  --top: 5.75rem; --seam: var(--cere);
+  display: grid; grid-template-columns: 15.5rem minmax(0, 34rem); column-gap: 1.7rem;
+  margin: 0.5rem 0 0.8rem; padding-right: min(26vw, 23rem); overflow-wrap: anywhere;
+}
+.reading p { margin: 0; }
+.plaque {
+  position: relative; isolation: isolate; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; gap: 0.15rem;
+  min-height: 9.6rem; padding: 1rem 2rem 1rem 1.1rem; border-left: 1px solid var(--keyline); color: #fff;
+}
+.plaque::before {
+  content: ""; position: absolute; z-index: -1; inset: 0 0 0 -8rem; background: var(--plaque); border: 1px solid var(--keyline); border-right: 0.6rem solid var(--seam);
+  transform: skewX(21.8deg); transform-origin: 100% 100%;
+}
+.plaque h2 { margin: 0; font: 600 1.0625rem/1.3 var(--text); }
+.plaque p { font-size: 0.875rem; line-height: 1.35; }
+.reading .part { white-space: nowrap; }
+.read { container-type: inline-size; align-self: center; min-width: 0; }
+.read-fig { font: 600 min(var(--top), calc(100cqi / (var(--n, 9) * 0.6)))/0.95 var(--display); letter-spacing: -0.02em; font-variant-numeric: lining-nums tabular-nums; }
+.read-fig.word { --top: 3.4rem; }
+.read-fig i { font-size: 0.5em; font-weight: 500; color: var(--slate); }
+.read-of { padding-top: 0.55rem; font-weight: 600; font-size: 1.1875rem; line-height: 1.3; }
+.read-why { padding-top: 0.3rem; font-size: 0.9375rem; line-height: 1.45; color: var(--soft); }
+.reading:is([data-state="dated"], [data-state="missing"]) { --top: 3rem; --plaque: #4b5868; --seam: var(--gap); }
+.reading:is([data-state="dated"], [data-state="missing"]) .read-fig { color: var(--slate); }
+.reading:is([data-state="dated"], [data-state="missing"]) .read-fig.word { --top: 2.2rem; }
+.band:has(.reading:not([hidden])) .plate {
+  --in: linear-gradient(90deg, transparent 44%, rgb(0 0 0 / 0.5) 59%, #000 74%); --down: linear-gradient(180deg, #000 70%, transparent);
+  width: min(62%, 64rem); bottom: auto; height: 25rem;
+  -webkit-mask-image: var(--in), var(--down); -webkit-mask-composite: source-in; mask-image: var(--in), var(--down); mask-composite: intersect;
+}
+.band:has(.reading:not([hidden])) .plate img { object-position: 50% 8%; transform: scaleX(-1); filter: var(--looking); }
+
+/* Full, Ran and Saved: three bars on one zero and one scale. Full is only an outline, the work there would have been,
+   and Ran is the pale bar of work that ran. Saved starts where Ran ends and stops where Full does, as tall as both, in
+   the two tones every other chart gives its parts, and the line under it names them. */
 .compare {
   display: flex; flex-direction: column;
   padding: 0.85rem 1.1rem 0.95rem; background: color-mix(in srgb, var(--sheet) 95%, transparent);
   border: 1px solid var(--line); border-top: 3px solid var(--deep);
 }
-.compare .tile-k { margin-bottom: 0.55rem; }
+.compare-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0.1rem 1rem; margin-bottom: 0.6rem; }
+.compare .compare-head .tile-k { margin: 0; }
+.in-view { margin: 0; font-size: 0.8125rem; line-height: 1.35; color: var(--soft); }
 .compare-body { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr); align-content: center; gap: 1rem; }
 .result { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, 15rem); grid-template-areas: "fig unit spark" "fig cover spark"; align-items: center; gap: 0.15rem 1.4rem; }
 .result .figure { grid-area: fig; margin: 0; }
@@ -174,23 +223,32 @@ button { cursor: pointer; }
 .result .cover { grid-area: cover; margin: 0; align-self: start; }
 .result .spark { grid-area: spark; }
 .compare[data-state="none"] .compare-bars { display: none; }
+.result:has(.figure[hidden]) { grid-template-columns: minmax(0, 1fr) minmax(0, 15rem); grid-template-areas: "unit spark" "cover spark"; }
 .result .unit span + span::before { content: "· "; }
 .result .unit span:empty { display: none; }
-.pair { display: grid; gap: 0.5rem; }
+.pair { --row-gap: 0.5rem; display: grid; gap: var(--row-gap); }
 .pr { display: grid; grid-template-columns: 3.2rem minmax(0, 1fr) 6.5rem; align-items: center; gap: 0.9rem; }
 .pl { font-weight: 600; font-size: 0.9375rem; white-space: nowrap; }
 .pt { position: relative; height: 1.35rem; }
 .pf { position: absolute; left: 0; top: 0; bottom: 0; width: var(--w, 0%); }
 .wo .pf { box-shadow: inset 0 0 0 1.5px var(--gap); }
 .wi .pf { background: var(--ran); box-shadow: inset 0 0 0 1px var(--gap); }
-.gain {
-  position: absolute; top: 0; bottom: 0; left: var(--a); width: calc(var(--b) - var(--a)); border: 1.5px dashed var(--post); border-left: 0;
-  background: linear-gradient(90deg, var(--post) var(--split, 0%), var(--planner) var(--split, 0%)) 0 100% / 100% 36% no-repeat;
-}
+.gain { position: absolute; top: 0; bottom: 0; left: var(--a); width: calc(var(--b) - var(--a)); display: flex; gap: 2px; }
+.gain > span { flex: 0 1 var(--w, 0%); min-width: 2px; }
+/* A hair from the end of Ran, and one from the end of Full, down to the two ends of Saved. */
+.gain::before, .gain::after { content: ""; position: absolute; bottom: 100%; width: 1px; background: var(--gap); }
+.gain::before { left: 0; height: var(--row-gap); }
+.gain::after { right: 0; height: calc(100% + 2 * var(--row-gap)); }
+.parts { display: flex; flex-wrap: wrap; gap: 0.15rem 1.35rem; margin: 0 0 0 4.1rem; font-size: 0.875rem; }
+.parts > div { display: inline-flex; align-items: baseline; gap: 0.4rem; }
+.parts dt { color: var(--soft); }
+.parts dd { margin: 0; font-weight: 600; }
 .pval { font: 600 1.0625rem/1.2 var(--text); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
 .pair.small .pr { grid-template-columns: 2.8rem minmax(0, 1fr) 5.5rem; gap: 0.7rem; }
 .pair.small .pt { height: 0.85rem; }
 .pair.small .pl, .pair.small .pval { font-size: 0.875rem; }
+.pair.small .parts { margin-left: 3.5rem; font-size: 0.8125rem; }
+.sv .pval { font-weight: 700; }
 .cover { display: grid; gap: 0.3rem; margin: 0.55rem 0 0; font-size: 0.8125rem; color: var(--soft); }
 .cover .meter { grid-area: auto; margin: 0; }
 /* The jobs, counted: one bar of all of them, and the count of each outcome under it. */
@@ -204,7 +262,7 @@ button { cursor: pointer; }
 .jobs-key dd { margin: 0; font-weight: 600; }
 .jobs-key:empty, .jobs .unit:empty { display: none; }
 .jobs .unit { font-size: 0.8125rem; }
-.tiles .big { font-size: clamp(1.9rem, 3vw, 2.6rem); }
+.tiles .big { font-size: var(--big-tile); }
 .lead { display: grid; grid-template-columns: minmax(0, 2.1fr) minmax(0, 1fr); gap: 0.8rem; align-items: stretch; }
 .tiles { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.8rem; }
 .tile {
@@ -216,8 +274,8 @@ button { cursor: pointer; }
 .t-attn:has(.calm) { border-top-color: var(--gap); }
 .tile-k { margin: 0 0 0.25rem; font: 600 0.8125rem/1.25 var(--text); color: var(--soft); }
 .figure { margin: 0; display: flex; align-items: baseline; flex-wrap: wrap; gap: 0.2rem 0.8rem; }
-.big { font: 600 clamp(2.2rem, 4vw, 3.3rem)/1 var(--display); letter-spacing: -0.01em; font-variant-numeric: lining-nums tabular-nums; white-space: nowrap; }
-.big.word { font-size: clamp(1.5rem, 2.4vw, 2rem); }
+.big { font: 600 var(--big)/1 var(--display); letter-spacing: -0.01em; font-variant-numeric: lining-nums tabular-nums; white-space: nowrap; }
+.big.word { font-size: var(--big-word); }
 .unit { display: block; margin: 0.3rem 0 0; font-size: 0.875rem; line-height: 1.35; color: var(--soft); }
 .unit a { font-weight: 500; white-space: nowrap; }
 .meter { display: block; height: 4px; margin-top: 0.55rem; background: linear-gradient(90deg, var(--deep) var(--w, 0%), var(--none) var(--w, 0%)); }
@@ -227,11 +285,10 @@ button { cursor: pointer; }
 .two #cost-first { row-gap: 0; }
 .two #cost-first .at { flex: 1 1 100%; font-weight: 600; }
 .two #cost-figure { margin-top: 0.45rem; padding-top: 0.4rem; border-top: 1px solid var(--line); color: var(--soft); }
-.two #cost { font: 600 1.35rem/1.15 var(--display); font-variant-numeric: lining-nums tabular-nums; white-space: nowrap; }
+.two #cost { font: 600 var(--second)/1.15 var(--display); font-variant-numeric: lining-nums tabular-nums; white-space: nowrap; }
 @media (min-width: 761px) {
   .lead:has(.two) .compare-body { align-content: space-evenly; }
-  .lead:has(.two) .compare-bars .pair { gap: 0.8rem; }
-  .lead:has(.two) .compare-bars .pt { height: 2.1rem; }
+  .lead:has(.two) .compare-bars .pt { height: 1.5rem; }
 }
 .spark svg { display: block; width: 100%; height: 1.6rem; margin-top: 0.45rem; }
 .spark rect { fill: var(--post); }
@@ -244,18 +301,13 @@ button { cursor: pointer; }
 .window { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.1rem; font-size: 0.875rem; color: var(--soft); }
 .window p { margin: 0; }
 .window .num { color: var(--ink); font-weight: 600; }
-/* The README badge as a CI report read it: a measurement of its own, set under its own rule, never added to the
-   figures above it and never filtered with them. */
-.reading { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.1rem; margin-top: 0.2rem; padding-top: 0.4rem; border-top: 1px solid var(--line); font-size: 0.875rem; color: var(--soft); }
-.reading p { margin: 0; }
-.reading .num { color: var(--ink); font-weight: 600; }
 /* The same statement over every block of totals. */
 .covers { margin: -0.4rem 0 1.2rem; color: var(--soft); font-size: 0.875rem; max-width: 52em; }
 .covers:empty { display: none; }
 .covers b { color: var(--ink); font-weight: 600; }
 /* A long workflow name or branch search in the filters stays inside its line, as it does in the strip, and
    the band that holds the headline (which clips) never cuts it off. */
-.scope, .covers, .window, .reading { overflow-wrap: anywhere; }
+.scope, .covers, .window { overflow-wrap: anywhere; }
 .statement .covers { margin: 0 0 0.8rem; }
 .section-note + .covers { margin-top: -1.1rem; }
 
@@ -400,7 +452,7 @@ main[data-asking] :is(.page-chart, .table-wrap, .empty), main[data-asking="all"]
 .key { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.2rem 0.9rem; font-size: 0.8125rem; color: var(--soft); }
 .key > span { white-space: nowrap; }
 .sw { display: inline-block; flex: none; width: 0.8rem; height: 0.8rem; margin-right: 0.4rem; vertical-align: -0.1rem; }
-.jobs-key .sw, .facts .sw { width: 0.7rem; height: 0.7rem; vertical-align: -0.02rem; }
+.jobs-key .sw, .parts .sw, .facts .sw { width: 0.7rem; height: 0.7rem; vertical-align: -0.02rem; }
 .sw.shadow { border: 1.5px dashed var(--shadow); }
 .sw.gap { border: 1.5px solid var(--gap); border-radius: 50%; }
 .plot { position: relative; min-height: 15rem; touch-action: pan-y; }
@@ -629,6 +681,13 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
   #runs.tiers .duo { min-width: 0; }
 }
 
+/* The plate lies across the top like the badge itself, and the figure has the whole column under it, up to the falcon. */
+@media (max-width: 1000px) {
+  .band:has(.reading:not([hidden])) .plate { --down: linear-gradient(180deg, #000 55%, transparent 90%); }
+  .reading { grid-template-columns: minmax(0, 34rem); row-gap: 1rem; }
+  .plaque { justify-self: start; width: min-content; min-width: 15rem; max-width: 100%; min-height: 0; padding: 0.7rem 2.9rem 0.75rem 1rem; }
+}
+
 /* Four columns need more room than two tables side by side leave them here. */
 @media (max-width: 1100px) { .pricing-grid:has(.two) { grid-template-columns: minmax(0, 1fr); } }
 
@@ -643,10 +702,19 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
 /* Narrow screens: the head stacks, the strip scrolls sideways on one line, and each run is set as
    short lines with its figures on the right, the way a statement prints. */
 @media (max-width: 760px) {
-  .band { gap: 0.7rem; padding-top: 0.9rem; padding-bottom: 0.8rem; }
+  .band { --big: 1.9rem; --big-word: 1.3rem; --big-tile: 1.9rem; gap: 0.7rem; padding-top: 0.9rem; padding-bottom: 0.8rem; }
   .band .plate { width: 78%; bottom: auto; height: 7.5rem; }
-  .intro h1 { font-size: 1.6rem; }
+  .band h1 { font-size: 1.6rem; }
   .lede { font-size: 0.875rem; }
+  /* The falcon stands beside the plate, and the words have the whole width under both. */
+  .band:has(.reading:not([hidden])) { --big: 1.45rem; --big-word: 1.2rem; --big-tile: 1.45rem; }
+  .band:has(.reading:not([hidden])) .plate { width: 66%; height: 12.5rem; }
+  .band:has(.reading:not([hidden])) .plate img { object-position: 45% 0; }
+  .reading { --top: 4.4rem; grid-template-columns: minmax(0, 1fr); row-gap: 0.75rem; margin: 0.1rem 0 0.35rem; padding-right: 0; }
+  .plaque { min-width: 13rem; padding: 0.5rem 2.4rem 0.55rem 0.8rem; }
+  .plaque p { font-size: 0.8125rem; }
+  .read-of { padding-top: 0.4rem; font-size: 1.0625rem; }
+  .read-why { font-size: 0.875rem; }
   .lead { grid-template-columns: minmax(0, 1fr); gap: 0.45rem; }
   .compare { padding: 0.65rem 0.8rem 0.75rem; }
   .compare-body { grid-template-columns: minmax(0, 1fr); gap: 0.45rem; }
@@ -654,7 +722,10 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
   .pl { font-size: 0.8125rem; }
   .pval { font-size: 0.875rem; }
   .pt { height: 1rem; }
+  .parts, .pair.small .parts { display: grid; gap: 0.1rem; margin: 0; font-size: 0.8125rem; }
+  .parts > div { display: flex; justify-content: space-between; }
   .result { grid-template-columns: auto minmax(0, 1fr); grid-template-areas: "fig unit" "cover cover"; align-items: baseline; gap: 0.1rem 0.7rem; }
+  .result:has(.figure[hidden]) { grid-template-columns: minmax(0, 1fr); grid-template-areas: "unit" "cover"; }
   .result .cover { margin-top: 0.25rem; }
   .jobs { margin-top: 0.7rem; padding-top: 0.6rem; }
   .jobs-key { display: grid; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr)); gap: 0.15rem 1rem; font-size: 0.8125rem; }
@@ -679,8 +750,6 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
   .two #cost-figure { grid-area: second; margin-top: 0.2rem; padding-top: 0.25rem; }
   .t-cost.two .unit { margin-top: 0.35rem; }
   .spark { display: none; }
-  .big { font-size: 1.9rem; }
-  .big.word { font-size: 1.3rem; }
   .crumbs { flex: 1 1 100%; order: 3; padding-left: 0; border-left: 0; }
   .who { margin-left: 0; width: 100%; order: 4; }
   .sections { flex-wrap: nowrap; padding: 0 0 0 var(--gut); gap: 0 1rem; }
@@ -767,6 +836,8 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
 @media print {
   :root { --sky: #fff; --sheet: #fff; --pale: #fff; }
   .skip, .strip, #signout, .filters, .worth, .perch, .pager, .sort::after, .data, .toggle svg { display: none !important; }
+  .plaque { color: inherit; border: 1px solid #000; }
+  .plaque::before { display: none; }
   .band { border-bottom-color: #000; }
   .method { break-before: page; }
   tr.run, .split-table tr { break-inside: avoid; }

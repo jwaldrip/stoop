@@ -561,6 +561,10 @@ A repository can use `.github/workflows/stoop-report.yml` on its default branch,
 
 For a badge, an eligible job sends `POST /v1/claim` with a separate token for `https://metrics.stoop.build`. The returned `badge` identifies an unlisted `/b/<badge>.svg` image. Anyone with that link can read net time saved. Keep the handle out of public logs. Never put a bearer token in a badge URL. Report data belongs on the reports host, where private repository access is checked separately.
 
+For an authorized history page, Reports calls `POST /v1/repository-badge` with the verified numeric repository ID and a Google ID token for that exact Metrics URL. Only the Reports runtime identity can read this projection. It uses the same cached aggregate as the SVG. A 204 means no reported jobs. An older Metrics revision can return 404 during rollout. On failure, Reports distinguishes a past CI reading from a current one. Check the reading time when comparing with an image cached by GitHub.
+
+The Reports homepage reads public `/v1/totals` without credentials. If that read fails, the repository form stays available. A successful homepage request alone does not establish that aggregate or private badge reads work.
+
 Verify the next real report in the job log, then look up its `jobs` document in the project's `(default)` Firestore database. Check `accepted_ci` in the service's aggregate counters and compare `/v1/totals` and the project's badge with the site. Accepted CI jobs count from the first UTC day. A 204 alone cannot distinguish a new report from a duplicate. Never send a fabricated report to test production.
 
 ## Spending and containment
