@@ -44,6 +44,9 @@ jobs:
       published: ${{ steps.release.outputs.published }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The publication gate follows the first-parent history of Cargo.toml.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 1 || 0 }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22

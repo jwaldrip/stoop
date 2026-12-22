@@ -139,17 +139,36 @@ def evidence(read):
     raise EvidenceError("cannot read deployment evidence")
 
 
+# The previous 1500-second limit expired during successful releases of up to 2237 seconds.
+RELEASE_WAIT = 3000
+
+
+def release_commit(sha):
+    # Release only runs on changes to Cargo.toml. Look for the merge on
+    # main, not the pull request commit that originally changed the file.
+    result = subprocess.run(["git", "log", "-1", "--first-parent", "--format=%H", sha, "--", "Cargo.toml"],
+                            capture_output=True, text=True, timeout=20)
+    commit = result.stdout.strip()
+    if result.returncode or not SHA.fullmatch(commit):
+        raise EvidenceError("cannot find the commit that set the release version")
+    return commit
+
+
 def wait_for_release(sha):
-    # Release and its consumers start independently. Only observe the
-    # main-branch release for this commit, never a PR or an older build.
-    path = f"repos/{REPOSITORY}/actions/workflows/release.yml/runs?event=push&branch=main&head_sha={sha}&per_page=2"
-    deadline = time.monotonic() + 1500
+    # Prefer the push itself, which can contain more than one commit.
+    pushed = sha
+    deadline = time.monotonic() + RELEASE_WAIT
     run_id = None
     while True:
+        path = f"repos/{REPOSITORY}/actions/workflows/release.yml/runs?event=push&branch=main&head_sha={sha}&per_page=2"
         listing = json.loads(api(path))
         runs = listing.get("workflow_runs")
         if run_id is None and runs == [] and listing.get("total_count") == 0:
-            return  # A collector-only change still checks the published client in route.
+            if sha == pushed:
+                sha = release_commit(pushed)
+                if sha != pushed:
+                    continue
+            return  # Both callers still require the published client.
         if not isinstance(runs, list) or len(runs) != 1 or listing.get("total_count") != 1:
             raise EvidenceError("incomplete or ambiguous release history")
         run = runs[0]
@@ -158,7 +177,9 @@ def wait_for_release(sha):
             raise EvidenceError("mismatched release identity")
         run_id = run["id"]
         if run.get("status") == "completed":
-            if run.get("conclusion") != "success":
+            # An earlier release can have failed after publishing. For a
+            # later push the caller checks the actual publication, as before.
+            if sha == pushed and run.get("conclusion") != "success":
                 raise EvidenceError(f"Release run {run_id} did not succeed")
             return
         if run.get("status") not in {"queued", "in_progress", "requested", "waiting", "pending"}:

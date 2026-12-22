@@ -20,8 +20,8 @@ env:
 jobs:
   gate:
     runs-on: ubuntu-24.04
-    # The release for the same commit can finish after the service deploys.
-    timeout-minutes: 30
+    # Allow the release wait plus checkout and deployment evidence reads.
+    timeout-minutes: 60
     permissions:
       actions: read
       contents: read

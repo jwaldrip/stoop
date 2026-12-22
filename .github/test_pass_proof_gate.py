@@ -22,6 +22,7 @@ class AdmissionTest(unittest.TestCase):
             "conclusion": "success", "id": 123, "run_attempt": 2, "head_sha": "a" * 40,
         }}
         self.identity = (gate.REPOSITORY, gate.REPOSITORY_ID, gate.OWNER_ID)
+        self.version_commit = self.enterContext(patch.object(gate, "release_commit", side_effect=lambda sha: sha))
         self.jobs = [{"name": "release / deploy", "status": "completed", "conclusion": "success", "id": 5},
                      {"name": "release / proof", "status": "completed", "conclusion": "success", "id": 6}]
         self.on = b"2026-12-10T00:00:00Z Passes unauthenticated route: HTTP 401 (enabled=true)\n"
@@ -107,6 +108,7 @@ class AdmissionTest(unittest.TestCase):
              patch.object(gate.time, "sleep") as pause:
             gate.wait_for_release(sha)
         self.assertEqual(fetch.call_count, 2)
+        self.version_commit.assert_not_called()
         self.assertIn("release.yml/runs?event=push&branch=main&head_sha=" + sha, fetch.call_args.args[0])
         pause.assert_called_once()
         with patch.object(gate, "api", return_value=absent), patch.object(gate.time, "sleep") as pause:
@@ -118,9 +120,35 @@ class AdmissionTest(unittest.TestCase):
             with patch.object(gate, "api", side_effect=responses), patch.object(gate.time, "sleep"), \
                  self.assertRaises(gate.EvidenceError):
                 gate.wait_for_release(sha)
-        with patch.object(gate, "api", return_value=listing()), patch.object(gate.time, "monotonic", side_effect=[0, 1600]), \
+        with patch.object(gate, "api", return_value=listing()), \
+             patch.object(gate.time, "monotonic", side_effect=[0, gate.RELEASE_WAIT + 1]), \
              self.assertRaisesRegex(gate.EvidenceError, "still pending"):
             gate.wait_for_release(sha)
+
+    def test_pages_waits_for_the_version_merge_across_a_later_push(self):
+        push, version = "d" * 40, "a" * 40
+        self.version_commit.side_effect = lambda sha: version
+        release = {"draft": False, "prerelease": False, "tag_name": "v1.2.3"}
+        old = json.dumps({**release, "tag_name": "v1.2.2"}).encode()
+        absent = b'{"total_count":0,"workflow_runs":[]}'
+        run = {"event": "push", "head_branch": "main", "id": 44, "head_sha": version, "status": "in_progress"}
+
+        def listing(**overrides):
+            return json.dumps({"total_count": 1, "workflow_runs": [{**run, **overrides}]}).encode()
+
+        success = listing(status="completed", conclusion="success")
+        with patch.object(gate, "api", side_effect=[old, absent, listing(), success, json.dumps(release).encode()]) as fetch, \
+             patch.object(gate.time, "monotonic", side_effect=[0, 2237]), patch.object(gate.time, "sleep") as pause:
+            gate.check_pages_release(push, "1.2.3")
+        self.version_commit.assert_called_once_with(push)
+        self.assertEqual([call.args[0].split("head_sha=")[1][:40] for call in fetch.call_args_list[1:4]],
+                         [push, version, version])
+        pause.assert_called_once()
+        for replies in ([absent, old], [success, old], [listing(status="completed", conclusion="failure"), old],
+                        [listing(), absent], [listing(), listing(id=45)], [listing(head_sha=push)]):
+            with patch.object(gate, "api", side_effect=[old, absent, *replies]), patch.object(gate.time, "sleep"), \
+                 self.assertRaises(gate.EvidenceError):
+                gate.check_pages_release(push, "1.2.3")
 
     def test_pages_rechecks_publication_after_the_matching_release(self):
         sha = "d" * 40
