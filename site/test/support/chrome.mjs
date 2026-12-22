@@ -114,7 +114,20 @@ export async function launchChrome(bin = findChrome(), timeoutMs = 20000) {
       }, timeoutMs, abort.signal),
       stopped.then((error) => { throw error; }),
     ]);
-    return { port, version: version.Browser, close };
+    // Closing DevTools alone leaves the renderer running. Retire only
+    // pages we created. A burst of close requests can reset the listener
+    // in a fixture that opens dozens of pages.
+    const pages = new Map();
+    const closePages = async () => {
+      for (const [id, client] of pages) {
+        client.close();
+        const response = await fetch(`http://127.0.0.1:${port}/json/close/${id}`, { signal: AbortSignal.timeout(5000) });
+        await response.text();
+        if (!response.ok) throw new Error(`closing test page: HTTP ${response.status}`);
+        pages.delete(id);
+      }
+    };
+    return { port, version: version.Browser, close, pages, closePages };
   } catch (error) {
     await close();
     throw error;
@@ -147,7 +160,9 @@ export async function newTarget(chrome) {
   let response = await fetch(`${base}/json/new?about:blank`, { method: "PUT" });
   if (!response.ok) response = await fetch(`${base}/json/new?about:blank`);
   const target = await response.json();
-  return new Cdp(target.webSocketDebuggerUrl);
+  const cdp = new Cdp(target.webSocketDebuggerUrl);
+  chrome.pages.set(target.id, cdp);
+  return cdp;
 }
 
 // A small CDP client over the page's own WebSocket.
@@ -160,6 +175,10 @@ export class Cdp {
     this.opened = new Promise((resolve, reject) => {
       this.socket.addEventListener("open", resolve, { once: true });
       this.socket.addEventListener("error", () => reject(new Error(`cannot open ${url}`)), { once: true });
+    });
+    this.socket.addEventListener("close", () => {
+      for (const { reject } of this.pending.values()) reject(new Error("DevTools closed during a request"));
+      this.pending.clear();
     });
     this.socket.addEventListener("message", (event) => {
       const message = JSON.parse(event.data);
@@ -176,11 +195,19 @@ export class Cdp {
 
   async send(method, params = {}) {
     await this.opened;
+    if (this.socket.readyState !== WebSocket.OPEN) throw new Error(`DevTools closed before ${method}`);
     const id = ++this.nextId;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.socket.send(JSON.stringify({ id, method, params }));
-    });
+    let timer;
+    try {
+      return await new Promise((resolve, reject) => {
+        this.pending.set(id, { resolve, reject });
+        timer = setTimeout(() => reject(new Error(`no DevTools response to ${method} within 20s`)), 20000);
+        this.socket.send(JSON.stringify({ id, method, params }));
+      });
+    } finally {
+      clearTimeout(timer);
+      this.pending.delete(id);
+    }
   }
 
   // Resolves with the next event of the given method, or rejects on timeout.

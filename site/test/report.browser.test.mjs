@@ -3,7 +3,7 @@
 // itself: every other request is refused and recorded, so a load from the network fails the test.
 // Each control is exercised and its rows are compared, as exact sets, with sets computed here
 // from the fixture rather than read back from the page.
-import { test, before, after } from "node:test";
+import { test, before, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { findChrome, launchChrome, newTarget } from "./support/chrome.mjs";
@@ -40,6 +40,7 @@ const chartRows = (cdp, selector) => run(cdp, (s) => [...document.querySelectorA
 
 let chrome;
 before(async () => { chrome = await launchChrome(findChrome()); });
+afterEach(() => chrome?.closePages());
 after(async () => { await chrome?.close(); });
 
 async function open(html, view = DESKTOP, { dark = false } = {}) {

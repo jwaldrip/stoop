@@ -11,7 +11,7 @@
 //
 // STOOP_DASHBOARD_SHOTS=<directory outside the repository> also saves screenshots and the pages for
 // review. STOOP_DASHBOARD_REQUIRE_GO=1 fails instead of falling back to the mirror.
-import { test, before, after } from "node:test";
+import { test, before, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -649,6 +649,7 @@ if (process.env.STOOP_DASHBOARD_SHOTS) {
 }
 let chrome;
 before(async () => { chrome = await launchChrome(findChrome()); });
+afterEach(() => chrome?.closePages());
 after(async () => { await chrome?.close(); });
 
 const run = (cdp, fn, ...args) => cdp.evaluate(`(${fn})(${args.map((a) => JSON.stringify(a)).join(", ")})`);
