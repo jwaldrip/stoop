@@ -382,11 +382,29 @@ fn run(args: &[OsString]) -> Result<i32, String> {
         let before = fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"))?;
         edit::validate_yaml(&before).map_err(|e| format!("{rel}: {e}"))?;
         let workflow = parse(&rel, &before).map_err(|e| format!("{rel}: {e}"))?;
-        for id in workflow.root["jobs"]
+        for (id, job) in workflow.root["jobs"]
             .as_object()
             .ok_or("jobs must be a mapping")?
-            .keys()
         {
+            // A job may be too dynamic to plan and still use the relay at
+            // runtime. Check its existing setup before deciding what to edit.
+            for step in job["steps"].as_array().into_iter().flatten() {
+                if !step["uses"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("jwaldrip/stoop@"))
+                    || step["with"]["shared-passes"]
+                        .as_str()
+                        .is_none_or(str::is_empty)
+                {
+                    continue;
+                }
+                let scope = step["with"]["scope"].as_str().unwrap_or("").trim();
+                if !scope.contains("${{") {
+                    crate::attest::validate_store_scope(scope).map_err(|e| {
+                        format!("{rel}: {id}: managed sharing requires with.scope: {e}")
+                    })?;
+                }
+            }
             if id != plan {
                 *owners.entry(id.clone()).or_default() += 1;
             }

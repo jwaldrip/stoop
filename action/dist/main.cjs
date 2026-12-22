@@ -114605,7 +114605,6 @@ var sleep2 = (ms) => new Promise((resolve4) => setTimeout(resolve4, ms));
 async function startRelay(options) {
   const {
     env,
-    base,
     script,
     workspace,
     nodePath = process.execPath,
@@ -114615,6 +114614,7 @@ async function startRelay(options) {
     cacheEnabled = true,
     peer
   } = options;
+  const base = import_node_path4.default.resolve(options.base);
   const dir = import_node_path4.default.join(base, "relay");
   const socket = import_node_path4.default.join(dir, "relay.sock");
   if (Buffer.byteLength(socket) > MAX_SOCKET_BYTES) return { reason: "the socket path is too long" };
@@ -114625,7 +114625,8 @@ async function startRelay(options) {
     await (0, import_promises8.mkdir)(dir, { recursive: true, mode: 448 });
     const childEnv2 = { ...env };
     for (const name of SECRET_NAMES) delete childEnv2[name];
-    child2 = spawnProcess(nodePath, [script, socket, base, workspace], {
+    child2 = spawnProcess(nodePath, [import_node_path4.default.resolve(script), socket, base, import_node_path4.default.resolve(workspace)], {
+      cwd: dir,
       detached: true,
       stdio: ["pipe", "ignore", "ignore"],
       env: childEnv2,
@@ -115455,7 +115456,11 @@ async function setup(options) {
     if (!validScope(keys.scope) && resolved.mode !== "off") {
       await clearStore(store);
       state3.storeState = "untrusted";
-      console.log("stoop: store not trusted: invalid cache scope");
+      if (managed) {
+        warn(coreApi, "managed sharing is off: set with.scope to 1-128 ASCII letters, digits, underscores or hyphens");
+      } else {
+        console.log("stoop: store not trusted: invalid cache scope");
+      }
     } else if (!managed && !installed.shim && resolved.mode !== "off" && canReadCache(env.ACTIONS_CACHE_MODE)) {
       Object.assign(state3, await restoreStore({
         cacheApi,

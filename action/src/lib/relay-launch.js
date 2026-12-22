@@ -37,9 +37,10 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  */
 export async function startRelay(options) {
   const {
-    env, base, script, workspace, nodePath = process.execPath, timeoutMs = 5000, spawnProcess = spawn,
+    env, script, workspace, nodePath = process.execPath, timeoutMs = 5000, spawnProcess = spawn,
     token, cacheEnabled = true, peer,
   } = options;
+  const base = path.resolve(options.base);
   const dir = path.join(base, 'relay');
   const socket = path.join(dir, 'relay.sock');
   if (Buffer.byteLength(socket) > MAX_SOCKET_BYTES) return {reason: 'the socket path is too long'};
@@ -50,8 +51,9 @@ export async function startRelay(options) {
     await mkdir(dir, {recursive: true, mode: 0o700});
     const childEnv = {...env};
     for (const name of SECRET_NAMES) delete childEnv[name];
-    child = spawnProcess(nodePath, [script, socket, base, workspace], {
-      detached: true, stdio: ['pipe', 'ignore', 'ignore'], env: childEnv, windowsHide: true,
+    // A long-lived process in the checkout blocks the macOS overlay mount.
+    child = spawnProcess(nodePath, [path.resolve(script), socket, base, path.resolve(workspace)], {
+      cwd: dir, detached: true, stdio: ['pipe', 'ignore', 'ignore'], env: childEnv, windowsHide: true,
     });
     let exited = false;
     child.once('exit', () => { exited = true; });

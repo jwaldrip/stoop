@@ -220,6 +220,7 @@ fn same_uid_other_binary_can_publish_through_the_relay() {
     let output = fixture
         .command()
         .args(["relay", "start", "--url", SERVICE_URL])
+        .env("RUNNER_TEMP", ".")
         .env("PATH", path)
         .env("ACTIONS_ID_TOKEN_REQUEST_URL", REQUEST_URL)
         .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", TOKEN)
@@ -322,7 +323,7 @@ fn incomplete_frame_has_an_absolute_deadline() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn daemon_arguments_and_environment_do_not_contain_credentials_or_service_url() {
+fn daemon_leaves_the_checkout_and_keeps_credentials_and_service_url_private() {
     use std::os::fd::AsRawFd;
     let fixture = Fixture::new(true);
     let stream = UnixStream::connect(&fixture.socket).unwrap();
@@ -341,6 +342,8 @@ fn daemon_arguments_and_environment_do_not_contain_credentials_or_service_url() 
         0
     );
     let pid = unsafe { credentials.assume_init() }.pid;
+    let cwd = fs::read_link(format!("/proc/{pid}/cwd")).unwrap();
+    assert!(!cwd.starts_with(fixture.root.canonicalize().unwrap()));
     for name in ["cmdline", "environ"] {
         let contents = fs::read(format!("/proc/{pid}/{name}")).unwrap();
         for secret in [TOKEN, REQUEST_URL, SERVICE_URL] {

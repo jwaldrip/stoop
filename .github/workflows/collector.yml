@@ -80,6 +80,9 @@ jobs:
         uses: jwaldrip/stoop@v0
         with:
           scope: collector-test
+          shared-passes: ${{ env.STOOP_REPORT == 'end' && !endsWith(github.actor, '[bot]') && !endsWith(github.triggering_actor, '[bot]') && (github.event_name != 'pull_request' || !endsWith(github.event.pull_request.user.login, '[bot]')) && 'managed' || '' }}
+        env:
+          STOOP_SECRET_KEY: ${{ env.STOOP_REPORT == 'end' && !endsWith(github.actor, '[bot]') && !endsWith(github.triggering_actor, '[bot]') && (github.event_name != 'pull_request' || !endsWith(github.event.pull_request.user.login, '[bot]')) && secrets.STOOP_SECRET_KEY || '' }}
       - name: Download Go modules
         if: steps.scope.outputs.run == 'true'
         working-directory: collector

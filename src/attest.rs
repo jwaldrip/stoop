@@ -732,7 +732,7 @@ fn collect_store_files(
     Ok(())
 }
 
-fn validate_store_scope(scope: &str) -> Result<(), String> {
+pub(crate) fn validate_store_scope(scope: &str) -> Result<(), String> {
     if scope.is_empty()
         || scope.len() > 128
         || !scope

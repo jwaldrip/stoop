@@ -233,6 +233,40 @@ fn managed_setup_refuses_indeterminate_secret_state_without_writing() {
 }
 
 #[test]
+fn managed_setup_checks_scope_even_when_the_job_cannot_be_planned() {
+    let source = SIMPLE.replace(
+        "      - run: cargo test",
+        "      - uses: jwaldrip/stoop@v0\n        with:\n          shared-passes: managed\n      - run: cargo test ${{ matrix.package }}\n        shell: stoop sh {0}",
+    );
+    for scope in ["", "          scope: ''\n", "          scope: bad/name\n"] {
+        let workflow = source.replace(
+            "          shared-passes:",
+            &format!("{scope}          shared-passes:"),
+        );
+        let f = Fixture::new(&workflow);
+        for mode in ["--check", "--write"] {
+            let result = f.run(&[mode]);
+            assert!(!result.status.success(), "{}", output(&result));
+            assert!(
+                String::from_utf8_lossy(&result.stderr)
+                    .contains("test: managed sharing requires with.scope"),
+                "{}",
+                output(&result)
+            );
+            assert_eq!(read(&f.workflow()), workflow);
+        }
+    }
+    for scope in ["test", "test-${{ matrix.package }}"] {
+        let f = Fixture::new(&source.replace(
+            "          shared-passes:",
+            &format!("          scope: {scope}\n          shared-passes:"),
+        ));
+        let result = f.run(&["--format", "json"]);
+        assert!(result.status.success(), "{}", output(&result));
+    }
+}
+
+#[test]
 fn managed_action_inventory_accepts_only_the_exact_secret_environment() {
     let source = SIMPLE.replace(
         "      - run: cargo test",

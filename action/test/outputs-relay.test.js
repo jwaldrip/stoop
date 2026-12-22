@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {createServer} from 'node:http';
 import net from 'node:net';
-import {access, mkdir, mkdtemp, readdir, readFile, rm, writeFile} from 'node:fs/promises';
+import {access, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, writeFile} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -359,18 +359,20 @@ test('a bundle saved through the real toolkit is fetched back, unpacked, with th
 test('a relay started by a step that then exits keeps serving real frames, gets the token by pipe, and stops on request', {skip: windows}, async () => {
   const cache = await loopbackCache();
   const dir = await mkdtemp(path.join(root, 's-'));
+  const workspace = await mkdtemp(path.join(root, 'checkout-'));
   const starter = `
     import {startRelay} from ${JSON.stringify(path.join(here, '..', 'src', 'lib', 'relay-launch.js'))};
     const started = await startRelay({env: process.env, base: ${JSON.stringify(dir)}, script: ${JSON.stringify(relayScript)},
-      workspace: ${JSON.stringify(dir)}});
+      workspace: ${JSON.stringify(workspace)}});
     console.log(JSON.stringify(started));
     process.exit(0);
   `;
   let relay;
   try {
     const {stdout} = await run(process.execPath, ['--input-type=module', '-e', starter], {
+      cwd: workspace,
       env: {...process.env, ACTIONS_RUNTIME_TOKEN: 'fixture-token', ACTIONS_CACHE_URL: cache.base,
-        RUNNER_TEMP: dir, GITHUB_WORKSPACE: dir, RUNNER_OS: process.platform === 'darwin' ? 'macOS' : 'Linux'},
+        RUNNER_TEMP: dir, GITHUB_WORKSPACE: workspace, RUNNER_OS: process.platform === 'darwin' ? 'macOS' : 'Linux'},
     });
     relay = JSON.parse(stdout.trim().split('\n').pop());
     assert.ok(relay.pid > 0, stdout);
@@ -380,6 +382,7 @@ test('a relay started by a step that then exits keeps serving real frames, gets 
     assert.deepEqual(answer, {status: 'miss'});
     assert.ok(cache.authorizations.includes('Bearer fixture-token'), `the token reached the cache: ${cache.authorizations}`);
     if (process.platform === 'linux') {
+      assert.notEqual(await readlink(`/proc/${relay.pid}/cwd`), await realpath(workspace));
       const environ = await readFile(`/proc/${relay.pid}/environ`, 'utf8');
       assert.doesNotMatch(environ, /fixture-token/, 'the token is not in the relay environment');
       assert.doesNotMatch(environ, /ACTIONS_RUNTIME_TOKEN/);
