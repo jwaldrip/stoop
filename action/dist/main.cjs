@@ -115455,7 +115455,11 @@ async function setup(options) {
     if (!validScope(keys.scope) && resolved.mode !== "off") {
       await clearStore(store);
       state3.storeState = "untrusted";
-      console.log("stoop: store not trusted: invalid cache scope");
+      if (managed) {
+        warn(coreApi, "managed sharing is off: set with.scope to 1-128 ASCII letters, digits, underscores or hyphens");
+      } else {
+        console.log("stoop: store not trusted: invalid cache scope");
+      }
     } else if (!managed && !installed.shim && resolved.mode !== "off" && canReadCache(env.ACTIONS_CACHE_MODE)) {
       Object.assign(state3, await restoreStore({
         cacheApi,

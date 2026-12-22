@@ -148,6 +148,20 @@ test('failed managed startup and ineligible jobs never access cache or peer shar
   }
 });
 
+test('an invalid managed scope names the fix and keeps the relay off', async (t) => {
+  for (const inputScope of ['', 'bad/name', 'x'.repeat(129)]) {
+    const f = await fixture(t);
+    const warnings = [];
+    f.options.coreApi.warning = (message) => warnings.push(message);
+    const state = await setup({...f.options, inputScope});
+    assert.equal(state.managedStarted, false);
+    assert.equal(f.vars.STOOP_PASS_MODE, 'off');
+    assert.equal(f.vars.STOOP_PASS, '');
+    assert.ok(warnings.some((msg) => msg.includes('managed sharing is off: set with.scope')));
+    assert.equal(f.env.STOOP_SECRET_KEY, undefined);
+  }
+});
+
 test('trusted requests reject missing and malformed keys; unknown events cannot share', async (t) => {
   for (const bad of ['', 'stoopsk1_wrong', `stoopsk1_${'A'.repeat(42)}B`]) {
     const f = await fixture(t, {STOOP_SECRET_KEY: bad});
