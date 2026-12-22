@@ -106,10 +106,16 @@ func TestBadgeRefreshReadBudget(t *testing.T) {
 		}
 	}
 
-	// Each of the four is a query Aggregate sends for the same project and
-	// days: the same filters, the same 15-day chunks, the same field paths.
-	if _, err := db.Aggregate(ctx, store.Filter{PKey: "boundary", Source: store.CI, Days: days(midnight(now), 30)}); err != nil {
-		t.Fatal(err)
+	// Compare exact wire queries with Aggregate for the two expected sets
+	// of dates. Both scans must include recent days, not just the newer half.
+	for offset := range 2 {
+		var dates []string
+		for i := range 15 {
+			dates = append(dates, date(midnight(now).AddDate(0, 0, -29+offset+2*i)))
+		}
+		if _, err := db.Aggregate(ctx, store.Filter{PKey: "boundary", Source: store.CI, Days: dates}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	aggregate := map[string]bool{}
 	for _, req := range fake.take().aggs {
