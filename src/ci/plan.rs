@@ -558,6 +558,20 @@ fn managed_lookup<'a>(order: impl IntoIterator<Item = &'a Leg>) -> Lookup<'a> {
     )
 }
 
+// Avoid speculative transfers when every potential log fits. This is a
+// scheduling hint only: older sources still need every intervening log.
+fn pressure_precheck(history: &[PastJob], order: &[Visit<'_>], remaining: u64) -> bool {
+    if history.len() as u64 <= remaining {
+        return false;
+    }
+    let eligible: BTreeSet<_> = order.iter().map(|visit| visit.leg.name.as_str()).collect();
+    history
+        .iter()
+        .filter(|job| !job.inert && eligible.contains(job.name.as_str()))
+        .nth(remaining as usize)
+        .is_some()
+}
+
 const LOG_WINDOW: usize = 8;
 type Decision = Result<Proven, String>;
 
@@ -599,6 +613,12 @@ struct Walk<'s> {
     // A verified path list containing a protected name always needs disk,
     // even if an older recording has different bytes for that name.
     checkout_only: BTreeSet<String>,
+}
+
+impl Walk<'_> {
+    fn older(&self) -> bool {
+        self.consumed != 0 || !self.checkout_only.is_empty()
+    }
 }
 
 type Queue<'v, 's> = VecDeque<(&'v Visit<'s>, Walk<'s>)>;
@@ -1159,6 +1179,15 @@ fn fetch_blob(
         .and_then(|shared| shared.encoded_argv.is_none().then_some(shared.proof)))
 }
 
+struct FirstBlob {
+    hash: String,
+    slot: Arc<Blob>,
+    signature: String,
+    pathset_id: String,
+    content: String,
+    producer: String,
+}
+
 struct LogTarget<'s, 'v> {
     job: Cow<'s, PastJob>,
     id: &'v str,
@@ -1407,6 +1436,20 @@ impl<'s> Sources<'s> {
         Ok(true)
     }
 
+    fn has_exact_producer(&self, leg: &Leg, job: &PastJob, walk: &Walk<'_>) -> bool {
+        if self.managed.is_none() {
+            return true;
+        }
+        let run_id = job.run_id.to_string();
+        let expected = expected_checkout(job);
+        leg.commands.iter().all(|key| {
+            self.managed_candidates.get(key).is_some_and(|rows| {
+                producer_evidence(rows, &run_id, job.attempt, expected.as_ref())
+                    .any(|(candidate, _)| !walk.checkout_only.contains(&candidate.pathset.id))
+            })
+        })
+    }
+
     fn check(
         &mut self,
         id: &str,
@@ -1478,6 +1521,10 @@ impl<'s> Sources<'s> {
                 walk.reason.note(Rejection::NoProducer);
                 continue;
             }
+            if !walk.checkout_only.is_empty() && !self.has_exact_producer(leg, &source, walk) {
+                walk.reason.note(Rejection::NoProducer);
+                continue;
+            }
 
             if walk.veto == LaterVeto::Unknown {
                 return Err("later-outcome-unknown".into());
@@ -1508,8 +1555,8 @@ impl<'s> Sources<'s> {
         Err(walk.reason.ranked().1.into())
     }
 
-    // Process a log once, in outcome order. An intervening log can veto
-    // an older source but cannot cause a speculative blob download.
+    // Process each log once, in outcome order. A source ruled out by a
+    // checkout precheck can still veto a different, older source.
     fn observe(
         &mut self,
         target: &LogTarget<'s, '_>,
@@ -1573,31 +1620,120 @@ impl<'s> Sources<'s> {
             })
     }
 
-    // Only the first transfer is unconditional once the producer's complete
-    // log passes parsing. Later commands and alternative hashes still depend
-    // on the preceding checks, so leave them to load_managed_pass.
-    fn first_blob(&mut self, target: &LogTarget<'_, '_>) -> Option<(String, Arc<Blob>)> {
-        if !target.producer {
-            return None;
-        }
-        let key = target.leg.commands.first()?;
+    // Only the first command's first still-viable candidate is checked before
+    // log receipts. Later commands and alternative hashes wait for load_managed_pass.
+    fn first_blob(
+        &mut self,
+        id: &str,
+        leg: &Leg,
+        bound: &PastJob,
+        checkout_only: &BTreeSet<String>,
+    ) -> Option<FirstBlob> {
+        let key = leg.commands.first()?;
         if self.ctx.proofs.is_refused(key).unwrap_or(true) {
             return None;
         }
-        let job = &target.job;
-        let run = job.run_id.to_string();
-        let checkout = expected_checkout(job);
-        let (_, hash) = producer_evidence(
+        let run = bound.run_id.to_string();
+        let expected = expected_checkout(bound);
+        let (candidate, hash) = producer_evidence(
             self.managed_candidates.get(key)?,
             &run,
-            job.attempt,
-            checkout.as_ref(),
+            bound.attempt,
+            expected.as_ref(),
         )
-        .next()?;
-        let slot = blob_slot(&mut self.managed_blobs, hash);
-        slot.get()
-            .is_none()
-            .then(|| (hash.to_owned(), slot.clone()))
+        .find(|(candidate, _)| !checkout_only.contains(&candidate.pathset.id))?;
+        let signature = candidate.pass.signature.clone();
+        let pathset_id = candidate.pathset.id.clone();
+        let content = candidate.content.clone();
+        let producer =
+            proof::actions_source(self.repo, bound.run_id, bound.attempt, id, &bound.sha);
+        let hash = hash.to_owned();
+        let slot = blob_slot(&mut self.managed_blobs, &hash).clone();
+        Some(FirstBlob {
+            hash,
+            slot,
+            signature,
+            pathset_id,
+            content,
+            producer,
+        })
+    }
+
+    fn read_proofs(&mut self, window: &[Admitted<'_, '_>]) -> Vec<Option<FirstBlob>> {
+        let probes: Vec<_> = window
+            .iter()
+            .map(|work| {
+                let job = *work.pending.last()?;
+                let bound =
+                    Self::bound_job(job, &work.visit.leg.commands, &self.managed_candidates);
+                self.first_blob(
+                    work.visit.job,
+                    work.visit.leg,
+                    &bound,
+                    &work.walk.checkout_only,
+                )
+            })
+            .collect();
+        let client = self.managed.clone().expect("managed window");
+        let deadline = self.deadline;
+        let mut seen = BTreeSet::new();
+        let missing: Vec<_> = probes
+            .iter()
+            .flatten()
+            .filter(|probe| probe.slot.get().is_none() && seen.insert(probe.hash.as_str()))
+            .map(|probe| (probe.hash.as_str(), &probe.slot))
+            .collect();
+        for chunk in missing.chunks(history::MAX_LOGS_IN_FLIGHT) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let spans = std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|(hash, slot)| {
+                        let client = &client;
+                        scope.spawn(move || {
+                            let mut span = None;
+                            let _ = slot.get_or_init(|| {
+                                fetch_blob(client, hash, deadline, |a, b| span = Some((a, b)))
+                            });
+                            span
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|handle| handle.join().expect("pass transfer worker"))
+                    .collect::<Vec<_>>()
+            });
+            self.timing.wave.downloads.extend(spans);
+        }
+        self.timing.finish_wave(0, Duration::ZERO);
+        probes
+    }
+
+    fn precheck_refusal(&self, leg: &Leg, probe: &FirstBlob) -> Option<(String, String)> {
+        let Some(Ok(Some(p))) = probe.slot.get() else {
+            return None;
+        };
+        // Ordinary recordings need their full checks after the log anyway.
+        // Only recompute the index here if it could rule out a path list.
+        let verdict = eval::needs_checkout(p, 1)?;
+        let key = leg.commands.first()?;
+        if self.ctx.proofs.is_refused(key).unwrap_or(true)
+            || verify_command(p, &probe.producer, &self.scope, leg, 0).is_err()
+            || p.signature(key) != probe.signature
+        {
+            return None;
+        }
+        let (list, content) = p.shared_index()?;
+        if list.id != probe.pathset_id || content != probe.content {
+            return None;
+        }
+        Some((
+            probe.pathset_id.clone(),
+            verdict.safe_reason(self.ctx.salt.as_deref()),
+        ))
     }
 
     // At most one log per leg is guaranteed useful. Wait for the newest
@@ -1608,12 +1744,33 @@ impl<'s> Sources<'s> {
         slots: &mut [Option<Decision>],
         reach: &mut Reach,
         deferred: &mut Queue<'v, 's>,
+        precheck: bool,
     ) {
         if window.is_empty() {
             return;
         }
         let started = Instant::now();
-        let mut active: Vec<_> = window.iter_mut().collect();
+        let mut active = Vec::with_capacity(window.len());
+        if precheck {
+            let proofs = self.read_proofs(window);
+            for (work, probe) in window.iter_mut().zip(proofs) {
+                let refused = probe
+                    .as_ref()
+                    .and_then(|probe| self.precheck_refusal(work.visit.leg, probe));
+                if let Some((id, reason)) = refused {
+                    if work.walk.checkout_only.insert(id) {
+                        // Reject only this list. No log has been read, so
+                        // a different list must start at the same cursor.
+                        work.walk.reason.note(Rejection::Recording(reason));
+                        work.resume = Some(work.walk.consumed);
+                        continue;
+                    }
+                }
+                active.push(work);
+            }
+        } else {
+            active.extend(window.iter_mut());
+        }
         let mut ids = [0; LOG_WINDOW];
         let mut targets = Vec::with_capacity(active.len());
         let client = self.managed.clone().expect("managed window");
@@ -1627,13 +1784,21 @@ impl<'s> Sources<'s> {
                 let job = work.pending[depth];
                 *id = job.job_id;
                 let leg = work.visit.leg;
+                let bound = Self::bound_job(job, &leg.commands, &self.managed_candidates);
+                let producer = depth + 1 == work.pending.len();
+                let transfer = if !precheck && producer {
+                    self.first_blob(work.visit.job, leg, &bound, &work.walk.checkout_only)
+                        .filter(|probe| probe.slot.get().is_none())
+                        .map(|probe| (probe.hash, probe.slot))
+                } else {
+                    None
+                };
                 let target = LogTarget {
-                    job: Self::bound_job(job, &leg.commands, &self.managed_candidates),
+                    job: bound,
                     id: work.visit.job,
                     leg,
-                    producer: depth + 1 == work.pending.len(),
+                    producer,
                 };
-                let transfer = self.first_blob(&target);
                 targets.push((target, transfer));
             }
             let wave = Instant::now();
@@ -1690,8 +1855,7 @@ impl<'s> Sources<'s> {
                 if received && matches!(&decision, Err(reason) if reason == "budget exhausted") {
                     reach.unused += 1;
                 }
-                slots[visit.index] =
-                    reach.record(visit, Gate::Proof, decision, work.walk.consumed != 0);
+                slots[visit.index] = reach.record(visit, Gate::Proof, decision, work.walk.older());
                 false
             });
             depth += 1;
@@ -1710,6 +1874,7 @@ impl<'s> Sources<'s> {
     fn discover(&mut self, order: &[Visit<'s>]) -> (Vec<Decision>, Reach) {
         // Classify the whole inventory before allocating scarce requests.
         // Only legs still in contention contribute keys to the index.
+        let precheck = pressure_precheck(self.history, order, self.github.remaining());
         let mut reach = Reach::default();
         let mut slots: Vec<_> = (0..order.len()).map(|_| None).collect();
         let mut deferred = Queue::with_capacity(order.len());
@@ -1734,7 +1899,7 @@ impl<'s> Sources<'s> {
             // including the last partial window, before it can spend again.
             for _ in 0..deferred.len() {
                 let (visit, mut walk) = deferred.pop_front().unwrap();
-                let older = walk.consumed != 0;
+                let older = walk.older();
                 let stage = if older { Gate::Proof } else { Gate::Index };
                 if let Some(reason) = self.index_refusal(visit.leg) {
                     slots[visit.index] = reach.record(visit, stage, Err(reason.into()), older);
@@ -1750,7 +1915,7 @@ impl<'s> Sources<'s> {
                                 && self.candidate_failures.blocked(key).is_none()
                         }))
                 {
-                    self.prove_window(&mut window, &mut slots, &mut reach, &mut deferred);
+                    self.prove_window(&mut window, &mut slots, &mut reach, &mut deferred, precheck);
                     reserved = 0;
                 }
                 let stop = if let Some(reason) = stopped {
@@ -1791,7 +1956,7 @@ impl<'s> Sources<'s> {
                     if !matches!(result, Err(Stop::Index)) {
                         break result;
                     }
-                    self.prove_window(&mut window, &mut slots, &mut reach, &mut deferred);
+                    self.prove_window(&mut window, &mut slots, &mut reach, &mut deferred, precheck);
                     reserved = 0;
                 };
                 match admission {
@@ -1802,7 +1967,13 @@ impl<'s> Sources<'s> {
                         let cost = pending.len() as u64;
                         if !window.is_empty() && reserved + cost > self.github.remaining() {
                             // A later outcome can release the older log's reservation.
-                            self.prove_window(&mut window, &mut slots, &mut reach, &mut deferred);
+                            self.prove_window(
+                                &mut window,
+                                &mut slots,
+                                &mut reach,
+                                &mut deferred,
+                                precheck,
+                            );
                             reserved = 0;
                         }
                         if cost > self.github.remaining() {
@@ -1825,7 +1996,7 @@ impl<'s> Sources<'s> {
                     _ => unreachable!("admission cannot read logs"),
                 }
             }
-            self.prove_window(&mut window, &mut slots, &mut reach, &mut deferred);
+            self.prove_window(&mut window, &mut slots, &mut reach, &mut deferred, precheck);
         }
         let decisions = slots
             .into_iter()
@@ -1968,12 +2139,7 @@ impl<'s> Sources<'s> {
                 // load_managed_pass verified the path list against the actual
                 // recording. Remember only the ID, never a protected name.
                 for (pass, selection) in passes.iter().zip(managed_selected) {
-                    if pass
-                        .inputs
-                        .iter()
-                        .chain(pass.priors.iter().flatten())
-                        .any(|input| crate::capture_guard::protected_input(&input.path))
-                    {
+                    if eval::needs_checkout(pass, 1).is_some() {
                         walk.checkout_only.insert(selection.pathset.id);
                     }
                 }
@@ -3912,5 +4078,34 @@ jobs:
         let all = select(&entries, |_, leg| Ok(timed(url, leg)));
         assert_eq!(all.report["skip"], ",test,");
         assert!(!all.outputs.contains("matrix-test="));
+    }
+
+    #[test]
+    fn pressure_precheck_counts_only_non_inert_eligible_jobs_and_requires_strict_excess() {
+        let entries = inventory();
+        let row = |name: &str, inert: bool| PastJob {
+            run_id: 10,
+            attempt: 1,
+            job_id: 20,
+            sha: "a".repeat(40),
+            pr_head: None,
+            name: name.to_owned(),
+            url: String::new(),
+            elapsed: None,
+            success: !inert,
+            inert,
+            steps: Vec::new(),
+        };
+        let history = [
+            row(&entries[0].legs[0].name, false),
+            row(&entries[0].legs[1].name, false),
+            row(&entries[0].legs[2].name, true),
+            row("unrelated-job", false),
+        ];
+        let order = managed_order(&entries, &history);
+        assert!(!pressure_precheck(&history, &order, 3));
+        assert!(!pressure_precheck(&history, &order, 2));
+        assert!(pressure_precheck(&history, &order, 1));
+        assert!(pressure_precheck(&history, &order, 0));
     }
 }

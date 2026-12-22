@@ -1,6 +1,6 @@
 [package]
 name = "stoop"
-version = "0.21.24"
+version = "0.21.25"
 edition = "2021"
 description = "Run only what matters: skip any command whose observed inputs have not changed since it last passed."
 license = "MIT"
