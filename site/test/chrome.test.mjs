@@ -65,7 +65,7 @@ test("the words of every header stand on the wordmark's line, their capitals as 
     ]) {
       const cdp = await newTarget(chrome);
       await cdp.send("Page.enable");
-      await cdp.intercept("https://metrics.stoop.build/*", () => null);
+      await cdp.intercept("https://*/*", () => null);
       await cdp.send("Emulation.setDeviceMetricsOverride", { width, height: 160, deviceScaleFactor: 4, mobile: width < 600 });
       await cdp.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
       const loaded = cdp.nextEvent("Page.loadEventFired");

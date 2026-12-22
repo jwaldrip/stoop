@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jwaldrip/stoop/collector/internal/duration"
 	"github.com/jwaldrip/stoop/collector/internal/totals"
 )
 
@@ -78,6 +79,8 @@ type view struct {
 	From       string // the jobs behind the headline, and the days they reported in
 	Since      *since
 	Gaps, Read string
+	Planned    string
+	Retention  string
 	Untimed    string
 	Rows       []row
 	Unmeasured string
@@ -127,12 +130,23 @@ func readTotals(data *totals.Response) *view {
 		return nil
 	}
 
-	v := &view{Read: read.UTC().Format("2 Jan 2006, 15:04") + " UTC"}
+	v := &view{Read: read.UTC().Format("2 Jan 2006, 15:04:05") + " UTC"}
+	if p := last.Planned; p != nil {
+		v.Planned = clock(p.SavedMS)
+	}
+	if p := all.Planned; p != nil && p.From > all.From {
+		start := day(p.From)
+		if !dated {
+			return nil
+		}
+		v.Retention = "The since-launch figure includes prelaunch savings only from " + start.Format("2 Jan 2006") + " on."
+	}
+	noRecent := last.Jobs == 0 && last.SavedMS == 0
 	switch {
-	case all.Jobs == 0 && last.Jobs == 0:
+	case all.Jobs == 0 && all.SavedMS == 0 && noRecent:
 		v.Said, v.None = "Net CI time saved", "No jobs counted yet"
 		return v
-	case last.Jobs == 0:
+	case noRecent:
 		v.Said, v.None = "In the last 30 days", "No jobs counted"
 	case last.NetSavedMS <= 0:
 		v.Said, v.None = "In the last 30 days", "No net saving"
@@ -172,7 +186,7 @@ func readTotals(data *totals.Response) *view {
 	}
 
 	v.From = "The 30 days run from " + span(from, to) + ", UTC."
-	if last.Jobs > 0 {
+	if !noRecent {
 		v.From = "From " + many(last.Jobs, "GitHub Actions job")
 		if last.Projects != nil {
 			v.From += " in " + plural(*last.Projects, "repository", "repositories")
@@ -319,21 +333,10 @@ func rest(m, ms int64) string {
 
 func written(m int64) string {
 	var parts []string
-	for _, p := range split(m) {
-		parts = append(parts, p.N+p.Unit)
+	for _, p := range duration.Parts(m) {
+		parts = append(parts, count(p.Value)+p.Unit)
 	}
-	return strings.Join(parts, " ")
-}
-
-func split(m int64) []part {
-	var parts []part
-	if m >= 60 {
-		parts = append(parts, part{count(m / 60), "h"})
-	}
-	if m%60 > 0 || m < 60 {
-		parts = append(parts, part{count(m % 60), "m"})
-	}
-	return parts
+	return strings.Join(parts, ", ")
 }
 
 // headline is the figure in parts, spelled out, and the classes that size it: how many digits it has,
@@ -343,24 +346,18 @@ func headline(ms int64) (parts []part, long, fit string) {
 	if m == 0 {
 		return []part{{"under 1", "m"}}, "under 1 minute", "d6"
 	}
-	parts = split(m)
 	var spelled []string
 	digits, comma := 0, ""
-	for _, p := range parts {
-		word := "hour"
-		if p.Unit == "m" {
-			word = "minute"
-		}
-		if p.N != "1" {
-			word += "s"
-		}
-		spelled = append(spelled, p.N+" "+word)
-		digits += len(p.N) - strings.Count(p.N, ",")
-		if strings.Contains(p.N, ",") {
+	for _, p := range duration.Parts(m) {
+		n := count(p.Value)
+		parts = append(parts, part{n, p.Unit})
+		spelled = append(spelled, many(p.Value, p.Word))
+		digits += len(n) - strings.Count(n, ",")
+		if len(parts) > 1 || strings.Contains(n, ",") {
 			comma = " comma"
 		}
 	}
-	return parts, strings.Join(spelled, " "), fmt.Sprintf("d%d%s", digits, comma)
+	return parts, strings.Join(spelled, ", "), fmt.Sprintf("d%d units%d%s", digits, len(parts), comma)
 }
 
 // tenths is a share rounded down to a tenth of a percent.

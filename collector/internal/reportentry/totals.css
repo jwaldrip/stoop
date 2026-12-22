@@ -27,16 +27,17 @@
 .sheet .note { color: var(--soft); font-size: 0.875rem; line-height: 1.5; }
 .entry sub { font-size: 0.72em; line-height: 0; vertical-align: -0.2em; }
 
-/* The headline. Each class says how many digits it has, so the figure fills its column and never leaves
-   it, whichever of the serifs the reader has. The sliver under it keeps the feet of the digits clear of
-   the ledge; a comma hangs lower, so it stands on its tail. */
+/* The headline. Its classes say how many digits it has and how many units, so the figure fills its column
+   and never leaves it, whichever of the serifs the reader has. Each unit after the first brings its own small
+   letter, a comma and a space, 0.9em in the widest of them. The sliver under it keeps the feet of the digits
+   clear of the ledge; a comma hangs lower, so it stands on its tail. */
 .net { container-type: inline-size; margin: 0; padding-top: clamp(1.75rem, 4.4vw, 3.5rem); font: 600 1rem/1 var(--display); }
 .said { display: block; font-size: clamp(1.5rem, 2.5vw, 2.15rem); line-height: 1.12; text-wrap: balance; }
 .fig {
   --digit: 0.64;
   display: block; margin-top: clamp(1.1rem, 2vw, 1.8rem); padding-bottom: max(0.036em, 4px); white-space: nowrap;
-  font-size: min(12rem, calc(100cqi / (var(--digits, 9) * var(--digit) + var(--comma, 0) * 0.3 + 0.78)));
-  line-height: 0.8; letter-spacing: -0.015em; word-spacing: -0.09em; font-variant-numeric: lining-nums; text-box: trim-both cap alphabetic;
+  font-size: min(12rem, calc(100cqi / (var(--digits, 12) * var(--digit) + var(--units, 1) * 0.9 - 0.4)));
+  line-height: 0.8; letter-spacing: -0.015em; word-spacing: 0.06em; font-variant-numeric: lining-nums; text-box: trim-both cap alphabetic;
 }
 .u { font-size: 0.44em; letter-spacing: 0; margin-left: 0.04em; }
 .d1 { --digits: 1; }
@@ -47,7 +48,12 @@
 .d6 { --digits: 6; }
 .d7 { --digits: 7; }
 .d8 { --digits: 8; }
-.comma { --comma: 1; padding-bottom: 0.19em; }
+.d9 { --digits: 9; }
+.units2 { --units: 2; }
+.units3 { --units: 3; }
+.units4 { --units: 4; }
+.units5 { --units: 5; }
+.comma { padding-bottom: 0.19em; }
 .none .fig { font-size: clamp(2.6rem, 6.4vw, 5.6rem); line-height: 1; word-spacing: 0; white-space: normal; text-box: none; padding-bottom: 0.12em; }
 
 .ledge svg, .bar { display: block; }
@@ -88,20 +94,26 @@
 .bare { height: 2px; background: var(--rule); box-shadow: none; }
 .bare::after { content: none; }
 
-/* The same three lengths in figures, each keyed by the piece of ledge it is. */
+/* The same three lengths in figures, each keyed by the piece of ledge it is. A figure keeps to its share of a
+   narrow page, so its name has room, and one too long for that breaks after a comma. */
 .reading { padding: 1.5rem 0 1.7rem; }
-.sum { display: grid; grid-template-columns: auto minmax(0, 1fr); margin: 0 0 1.3rem; }
+.sum { display: grid; grid-template-columns: fit-content(56%) minmax(0, 1fr); margin: 0 0 1.3rem; }
 .sum > div { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; align-items: center; padding: 0.22rem 0; }
 .sum dt { order: 1; display: flex; align-items: center; gap: 0.65rem; padding-left: 1rem; line-height: 1.3; }
 .sum dt::before { content: ""; flex: none; width: 1.9rem; height: 0.7rem; background: var(--ran); box-shadow: inset 0 0 0 1px var(--gap); }
 .sum .whole dt::before { background: linear-gradient(90deg, var(--post) 65%, var(--ran) 0); box-shadow: none; }
 .sum .left dt::before { background: var(--post); box-shadow: none; }
-.sum dd { margin: 0; text-align: right; white-space: nowrap; font-size: 1.1875rem; font-weight: 500; font-variant-numeric: tabular-nums; }
+.sum dd { margin: 0; text-align: right; font-size: 1.1875rem; font-weight: 500; font-variant-numeric: tabular-nums; }
 .sum .own dd::before { content: "\2212\2009"; }
 .sum .left { margin-top: 0.2rem; padding-top: 0.42rem; border-top: 1px solid var(--rule); }
 .sum .left dd::before { content: "=\2009"; }
 .none ~ .reading .left dd::before { content: "=\2002"; }
 .sum .left dt, .sum .left dd { font-weight: 600; }
+@media (max-width: 480px) {
+  .sum dd { font-size: 1.0625rem; }
+  .sum dt { gap: 0.5rem; padding-left: 0.7rem; }
+  .sum dt::before { width: 1.2rem; }
+}
 .covers { color: var(--soft); font-size: 0.9375rem; line-height: 1.5; }
 .covers p + p { margin-top: 0.45rem; }
 .covers .since { color: var(--ink); font-size: 1rem; }

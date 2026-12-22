@@ -16,22 +16,28 @@ func TestParseReportQuery(t *testing.T) {
 	if q, err := parseReportQuery(r); err != nil || q != defaults {
 		t.Fatalf("initial HTML query: %+v, %v", q, err)
 	}
-	r.URL.RawQuery = "view=report&page=2&source=merge_queue&workflow=123&sort=cost&dir=asc&gaps=1&unpriced=1"
+	r.URL.RawQuery = "view=report&page=2&source=merge_queue&workflow=123&sort=cost&dir=asc&gaps=1&interrupted=1&unpriced=1"
 	r.Header.Set("X-Stoop-Search", "%23Test%2FOne%2BTwo%20%C3%A9")
-	want := reportQuery{Source: "merge_queue", Workflow: "123", Q: "#Test/One+Two é", Gaps: true, Unpriced: true, Sort: "cost", Dir: "asc", Page: 2}
+	want := reportQuery{Source: "merge_queue", Workflow: "123", Q: "#Test/One+Two é", Gaps: true, Interrupted: true, Unpriced: true, Sort: "cost", Dir: "asc", Page: 2}
 	if q, err := parseReportQuery(r); err != nil || q != want {
 		t.Fatalf("filtered report: %+v, %v", q, err)
+	} else if encoded, err := json.Marshal(q); err != nil || !strings.Contains(string(encoded), `"interrupted":true`) {
+		t.Fatalf("interrupted filter absent on the wire: %s, %v", encoded, err)
 	}
 	r.Header.Del("X-Stoop-Search")
 	for _, raw := range []string{
 		"view=other", "view=report&view=report", "before=abcd", "other=1", "q=branch", "source=%XX", "source=push", "source=", "source=tag&source=tag",
 		"workflow=-2", "workflow=0", "workflow=9007199254740992", "workflow=1.5", "page=0", "page=-1", "page=%2B2", "page=abc", "page=9999999999999999999999",
-		"gaps=yes", "unpriced=2", "sort=jobs", "dir=ascending", "dir=asc&dir=desc",
+		"gaps=yes", "interrupted=yes", "interrupted=2", "interrupted=1&interrupted=0", "unpriced=2", "sort=jobs", "dir=ascending", "dir=asc&dir=desc",
 	} {
 		r.URL.RawQuery = raw
 		if _, err := parseReportQuery(r); err == nil {
 			t.Errorf("accepted invalid query %q", raw)
 		}
+	}
+	r.URL.RawQuery = "view=report&interrupted=0"
+	if q, err := parseReportQuery(r); err != nil || q != defaults {
+		t.Fatalf("false interrupted filter: %+v, %v", q, err)
 	}
 	r.URL.RawQuery = "view=report"
 	r.Header.Set("X-Stoop-Search", strings.Repeat("%C3%A9", 200))
@@ -51,8 +57,8 @@ func TestParseReportQuery(t *testing.T) {
 		t.Fatalf("overage header: %+v, %v", q, err)
 	}
 	rawQuery, err := json.Marshal(q)
-	if err != nil || strings.Contains(string(rawQuery), "overage") {
-		t.Fatalf("query leaked overage flag on the wire: %s, %v", rawQuery, err)
+	if err != nil || strings.Contains(string(rawQuery), "overage") || strings.Contains(string(rawQuery), "interrupted") {
+		t.Fatalf("query leaked overage or a false interrupted flag on the wire: %s, %v", rawQuery, err)
 	}
 	for _, rates := range [][]string{{"overage", "overage"}, {"prepaid"}, {""}} {
 		r.Header["X-Stoop-Rates"] = rates
@@ -120,7 +126,8 @@ func TestReportSummaryMeasurementCoverage(t *testing.T) {
 		Projected: 1100, ProjectedUSD: 9, ProjectedPriced: 90, ProjectedUnpriced: 1010,
 		USD: 6000, Priced: 60000, Unpriced: 67000, UnpricedRuns: 2, LegacyPricedMS: 60000, LegacyUSDMicros: 6000,
 		Gappy: 4, Dark: 1, Attention: 4, Unknown: 5, Unverified: 2, Conflicts: 3, Overlap: 2,
-		JobsRecorded: 2, Outcomes: JobOutcomes{Full: 1, Other: 1}, Classes: []RateClass{},
+		InterruptionCounts: &InterruptionCounts{},
+		JobsRecorded:       2, Outcomes: JobOutcomes{Full: 1, Other: 1}, Classes: []RateClass{},
 	}
 	if !reflect.DeepEqual(summary.All, want) || !reflect.DeepEqual(summary.Last30, want) || len(summary.Days) != 1 || !reflect.DeepEqual(summary.Days[0].Totals, want) {
 		t.Fatalf("expected only paired timings, but all evidence and job counts: %+v", summary)
@@ -150,6 +157,86 @@ func TestReportGapsIncludeUnreadJobsAndEvidenceFailures(t *testing.T) {
 	s, _, _, _ := summarize(records, nil, reportQuery{Gaps: true}, time.Unix(1800, 0))
 	if s.All.Runs != 6 || s.All.Gappy != 6 || s.All.Attention != 6 || s.All.Untracked != 0 || s.All.NotRun != 0 {
 		t.Fatalf("gap filter: %+v", s.All)
+	}
+}
+
+func TestReportInterruptedAndActionableGaps(t *testing.T) {
+	var records []RunRecord
+	for i := range 120 {
+		r := rollupRecord(int64(i+1), int64(i+1))
+		r.Run.Conclusion = "cancelled"
+		r.Totals = Totals{Jobs: 1, Partial: 1}
+		r.Comparison = nil
+		if i%2 == 0 {
+			r.Savings.Unknown = 1
+		}
+		records = append(records, r)
+	}
+	action := rollupRecord(121, 121)
+	action.Run.Conclusion = "cancelled"
+	action.Totals = Totals{Jobs: 4, Partial: 1, Unavailable: 3}
+	action.Savings.Unverified = 1
+	records = append(records, action)
+	s, rows, page, pages := summarize(records, nil, reportQuery{}, time.Unix(1800, 0))
+	if s.All.Runs != 121 || s.All.Interrupted != 120 || s.All.InterruptedUnknown != 60 ||
+		s.All.Gappy != 1 || s.All.Attention != 1 || s.All.Realized != 0 ||
+		len(rows) != 20 || page != 1 || pages != 7 || s.Days[0].Totals.Interrupted != 120 {
+		t.Fatalf("interrupted cohort: totals=%+v page=%d/%d rows=%d", s.All, page, pages, len(rows))
+	}
+	filtered, rows, _, _ := summarize(records, nil, reportQuery{Gaps: true}, time.Unix(1800, 0))
+	if filtered.All.Runs != 1 || filtered.All.Interrupted != 0 || len(rows) != 1 || rows[0].Run.ID != 121 {
+		t.Fatalf("actionable filter: totals=%+v rows=%+v", filtered.All, rows)
+	}
+	interrupted, rows, page, pages := summarize(records, nil, reportQuery{Interrupted: true, Page: 2}, time.Unix(1800, 0))
+	if interrupted.All.Runs != 120 || interrupted.All.Interrupted != 120 || interrupted.All.Gappy != 0 ||
+		interrupted.All.InterruptedUnknown != 60 || len(rows) != 20 || page != 2 || pages != 6 {
+		t.Fatalf("interrupted page: totals=%+v page=%d/%d rows=%d", interrupted.All, page, pages, len(rows))
+	}
+	for _, row := range rows {
+		if !row.reportInterrupted() || row.Run.ID == 121 {
+			t.Fatalf("non-interrupted attempt in interrupted page: %+v", row.Run)
+		}
+	}
+	none, rows, _, _ := summarize(records, nil, reportQuery{Interrupted: true, Gaps: true}, time.Unix(1800, 0))
+	if none.All.Runs != 0 || len(rows) != 0 {
+		t.Fatalf("combined filters must intersect: totals=%+v rows=%+v", none.All, rows)
+	}
+
+	for _, tc := range []struct {
+		name                     string
+		modify                   func(*RunRecord)
+		wantInterrupted, wantGap bool
+	}{
+		{"cancelled partial", func(r *RunRecord) { r.Run.Conclusion = "cancelled"; r.Totals.Partial = 1 }, true, false},
+		{"cancelled partial and unknown", func(r *RunRecord) { r.Run.Conclusion = "cancelled"; r.Totals.Partial = 1; r.Savings.Unknown = 1 }, true, false},
+		{"cancelled unknown alone", func(r *RunRecord) { r.Run.Conclusion = "cancelled"; r.Savings.Unknown = 1 }, false, true},
+		{"cancelled unavailable", func(r *RunRecord) { r.Run.Conclusion = "cancelled"; r.Totals.Partial = 1; r.Totals.Unavailable = 1 }, false, true},
+		{"cancelled pending", func(r *RunRecord) { r.Run.Conclusion = "cancelled"; r.Totals.Partial = 1; r.Totals.Pending = 1 }, false, true},
+		{"cancelled unverified", func(r *RunRecord) { r.Run.Conclusion = "cancelled"; r.Totals.Partial = 1; r.Savings.Unverified = 1 }, false, true},
+		{"cancelled conflict", func(r *RunRecord) { r.Run.Conclusion = "cancelled"; r.Totals.Partial = 1; r.Savings.Conflicts = 1 }, false, true},
+		{"success partial", func(r *RunRecord) { r.Totals.Partial = 1 }, false, true},
+		{"failure partial", func(r *RunRecord) { r.Run.Conclusion = "failure"; r.Totals.Partial = 1 }, false, true},
+		{"success complete", func(r *RunRecord) {}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := rollupRecord(1, 1)
+			tc.modify(&r)
+			if r.reportInterrupted() != tc.wantInterrupted || r.reportGap() != tc.wantGap {
+				t.Fatalf("interrupted=%t gap=%t", r.reportInterrupted(), r.reportGap())
+			}
+		})
+	}
+	// An interrupted attempt with unpriced measured savings still needs attention for pricing, once.
+	dark := rollupRecord(122, 122)
+	dark.Run.Conclusion = "cancelled"
+	dark.Totals.Partial = 1
+	dark.Comparison = &Comparison{Matched: 1, WithoutMS: 100}
+	dark.Savings.RealizedMS = 100
+	dark.Savings.PostLaunchMS = 100
+	dark.Cost.UnpricedMS = 100
+	s, _, _, _ = summarize([]RunRecord{dark, action}, nil, reportQuery{}, time.Unix(1800, 0))
+	if s.All.Interrupted != 1 || s.All.Gappy != 1 || s.All.Dark != 1 || s.All.Attention != 2 || s.All.Realized != 100 {
+		t.Fatalf("interruption and unpriced union: %+v", s.All)
 	}
 }
 

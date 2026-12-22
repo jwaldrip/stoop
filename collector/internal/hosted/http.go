@@ -93,6 +93,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.URL.Path {
+	case "/v1/totals":
+		if r.Method == http.MethodGet {
+			h.serveTotals(w, r)
+			return
+		}
 	case "/":
 		if r.Method == "GET" {
 			h.entry(w, r)
@@ -115,9 +120,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	default:
 		if r.Method == "GET" {
-			route, ok := parseReport(r.URL.Path)
-			if !ok {
+			path, slash := strings.CutSuffix(r.URL.Path, "/")
+			route, ok := parseReport(path)
+			if !ok || slash && (route.Run != 0 || route.JSON) {
 				break
+			}
+			if slash {
+				route.Redirect = reportPath(route.Owner, route.Repo, 0, 0)
 			}
 			if route.Redirect != "" {
 				target := route.Redirect
@@ -320,15 +329,41 @@ func (h *Handler) missingHistory(w http.ResponseWriter, r *http.Request, jsonRou
 	unauth(w, r, jsonRoute, path)
 }
 
-func (h *Handler) githubFailure(w http.ResponseWriter, r *http.Request, private, jsonRoute bool, path string, err error) {
+// Setup is only a repository landing page. Attempt and JSON URLs retain their
+// existing access and not-found behavior.
+func serveRepositorySetup(w http.ResponseWriter, route reportRoute, authorized bool) bool {
+	if route.JSON || route.Run != 0 {
+		return false
+	}
+	login := ""
+	if !authorized {
+		login = "/auth/login?return=" + url.QueryEscape(reportPath(route.Owner, route.Repo, 0, 0))
+	}
+	reportentry.ServeSetup(w, reportentry.Setup{Repo: route.Owner + "/" + route.Repo, Login: login})
+	return true
+}
+
+func (h *Handler) githubFailure(w http.ResponseWriter, r *http.Request, private bool, route reportRoute, path string, err error) {
+	if errors.Is(err, errGitHubTransient) || errors.Is(err, errGitHubQuota) {
+		fail(w, 503)
+		return
+	}
 	if private && errors.Is(err, errUnauthorized) {
 		clearSession(w)
-		unauth(w, r, jsonRoute, path)
-	} else if errors.Is(err, errGitHubTransient) || errors.Is(err, errGitHubQuota) {
-		fail(w, 503)
-	} else {
-		fail(w, 404)
+		if !serveRepositorySetup(w, route, false) {
+			unauth(w, r, route.JSON, path)
+		}
+		return
 	}
+	if errors.Is(err, errDenied) || errors.Is(err, errGitHubNotFound) || errors.Is(err, errUnauthorized) {
+		if serveRepositorySetup(w, route, false) {
+			return
+		}
+	} else if route.Run == 0 && !route.JSON {
+		fail(w, 503)
+		return
+	}
+	fail(w, 404)
 }
 
 // Only fetch labels for this page. GitHub's run list contains the latest
@@ -532,26 +567,34 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 	repo, err := h.Store.Lookup(r.Context(), name)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			h.missingHistory(w, r, isJSON, base)
+			if !serveRepositorySetup(w, route, false) {
+				h.missingHistory(w, r, isJSON, base)
+			}
 		} else {
 			fail(w, 503)
 		}
 		return
 	}
 	if !h.access(repo.OwnerID, repo.ID, repo.Visibility).allows(repo.Mode) {
-		h.missingHistory(w, r, isJSON, base)
+		if !serveRepositorySetup(w, route, false) {
+			h.missingHistory(w, r, isJSON, base)
+		}
 		return
 	}
 	var userSession sessionData
 	if repo.Mode == "private" {
 		userSession, err = h.Sessions.read(r, "session")
 		if err != nil {
-			unauth(w, r, isJSON, base)
+			if !serveRepositorySetup(w, route, false) {
+				unauth(w, r, isJSON, base)
+			}
 			return
 		}
 	}
 	if !validRepo(repo) {
-		fail(w, 404)
+		if !serveRepositorySetup(w, route, false) {
+			fail(w, 404)
+		}
 		return
 	}
 	// Anonymous views spend the installation's GitHub API budget. Private
@@ -566,12 +609,22 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 			fail(w, 503)
 			return
 		}
-		fail(w, 404)
+		if route.Run == 0 && !isJSON {
+			if errors.Is(err, errGitHubNotFound) || errors.Is(err, errDenied) {
+				serveRepositorySetup(w, route, false)
+			} else {
+				fail(w, 503)
+			}
+		} else {
+			fail(w, 404)
+		}
 		return
 	}
 	inst, token, _ := strings.Cut(it, ":")
 	if inst != repo.InstallationID || strconv.FormatInt(live.ID, 10) != repo.ID || strconv.FormatInt(live.Owner.ID, 10) != repo.OwnerID {
-		fail(w, 404)
+		if !serveRepositorySetup(w, route, false) {
+			fail(w, 404)
+		}
 		return
 	}
 	if repo.Mode == "public" && live.Visibility != "public" {
@@ -579,21 +632,27 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 			fail(w, 503)
 			return
 		}
-		fail(w, 404)
+		if !serveRepositorySetup(w, route, false) {
+			fail(w, 404)
+		}
 		return
 	}
 	if live.Visibility != repo.Visibility {
-		fail(w, 404)
+		if !serveRepositorySetup(w, route, false) {
+			fail(w, 404)
+		}
 		return
 	}
 	if repo.Mode == "private" {
 		uid, e := h.GitHub.User(r.Context(), userSession.Token)
 		if e != nil {
-			h.githubFailure(w, r, true, isJSON, base, e)
+			h.githubFailure(w, r, true, route, base, e)
 			return
 		}
 		if uid != userSession.UserID {
-			fail(w, 404)
+			if !serveRepositorySetup(w, route, false) {
+				fail(w, 404)
+			}
 			return
 		}
 		token = userSession.Token
@@ -602,7 +661,7 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 	var next string
 	var labelMap map[string]labels
 	var report *reportView
-	var badgeResult <-chan badgeRead
+	var badgeEligible bool
 	if id != 0 {
 		record, e := h.Store.Get(r.Context(), repo, id, attempt)
 		if e != nil {
@@ -620,7 +679,7 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 		records = []RunRecord{record}
 		if e != nil {
 			if repo.Mode != "public" || !errors.Is(e, errGitHubTransient) {
-				h.githubFailure(w, r, repo.Mode == "private", isJSON, base, e)
+				h.githubFailure(w, r, repo.Mode == "private", route, base, e)
 				return
 			}
 		} else {
@@ -636,7 +695,7 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 		first, e := h.GitHub.History(r.Context(), name, repo.ID, token, "")
 		enrich := e == nil
 		if !enrich && (repo.Mode != "public" || !errors.Is(e, errGitHubTransient)) {
-			h.githubFailure(w, r, repo.Mode == "private", isJSON, base, e)
+			h.githubFailure(w, r, repo.Mode == "private", route, base, e)
 			return
 		}
 		params, e := url.ParseQuery(r.URL.RawQuery)
@@ -651,7 +710,7 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 				// Shared links may include unrelated tracking parameters.
 				// Keep the data API strict and validate recognized HTML filters.
 				for key := range params {
-					if !oneOf(key, "view", "before", "page", "source", "workflow", "gaps", "unpriced", "sort", "dir") {
+					if !oneOf(key, "view", "before", "page", "source", "workflow", "gaps", "interrupted", "unpriced", "sort", "dir") {
 						delete(params, key)
 					}
 				}
@@ -667,19 +726,14 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 			}
 			if !isJSON {
 				query.Overage = true
+			} else {
+				query.LegacyGaps = !params.Has("interrupted") && r.Header.Get("X-Stoop-Coverage") != "interruptions"
 			}
 			if !enrich && query.Q != "" {
 				fail(w, 503)
 				return
 			}
 			report = &reportView{Schema: "stoop.hosted.history/2", Repo: name, Mode: repo.Mode, Query: query}
-			if !isJSON && h.metrics != nil {
-				if enrich {
-					ch := make(chan badgeRead, 1)
-					badgeResult = ch
-					go func() { ch <- h.metrics.repositoryBadge(r.Context(), repo.ID) }()
-				}
-			}
 		}
 		recent := make(map[historyIdentity]githubRun, len(first.Runs))
 		for _, run := range first.Runs {
@@ -695,30 +749,38 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 			case errors.Is(e, ErrInvalidCursor):
 				fail(w, 400)
 			case errors.Is(e, ErrNotFound):
-				fail(w, 404)
+				if !serveRepositorySetup(w, route, false) {
+					fail(w, 404)
+				}
 			case errors.Is(e, ErrHistoryChanged):
 				fail(w, 409)
 			case errors.Is(e, errPublicViewBudget):
 				fail(w, 429)
 			case errors.Is(e, errUnauthorized), errors.Is(e, errDenied), errors.Is(e, errGitHubNotFound):
-				h.githubFailure(w, r, repo.Mode == "private", isJSON, base, e)
+				h.githubFailure(w, r, repo.Mode == "private", route, base, e)
 			default:
 				fail(w, 503)
 			}
 			return
 		}
+		if report != nil && report.Summary.Kept == 0 && serveRepositorySetup(w, route, true) {
+			return
+		}
 		if enrich && len(records) != 0 {
 			labelMap, e = h.historyLabels(r.Context(), name, token, records, recent, repo.Mode == "public")
 			if e != nil {
-				h.githubFailure(w, r, repo.Mode == "private", isJSON, base, e)
+				h.githubFailure(w, r, repo.Mode == "private", route, base, e)
 				return
 			}
 		}
+		badgeEligible = enrich
 	}
 	rows := make([]historyRow, len(records))
 	for i, rec := range records {
 		if rec.Mode != repo.Mode {
-			fail(w, 404)
+			if !serveRepositorySetup(w, route, false) {
+				fail(w, 404)
+			}
 			return
 		}
 		if isJSON && report == nil {
@@ -735,8 +797,8 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 			live := false
 			report.Summary.BadgeLive = &live
 		}
-		if badgeResult != nil {
-			result := <-badgeResult
+		if !isJSON && h.metrics != nil && badgeEligible {
+			result := h.metrics.repositoryBadge(r.Context(), repo.ID)
 			if result.ok {
 				live := true
 				report.Summary.BadgeLive = &live

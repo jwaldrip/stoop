@@ -25,7 +25,27 @@ pub(crate) fn fmt_duration(ms: u64) -> String {
     } else if seconds < 3_600 {
         format!("{}m {:02}s", seconds / 60, seconds % 60)
     } else {
-        format!("{}h {:02}m", seconds / 3_600, (seconds / 60) % 60)
+        use std::fmt::Write;
+
+        let mut minutes = seconds / 60;
+        let mut result = String::new();
+        for (size, unit) in [
+            (365 * 24 * 60, "y"),
+            (7 * 24 * 60, "w"),
+            (24 * 60, "d"),
+            (60, "h"),
+            (1, "m"),
+        ] {
+            let amount = minutes / size;
+            minutes %= size;
+            if amount > 0 {
+                if !result.is_empty() {
+                    result.push_str(", ");
+                }
+                write!(result, "{amount}{unit}").unwrap();
+            }
+        }
+        result
     }
 }
 
@@ -44,9 +64,14 @@ mod tests {
             (60_000, "1m 00s"),
             (61_999, "1m 01s"),
             (3_599_999, "59m 59s"),
-            (3_600_000, "1h 00m"),
-            (3_661_999, "1h 01m"),
-            (u64::MAX, "5124095576030h 25m"),
+            (3_600_000, "1h"),
+            (3_661_999, "1h, 1m"),
+            (86_399_999, "23h, 59m"),
+            (86_400_000, "1d"),
+            ((934 * 60 + 40) * 60_000, "5w, 3d, 22h, 40m"),
+            (365 * 24 * 60 * 60_000 - 1, "52w, 23h, 59m"),
+            (365 * 24 * 60 * 60_000, "1y"),
+            (u64::MAX, "584942417y, 18w, 3d, 14h, 25m"),
         ] {
             assert_eq!(fmt_duration(ms), expected, "{ms}");
         }

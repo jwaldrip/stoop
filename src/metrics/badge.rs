@@ -51,7 +51,9 @@ fn text(kind: Kind, net_ms: Option<i128>) -> Text {
     }
     if net_ms < 60_000 {
         let long = match kind {
-            Kind::Ci => "stoop: this project's GitHub Actions jobs saved under 1 minute net in the last 30 days",
+            Kind::Ci => {
+                "stoop: this project's GitHub Actions jobs saved under 1 minute net in the last 30 days"
+            }
             Kind::Local => "stoop local: local skips saved under 1 minute net in the last 30 days",
         };
         return Text {
@@ -61,26 +63,31 @@ fn text(kind: Kind, net_ms: Option<i128>) -> Text {
             saving: true,
         };
     }
-    let total_minutes = net_ms / 60_000;
-    let hours = total_minutes / 60;
-    let minutes = total_minutes % 60;
+    let mut minutes = net_ms / 60_000;
     let mut value = String::with_capacity(64);
     let mut long = String::with_capacity(160);
     write!(long, "{label}: {subject} saved ").unwrap();
-    if hours > 0 {
-        write!(value, "{hours}h").unwrap();
-        write!(long, "{hours} hour{}", if hours == 1 { "" } else { "s" }).unwrap();
-    }
-    if minutes > 0 {
-        if hours > 0 {
-            value.push(' ');
-            long.push(' ');
+    for (size, unit, word) in [
+        (365 * 24 * 60, "y", "year"),
+        (7 * 24 * 60, "w", "week"),
+        (24 * 60, "d", "day"),
+        (60, "h", "hour"),
+        (1, "m", "minute"),
+    ] {
+        let amount = minutes / size;
+        minutes %= size;
+        if amount == 0 {
+            continue;
         }
-        write!(value, "{minutes}m").unwrap();
+        if !value.is_empty() {
+            value.push_str(", ");
+            long.push_str(", ");
+        }
+        write!(value, "{amount}{unit}").unwrap();
         write!(
             long,
-            "{minutes} minute{}",
-            if minutes == 1 { "" } else { "s" }
+            "{amount} {word}{}",
+            if amount == 1 { "" } else { "s" }
         )
         .unwrap();
     }
@@ -108,6 +115,7 @@ fn width_tenths(value: &str) -> Result<usize, &'static str> {
             b'm' => 107,
             b'r' => 47,
             b't' => 44,
+            b'w' => 91,
             _ => return Err("unsupported badge character"),
         };
         total.checked_add(width).ok_or("badge text is too wide")
@@ -198,6 +206,23 @@ mod tests {
                 assert!(!lower.contains(forbidden), "{}: {forbidden}", case.name);
             }
             assert!(!svg.contains("{{"));
+        }
+    }
+
+    #[test]
+    fn duration_values_cover_boundaries_and_maximum() {
+        for (ms, expected) in [
+            (
+                934 * 60 * 60_000 + 40 * 60_000,
+                "5w, 3d, 22h, 40m saved, 30d",
+            ),
+            (365 * 24 * 60 * 60_000 - 1, "52w, 23h, 59m saved, 30d"),
+            (365 * 24 * 60 * 60_000, "1y saved, 30d"),
+            (i64::MAX, "292471208y, 35w, 2d, 7h, 12m saved, 30d"),
+        ] {
+            for kind in [Kind::Ci, Kind::Local] {
+                assert_eq!(text(kind, Some(i128::from(ms))).value, expected, "{ms}");
+            }
         }
     }
 

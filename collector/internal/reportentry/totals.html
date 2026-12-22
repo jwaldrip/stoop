@@ -1,7 +1,7 @@
 {{with .}}<main id="report-entry" class="all">
 <article class="sheet">
 <h1 class="net{{if .None}} none{{end}}"><span class="said">{{.Said}}</span>
-{{if .None}}<span class="fig">{{.None}}</span>{{else}}<span class="fig {{.Fit}}" aria-hidden="true">{{range $i, $part := .Net}}{{if $i}} {{end}}{{$part.N}}<span class="u">{{$part.Unit}}</span>{{end}}</span><span class="vh">{{.NetLong}}</span>{{end}}</h1>
+{{if .None}}<span class="fig">{{.None}}</span>{{else}}<span class="fig {{.Fit}}" aria-hidden="true">{{range $i, $part := .Net}}{{if $i}}, {{end}}{{$part.N}}<span class="u">{{$part.Unit}}</span>{{end}}</span><span class="vh">{{.NetLong}}</span>{{end}}</h1>
 {{if .Loss}}<div class="ledge loss" aria-hidden="true"><svg width="100%" height="100%" focusable="false"><rect width="{{.Loss.Saved}}" height="48%"/><rect class="seam" x="{{.Loss.Saved}}" width="2" height="48%" transform="translate(-2)"/>
 <rect class="own" y="52%" width="{{.Loss.Own}}" height="48%"/>{{if .Loss.More}}<rect class="over" x="{{.Loss.Saved}}" y="52%" width="100%" height="48%"/><rect class="seam" x="{{.Loss.Saved}}" y="100%" width="100%" height="4" transform="translate(0 -4)"/>{{end}}<rect class="seam" x="{{.Loss.Own}}" y="52%" width="2" height="48%" transform="translate(-2)"/></svg>
 <div class="names">
@@ -20,7 +20,9 @@
 </dl>
 {{end}}<div class="covers">
 <p>{{with .From}}{{.}} {{end}}Read {{.Read}}.</p>
-{{with .Since}}<p class="since">{{if .Same}}Counting began on {{.Launch}}, so this is also the total since launch.{{else}}<b>Since launch on {{.Launch}}: {{.Net}}</b>, from {{.Jobs}} and {{.Checks}}, {{.OfChecks}} of them stooped.{{end}} {{with $.Gaps}}{{.}}{{else}}Every day since then is counted.{{end}}</p>
+{{with .Planned}}<p>Public and private reports credit <b>{{.}}</b> to jobs the planner kept from starting. The overhead figure covers work inside jobs, excluding the planner’s own runtime.</p>
+{{end}}
+{{with .Since}}<p class="since">{{if .Same}}Counting began on {{.Launch}}, so this is also the total since launch.{{else}}<b>Since launch on {{.Launch}}: {{.Net}}</b>, from {{.Jobs}} and {{.Checks}}, {{.OfChecks}} of them stooped.{{end}} {{with $.Gaps}}{{.}}{{else}}Every day since then is counted for job metrics.{{end}} {{$.Retention}}</p>
 {{end}}{{with .Untimed}}<p>{{.}}</p>
 {{end}}</div>
 </div>

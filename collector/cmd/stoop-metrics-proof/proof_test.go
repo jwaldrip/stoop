@@ -707,7 +707,7 @@ func TestProofRejectsCachedBadge(t *testing.T) {
 }
 
 func TestClaimedSVGCanonical(t *testing.T) {
-	for _, value := range []int64{-1, 0, 1, 59_999, 60_000, 3_600_000, 3_660_000, 9_007_199_254_740_991} {
+	for _, value := range []int64{-1, 0, 1, 59_999, 60_000, 3_600_000, 3_660_000, 86_400_000, 604_800_000, 3_364_800_000, 31_536_000_000, 9_007_199_254_740_991} {
 		image, err := badge.SVG("ci", &value)
 		if err != nil {
 			t.Fatal(err)

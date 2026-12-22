@@ -307,7 +307,9 @@ func TestPairedReportAccess(t *testing.T) {
 	detail := fmt.Sprintf("/example/project/runs/%d/attempts/%d", s.rec.Run.ID, s.rec.Run.Attempt)
 	for _, path := range []string{"/example/project", "/example/project/data.json", detail, detail + "/data.json"} {
 		want := http.StatusFound
-		if strings.HasSuffix(path, ".json") {
+		if path == "/example/project" {
+			want = http.StatusOK
+		} else if strings.HasSuffix(path, ".json") {
 			want = http.StatusUnauthorized
 		}
 		if w := request(h, "GET", path, nil, nil); w.Code != want {
@@ -324,7 +326,11 @@ func TestPairedReportAccess(t *testing.T) {
 			}
 		}
 		g.errorActions = errDenied
-		if w := request(h, "GET", path, nil, cookie); w.Code != 404 {
+		want = http.StatusNotFound
+		if path == "/example/project" {
+			want = http.StatusOK
+		}
+		if w := request(h, "GET", path, nil, cookie); w.Code != want {
 			t.Fatalf("revoked Actions access %s: %d", path, w.Code)
 		}
 		g.errorActions = nil
@@ -741,14 +747,21 @@ func TestViewModeAndVisibility(t *testing.T) {
 			for _, path := range []string{"/example/project", "/example/project/data.json", run, run + "/data.json"} {
 				if tc.mode == "private" {
 					expected := http.StatusFound
-					if strings.HasSuffix(path, "/data.json") {
+					if path == "/example/project" {
+						expected = http.StatusOK
+					} else if strings.HasSuffix(path, "/data.json") {
 						expected = http.StatusUnauthorized
 					}
 					if w := request(h, "GET", path, nil, nil); w.Code != expected {
 						t.Fatalf("%s signed out: %d", path, w.Code)
 					}
 				}
-				if w := request(h, "GET", path, nil, cookie); w.Code != 404 || w.Body.String() != "Not Found\n" {
+				w := request(h, "GET", path, nil, cookie)
+				if path == "/example/project" {
+					if w.Code != 200 || !strings.Contains(w.Body.String(), "/auth/login?return=") {
+						t.Fatalf("%s signed in: %d", path, w.Code)
+					}
+				} else if w.Code != 404 || w.Body.String() != "Not Found\n" {
 					t.Fatalf("%s signed in: %d %s", path, w.Code, w.Body.String())
 				}
 			}
@@ -1013,6 +1026,30 @@ func TestReportFetchesPageLabelsTogetherAfterCheckingAccess(t *testing.T) {
 	}
 }
 
+func TestHistoryInterruptionOptIn(t *testing.T) {
+	h, s, g, _ := fixture(t)
+	populateReport(s, g, 1)
+	r := &s.records[0]
+	r.Run.Conclusion = "cancelled"
+	r.Totals.Partial = 1
+	r.Totals.Jobs++
+	r.Savings = Savings{Unknown: 1}
+	r.Comparison, r.Cost, r.V = nil, nil, 1
+	const path = "/example/project/data.json?view=report"
+	old := request(h, "GET", path+"&gaps=1", nil, nil)
+	if strings.Contains(old.Body.String(), `"interrupted`) || readReportResponse(t, old).Summary.All.Gappy != 1 {
+		t.Fatal("an open history/2 dashboard must retain its exact shape and gap count")
+	}
+	head := map[string]string{"X-Stoop-Coverage": "interruptions"}
+	current := readReportResponse(t, requestWithHeader(h, path, nil, head))
+	if current.Summary.All.InterruptionCounts == nil || current.Summary.All.Interrupted != 1 || current.Summary.All.Gappy != 0 {
+		t.Fatal("interruption count missing after opt-in")
+	}
+	if got := readReportResponse(t, requestWithHeader(h, path+"&gaps=1", nil, head)); got.Summary.All.Runs != 0 {
+		t.Fatal("new dashboard included interruption in the gaps filter")
+	}
+}
+
 func TestReportLoadsOnlySelectedAttempts(t *testing.T) {
 	for _, mode := range []string{"public", "private"} {
 		t.Run(mode, func(t *testing.T) {
@@ -1039,7 +1076,7 @@ func TestReportLoadsOnlySelectedAttempts(t *testing.T) {
 				{root + "/data.json?view=report&page=2&sort=cost&dir=desc", 2, 20, 20, 1021, 1},
 			} {
 				s.hydrated, g.historyCalls, g.runCalls = nil, nil, nil
-				w := request(h, "GET", tc.path, nil, cookie)
+				w := requestWithHeader(h, tc.path, cookie, map[string]string{"X-Stoop-Coverage": "interruptions"})
 				if i == 0 && !strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") {
 					t.Fatalf("expected HTML: %d", w.Code)
 				}
@@ -1191,7 +1228,15 @@ func TestReportHTMLCursorPreservesPosition(t *testing.T) {
 		s.records = s.records[:count]
 		s.afterCursor = []RunRecord{}
 		s.hydrated, g.runCalls = nil, nil
-		end := readReportResponse(t, request(h, "GET", root+"?before=end", nil, nil))
+		response := request(h, "GET", root+"?before=end", nil, nil)
+		if count == 0 {
+			if response.Code != 200 || strings.Contains(response.Body.String(), "/auth/login?return=") ||
+				strings.Contains(response.Body.String(), "stoop.hosted.history/2") {
+				t.Fatalf("empty retained history did not show setup: %d", response.Code)
+			}
+			continue
+		}
+		end := readReportResponse(t, response)
 		if end.Offset == nil || *end.Offset != count || end.Page != end.Pages || end.Summary.All.Runs != count ||
 			len(end.Rows) != 0 || len(s.hydrated) != 0 || len(g.runCalls) != 0 {
 			t.Fatalf("exhausted bookmark repeated rows with %d retained: %+v", count, end)
@@ -1331,7 +1376,11 @@ func TestReportChecksActionsBeforeInvalidQuery(t *testing.T) {
 		s.missing = true
 		missing := request(h, "GET", path, nil, cookie)
 		s.missing = false
-		if denied.Code != 404 || denied.Code != missing.Code || denied.Body.String() != missing.Body.String() {
+		want := http.StatusNotFound
+		if !strings.Contains(path, "/data.json") {
+			want = http.StatusOK
+		}
+		if denied.Code != want || denied.Code != missing.Code || denied.Body.String() != missing.Body.String() {
 			t.Fatalf("query disclosed enrollment: denied %d, missing %d", denied.Code, missing.Code)
 		}
 		g.errorActions = nil
@@ -1480,20 +1529,119 @@ func TestMissingHistoryStopsSignedInLoop(t *testing.T) {
 			delete(h.Owners, s.repo.OwnerID)
 		}
 		for _, p := range []string{"/example/project", "/example/project/data.json", run, run + "/data.json"} {
-			if w := request(h, "GET", p, nil, cookie); w.Code != 404 {
-				t.Fatalf("signed-in missing %s: %d", p, w.Code)
+			signed := request(h, "GET", p, nil, cookie)
+			if p == "/example/project" {
+				if signed.Code != 200 || !strings.Contains(signed.Body.String(), "/auth/login?return=") {
+					t.Fatalf("signed-in missing %s: %d", p, signed.Code)
+				}
+			} else if signed.Code != 404 {
+				t.Fatalf("signed-in missing %s: %d", p, signed.Code)
 			}
 			w := request(h, "GET", p, nil, nil)
-			if strings.HasSuffix(p, ".json") && w.Code != 401 {
-				t.Fatalf("anonymous missing JSON: %d", w.Code)
-			}
-			if !strings.HasSuffix(p, ".json") && (w.Code != 302 || !strings.HasPrefix(w.Header().Get("Location"), "/auth/login?return=")) {
-				t.Fatalf("anonymous missing HTML: %d", w.Code)
+			switch {
+			case p == "/example/project":
+				if w.Code != 200 || w.Body.String() != signed.Body.String() {
+					t.Fatalf("anonymous missing HTML: %d", w.Code)
+				}
+			case strings.HasSuffix(p, ".json"):
+				if w.Code != 401 {
+					t.Fatalf("anonymous missing JSON: %d", w.Code)
+				}
+			default:
+				if w.Code != 302 || !strings.HasPrefix(w.Header().Get("Location"), "/auth/login?return=") {
+					t.Fatalf("anonymous missing attempt: %d", w.Code)
+				}
 			}
 		}
 	}
 	if g.calls != 0 || len(g.runCalls) != 0 || s.withdrawn {
 		t.Fatal("missing or removed history reached GitHub or changed the store")
+	}
+}
+
+func TestRepositorySetupDoesNotDiscloseAccess(t *testing.T) {
+	const path = "/example/project"
+	h, s, g, _ := pairedFixture(t)
+	cookie := userCookie(t, h)
+	s.missing = true
+	missing := request(h, "GET", path, nil, nil)
+	if missing.Code != 200 || missing.Header().Get("Location") != "" ||
+		!strings.Contains(missing.Body.String(), "/auth/login?return=") {
+		t.Fatalf("missing repository did not offer sign-in: %d", missing.Code)
+	}
+	s.missing = false
+	private := request(h, "GET", path, nil, nil)
+	if private.Code != missing.Code || private.Body.String() != missing.Body.String() ||
+		g.calls != 0 || len(g.historyCalls) != 0 || s.attemptReads != 0 {
+		t.Fatal("signed-out private report differs or reached private history")
+	}
+
+	g.errorActions = errDenied
+	denied := request(h, "GET", path, nil, cookie)
+	if denied.Code != missing.Code || denied.Body.String() != missing.Body.String() || s.attemptReads != 0 {
+		t.Fatal("denied Actions access differs or reached private history")
+	}
+	g.errorActions = nil
+	g.err = errGitHubNotFound
+	uninstalled := request(h, "GET", path, nil, cookie)
+	if uninstalled.Code != missing.Code || uninstalled.Body.String() != missing.Body.String() || !s.withdrawn {
+		t.Fatal("withdrawn installation differs or was not withdrawn")
+	}
+	g.err = errGitHubTransient
+	if w := request(h, "GET", path, nil, cookie); w.Code != 503 {
+		t.Fatalf("installation error hidden by setup: %d", w.Code)
+	}
+}
+
+func TestRepositorySetupNeverReadsBadgeBeforeAuthorization(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, s, g, _ := pairedFixture(t)
+		badgeCalls := 0
+		h.metrics = &metricsReader{client: &http.Client{Transport: metricsTransport(func(*http.Request) (*http.Response, error) {
+			badgeCalls++
+			return nil, errors.New("unexpected badge read")
+		})}}
+		const path = "/example/project"
+		if w := request(h, "GET", path, nil, nil); w.Code != 200 {
+			t.Fatalf("signed-out private setup: %d", w.Code)
+		}
+		cookie := userCookie(t, h)
+		g.errorActions = errDenied
+		if w := request(h, "GET", path, nil, cookie); w.Code != 200 {
+			t.Fatalf("denied private setup: %d", w.Code)
+		}
+		g.errorActions = nil
+		g.runErrors = map[string]error{reportLabelKey(&s.rec.Run): errDenied}
+		if w := request(h, "GET", path, nil, cookie); w.Code != 200 {
+			t.Fatalf("denied attempt setup: %d", w.Code)
+		}
+		synctest.Wait()
+		if badgeCalls != 0 {
+			t.Fatalf("unauthorized badge requests: %d", badgeCalls)
+		}
+	})
+}
+
+func TestRepositorySetupEmptyAndFilteredHistory(t *testing.T) {
+	const path = "/example/project"
+	h, s, _, _ := pairedFixture(t)
+	cookie := userCookie(t, h)
+	s.records = []RunRecord{}
+	w := request(h, "GET", path, nil, cookie)
+	if w.Code != 200 || strings.Contains(w.Body.String(), "/auth/login?return=") {
+		t.Fatalf("authorized empty history did not show setup without sign-in: %d", w.Code)
+	}
+	if s.attemptReads != 1 {
+		t.Fatal("empty setup did not check retained history")
+	}
+	s.records = []RunRecord{s.rec}
+	w = request(h, "GET", path+"?source=not-a-source", nil, cookie)
+	if w.Code != 400 {
+		t.Fatalf("invalid filter: %d", w.Code)
+	}
+	w = request(h, "GET", path+"?workflow=9007199254740991", nil, cookie)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "stoop.hosted.history/2") {
+		t.Fatalf("filter on existing history did not retain dashboard: %d", w.Code)
 	}
 }
 
@@ -1668,7 +1816,7 @@ func TestReportOverageHTTPAndLegacyCompatibility(t *testing.T) {
 	}
 
 	// 3. view=report JSON WITH X-Stoop-Rates: overage enables overage totals, groups, and cost order across pages.
-	hdr := map[string]string{"X-Stoop-Rates": "overage"}
+	hdr := map[string]string{"X-Stoop-Rates": "overage", "X-Stoop-Coverage": "interruptions"}
 	wOverP1 := requestWithHeader(h, "/example/project/data.json?view=report&sort=cost&dir=desc&page=1", cookie, hdr)
 	if wOverP1.Code != 200 {
 		t.Fatalf("overage page 1: %d", wOverP1.Code)

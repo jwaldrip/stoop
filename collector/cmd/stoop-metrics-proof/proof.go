@@ -175,7 +175,7 @@ func validBadgeID(value string) bool {
 	return true
 }
 
-var badgeDuration = regexp.MustCompile(`<title>stoop: this project's GitHub Actions jobs saved (?:(\d+) hours? ?)?(?:(\d+) minutes?)? net in the last 30 days</title>`)
+var badgeDuration = regexp.MustCompile(`<title>stoop: this project's GitHub Actions jobs saved (?:(\d+) years?(?:, )?)?(?:(\d+) weeks?(?:, )?)?(?:(\d+) days?(?:, )?)?(?:(\d+) hours?(?:, )?)?(?:(\d+) minutes?)? net in the last 30 days</title>`)
 
 func checkClaimedSVG(data []byte) (bool, error) {
 	empty, err := badge.SVG("ci", nil)
@@ -196,27 +196,24 @@ func checkClaimedSVG(data []byte) (bool, error) {
 		return true, nil
 	}
 	match := badgeDuration.FindSubmatch(data)
-	if match == nil || (len(match[1]) == 0 && len(match[2]) == 0) {
+	if match == nil {
 		return false, errors.New("claimed badge SVG: unexpected content")
 	}
-	var hours, minutes int64
-	if len(match[1]) != 0 {
-		hours, err = strconv.ParseInt(string(match[1]), 10, 64)
-		if err != nil {
-			return false, errors.New("claimed badge SVG: unexpected content")
-		}
-	}
-	if len(match[2]) != 0 {
-		minutes, err = strconv.ParseInt(string(match[2]), 10, 64)
-		if err != nil {
-			return false, errors.New("claimed badge SVG: unexpected content")
-		}
-	}
+	// Recover the displayed minutes, then require the canonical renderer's
+	// exact bytes, including unit order, punctuation, widths and plural forms.
 	const maxMinutes = int64(9_007_199_254_740_991 / 60_000)
-	if hours > maxMinutes/60 || minutes > 59 || hours*60+minutes > maxMinutes {
-		return false, errors.New("claimed badge SVG: unexpected content")
+	var minutes int64
+	for i, unit := range [...]int64{365 * 1440, 7 * 1440, 1440, 60, 1} {
+		if len(match[i+1]) == 0 {
+			continue
+		}
+		n, err := strconv.ParseInt(string(match[i+1]), 10, 64)
+		if err != nil || n > (maxMinutes-minutes)/unit {
+			return false, errors.New("claimed badge SVG: unexpected content")
+		}
+		minutes += n * unit
 	}
-	net = (hours*60 + minutes) * 60_000
+	net = minutes * 60_000
 	expected, err := badge.SVG("ci", &net)
 	if err != nil || !bytes.Equal(data, expected) {
 		return false, errors.New("claimed badge SVG: unexpected content")

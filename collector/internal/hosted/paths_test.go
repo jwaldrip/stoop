@@ -81,6 +81,9 @@ func TestEntryAndRedirectAvoidReads(t *testing.T) {
 		{"/?repo=o%2Fr&repo=x%2Fy", "", 400},
 		{"/?repo=https%3A%2F%2Fevil", "", 400},
 		{"/github/o/r?before=abc%2Bdef", "/o/r?before=abc%2Bdef", 308},
+		{"/o/r/?gaps=1", "/o/r?gaps=1", 308},
+		{"/github/GitHub/docs/", "/github/GitHub/docs", 308},
+		{"/o/r/data.json/", "", 404},
 		{"/GitHub/o/r/data.json?before=abc", "/o/r/data.json?before=abc", 308},
 	} {
 		w := request(h, "GET", tt.path, nil, nil)
@@ -96,6 +99,17 @@ func TestEntryAndRedirectAvoidReads(t *testing.T) {
 	}
 	if store.lookups != 0 || gh.calls != 0 {
 		t.Fatalf("entry or redirect accessed store or GitHub: %d %d", store.lookups, gh.calls)
+	}
+}
+
+func TestReservedOwnerSetupSignInReturn(t *testing.T) {
+	h, s, _, _ := fixture(t)
+	s.missing = true
+	for _, path := range []string{"/github/auth/project", "/github/v1/project", "/github/github/project"} {
+		w := request(h, "GET", path, nil, nil)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), url.QueryEscape(path)) {
+			t.Fatalf("setup lost return path for %s: %d", path, w.Code)
+		}
 	}
 }
 
@@ -122,7 +136,7 @@ func TestPrivateAndAbsentIndistinguishableAcrossRoutes(t *testing.T) {
 		if private.Code != absent.Code || private.Body.String() != absent.Body.String() || private.Header().Get("Location") != absent.Header().Get("Location") {
 			t.Fatalf("private and absent differ for %s", path)
 		}
-		if strings.Contains(private.Body.String(), "example") || strings.Contains(private.Body.String(), "project") {
+		if path != base && path != base+"?before=valid" && (strings.Contains(private.Body.String(), "example") || strings.Contains(private.Body.String(), "project")) {
 			t.Fatalf("private name in response body for %s", path)
 		}
 		s.missing = false

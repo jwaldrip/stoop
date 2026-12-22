@@ -1,0 +1,65 @@
+<main id="report-entry" class="setup">
+<div class="entry-nav">
+<h1>{{.Owner}}/<wbr>{{.Name}}</h1>
+{{if .Login}}<p class="lead">No Stoop report to show here.</p>
+<p>This repository may not publish one yet, or its report may be private. To open a private report, sign in with a GitHub account that can read its Actions runs.</p>
+<a href="{{.Login}}">Sign in with GitHub</a>
+<p class="again">Already signed in? Sign in again to switch accounts.</p>
+{{else}}<p class="lead">No run attempts from the last 90 days.</p>
+<p>Reports are kept for 90 days. The next one shows up here once the reporter publishes it.</p>
+{{end}}</div>
+__ENTRY_PLATE__
+<section class="runs" aria-labelledby="runs-h">
+<h2 id="runs-h">Recent runs on GitHub</h2>
+<p>Your browser reads these from GitHub. They show GitHub activity, not Stoop savings.</p>
+<div id="runs" data-repo="{{.Repo}}" tabindex="-1"><p role="status"><noscript>Reading them here takes JavaScript.</noscript></p></div>
+<p><a href="https://github.com/{{.Repo}}/actions">All runs on GitHub</a></p>
+</section>
+<section class="publish" aria-labelledby="publish-h">
+<h2 id="publish-h">Publish {{if .Login}}the first{{else}}the next{{end}} report</h2>
+<p>If you maintain this repository, publish its run history in four steps. A report covers jobs that use Stoop, so <a href="https://stoop.build/docs/getting-started.html#ci">add Stoop to CI</a> first if yours don’t.</p>
+<ol class="steps">
+<li>
+<h3>Install Stoop Reports</h3>
+<p><a href="https://github.com/apps/stoop-reports/installations/new">Install the GitHub App</a> for this repository. It needs read access to metadata and Actions. Your account or organization must be enrolled, and installing the App alone publishes nothing.</p>
+</li>
+<li>
+<h3>Add the reporter</h3>
+<p>Save this as <code>.github/workflows/stoop-report.yml</code> on the default branch. Replace <code>CI</code> with the name of the workflow to report.</p>
+<pre tabindex="0" aria-label="The reporter workflow"><code><b>name</b>: Stoop run history
+
+<b>on</b>:
+  <b>workflow_run</b>:
+    <b>workflows</b>: [CI]
+    <b>types</b>: [completed]
+
+<b>permissions</b>: {}
+
+<b>jobs</b>:
+  <b>history</b>:
+    <b>if</b>: &gt;-
+      github.event.workflow_run.head_repository.full_name
+      == github.repository
+    <b>runs-on</b>: ubuntu-latest
+    <b>permissions</b>:
+      <b>actions</b>: read
+      <b>contents</b>: read
+      <b>id-token</b>: write
+    <b>steps</b>:
+      - <b>uses</b>: jwaldrip/stoop/ci-report@v0
+        <b>with</b>:
+          <b>publish</b>: private</code></pre>
+<p>The job needs all three permissions. Don’t check out or run the reported workflow’s code in it.</p>
+</li>
+<li>
+<h3>Choose who can read it</h3>
+<p><code>publish: private</code> asks readers to sign in to GitHub and checks that they can read this repository’s Actions runs. <code>publish: public</code> lets anyone read the report, and only a public repository can use it.</p>
+</li>
+<li>
+<h3>Run CI</h3>
+<p>When the reporter finishes, its job summary links to the report. <a href="">Check this page again</a>.</p>
+</li>
+</ol>
+<p>The <a href="https://stoop.build/docs/ci.html#hosted-history">publishing guide</a> has the details, and <a href="https://stoop.build/docs/privacy.html#hosted-history">Metrics privacy</a> lists what a report sends.</p>
+</section>
+</main>

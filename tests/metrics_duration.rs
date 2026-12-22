@@ -94,7 +94,7 @@ fn duration_text(ms: u64) -> String {
     } else if ms < 3_600_000 {
         format!("{}m {:02}s", ms / 60_000, ms / 1_000 % 60)
     } else {
-        format!("{}h {:02}m", ms / 3_600_000, ms / 60_000 % 60)
+        panic!("unexpected runtime for the one-second command: {ms}ms")
     }
 }
 
@@ -146,6 +146,8 @@ fn listing_formats_recorded_and_unknown_durations() {
         ("seconds", Some(1_999)),
         ("minutes", Some(61_999)),
         ("hours", Some(3_661_999)),
+        ("weeks", Some(934 * 60 * 60_000 + 40 * 60_000)),
+        ("year", Some(365_u64 * 24 * 60 * 60_000)),
     ] {
         let path = workspace.proof_file(key);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -163,7 +165,9 @@ fn listing_formats_recorded_and_unknown_durations() {
         ("millis", "999ms"),
         ("seconds", "1s"),
         ("minutes", "1m 01s"),
-        ("hours", "1h 01m"),
+        ("hours", "1h, 1m"),
+        ("weeks", "5w, 3d, 22h, 40m"),
+        ("year", "1y"),
     ] {
         let line = proof_line(&listing, key);
         assert!(line.ends_with(&format!("\ttook {expected}")), "{line}");

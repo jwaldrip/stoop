@@ -87,5 +87,26 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - name: Check the Reports API before switching the site
+        # stoop: unwrapped -- a deployment needs the current live response.
+        run: |
+          set -euo pipefail
+          # The previous Reports revision answers 404 until Collector deploys.
+          deadline=$((SECONDS + 900))
+          while true; do
+            if curl -q --fail --silent --show-error --max-time 12 \
+              https://reports.stoop.build/v1/totals |
+              jq -se 'length == 1 and (.[0] | .v == 1 and ([.last_30_days, .since_launch] | all(
+                (.planned.from | type == "string") and (.planned.saved_ms | type == "number") and
+                .planned.saved_ms >= 0 and .saved_ms >= .planned.saved_ms and
+                .net_saved_ms == (.saved_ms - .overhead_ms))))' >/dev/null; then
+              break
+            fi
+            if (( SECONDS >= deadline )); then
+              echo 'Reports has not started serving combined totals. Keeping the current site.' >&2
+              exit 1
+            fi
+            sleep 15
+          done
       - id: deployment
         uses: actions/deploy-pages@v4

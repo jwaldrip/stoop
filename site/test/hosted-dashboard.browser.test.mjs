@@ -447,8 +447,9 @@ const BADGE_CASES = JSON.parse(readFileSync(join(BADGE_DIR, "cases.json"), "utf8
 // The badge's steps at their edges and at the ends of the safe range, as the page words them: down to whole minutes,
 // never to the nearest one.
 const READING_EDGES = {
-  1: "Under 1 minute", 59999: "Under 1 minute", 60000: "1 m", 119999: "1 m", 3599999: "59 m", 3600000: "1 h", 7559999: "2 h 5 m", 90061000: "25 h 1 m",
-  [Number.MAX_SAFE_INTEGER]: "2,501,999,792 h 59 m", 0: "No net saving", [-1]: "No net saving", [-Number.MAX_SAFE_INTEGER]: "No net saving",
+  1: "Under 1 minute", 59999: "Under 1 minute", 60000: "1m", 119999: "1m", 3599999: "59m", 3600000: "1h", 7559999: "2h, 5m", 90061000: "1d, 1h, 1m",
+  3364800000: "5w, 3d, 22h, 40m",
+  [Number.MAX_SAFE_INTEGER]: "285,616y, 21w, 4d, 8h, 59m", 0: "No net saving", [-1]: "No net saving", [-Number.MAX_SAFE_INTEGER]: "No net saving",
 };
 // Breakdown lines and days whose runs measured nothing, beside ones that did: a run of another workflow and two runs
 // of one pull request with no command that has both timings, and a measured zero.
@@ -495,6 +496,15 @@ const GITHUB = [["github-linux-x64", 1200000], ["github-linux-arm64", 480000]]
   .map(([size, saved], i) => edge(7960000001 + i, inWindow(8 + i), saved, { mode: "private", sizes: { [size]: null }, price: undefined }));
 // Two runs of 50 ms each on one Namespace size. Each is worth 1 and 2 millionths of a dollar once it is rounded down.
 const FLOORS = [0, 1].map((i) => edge(7970000001 + i, inWindow(9 + i), 50, { sizes: { "namespace-linux-amd64-2x4": null }, price: undefined }));
+const LONG_TIME = edge(7970000010, inWindow(9), 3364800000);
+const INTERRUPTED = Array.from({ length: 120 }, (_, i) => record({
+  id: 7990000000 + i, start: inWindow(10, i), workflowId: 101, event: "push", ref: "branch", conclusion: "cancelled",
+  totals: { partial: 1, commands: i % 2 }, savings: { unknown: i % 2 },
+}));
+const INTERRUPTED_GAP = record({
+  id: 7990000120, start: inWindow(10, 120), workflowId: 101, event: "push", ref: "branch", conclusion: "cancelled",
+  totals: { partial: 1, unavailable: 3 }, savings: { unverified: 1 },
+});
 
 // ---------- the reports: one answer of the service for each set of runs, as the page's own data island carries it.
 // badge: what Stoop Metrics answered as the page opened, or nothing from a service that never asks it.
@@ -502,6 +512,8 @@ const report = (rows, choice = {}, { repo = REPO, mode = "public", badge } = {})
 const attempt = (r, { repo = REPO } = {}) => ({ schema: "stoop.hosted.history/1", repo, mode: r.mode, rows: [r], next: null });
 const ROWS = {
   history: ALL,
+  interruptions: [...INTERRUPTED, INTERRUPTED_GAP],
+  longTime: [LONG_TIME],
   current: CURRENT,
   empty: [],
   uncompared: SORTED.slice(0, 84).filter((r) => r.v === 1).slice(0, 8),
@@ -582,6 +594,7 @@ const FIXTURES = {
   reserved: report(SORTED.slice(0, 12), {}, { repo: RESERVED_REPO }),
   // The page an address's own query opens: filtered, and part way through the list.
   queried: report(ALL, { source: "pull_request", page: 2 }),
+  queriedInterruptions: report(ROWS.interruptions, { interrupted: true, page: 2 }),
   // The page an older bookmark opens: from its place in the history to the end of the page it is on, and past the end.
   placed: reportBackend({ repo: REPO, mode: "public", rows: ALL, now: NOW_S }).placed(30),
   livePlaced: reportBackend({ repo: REPO, mode: "public", rows: READING_DEEP, now: NOW_S, badge: CURRENT_BADGE }).placed(5),
@@ -590,6 +603,7 @@ const FIXTURES = {
   placedOnly: reportBackend({ repo: REPO, mode: "public", rows: SORTED.slice(0, 15), now: NOW_S }).placed(5),
   // One attempt's own page.
   single: attempt(SINGLE),
+  interruptedRun: attempt(INTERRUPTED[1]),
   reservedRun: attempt(SORTED[3], { repo: RESERVED_REPO }),
   readingRun: attempt(READ),
   unmeasuredRun: attempt(MIX.unpaired[0]),
@@ -599,9 +613,11 @@ const FIXTURES = {
 // Where a page of one attempt is served, and everything else at the report's own address.
 const runAt = (at, r) => `${at}/runs/${r.run.id}/attempts/${r.run.attempt}`;
 const ADDRESS = {
+  interruptedRun: runAt(HISTORY, INTERRUPTED[1]),
   single: runAt(HISTORY, SINGLE), reservedRun: runAt(RESERVED, SORTED[3]), readingRun: runAt(HISTORY, READ), unmeasuredRun: runAt(HISTORY, MIX.unpaired[0]),
   pricedRun: runAt(HISTORY, PRICED[1]), olderRun: runAt(HISTORY, FIXTURES.olderRun.rows[0]), reserved: RESERVED,
-  queried: `${HISTORY}?source=pull_request&page=2`, placed: `${HISTORY}?before=c2-older`, pastEnd: `${HISTORY}?before=c9-older`, placedOnly: `${HISTORY}?before=c1-older`,
+  queried: `${HISTORY}?source=pull_request&page=2`, queriedInterruptions: `${HISTORY}?interrupted=1&page=2`,
+  placed: `${HISTORY}?before=c2-older`, pastEnd: `${HISTORY}?before=c9-older`, placedOnly: `${HISTORY}?before=c1-older`,
   livePlaced: `${HISTORY}?before=c3-older`,
 };
 // Questions put to the mock service and to the Go rollup alike: every filter, order, search and page, on their own and
@@ -613,6 +629,9 @@ const QUESTIONS = Object.fromEntries([
   ["run", ALL, { q: String(ALL[40].run.id) }], ["commit", ALL, { q: ALL[41].run.head_sha.slice(0, 9).toUpperCase() }], ["branch", ALL, { q: "  Feature/Widget-1 " }], ["nothing", ALL, { q: "no-such-branch" }],
   ["together", ALL, { source: "pull_request", workflow: "101", gaps: true, q: "widget", sort: "saved", dir: "asc" }], ["unnamed", UNNAMED, { q: "main" }], ["none", [], {}],
   ["edges", EDGES, {}], ["mixed", ROWS.windowMixed, {}], ["where", ROWS.whereMixed, {}], ["readings", READING_DEEP, { page: 2 }], ["outcomes", OUTCOME_ROWS, {}], ["priced", PRICED, {}, "private"],
+  ["interruptions", ROWS.interruptions, {}], ["interruption-gaps", ROWS.interruptions, { gaps: true }],
+  ["interrupted-page", ROWS.interruptions, { interrupted: true, page: 2 }],
+  ["interrupted-and-gaps", ROWS.interruptions, { interrupted: true, gaps: true }],
   ["priciest", PRICED, { sort: "cost" }, "private"], ["github", GITHUB, { sort: "cost" }, "private"], ["floors", FLOORS, {}],
 ].flatMap(([name, rows, choice, mode = "public"]) => [true, false].map((overage) => [`ask-${name}${overage ? "" : "-before"}`, {
   now: NOW_S, repo: REPO, mode, rows, query: { source: "all", workflow: "all", q: "", gaps: false, unpriced: false, sort: "started", dir: "desc", page: 1, ...choice, overage },
@@ -640,7 +659,9 @@ const sumOf = (rows, key) => compared(rows).reduce((a, r) => a + r.comparison[ke
 const msOf = (cdp, selector) => run(cdp, (s) => Number(document.querySelector(s)?.dataset.ms ?? NaN), selector);
 const microsOf = (cdp, selector) => run(cdp, (s) => Number(document.querySelector(s)?.dataset.micros ?? NaN), selector);
 // Runs with evidence gaps, and measured ones whose Saved has no rate at all.
-const gappy = (r) => r.savings.unknown + r.savings.unverified + r.savings.conflicts + r.totals.partial + r.totals.unavailable + r.totals.pending > 0;
+const interrupted = (r) => r.run.conclusion === "cancelled" && r.totals.partial > 0 &&
+  r.totals.unavailable + r.totals.pending + r.savings.unverified + r.savings.conflicts === 0;
+const gappy = (r) => !interrupted(r) && r.savings.unknown + r.savings.unverified + r.savings.conflicts + r.totals.partial + r.totals.unavailable + r.totals.pending > 0;
 const dark = (r) => isMeasured(r) && r.savings.realized_ms > 0 && r.cost.priced_ms === 0;
 // The runs a search names, by any of the four things it looks at.
 const searched = (rows, text) => {
@@ -1049,7 +1070,7 @@ const badgeOf = (cdp) => run(cdp, () => {
 const WHOLE = "over the whole repository, with Stoop's own overhead taken off. The filters below do not change it.";
 // The current figure over the runs of live and private: the README badge's number and nothing an attempt published.
 const CURRENT_DRAWN = {
-  state: "current", plate: ["README badge", "Current as of 20 Dec 2026, 11:59 UTC"], figure: "45 h 12 m", ms: "162779999", title: "162,779,999 ms", of: "saved, net, in the last 30 UTC days",
+  state: "current", plate: ["README badge", "Current as of 20 Dec 2026, 11:59 UTC"], figure: "1d, 21h, 12m", ms: "162779999", title: "162,779,999 ms", of: "saved, net, in the last 30 UTC days",
   why: `Across 512 CI jobs that reported to Stoop Metrics from 21 Nov to 20 Dec 2026, ${WHOLE}`,
 };
 const NET = /\bnet\b/i;
@@ -1107,7 +1128,8 @@ test("the first answer draws the whole report, and the page asks for nothing", a
   for (const at of ["#cost-overage", ".tally [data-metric='cost-overage-usd-micros']", "#pricing-overage"]) assert.equal(await microsOf(cdp, at), overMicros(ALL), at);
   // Needs attention: evidence gaps, or saved time with no rate at all; partly priced runs are routine.
   assert.equal(await textOf(cdp, "attention"), String(ALL.filter((r) => gappy(r) || dark(r)).length));
-  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#attention-list a")].map((a) => a.getAttribute("href"))), ["#ledger?gaps=1", "#ledger?unpriced=1"]);
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#attention-list a")].map((a) => a.getAttribute("href"))),
+    ["#ledger?gaps=1", ...(ALL.some(interrupted) ? ["#ledger?interrupted=1"] : []), "#ledger?unpriced=1"]);
   // No run here goes wholly unpriced, so the note names only the gaps; partly priced time is listed apart.
   assert.equal(ALL.filter(dark).length, 0);
   assert.equal(await textOf(cdp, "attention-note"), "of 124 runs: evidence gaps");
@@ -1208,6 +1230,71 @@ test("a page of runs is one question whose answer takes the place of the last, a
   assert.deepEqual([...new Set(live.wire.map((w) => w.method))], ["GET"]);
   assert.deepEqual([...new Set(live.wire.map((w) => w.rates))], ["overage"], "every question asks for overage, in a header and never in its address");
   await clean(cdp, problems, logged, requests, live.allowed);
+});
+
+test("cancelled partial attempts remain visible without inflating actionable gaps", async () => {
+  const { cdp, live } = await openLive("interruptions");
+  assert.equal(await textOf(cdp, "attention"), "1");
+  assert.match(await textOf(cdp, "attention-list"), /120 cancelled attempts with a partial record; unfinished timings are unknown and left out of Saved/);
+  assert.match(await textOf(cdp, "attention-list"), /1 run with evidence gaps/);
+  assert.match(await run(cdp, () => document.querySelector("#rows tr.run .c-gaps").textContent), /unverified|not fully read/);
+  assert.match(await run(cdp, () => document.querySelectorAll("#rows tr.run")[1].querySelector(".c-gaps").textContent), /Interrupted/);
+  const ordered = INTERRUPTED.slice().reverse();
+  await press(cdp, '#attention-list a[href="#ledger?interrupted=1"]');
+  await answered(cdp);
+  assert.deepEqual(live.asked(), ["page=1&interrupted=1"]);
+  assert.deepEqual(await keysShown(cdp), paged(ordered).map(keyOf));
+  assert.match(await textOf(cdp, "filtered"), /interrupted attempts.*120 of 121 run attempts/);
+  assert.equal(await textOf(cdp, "attention"), "0");
+  await go(cdp, "next");
+  assert.deepEqual(live.asked(), ["page=1&interrupted=1", "page=2&interrupted=1"]);
+  assert.deepEqual(await keysShown(cdp), paged(ordered, 2).map(keyOf));
+  await press(cdp, "#f-clear");
+  await answered(cdp);
+  assert.deepEqual(live.asked(), ["page=1&interrupted=1", "page=2&interrupted=1", "page=1"]);
+  assert.match(await textOf(cdp, "attention-list"), /120 cancelled attempts/);
+  await setField(cdp, "#f-gaps", true);
+  assert.deepEqual(await keysShown(cdp), [keyOf(INTERRUPTED_GAP)]);
+  assert.equal(await textOf(cdp, "attention"), "1");
+  assert.doesNotMatch(await textOf(cdp, "attention-list"), /120 cancelled attempts/);
+  assert.deepEqual(live.asked(), ["page=1&interrupted=1", "page=2&interrupted=1", "page=1", "page=1&gaps=1"]);
+  await setField(cdp, "#f-gaps", false);
+  assert.match(await textOf(cdp, "attention-list"), /120 cancelled attempts/);
+  await setField(cdp, "#f-source", "branch");
+  await press(cdp, '#attention-list a[href="#ledger?source=branch&interrupted=1"]');
+  await answered(cdp);
+  assert.deepEqual(live.asked().slice(-2), ["page=1&source=branch", "page=1&source=branch&interrupted=1"]);
+  assert.deepEqual(await keysShown(cdp), paged(ordered).map(keyOf));
+  await press(cdp, "#filtered button");
+  await answered(cdp);
+  assert.equal(live.asked().at(-1), "page=1");
+  assert.equal(await textOf(cdp, "attention"), "1");
+
+  const direct = await openLive("queriedInterruptions", { rows: ROWS.interruptions });
+  assert.deepEqual(await keysShown(direct.cdp), paged(ordered, 2).map(keyOf));
+  assert.match(await textOf(direct.cdp, "filtered"), /interrupted attempts.*120 of 121 run attempts/);
+  assert.deepEqual(direct.live.asked(), []);
+  await press(direct.cdp, "#f-clear");
+  await answered(direct.cdp);
+  assert.deepEqual(direct.live.asked(), ["page=1"]);
+  assert.equal(await textOf(direct.cdp, "attention"), "1");
+
+  const single = await open(pages.interruptedRun, runAt(HISTORY, INTERRUPTED[1]));
+  assert.equal(await textOf(single.cdp, "attention"), "Interrupted");
+  assert.match(await textOf(single.cdp, "attention-list"), /unfinished timings are unknown and left out/);
+  assert.doesNotMatch(await textOf(single.cdp, "attention-note"), /timed, matched and priced throughout/);
+});
+
+test("a summary from before interruption counts remains readable", async () => {
+  const page = report(ALL, { page: 2 });
+  const older = (t) => Object.fromEntries(Object.entries(t).filter(([k]) => !["interrupted", "interrupted_unknown"].includes(k)));
+  page.summary.all = older(page.summary.all);
+  page.summary.last30 = older(page.summary.last30);
+  page.summary.days = page.summary.days.map((d) => ({ ...d, totals: older(d.totals) }));
+  const { cdp } = await openLive("history", { reply: () => ({ status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(page) }) });
+  await go(cdp, "next");
+  assert.deepEqual(await keysShown(cdp), paged(SORTED, 2).map(keyOf));
+  assert.equal(await noticeOf(cdp), null);
 });
 
 test("a page past the end is answered with the last one, and the address says so", async () => {
@@ -1628,6 +1715,10 @@ test("a question that fails leaves everything as it was, says why, and is asked 
     ["another repository's answer", ok({ ...broken, repo: "example/gadgets" }), "the answer did not match the expected format."],
     ["the older shape, from an older service", ok({ schema: "stoop.hosted.history/1", repo: REPO, mode: "public", rows: broken.rows, next: null }), "the answer did not match the expected format."],
     ["totals that do not add up", ok({ ...broken, summary: { ...broken.summary, all: { ...broken.summary.all, realized: broken.summary.all.realized + 1 } } }), "the answer did not match the expected format."],
+    ["an invalid interrupted filter", ok({ ...broken, query: { ...broken.query, interrupted: "yes" } }), "the answer did not match the expected format."],
+    ["an interruption count beyond the runs", ok({ ...broken, summary: { ...broken.summary, all: { ...broken.summary.all, interrupted: broken.summary.all.runs + 1 } } }), "the answer did not match the expected format."],
+    ["interruption uncertainty beyond all uncertainty", ok({ ...broken, summary: { ...broken.summary, all: { ...broken.summary.all, interrupted_unknown: broken.summary.all.unknown + 1 } } }), "the answer did not match the expected format."],
+    ["an interruption count without its uncertainty", ok({ ...broken, summary: { ...broken.summary, all: Object.fromEntries(Object.entries(broken.summary.all).filter(([k]) => k !== "interrupted_unknown")) } }), "the answer did not match the expected format."],
   ]) {
     const { cdp, live, problems, logged, requests } = await openLive("history", { reply: (n) => (n <= 2 ? reply : undefined) });
     const before = await run(cdp, () => ["top", "overview", "where", "trend", "ledger", "pricing", "worth"].map((id) => document.getElementById(id).textContent));
@@ -2200,7 +2291,7 @@ test("the cost adds up by runner size, at rates it names and links to, with noth
   // The lines come to the totals, and those are the headline's own figures and time.
   assert.equal(sum.ms.reduce((a, b) => a + b, 0), realized(PRICED));
   assert.deepEqual([costMicros(PRICED), overMicros(PRICED), legacyMicros(PRICED)], [486300, 619450, 40000]);
-  assert.deepEqual([sum.total, sum.overage, sum.micros, sum.columns], [["1 h 25 m", "$0.6195", "$0.4863"], 619450, 486300, [619450, 486300]]);
+  assert.deepEqual([sum.total, sum.overage, sum.micros, sum.columns], [["1h, 25m", "$0.6195", "$0.4863"], 619450, 486300, [619450, 486300]]);
   assert.deepEqual(await tileOf(cdp), [[["$0.6195", "With Namespace at overage rates"], 619450, true], [["$0.4863", "With Namespace at prepaid rates"], 486300, false]]);
   assert.equal(await textOf(cdp, "cost-note"), "for 98% of Saved; the rest is not priced. Both include $0.04 with no runner size recorded, kept as published.");
   assert.equal(await run(cdp, () => document.getElementById("pricing-note").innerText),
@@ -2256,12 +2347,12 @@ test("one attempt's own page shows its jobs and how its cost was made", async ()
     ["GitHub-hosted Linux x64", null, "30 m", "$0.18 | 30 min × $0.006", "$0.18 | 30 min × $0.006"],
     ["Namespace Linux amd64 8x16", "8 vCPU, 16 GB", "30 m", "$0.36 | 30 min × $0.012", "$0.24 | 30 min × $0.008"],
   ]);
-  assert.deepEqual([sum.total, sum.overage, sum.micros], [["1 h", "$0.54", "$0.42"], 540000, 420000]);
+  assert.deepEqual([sum.total, sum.overage, sum.micros], [["1h", "$0.54", "$0.42"], 540000, 420000]);
   assert.deepEqual(await tileOf(cdp), [[["$0.54", "With Namespace at overage rates"], 540000, true], [["$0.42", "With Namespace at prepaid rates"], 420000, false]]);
   assert.equal(await textOf(cdp, "cost-note"), "an estimate at published rates, not a bill", "every size of it is recorded and has a rate");
   const facts = await factsOf(cdp);
   assert.deepEqual(facts["Estimated cost saved"], [
-    ["Total", "overage $0.54 prepaid $0.42"], ["GitHub-hosted Linux x6430 m", "$0.18"], ["Namespace Linux amd64 8x1630 m", "overage $0.36 prepaid $0.24"], ["Priced time", "1 h"], ["Saved, not priced", "0 s"],
+    ["Total", "overage $0.54 prepaid $0.42"], ["GitHub-hosted Linux x6430 m", "$0.18"], ["Namespace Linux amd64 8x1630 m", "overage $0.36 prepaid $0.24"], ["Priced time", "1h"], ["Saved, not priced", "0 s"],
   ]);
   assert.deepEqual([(await jobsOf(cdp)).total, (await jobsOf(cdp)).cover], ["1 job", ""]);
   // The report's own row for it says the same.
@@ -2343,7 +2434,7 @@ test("a service from before overage is still read, with the published estimate a
     ["Namespace Linux amd64 8x16", "8 vCPU, 16 GB, prepaid rate", "30 m", "30 min × $0.008", "$0.24"],
     ["Runner size not recorded", "older run attempts, priced when they were published", "10 m", "size and rate not kept", "$0.04"],
     ["No published rate", GITHUB_NOTE, "2 m", "not priced", "Not priced"],
-  ], ["1 h 25 m", "", "$0.4863"]]);
+  ], ["1h, 25m", "", "$0.4863"]]);
   // Its runs say no more than its totals do, though each has the sizes to work overage out from.
   assert.equal(await run(cdp, () => document.querySelectorAll(".over, .pre, .kept").length), 0);
   await press(cdp, "#runs .sort[data-sort='cost']");
@@ -3409,6 +3500,12 @@ test("between a phone and a full page every part of a run stays on the screen un
   await shotOf(cdp, "runs-close-tablet", "#ledger");
 });
 
+test("long report durations use compact mixed units without changing their measured milliseconds", async () => {
+  const { cdp } = await open(pages.longTime);
+  assert.equal(await textOf(cdp, "saved"), "5w, 3d, 22h, 40m");
+  assert.equal(await run(cdp, () => document.getElementById("saved").title), "3,364,800,000 ms: Full minus Ran");
+});
+
 // ---------- the README badge
 // The badge's value as the page draws it: the same steps and the same numbers, with the page's spacing and digit
 // grouping. What the badge says after it, "saved, 30d", the page says on the line under the figure.
@@ -3416,9 +3513,9 @@ function pageFigure(value) {
   const v = value.replace(/, 30d$/, "");
   if (v === "no net saving") return ["No net saving", "in the last 30 UTC days"];
   if (v === "under 1m saved") return ["Under 1 minute", "saved, net, in the last 30 UTC days"];
-  const m = /^(?:([0-9]+)h)?(?: ?([0-9]+)m)? saved$/.exec(v);
-  assert.ok(m && (m[1] || m[2]), `the badge drew ${value}`);
-  return [[m[1] ? `${fmtN(Number(m[1]))} h` : null, m[2] ? `${m[2]} m` : null].filter(Boolean).join(" "), "saved, net, in the last 30 UTC days"];
+  const parts = [...v.replace(/ saved$/, "").matchAll(/([0-9,]+)\s*([ywdhm])/g)];
+  assert.ok(parts.length, `the badge drew ${value}`);
+  return [parts.map((m) => `${fmtN(Number(m[1].replaceAll(",", "")))}${m[2]}`).join(", "), "saved, net, in the last 30 UTC days"];
 }
 
 test("the first figure is the README badge's own, in the badge's own steps", async () => {
@@ -3438,6 +3535,10 @@ test("the first figure is the README badge's own, in the badge's own steps", asy
     const { cdp, problems } = await open(pages[`reading${ms}`]);
     const b = await badgeOf(cdp);
     assert.deepEqual([b.figure, b.of, b.ms, b.title], [figure, `${Number(ms) > 0 ? "saved, net, " : ""}in the last 30 UTC days`, ms, `${fmtN(Number(ms))} ms`], ms);
+    if (ms === "3364800000") assert.deepEqual(await run(cdp, () => {
+      const figure = document.getElementById("reading-saved");
+      return [figure.textContent, [...figure.querySelectorAll("i")].map((unit) => [unit.textContent, unit.closest("[aria-hidden]")?.getAttribute("aria-hidden") ?? null])];
+    }), ["5w, 3d, 22h, 40m", [["w", null], ["d", null], ["h", null], ["m", null]]]);
     assert.deepEqual(problems, [], ms);
     await chrome.closePages();
   }
@@ -3450,7 +3551,7 @@ test("a current figure, no reports, a figure that could not be read and an older
   const none = { state: "none", plate: ["README badge", "Read as this page opened"], figure: "No reports yet", ms: null, title: null, of: null,
     why: "Stoop Metrics has no CI job to count for this repository in the last 30 UTC days. The README badge says the same." };
   // The newest reading published is on a run the second page lists. It is drawn under its date and as no more than that.
-  const dated = { state: "dated", figure: "2 h 5 m", ms: "7559999", title: "7,559,999 ms", of: "saved, net, in the 30 UTC days to 20 Dec 2026" };
+  const dated = { state: "dated", figure: "2h, 5m", ms: "7559999", title: "7,559,999 ms", of: "saved, net, in the 30 UTC days to 20 Dec 2026" };
   const newest = `This is the newest reading a CI report here published, across 412 CI jobs that reported to Stoop Metrics, ${WHOLE} The README badge may show another figure.`;
   const lost = { ...dated, plate: ["README badge", "Not current, read on 20 Dec 2026, 11:50 UTC"], why: `The current figure could not be read as this page opened. ${newest}` };
   const missing = { state: "missing", plate: ["README badge", "Not read as this page opened"], figure: "Not available", ms: null, title: null, of: null,
@@ -3489,9 +3590,9 @@ test("a current figure, no reports, a figure that could not be read and an older
   assert.equal((await windowLines(older.cdp)).at(-1), BADGE);
   // Three published readings: the newest is shown alone, never added to the others, whatever run carries it.
   const three = await badgeOf((await open(pages.readingNewest)).cdp);
-  assert.deepEqual([three.plate[1], three.figure, three.ms], ["Read on 20 Dec 2026, 11:00 UTC", "2 h 5 m", "7559999"]);
+  assert.deepEqual([three.plate[1], three.figure, three.ms], ["Read on 20 Dec 2026, 11:00 UTC", "2h, 5m", "7559999"]);
   // Nothing published yet: the badge can still have a figure, and there are no filters or figures below it to speak of.
-  for (const [name, figure] of [["liveEmpty", "45 h 12 m"], ["noneEmpty", "No reports yet"], ["missingEmpty", "Not available"]]) {
+  for (const [name, figure] of [["liveEmpty", "1d, 21h, 12m"], ["noneEmpty", "No reports yet"], ["missingEmpty", "Not available"]]) {
     const { cdp, problems, logged, requests } = await open(pages[name]);
     await clean(cdp, problems, logged, requests);
     const b = await badgeOf(cdp);

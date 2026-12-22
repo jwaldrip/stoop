@@ -33,6 +33,8 @@ const (
 
 type metricsReader struct {
 	client      *http.Client
+	planned     func(context.Context) (map[int64]int64, error)
+	now         func() time.Time
 	mu          sync.Mutex
 	cached      *totals.Response
 	cachedUntil time.Time
@@ -55,7 +57,7 @@ func (h *Handler) EnableMetrics() {
 	h.metrics = &metricsReader{client: &http.Client{
 		Transport:     &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: metricsDialTimeout}).DialContext, TLSHandshakeTimeout: metricsDialTimeout, ResponseHeaderTimeout: badgeReadTimeout},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}
+	}, planned: h.plannedTotals, now: time.Now}
 }
 
 func boundedBody(r io.Reader) ([]byte, error) {
@@ -229,7 +231,7 @@ func (m *metricsReader) publicTotals(parent context.Context) *totals.Response {
 	if parent.Err() != nil {
 		return nil
 	}
-	now := time.Now()
+	now := m.now()
 	m.mu.Lock()
 	if m.cached != nil && now.Before(m.cachedUntil) {
 		v := *m.cached
@@ -266,17 +268,48 @@ func (m *metricsReader) loadTotals(flight *totalsFlight) {
 	ctx, cancel := context.WithTimeout(context.Background(), totalsReadTimeout)
 	defer cancel()
 	data := m.fetchTotals(ctx)
-	m.mu.Lock()
 	if data != nil {
-		m.cached, m.cachedUntil = data, time.Now().Add(time.Minute)
+		days, err := m.planned(ctx)
+		if err != nil || !includePlanned(data, days) {
+			data = nil
+		}
+	}
+	now := m.now().UTC()
+	expiry := snapshotExpiry(data, now)
+	m.mu.Lock()
+	if now.Before(expiry) {
+		m.cached, m.cachedUntil = data, expiry
 		m.retryAfter = time.Time{}
 	} else {
-		m.retryAfter = time.Now().Add(totalsRetryDelay)
+		data = nil
+		m.retryAfter = now.Add(totalsRetryDelay)
 	}
 	flight.result = data
 	m.inflight = nil
 	close(flight.done)
 	m.mu.Unlock()
+}
+
+// Check at completion, not just when the job read started: Reports can
+// finish folding the planner records on the next UTC day.
+func snapshotExpiry(data *totals.Response, now time.Time) time.Time {
+	if data == nil {
+		return time.Time{}
+	}
+	asOf, err := time.Parse(time.RFC3339, data.AsOf)
+	today := now.Format(time.DateOnly)
+	if err != nil || asOf.After(now.Add(time.Minute)) || asOf.UTC().Format(time.DateOnly) != today ||
+		data.Last30.To != today || data.Since.To != today || data.Last30.From != now.AddDate(0, 0, -29).Format(time.DateOnly) {
+		return time.Time{}
+	}
+	expiry := now.Add(30 * time.Second)
+	if stale := asOf.Add(time.Minute); stale.Before(expiry) {
+		expiry = stale
+	}
+	if midnight := now.Truncate(24 * time.Hour).Add(24 * time.Hour); midnight.Before(expiry) {
+		expiry = midnight
+	}
+	return expiry
 }
 
 func (m *metricsReader) fetchTotals(ctx context.Context) *totals.Response {

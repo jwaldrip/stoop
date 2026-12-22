@@ -48,12 +48,14 @@ html { -webkit-text-size-adjust: 100%; }
 .entry a:hover { text-decoration-color: var(--cere); text-decoration-thickness: 2px; }
 .entry :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 
-/* The bar: the lockup, the product, and the two ways out. */
+/* The bar: the lockup, the product, and the two ways out, all on one line of type. The drawing's box ends at the
+   foot of its p, 28 of its 149 units under the letters' own line, so it is let down by that much and stoop stands
+   where the words beside it do, whichever serif the reader has. The falcon rises above the line without adding to it. */
 .entry-bar {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 0.6rem 1.25rem;
+  display: flex; align-items: baseline; align-content: center; flex-wrap: wrap; gap: 0.6rem 1.25rem;
   min-height: 3.75rem; padding: 0.6rem var(--gut); border-bottom: 1px solid var(--line);
 }
-.entry-lockup { display: inline-flex; height: 1.7rem; color: var(--ink); }
+.entry-lockup { display: inline-flex; height: 1.7rem; margin-top: -0.7rem; translate: 0 18.8%; color: var(--ink); }
 .entry-lockup svg { display: block; height: 100%; width: auto; }
 .entry-product { font: italic 500 1.35rem/1 var(--display); color: var(--slate); margin-left: -0.4rem; }
 .entry-links { margin-left: auto; display: flex; flex-wrap: wrap; gap: 0.3rem 1.25rem; font-size: 0.9375rem; }
@@ -97,6 +99,7 @@ html { -webkit-text-size-adjust: 100%; }
 
 /* Narrow screens: the plate becomes a band above the words. */
 @media (max-width: 760px) {
+  .entry-lockup { margin-top: -0.32rem; }
   .entry-links { margin-left: 0; width: 100%; }
   #report-entry { grid-template-columns: minmax(0, 1fr); align-content: start; }
   .entry-art { order: -1; min-height: 0; aspect-ratio: 16 / 9; }

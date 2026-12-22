@@ -1,0 +1,83 @@
+
+/* A repository with no report to show. The chooser's words and plate head the page. Under the plate, below the
+   falcon's ledge, stand the repository's own runs as GitHub lists them, and beside them, in the column of the
+   words, the way to a first report. */
+:root { --post: #5b81a3; --fail: #9b3f22; --gap: #7d8d9c; --pad: max(var(--gut), calc((100% - 1240px) / 2 + var(--gut))); }
+@media (prefers-color-scheme: dark) { :root { --post: #7ea3c3; --fail: #e5835f; --gap: #8a9bab; } }
+
+.entry-bar { padding-inline: var(--pad); }
+#report-entry.setup {
+  max-width: none; grid-template-columns: var(--pad) minmax(0, 6fr) minmax(0, 5fr) var(--pad);
+  grid-template-areas: ". words plate plate" ". publish runs ."; align-content: start; align-items: start; padding-bottom: 3.5rem;
+}
+.setup .entry-nav { grid-area: words; align-self: center; padding: clamp(2rem, 4vw, 3.25rem) 3rem 2rem 0; }
+.setup h1 { overflow-wrap: anywhere; }
+.setup .lead { color: var(--ink); font-size: 1.1875rem; font-weight: 500; line-height: 1.4; }
+.setup .again { margin: 0.9rem 0 0; font-size: 0.875rem; }
+.setup .entry-art { grid-area: plate; align-self: stretch; min-height: 21rem; }
+
+.setup section { padding-top: 2rem; }
+.setup section p { margin: 0 0 0.9rem; color: var(--soft); max-width: 40em; }
+.setup h2 { margin: 0 0 0.5rem; font: 600 1.5rem/1.15 var(--display); }
+
+.runs { grid-area: runs; }
+.runs p { font-size: 0.9375rem; }
+#runs:focus { outline: 0; }
+.runs ol { margin: 0 0 0.9rem; padding: 0; list-style: none; border-top: 2px solid var(--ink); }
+.runs li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.15rem 1.25rem; align-items: baseline; padding: 0.6rem 0 0.65rem; border-bottom: 1px solid var(--line); line-height: 1.4; }
+.runs li a { font-weight: 500; overflow-wrap: anywhere; }
+.of, .runs time { color: var(--soft); font-size: 0.875rem; }
+.of { overflow-wrap: anywhere; }
+.runs time { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* How it ended, in words, with the mark the run history gives the same outcome. */
+.mark { justify-self: end; display: inline-flex; align-items: baseline; gap: 0.4rem; font-size: 0.9375rem; white-space: nowrap; }
+.mark::before { content: ""; width: 0.5rem; height: 0.5rem; background: var(--gap); }
+.mark.success::before { background: var(--post); }
+.mark:is(.failure, .timed_out, .startup_failure)::before { background: var(--fail); }
+.mark:is(.cancelled, .skipped)::before { background: transparent; border: 1.5px solid var(--gap); }
+.runs button {
+  min-height: 2.5rem; margin: 0 0 1rem; padding: 0.4rem 0.95rem; background: transparent; color: var(--ink);
+  border: 1px solid var(--rule); border-radius: 2px; font: 500 0.9375rem var(--text); cursor: pointer;
+}
+.runs button:hover { border-color: var(--ink); }
+
+/* The steps are numbered in the display face and joined by a thin line, as the field guide sets its own. */
+.setup .publish { grid-area: publish; padding-right: 3rem; }
+.steps { margin: 1.4rem 0 1.2rem; padding: 0; list-style: none; counter-reset: step; }
+.steps > li { position: relative; padding: 0 0 1.3rem 2.7rem; counter-increment: step; }
+.steps > li::before { content: counter(step); position: absolute; left: 0; top: -0.2rem; width: 1.8rem; text-align: center; font: italic 600 1.6rem/1.2 var(--display); color: var(--slate); }
+.steps > li:not(:last-child)::after { content: ""; position: absolute; left: 0.9rem; top: 2.1rem; bottom: 0.45rem; width: 1px; background: var(--line); }
+.steps h3 { margin: 0 0 0.2rem; font: 600 1.0625rem/1.4 var(--text); }
+.steps li p { margin: 0 0 0.7rem; }
+.steps li p:last-child { margin: 0; }
+.setup code { font: 0.875em var(--mono); overflow-wrap: anywhere; }
+.steps p code { padding: 0.1em 0.3em; background: var(--pale); border-radius: 2px; color: var(--ink); }
+.steps pre { margin: 0.2rem 0 0.8rem; padding: 0.9rem 1.1rem; overflow-x: auto; background: #10161c; color: #dde4ea; border-radius: 3px; font-size: 0.875rem; line-height: 1.55; }
+.steps pre code { font-size: 0.9375em; }
+.steps pre b { font-weight: 400; color: #9cc3e6; }
+@media (prefers-color-scheme: dark) { .steps pre { box-shadow: inset 0 0 0 1px var(--line); } }
+
+@media (max-width: 959px) {
+  #report-entry.setup { grid-template-columns: var(--pad) minmax(0, 1fr) var(--pad); grid-template-areas: "plate plate plate" ". words ." ". runs ." ". publish ."; padding-bottom: 2.5rem; }
+  .setup .entry-art { order: 0; min-height: 0; aspect-ratio: 5 / 2; }
+  .setup .entry-nav { max-width: none; padding: 1.5rem 0 0.4rem; }
+  .setup .publish { padding-right: 0; }
+}
+@media (max-width: 480px) {
+  /* A title has the whole line, then how it ended and when, then where it came from. */
+  .runs li { row-gap: 0.1rem; }
+  .runs li a, .of { grid-column: 1 / -1; }
+  .mark { justify-self: start; }
+  .of { order: 1; }
+  .steps > li { padding-left: 2.2rem; }
+  .steps > li::before { width: 1.4rem; font-size: 1.4rem; }
+  .steps > li:not(:last-child)::after { left: 0.7rem; }
+  /* The file has the whole width, since its indents are part of it. */
+  .steps pre { margin-left: -2.2rem; padding-inline: 0.9rem; font-size: 0.8125rem; }
+}
+@media print {
+  .runs, .setup .again { display: none; }
+  .setup section { padding: 1rem 0 0; }
+  .steps pre { background: none; color: #000; border: 1px solid #000; white-space: pre-wrap; }
+  .steps pre b, .setup section p { color: #000; }
+}

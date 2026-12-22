@@ -1529,7 +1529,7 @@ elif [[ $VIEWS == true ]]; then
   case "$path" in
     /) status=200 ;;
     /github/example/example) status=308; location=/example/example ;;
-    /example/example) status=302; location='/auth/login?return=%2Fexample%2Fexample' ;;
+    /example/example) status=200 ;;
     /example/example/data.json) status=401 ;;
     *) exit 92 ;;
   esac

@@ -122,13 +122,15 @@ button { cursor: pointer; }
 .stack.tall { height: 1.35rem; }
 .stack.line { height: 0.7rem; margin: 0.3rem 0 0.6rem; }
 
-/* The bar: the lockup, the product, where in the report this page sits, and whose report it is. */
+/* The bar: the lockup, the product, where in the report this page sits, and whose report it is, all on one line of
+   type. The drawing's box ends at the foot of its p, 28 of its 149 units under the letters' own line, so it is let
+   down by that much and stoop stands where the words beside it do, whichever serif the reader has. */
 .bar {
-  display: flex; align-items: center; gap: 0.75rem 1.25rem; flex-wrap: wrap;
+  display: flex; align-items: baseline; align-content: center; gap: 0.75rem 1.25rem; flex-wrap: wrap;
   min-height: 3.75rem; padding: 0.6rem var(--pad);
   border-bottom: 1px solid var(--line); background: var(--sky);
 }
-.lockup { display: inline-flex; height: 1.7rem; color: var(--ink); }
+.lockup { display: inline-flex; height: 1.7rem; margin-top: -0.7rem; translate: 0 18.8%; color: var(--ink); }
 .lockup svg { display: block; height: 100%; width: auto; }
 .lockup .ink { fill: var(--ink); }
 .product { font: italic 500 1.35rem/1 var(--display); color: var(--slate); margin-left: -0.4rem; }
@@ -139,9 +141,9 @@ button { cursor: pointer; }
 .crumbs a { color: var(--ink); }
 .crumbs a[aria-current="page"] { text-decoration: none; }
 .crumbs [aria-current="page"] { color: var(--ink); font-weight: 600; }
-.who { margin-left: auto; display: flex; align-items: center; flex-wrap: wrap; gap: 0.4rem 1.1rem; font-size: 0.9375rem; }
+.who { margin-left: auto; display: flex; align-items: baseline; flex-wrap: wrap; gap: 0.4rem 1.1rem; font-size: 0.9375rem; }
 .who .soft:empty { display: none; }
-.mode { display: inline-flex; align-items: center; gap: 0.45rem; color: var(--soft); }
+.mode { display: inline-flex; align-items: baseline; gap: 0.45rem; color: var(--soft); }
 .mode::before { content: ""; width: 0.55rem; height: 0.55rem; background: var(--post); }
 [data-mode="private"] .mode::before { background: var(--deep); }
 .repo-link { overflow-wrap: anywhere; }
@@ -189,9 +191,11 @@ button { cursor: pointer; }
 .plaque p { font-size: 0.875rem; line-height: 1.35; }
 .reading .part { white-space: nowrap; }
 .read { container-type: inline-size; align-self: center; min-width: 0; }
-.read-fig { font: 600 min(var(--top), calc(100cqi / (var(--n, 9) * 0.6)))/0.95 var(--display); letter-spacing: -0.02em; font-variant-numeric: lining-nums tabular-nums; }
-.read-fig.word { --top: 3.4rem; }
-.read-fig i { font-size: 0.5em; font-weight: 500; color: var(--slate); }
+/* --n is how many characters the figure has. In the widest face a reader may have, a duration of n of them, half its
+   digits and half small units, commas and spaces, is never wider than 0.54n - 0.33 em. A word's take 0.6 em each. */
+.read-fig { --em: calc(var(--n, 9) * 0.54 - 0.33); font: 600 min(var(--top), calc(100cqi / var(--em)))/0.95 var(--display); letter-spacing: -0.02em; font-variant-numeric: lining-nums tabular-nums; }
+.read-fig.word { --top: 3.4rem; --em: calc(var(--n, 9) * 0.6); }
+.read-fig i { font-size: max(0.5em, 12px); font-weight: 500; color: var(--slate); }
 .read-of { padding-top: 0.55rem; font-weight: 600; font-size: 1.1875rem; line-height: 1.3; }
 .read-why { padding-top: 0.3rem; font-size: 0.9375rem; line-height: 1.45; color: var(--soft); }
 .reading:is([data-state="dated"], [data-state="missing"]) { --top: 3rem; --plaque: #4b5868; --seam: var(--gap); }
@@ -216,7 +220,9 @@ button { cursor: pointer; }
 .compare .compare-head .tile-k { margin: 0; }
 .in-view { margin: 0; font-size: 0.8125rem; line-height: 1.35; color: var(--soft); }
 .compare-body { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr); align-content: center; gap: 1rem; }
-.result { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, 15rem); grid-template-areas: "fig unit spark" "fig cover spark"; align-items: center; gap: 0.15rem 1.4rem; }
+/* A long figure takes room from the little chart beside it first, then breaks after a comma. */
+.result { display: grid; grid-template-columns: fit-content(62%) minmax(11rem, 1fr) minmax(0, 15rem); grid-template-areas: "fig unit spark" "fig cover spark"; align-items: center; gap: 0.15rem 1.4rem; }
+.result .big { white-space: normal; }
 .result .figure { grid-area: fig; margin: 0; }
 .result .unit { grid-area: unit; margin: 0; align-self: end; font-size: 0.9375rem; }
 .result #saved-note { font-weight: 600; color: var(--ink); }
@@ -226,8 +232,9 @@ button { cursor: pointer; }
 .result:has(.figure[hidden]) { grid-template-columns: minmax(0, 1fr) minmax(0, 15rem); grid-template-areas: "unit spark" "cover spark"; }
 .result .unit span + span::before { content: "· "; }
 .result .unit span:empty { display: none; }
-.pair { --row-gap: 0.5rem; display: grid; gap: var(--row-gap); }
-.pr { display: grid; grid-template-columns: 3.2rem minmax(0, 1fr) 6.5rem; align-items: center; gap: 0.9rem; }
+/* The three rows share their columns, so the bars keep one length and the times have the room the longest needs. */
+.pair { --row-gap: 0.5rem; display: grid; grid-template-columns: 3.2rem minmax(0, 1fr) minmax(6.5rem, max-content); gap: var(--row-gap) 0.9rem; }
+.pr { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; align-items: center; }
 .pl { font-weight: 600; font-size: 0.9375rem; white-space: nowrap; }
 .pt { position: relative; height: 1.35rem; }
 .pf { position: absolute; left: 0; top: 0; bottom: 0; width: var(--w, 0%); }
@@ -239,12 +246,12 @@ button { cursor: pointer; }
 .gain::before, .gain::after { content: ""; position: absolute; bottom: 100%; width: 1px; background: var(--gap); }
 .gain::before { left: 0; height: var(--row-gap); }
 .gain::after { right: 0; height: calc(100% + 2 * var(--row-gap)); }
-.parts { display: flex; flex-wrap: wrap; gap: 0.15rem 1.35rem; margin: 0 0 0 4.1rem; font-size: 0.875rem; }
+.parts { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 0.15rem 1.35rem; margin: 0 0 0 4.1rem; font-size: 0.875rem; }
 .parts > div { display: inline-flex; align-items: baseline; gap: 0.4rem; }
 .parts dt { color: var(--soft); }
 .parts dd { margin: 0; font-weight: 600; }
 .pval { font: 600 1.0625rem/1.2 var(--text); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
-.pair.small .pr { grid-template-columns: 2.8rem minmax(0, 1fr) 5.5rem; gap: 0.7rem; }
+.pair.small { grid-template-columns: 2.8rem minmax(0, 1fr) minmax(5.5rem, max-content); column-gap: 0.7rem; }
 .pair.small .pt { height: 0.85rem; }
 .pair.small .pl, .pair.small .pval { font-size: 0.875rem; }
 .pair.small .parts { margin-left: 3.5rem; font-size: 0.8125rem; }
@@ -636,8 +643,8 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
 .fatal { margin: 2rem var(--pad); padding: 1rem 1.2rem; border-left: 3px solid var(--fail); background: var(--sheet); }
 .fatal.notice { display: block; border-left-color: var(--deep); border-bottom: 0; box-shadow: none; }
 
-.foot { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 0.8rem 1.4rem; margin-top: 3.5rem; padding: 1.6rem var(--pad) 2.4rem; border-top: 1px solid var(--line); color: var(--soft); font-size: 0.875rem; }
-.foot .lockup { height: 1.35rem; }
+.foot { position: relative; display: flex; flex-wrap: wrap; align-items: baseline; gap: 1rem 1.4rem; margin-top: 3.5rem; padding: 1.6rem var(--pad) 2.4rem; border-top: 1px solid var(--line); color: var(--soft); font-size: 0.875rem; }
+.foot .lockup { height: 1.35rem; margin-top: -0.25rem; }
 .foot p { margin: 0; }
 
 /* The end of the page: the falcon's branch once it has gone, coming in from the edge out of the same fog. It stands in
@@ -674,7 +681,7 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
   /* The run's number stands under its date, past the arrow that opens it. */
   #runs.tiers > * > tr > .c-run { padding-left: 1.55rem; }
   #runs.tiers > tbody > tr > .c-cmp { align-self: start; }
-  #runs.tiers .c-cost .na, #runs.tiers .c-saved .na, #runs.tiers .res-mark, #runs.tiers .gapnote { white-space: normal; }
+  #runs.tiers .c-cost .na, #runs.tiers :is(.c-saved, .c-shadow) :is(.na, .num), #runs.tiers .res-mark, #runs.tiers .gapnote { white-space: normal; }
   /* Two estimates need more of that width, and where there is still too little the name of a rate goes above its figure. */
   #runs.two.tiers > thead > tr, #runs.two.tiers > tbody > tr.run { grid-template-columns: 10.25rem minmax(0, 1.5fr) minmax(0, 0.95fr) minmax(0, 1.05fr) minmax(0, 0.95fr); }
   #runs.tiers :is(.over, .pre) { flex-wrap: wrap; }
@@ -718,13 +725,13 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
   .lead { grid-template-columns: minmax(0, 1fr); gap: 0.45rem; }
   .compare { padding: 0.65rem 0.8rem 0.75rem; }
   .compare-body { grid-template-columns: minmax(0, 1fr); gap: 0.45rem; }
-  .pr { grid-template-columns: 2.5rem minmax(0, 1fr) 4.9rem; gap: 0.55rem; }
+  .pair, .pair.small { grid-template-columns: 2.5rem minmax(0, 1fr) minmax(4.9rem, max-content); column-gap: 0.55rem; }
   .pl { font-size: 0.8125rem; }
   .pval { font-size: 0.875rem; }
   .pt { height: 1rem; }
   .parts, .pair.small .parts { display: grid; gap: 0.1rem; margin: 0; font-size: 0.8125rem; }
   .parts > div { display: flex; justify-content: space-between; }
-  .result { grid-template-columns: auto minmax(0, 1fr); grid-template-areas: "fig unit" "cover cover"; align-items: baseline; gap: 0.1rem 0.7rem; }
+  .result { grid-template-columns: fit-content(72%) minmax(5.5rem, 1fr); grid-template-areas: "fig unit" "cover cover"; align-items: baseline; gap: 0.1rem 0.7rem; }
   .result:has(.figure[hidden]) { grid-template-columns: minmax(0, 1fr); grid-template-areas: "unit" "cover"; }
   .result .cover { margin-top: 0.25rem; }
   .jobs { margin-top: 0.7rem; padding-top: 0.6rem; }
@@ -750,6 +757,7 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
   .two #cost-figure { grid-area: second; margin-top: 0.2rem; padding-top: 0.25rem; }
   .t-cost.two .unit { margin-top: 0.35rem; }
   .spark { display: none; }
+  .bar .lockup { margin-top: -0.32rem; }
   .crumbs { flex: 1 1 100%; order: 3; padding-left: 0; border-left: 0; }
   .who { margin-left: 0; width: 100%; order: 4; }
   .sections { flex-wrap: nowrap; padding: 0 0 0 var(--gut); gap: 0 1rem; }
@@ -770,13 +778,13 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
   .filters select { min-width: 0; max-width: none; width: 100%; }
   .filters label, .filters .grow { flex: 1 1 100%; }
   .filters label:has(select) { flex: 1 1 9rem; }
-  .tally { grid-template-columns: minmax(0, 1fr) max-content; }
+  .tally { grid-template-columns: minmax(0, 1fr) fit-content(60%); }
   .tally > div { grid-template-columns: subgrid; }
   .tally .why { grid-column: 1 / -1; margin-top: 0.15rem; }
-  .tally .amt { font-size: 1.2rem; }
-  /* Fallback faces run wider than the ones the page names, so on a narrow screen the headings and
-     the lines under each figure wrap between words; a duration itself never breaks. */
-  .split-table thead th, .split-table .n, .split-table td .sub { white-space: normal; }
+  .tally .amt { font-size: 1.2rem; white-space: normal; }
+  /* Fallback faces run wider than the ones the page names, so on a narrow screen the headings and the
+     lines under each figure wrap between words, and a long duration breaks after a comma. */
+  .split-table thead th, .split-table .n, .split-table td .sub, .split-table .num, .split-table .dur { white-space: normal; }
   /* Where a cell has no room for both, the name of a rate goes above its figure. */
   .over, .pre { flex-wrap: wrap; }
   .rate-table th:first-child { width: 40%; }
@@ -805,17 +813,19 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
   #runs, #runs tbody { display: block; }
   #runs thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   #runs tr.run {
-    display: grid; grid-template-columns: minmax(0, 1fr) max-content; column-gap: 1rem;
+    display: grid; grid-template-columns: minmax(0, 1fr) fit-content(50%); column-gap: 1rem;
     grid-template-areas: "when saved" "cmp cmp" "source cost" "run result" "gaps gaps";
     padding: 0.7rem 0; border-bottom: 1px solid var(--line);
   }
   #runs.with-shadow tr.run { grid-template-areas: "when saved" "cmp cmp" "source cost" "run result" "shadow gaps"; }
+  #runs .c-source { min-width: 0; }
   #runs .c-cmp { min-width: 0; padding: 0.15rem 0 0.35rem; }
   .duo { padding-top: 0; }
   #runs tr.run td { display: block; padding: 0.1rem 0; border: 0; background: none; }
   #runs tr.run.open { background: var(--sheet); box-shadow: inset 3px 0 0 var(--cere); padding-left: 0.6rem; }
   #runs tr.run.open td:first-child { box-shadow: none; }
   #runs .c-result { text-align: right; }
+  #runs :is(.c-saved, .c-shadow) .num { white-space: normal; }
   #runs .c-shadow { font-size: 0.875rem; }
   #runs .c-gaps { text-align: right; }
   .m-label { display: inline; color: var(--soft); }

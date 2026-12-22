@@ -9,9 +9,15 @@
   {"name": "ci-hours", "kind": "ci", "net_ms": 18000000},
   {"name": "ci-hours-minutes", "kind": "ci", "net_ms": 15120000},
   {"name": "ci-large", "kind": "ci", "net_ms": 44949540000},
+  {"name": "ci-weeks", "kind": "ci", "net_ms": 3364800000},
+  {"name": "ci-before-year", "kind": "ci", "net_ms": 31535999999},
+  {"name": "ci-year", "kind": "ci", "net_ms": 31536000000},
   {"name": "local-no-checks", "kind": "local", "net_ms": null},
   {"name": "local-no-net", "kind": "local", "net_ms": -1},
   {"name": "local-under-1m", "kind": "local", "net_ms": 59999},
   {"name": "local-hours-minutes", "kind": "local", "net_ms": 4440000},
-  {"name": "local-large", "kind": "local", "net_ms": 44949540000}
+  {"name": "local-large", "kind": "local", "net_ms": 44949540000},
+  {"name": "local-weeks", "kind": "local", "net_ms": 3364800000},
+  {"name": "local-before-year", "kind": "local", "net_ms": 31535999999},
+  {"name": "local-year", "kind": "local", "net_ms": 31536000000}
 ]
