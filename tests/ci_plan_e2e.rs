@@ -522,9 +522,12 @@ fn managed_relay(
                     json!({"type":"queued", "instance_id":"0123456789abcdef0123456789abcdef"})
                 }
                 "use" => {
+                    let replay = request["replay"] == true;
                     state.uses.push(request);
                     if state.scenario == "use-unavailable" {
                         json!({"type":"error", "code":"unavailable", "message":"usage refused by fixture"})
+                    } else if replay {
+                        json!({"type":"replay_queued", "instance_id":"0123456789abcdef0123456789abcdef"})
                     } else {
                         json!({"type":"ok"})
                     }

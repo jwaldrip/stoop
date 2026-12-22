@@ -4458,6 +4458,7 @@ fn shared_source_id(proof: &Proof) -> String {
         .to_string()
 }
 
+#[cfg(unix)]
 fn discard_shared_proofs(
     proofs: &mut Vec<Proof>,
     shared_origins: &mut HashMap<String, SharedSource>,

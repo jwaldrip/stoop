@@ -236,7 +236,9 @@ func TestReplayPersistenceEmulator(t *testing.T) {
 	}
 	defer db.Close()
 	store := &Firestore{Client: db}
-	now := time.Now().UTC()
+	// Compare expiry at Firestore's persisted precision, including on
+	// platforms whose wall clock supplies sub-microsecond timestamps.
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	proof := strings.Repeat("a", 64)
 	sig := "s-" + strings.Repeat("b", 64)
 	key := "sk1-" + strings.Repeat("c", 64)
