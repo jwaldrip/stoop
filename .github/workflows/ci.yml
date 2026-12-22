@@ -125,7 +125,14 @@ jobs:
           printf '%s  %s\n' "$digest" "$dir/legacy.tar.gz" | sha256sum -c -
           tar -xzf "$dir/legacy.tar.gz" -C "$dir"
           STOOP_V061_BINARY="$dir/stoop" cargo test --test legacy_v061 -- --ignored
-      - run: cargo test
+      - &test_stoop
+        name: Run cargo test
+        # stoop: unwrapped -- tests launch Stoop itself. Label their diagnostics
+        # so the run report cannot mistake a fixture for a CI command.
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test 2>&1 | sed 's/^stoop:/cargo test: stoop:/'
       - name: Test panic recovery with fault injection
         run: |
           cargo test --features fault-injection --test ledger_e2e panic_
@@ -155,10 +162,10 @@ jobs:
           printf 'changed\n' > a.t
           "$stoop" run --root . -- /bin/sh -c 'printf "[%s]\n" "$@"' sh '{changed:*.t}' > "$work/out.txt" 2> "$work/err.txt"
           test "$(cat "$work/out.txt")" = "[]" || { echo 'the brace placeholder did not run the full command'; cat "$work/out.txt"; exit 1; }
-          grep -F 'removed ["{changed:*.t}"]' "$work/err.txt" || { echo 'the brace placeholder did not reach stoop intact'; cat "$work/err.txt"; exit 1; }
+          grep -Fq 'removed ["{changed:*.t}"]' "$work/err.txt" || { echo 'the brace placeholder did not reach stoop intact'; sed 's/^/hook fixture: /' "$work/err.txt"; exit 1; }
           "$stoop" run --root . -- /bin/sh -c 'printf "[%s]\n" "$@"' sh --files '$STOOP_CHANGED' > "$work/out2.txt" 2> "$work/err2.txt"
           test "$(cat "$work/out2.txt")" = "[]" || { echo 'the environment spelling did not run the full command'; cat "$work/out2.txt"; exit 1; }
-          grep -F 'removed ["--files", "$STOOP_CHANGED"]' "$work/err2.txt" || { echo 'the environment spelling did not reach stoop intact'; cat "$work/err2.txt"; exit 1; }
+          grep -Fq 'removed ["--files", "$STOOP_CHANGED"]' "$work/err2.txt" || { echo 'the environment spelling did not reach stoop intact'; sed 's/^/hook fixture: /' "$work/err2.txt"; exit 1; }
 
   linux-arm:
     name: tests (Linux arm64)
@@ -170,7 +177,7 @@ jobs:
       - name: Install shells and overlay dependencies
         run: sudo apt-get update && sudo apt-get install -y zsh fish dash fuse3 nfs-common
       - *legacy_compat
-      - run: cargo test
+      - *test_stoop
 
   macos:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
@@ -183,8 +190,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
-
+      - *test_stoop
 
   windows:
     name: build and unit tests (Windows 2022, untraced)
