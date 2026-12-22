@@ -762,6 +762,13 @@ fn job_seconds(job: &Value) -> Option<u64> {
 trait Pages {
     fn one(&mut self, endpoint: &str) -> Result<Value, String>;
 
+    fn planner_log(&mut self, repo: &str, id: u64) -> Option<String> {
+        self.one(&format!("/repos/{repo}/actions/jobs/{id}/logs"))
+            .ok()?
+            .as_str()
+            .map(str::to_owned)
+    }
+
     fn many(&mut self, endpoints: &[String]) -> Vec<Result<Value, String>> {
         endpoints.iter().map(|path| self.one(path)).collect()
     }
@@ -773,16 +780,22 @@ impl<F: FnMut(&str) -> Result<Value, String>> Pages for F {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Planned<'a> {
+    pub legs: &'a BTreeSet<&'a str>,
+    pub planner: Option<&'a str>,
+}
+
 struct HistoryScope<'a> {
     budget: &'a Budget,
-    eligible: Option<&'a BTreeSet<&'a str>>,
+    planned: Option<Planned<'a>>,
 }
 
 impl Budget {
-    fn history_scope<'a>(&'a self, eligible: Option<&'a BTreeSet<&'a str>>) -> HistoryScope<'a> {
+    fn history_scope<'a>(&'a self, planned: Option<Planned<'a>>) -> HistoryScope<'a> {
         HistoryScope {
             budget: self,
-            eligible: eligible.filter(|names| self.managed && !names.is_empty()),
+            planned: planned.filter(|p| self.managed && !p.legs.is_empty()),
         }
     }
 }
@@ -793,6 +806,10 @@ struct GitHubPages<'a> {
 }
 
 impl Pages for GitHubPages<'_> {
+    fn planner_log(&mut self, repo: &str, id: u64) -> Option<String> {
+        job_log(repo, id, self.deadline, self.budget).ok()
+    }
+
     fn one(&mut self, endpoint: &str) -> Result<Value, String> {
         self.budget.history_request(self.deadline, || {
             json(endpoint, self.deadline, self.budget.managed)
@@ -807,14 +824,14 @@ impl Pages for GitHubPages<'_> {
     }
 }
 
-pub(crate) fn recent(
+pub(super) fn recent(
     repo: &str,
     workflow: &str,
     current_run: u64,
     max_age: u64,
     deadline: Instant,
     budget: &Budget,
-    eligible: Option<&std::collections::BTreeSet<&str>>,
+    planned: Option<Planned<'_>>,
 ) -> Result<Vec<PastJob>, String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -826,47 +843,81 @@ pub(crate) fn recent(
         current_run,
         max_age,
         now,
-        budget.history_scope(eligible),
+        budget.history_scope(planned),
         GitHubPages { budget, deadline },
     )
 }
 
-// A queue that omitted a leg leaves no job log for the push to reuse. The
-// second parent locates the merged PR, never the checkout its checks tested.
-// Only the usual authenticated receipt can supply that checkout.
-fn merged_pr_head(
+// A queue that omitted a leg names the recording it used. A citation can
+// only select a job in the verified history, never provide a URL to fetch
+// or stand in for the job's own receipts and intervening outcomes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Citation {
+    run: u64,
+    job: u64,
+}
+
+fn queue_sources<'a>(
     fetch: &mut impl Pages,
-    base: &str,
-    pushed: &str,
-    eligible: &BTreeSet<&str>,
+    repo: &str,
+    queue: u64,
+    scope: &HistoryScope<'a>,
     jobs: &[PastJob],
-) -> Option<String> {
-    let supplied = |head: Option<&str>| {
-        eligible.iter().all(|name| {
-            jobs.iter().any(|job| {
-                job.success
-                    && job.name == *name
-                    && (job.sha == pushed
-                        || head.is_some_and(|h| job.pr_head.as_deref() == Some(h)))
-            })
-        })
+) -> Option<BTreeMap<&'a str, Citation>> {
+    let Planned {
+        legs,
+        planner: Some(planner),
+    } = scope.planned?
+    else {
+        return None;
     };
-    if supplied(None) {
+    let mut missing = legs.clone();
+    let mut plan = None;
+    for job in jobs.iter().filter(|job| job.run_id == queue) {
+        missing.remove(job.name.as_str());
+        if job.name == planner && (!job.success || plan.replace(job.job_id).is_some()) {
+            return None;
+        }
+    }
+    if missing.is_empty() || scope.budget.remaining() <= scope.budget.cap.div_ceil(2) {
         return None;
     }
-    let commit = fetch.one(&format!("{base}/git/commits/{pushed}")).ok()?;
-    let [base, head] = commit["parents"].as_array()?.as_slice() else {
-        return None;
-    };
-    let base = base["sha"].as_str()?;
-    let head = head["sha"].as_str()?;
-    (commit["sha"] == pushed
-        && object_id(base)
-        && object_id(head)
-        && head != base
-        && head != pushed
-        && !supplied(Some(head)))
-    .then(|| head.to_owned())
+    let log = fetch.planner_log(repo, plan?)?;
+    let prefix = format!("https://github.com/{repo}/actions/runs/");
+    let mut hints = BTreeMap::new();
+    for line in log.lines() {
+        let Some((stamp, row)) = line.split_once(" stoop: ci-plan-v1 ") else {
+            continue;
+        };
+        if !stamp.ends_with('Z') || !stamp.contains('T') || stamp.contains(' ') {
+            continue;
+        }
+        let row: Value = serde_json::from_str(row).ok()?;
+        let entry = &row["entry"];
+        if row["what_if"] != false || entry["decision"] != "skip" || entry["would_skip"] != true {
+            continue;
+        }
+        let Some(&name) = missing.get(entry["name"].as_str()?) else {
+            continue;
+        };
+        let (run, job) = entry["log"]
+            .as_str()?
+            .strip_prefix(&prefix)?
+            .split_once("/job/")?;
+        let id = |s: &str| {
+            (!s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| s.parse::<u64>().ok())
+                .flatten()
+        };
+        let source = Citation {
+            run: id(run)?,
+            job: id(job)?,
+        };
+        if hints.insert(name, source).is_some() {
+            return None;
+        }
+    }
+    Some(hints)
 }
 
 fn recent_with(
@@ -911,6 +962,8 @@ fn recent_with(
         None
     };
     let mut queue_sha = pushed.as_deref();
+    let mut queue_run = None;
+    let mut citations = BTreeMap::new();
     let cutoff = now.saturating_sub(max_age);
     let mut out = Vec::new();
     let mut seen_runs = HashSet::new();
@@ -935,6 +988,7 @@ fn recent_with(
         let mut older = false;
         let mut cancelled_rerun = false;
         let mut extended_to = None;
+        let mut cited_only = false;
         let mut pending = runs.as_slice();
         while let Some((run, rest)) = pending.split_first() {
             pending = rest;
@@ -1011,7 +1065,7 @@ fn recent_with(
             let mut observe = |name: &str, idle: bool| {
                 all_idle &= idle;
                 if !idle && planned_idle {
-                    planned_idle = scope.eligible.is_some_and(|names| !names.contains(name));
+                    planned_idle = scope.planned.is_some_and(|p| !p.legs.contains(name));
                 }
             };
             let width = jobs_per_page(attempt);
@@ -1101,15 +1155,26 @@ fn recent_with(
                             step_names.push(step_name.to_owned());
                         }
                     }
-                    // Extra intervening rows can veto a recording, but only
-                    // the chosen queue or PR can provide an additional source.
-                    let success = extended_to.is_none_or(|target| target == id)
+                    let inert = attempt == 1 && super::cancelled_before_assignment(job);
+                    observe(name, inert);
+                    // A leg's optional window ends at its cited run. Every
+                    // newer outcome in that window can still veto the job.
+                    let source = if cited_only {
+                        let Some(&Citation { run, job }) = citations.get(name) else {
+                            continue;
+                        };
+                        if run != id && seen_runs.contains(&run) {
+                            continue;
+                        }
+                        run == id && job == job_id
+                    } else {
+                        extended_to.is_none_or(|target| target == id)
+                    };
+                    let success = source
                         && status == "completed"
                         && job_conclusion == "success"
                         && steps_success
                         && !step_names.is_empty();
-                    let inert = attempt == 1 && super::cancelled_before_assignment(job);
-                    observe(name, inert);
                     out.push(PastJob {
                         run_id: id,
                         attempt,
@@ -1156,6 +1221,9 @@ fn recent_with(
             {
                 return Err("GitHub run changed during lookup".into());
             }
+            if exact_queue && extended_to.is_none() {
+                queue_run = Some(id);
+            }
             // The latest attempt can omit a job that failed on an earlier attempt.
             // Keep this attempt's verified rows, but never look past a cancelled
             // rerun for an older pass. Still validate the rest of this run page.
@@ -1187,9 +1255,6 @@ fn recent_with(
                         && repository_id(r, "repository").ok() == Some(repo_id)
                         && repository_id(r, "head_repository").ok() == Some(repo_id)
                 };
-                let trusted_pr = |r: &Value| {
-                    r["event"] == "pull_request" && same_workflow(r) && trusted_pr_actor(r)
-                };
                 let target = if let Some(wanted) = queue_sha {
                     tail.iter().position(|r| {
                         r["event"] == "merge_group"
@@ -1198,19 +1263,25 @@ fn recent_with(
                             && same_workflow(r)
                             && sha(r).as_deref() == Ok(wanted)
                     })
-                } else if let (Some(pushed), Some(eligible)) = (pushed.as_deref(), scope.eligible) {
-                    // The exact queue was already in the ordinary window.
-                    // Spend at most one extra commit read to locate its PR.
-                    if scope.budget.remaining() > scope.budget.cap.div_ceil(2)
-                        && tail.iter().any(trusted_pr)
-                    {
-                        merged_pr_head(&mut fetch, &base, pushed, eligible, &out).and_then(|head| {
-                            tail.iter()
-                                .position(|r| trusted_pr(r) && sha(r).as_ref() == Ok(&head))
-                        })
-                    } else {
-                        None
-                    }
+                } else if let Some(queue) = queue_run.filter(|_| !tail.is_empty()) {
+                    citations =
+                        queue_sources(&mut fetch, repo, queue, &scope, &out).unwrap_or_default();
+                    let usable = |r: &Value| {
+                        same_workflow(r)
+                            && (matches!(r["event"].as_str(), Some("push" | "merge_group"))
+                                || (r["event"] == "pull_request" && trusted_pr_actor(r)))
+                            && r["created_at"]
+                                .as_str()
+                                .and_then(timestamp)
+                                .is_some_and(|t| t >= cutoff)
+                    };
+                    citations.retain(|_, source| {
+                        seen_runs.contains(&source.run)
+                            || tail.iter().any(|r| r["id"] == source.run && usable(r))
+                    });
+                    cited_only = true;
+                    tail.iter()
+                        .rposition(|r| citations.values().any(|c| r["id"] == c.run))
                 } else {
                     None
                 };
@@ -1240,6 +1311,18 @@ fn recent_with(
     }
     if !finished {
         return Err("GitHub history exceeds page limit".into());
+    }
+    // Try the same source on the first pass. A missing or superseded
+    // citation never promotes a different job or discards a newer outcome.
+    citations.retain(|&name, source| {
+        out.iter().any(|row| {
+            row.name == name && row.run_id == source.run && row.job_id == source.job && row.success
+        })
+    });
+    for row in &mut out {
+        if let Some(c) = citations.get(row.name.as_str()) {
+            row.success &= row.run_id == c.run && row.job_id == c.job;
+        }
     }
     Ok(out)
 }
@@ -1805,7 +1888,10 @@ mod tests {
         budget: &Budget,
         eligible: Option<&BTreeSet<&str>>,
     ) -> Result<Vec<PastJob>, String> {
-        let scope = budget.history_scope(eligible);
+        let scope = budget.history_scope(eligible.map(|legs| Planned {
+            legs,
+            planner: Some("stoop plan"),
+        }));
         recent_with(REPO, WORKFLOW, 99, age, NOW, scope, |path: &str| {
             budget.request(|| {
                 f.get(path)
@@ -3431,6 +3517,12 @@ mod tests {
         assert_eq!(run_managed(&f, 100_000, true).unwrap().len(), 8);
     }
 
+    fn queue_hint(name: &str, run: u64, job: u64) -> String {
+        let url = format!("https://github.com/{REPO}/actions/runs/{run}/job/{job}");
+        let line = json!({"what_if":false,"entry":{"name":name,"would_skip":true,"decision":"skip","log":url}});
+        format!("2024-01-01T00:00:00.000Z stoop: ci-plan-v1 {line}\n")
+    }
+
     fn merged_pr_history(ahead: u64) -> HashMap<String, Value> {
         let mut f = fixtures_with_attempt(1);
         let mut producer = run_list(&mut f)["workflow_runs"][0].clone();
@@ -3445,8 +3537,8 @@ mod tests {
         current["head_repository"] = json!({"id":1});
         current["head_sha"] = json!(pushed);
         f.insert(
-            format!("/repos/{REPO}/git/commits/{pushed}"),
-            json!({"sha":pushed,"parents":[{"sha":"c".repeat(40)},{"sha":producer["head_sha"]}]}),
+            format!("/repos/{REPO}/actions/jobs/200/logs"),
+            json!(queue_hint("test (linux)", 10, 20)),
         );
         let mut runs = Vec::new();
         for id in 11..11 + ahead {
@@ -3462,10 +3554,19 @@ mod tests {
             job["id"] = json!(id + 100);
             job["run_id"] = json!(id);
             job["name"] = json!("lint");
+            let mut list = vec![job.clone()];
+            if id == 12 {
+                job["name"] = json!("stoop plan");
+                job["id"] = json!(200);
+            } else {
+                job["name"] = json!("test (linux)");
+                job["id"] = json!(300 + id);
+            }
+            list.push(job);
             f.insert(format!("/repos/{REPO}/actions/runs/{id}"), run.clone());
             f.insert(
                 format!("/repos/{REPO}/actions/runs/{id}/attempts/1/jobs?per_page=50&page=1"),
-                json!({"total_count":1,"jobs":[job]}),
+                json!({"total_count":2,"jobs":list}),
             );
             runs.push(run);
         }
@@ -3480,55 +3581,61 @@ mod tests {
         let eligible = BTreeSet::from(["lint", "test (linux)"]);
         let budget = Budget::with_cap(true, 400);
         let rows = run_scoped(&f, 100_000, &budget, Some(&eligible)).unwrap();
-        assert_eq!(rows.len(), 10);
         assert_eq!(budget.remaining(), 375);
-        assert_eq!(
-            (rows[8].run_id, rows[8].success, rows[8].inert),
-            (19, false, false)
-        );
-        let pr = &rows[9];
+        let tests: Vec<_> = rows.iter().filter(|j| j.name == "test (linux)").collect();
+        assert_eq!(tests.len(), 9);
+        let pr = tests.last().unwrap();
         assert!(pr.success && pr.run_id == 10 && pr.sha.is_empty());
         assert_eq!(pr.pr_head, Some("a".repeat(40)));
+        assert!(tests[..8].iter().all(|j| !j.success && !j.inert));
+        assert_eq!(tests[7].run_id, 19);
+        assert_eq!(rows.iter().filter(|j| j.name == "lint").count(), 8);
 
-        // No extra request when the queue supplied every eligible leg.
+        // No log read if the queue supplied every eligible leg.
         let budget = Budget::with_cap(true, 400);
         let all = BTreeSet::from(["lint"]);
         let rows = run_scoped(&f, 100_000, &budget, Some(&all)).unwrap();
-        assert_eq!((rows.len(), budget.remaining()), (8, 380));
+        assert_eq!((rows.len(), budget.remaining()), (16, 380));
 
         let read = |f: &HashMap<String, Value>, cap| {
             run_scoped(f, 100_000, &Budget::with_cap(true, cap), Some(&eligible))
         };
-        assert_eq!(read(&f, 50).unwrap().len(), 8);
-        assert_eq!(read(&f, 100).unwrap().len(), 10);
-        assert_eq!(read(&merged_pr_history(15), 400).unwrap().len(), 16);
-        assert_eq!(read(&merged_pr_history(16), 400).unwrap().len(), 8);
+        let finds_pr = |rows: &[PastJob]| rows.iter().any(|j| j.run_id == 10 && j.success);
+        assert!(!finds_pr(&read(&f, 50).unwrap()));
+        assert!(finds_pr(&read(&f, 100).unwrap()));
+        assert!(finds_pr(&read(&merged_pr_history(15), 400).unwrap()));
+        assert!(!finds_pr(&read(&merged_pr_history(16), 400).unwrap()));
 
-        let endpoint = format!("/repos/{REPO}/git/commits/{}", "b".repeat(40));
-        for parents in [
-            json!([{"sha":"a".repeat(40)}]),
-            json!([{"sha":"a".repeat(40)},{"sha":"c".repeat(40)}]),
-            json!([{"sha":"c".repeat(40)},{"sha":"a".repeat(40)},{"sha":"e".repeat(40)}]),
+        let endpoint = format!("/repos/{REPO}/actions/jobs/200/logs");
+        let hint = queue_hint("test (linux)", 10, 20);
+        for invalid in [
+            hint.replace(REPO, "other/project"),
+            hint.replace("\"skip\"", "\"run\""),
+            hint.replace("\"what_if\":false", "\"what_if\":true"),
+            hint.replace("test (linux)", "unplanned"),
+            hint.replace("/job/20", "/job/21"),
+            hint.clone() + &hint,
+            "2024-01-01T00:00:00Z stoop: ci-plan-v1 {".to_owned(),
         ] {
             let mut other = f.clone();
-            other.get_mut(&endpoint).unwrap()["parents"] = parents;
-            assert_eq!(read(&other, 400).unwrap().len(), 8);
+            other.insert(endpoint.clone(), json!(invalid));
+            let rows = read(&other, 400).unwrap();
+            assert!(!finds_pr(&rows));
+            assert!(rows.iter().any(|j| j.name == "test (linux)" && j.success));
         }
         let mut other = f.clone();
-        other.get_mut(&endpoint).unwrap()["sha"] = json!("d".repeat(40));
-        assert_eq!(read(&other, 400).unwrap().len(), 8);
         other.remove(&endpoint);
-        assert_eq!(read(&other, 400).unwrap().len(), 8);
+        assert_eq!(read(&other, 400).unwrap().len(), 16);
 
         for (field, value) in [
             ("actor", Value::Null),
             ("triggering_actor", json!({"login":"dependabot[bot]"})),
             ("head_repository", json!({"id":2})),
-            ("head_sha", json!("e".repeat(40))),
+            ("created_at", json!("2020-01-01T00:00:00Z")),
         ] {
             let mut other = f.clone();
             run_list(&mut other)["workflow_runs"][9][field] = value;
-            assert_eq!(read(&other, 400).unwrap().len(), 8);
+            assert_eq!(read(&other, 400).unwrap().len(), 16);
         }
         let mut raced = f.clone();
         raced
@@ -3545,7 +3652,57 @@ mod tests {
             format!("{retry}/attempts/2/jobs?per_page=25&page=1"),
             json!({"total_count":0,"jobs":[]}),
         );
-        assert_eq!(read(&canceled, 400).unwrap().len(), 8);
+        assert_eq!(read(&canceled, 400).unwrap().len(), 16);
+    }
+
+    #[test]
+    fn queue_citations_stop_each_legs_search_at_its_own_source() {
+        let mut f = merged_pr_history(14);
+        let endpoint = format!("/repos/{REPO}/actions/jobs/200/logs");
+        let eligible = BTreeSet::from(["lint", "test (linux)", "test (mac)"]);
+        let read = |f: &HashMap<String, Value>, budget: &Budget| {
+            run_scoped(f, 100_000, budget, Some(&eligible)).unwrap()
+        };
+        let mut hints = queue_hint("test (linux)", 17, 317);
+        f.insert(endpoint.clone(), json!(hints));
+        let budget = Budget::with_cap(true, 400);
+        let rows = read(&f, &budget);
+        assert_eq!(budget.remaining(), 379);
+        assert_eq!(rows.len(), 16);
+        assert!(rows.iter().any(|r| r.job_id == 317 && r.success));
+
+        // Only the second leg needs the run at position 14. The first
+        // leg still sees its eight-run window, the second every veto.
+        for id in 11..=24 {
+            if id == 12 {
+                continue;
+            }
+            let path =
+                format!("/repos/{REPO}/actions/runs/{id}/attempts/1/jobs?per_page=50&page=1");
+            let listing = f.get_mut(&path).unwrap();
+            let mut job = listing["jobs"][0].clone();
+            job["id"] = json!(500 + id);
+            job["name"] = json!("test (mac)");
+            listing["jobs"].as_array_mut().unwrap().push(job);
+            listing["total_count"] = json!(3);
+        }
+        hints.push_str(&queue_hint("test (mac)", 24, 524));
+        f.insert(endpoint, json!(hints));
+        let budget = Budget::with_cap(true, 400);
+        let rows = read(&f, &budget);
+        assert_eq!(budget.remaining(), 367);
+        let by_name = |name: &str| {
+            rows.iter()
+                .filter(|r| r.name == name)
+                .map(|r| (r.job_id, r.success))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(by_name("lint").len(), 8);
+        assert_eq!(by_name("test (linux)").len(), 7);
+        let mac = by_name("test (mac)");
+        assert_eq!(mac.len(), 13);
+        assert_eq!(mac.last(), Some(&(524, true)));
+        assert!(mac[..12].iter().all(|(_, success)| !*success));
     }
 
     #[test]

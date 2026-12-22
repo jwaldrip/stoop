@@ -777,10 +777,9 @@ case "$6" in
   /rate_limit) if [ -f "$HOME/zero-rate-limit" ]; then printf '{"resources":{"core":{"limit":5000,"remaining":0}}}\n'; else printf '{"resources":{"core":{"limit":5000,"remaining":5000}}}\n'; fi; exit 0;;
   */actions/jobs/20/logs) if [ -f "$HOME/old-gh" ]; then [ -z "$7" ] || exit 2; else [ "$7" = --allow-escape-sequences ] || exit 2; fi; name=log;;
   */actions/jobs/21/logs) if [ -f "$HOME/old-gh" ]; then [ -z "$7" ] || exit 2; else [ "$7" = --allow-escape-sequences ] || exit 2; fi; name=log11;;
-  */actions/jobs/13[0-9]/logs) if [ -f "$HOME/old-gh" ]; then [ -z "$7" ] || exit 2; else [ "$7" = --allow-escape-sequences ] || exit 2; fi; id=${6##*/jobs/}; name=log${id%/*};;
+  */actions/jobs/1[34][0-9]/logs) if [ -f "$HOME/old-gh" ]; then [ -z "$7" ] || exit 2; else [ "$7" = --allow-escape-sequences ] || exit 2; fi; id=${6##*/jobs/}; name=log${id%/*};;
   */actions/runs/3[0-9]/attempts/1/jobs\?*) id=${6##*/runs/}; name=jobs${id%%/*};;
   */actions/runs/3[0-9]) name=run${6##*/};;
-  */git/commits/*) name=merge-commit;;
   */actions/runs/11/attempts/[12]/jobs\?*) name=jobs11;;
   */actions/runs/10/attempts/[12]/jobs\?*) name=jobs;;
   */actions/workflows/5/runs\?*) name=runs;;
@@ -1577,12 +1576,10 @@ exec cat "$HOME/$name"
         fs::remove_file(dir.0.join("merge-group")).unwrap();
         current_run["head_sha"] = json!(next);
         fs::write(dir.0.join("current"), current_run.to_string()).unwrap();
-        let merge = dir.0.join("merge-commit");
-        fs::write(
-            &merge,
-            json!({"sha":next,"parents":[{"sha":old},{"sha":head}]}).to_string(),
-        )
-        .unwrap();
+        let plan_log = dir.0.join("log140");
+        let entry = json!({"what_if":false,"entry":{"name":"test","decision":"skip","would_skip":true,"log":url}});
+        let line = format!("2026-01-01T00:00:00.000Z stoop: ci-plan-v1 {entry}\n");
+        fs::write(&plan_log, &line).unwrap();
         let mut runs = Vec::new();
         for id in 30..=39 {
             let mut run = pr_run.clone();
@@ -1598,10 +1595,16 @@ exec cat "$HOME/$name"
             let job = json!({"id":id+100,"run_id":id,"run_attempt":1,"name":"test",
                 "status":"completed","conclusion":if queue { "skipped" } else { "failure" },
                 "steps":[]});
+            let mut jobs = vec![job];
+            if queue {
+                jobs.push(json!({"id":140,"run_id":id,"run_attempt":1,"name":"stoop-plan",
+                    "status":"completed","conclusion":"success",
+                    "steps":[{"number":1,"name":"Plan","status":"completed","conclusion":"success"}]}));
+            }
             fs::write(dir.0.join(format!("run{id}")), run.to_string()).unwrap();
             fs::write(
                 dir.0.join(format!("jobs{id}")),
-                json!({"total_count":1,"jobs":[job]}).to_string(),
+                json!({"total_count":jobs.len(),"jobs":jobs}).to_string(),
             )
             .unwrap();
             fs::write(
@@ -1617,9 +1620,12 @@ exec cat "$HOME/$name"
             json!({"total_count":runs.len(),"workflow_runs":runs}).to_string(),
         )
         .unwrap();
+        fs::write(dir.0.join("gh-calls"), "").unwrap();
         let recovered = managed_plan("pr-merged", &next);
         assert_eq!(recovered["skip"], ",test,", "{recovered}");
         assert_eq!(recovered["jobs"][0]["legs"][0]["log"], url);
+        let calls = fs::read_to_string(dir.0.join("gh-calls")).unwrap();
+        assert_eq!(calls.matches("/actions/jobs/140/logs").count(), 1);
         fs::remove_file(dir.0.join("log139")).unwrap();
         fs::write(dir.0.join("gh-calls"), "").unwrap();
         let missing = managed_plan("pr-merged", &next);
@@ -1627,17 +1633,18 @@ exec cat "$HOME/$name"
         assert!(fs::read_to_string(dir.0.join("gh-calls"))
             .unwrap()
             .contains("/actions/jobs/139/logs"));
-        fs::write(
-            &merge,
-            json!({"sha":next,"parents":[{"sha":old}]}).to_string(),
-        )
-        .unwrap();
-        fs::write(dir.0.join("gh-calls"), "").unwrap();
-        let unrelated = managed_plan("pr-merged", &next);
-        assert_eq!(unrelated["skip"], ",", "{unrelated}");
-        assert!(!fs::read_to_string(dir.0.join("gh-calls"))
-            .unwrap()
-            .contains("/actions/runs/10/"));
+        fs::write(&plan_log, line.replace("example/project", "other/project")).unwrap();
+        for missing in [false, true] {
+            if missing {
+                fs::remove_file(&plan_log).unwrap();
+            }
+            fs::write(dir.0.join("gh-calls"), "").unwrap();
+            let unrelated = managed_plan("pr-merged", &next);
+            assert_eq!(unrelated["skip"], ",", "{unrelated}");
+            assert!(!fs::read_to_string(dir.0.join("gh-calls"))
+                .unwrap()
+                .contains("/actions/runs/10/"));
+        }
         fs::write(dir.0.join("current"), &original_current).unwrap();
         fs::write(dir.0.join("merge-group"), "").unwrap();
     }
