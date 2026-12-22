@@ -2227,17 +2227,7 @@ test("one attempt's own page shows its jobs and how its cost was made", async ()
   assert.deepEqual(await costsOf(listed.cdp, `#rows tr.run[data-key="${keyOf(PRICED[1])}"] .c-cost`), [[[["overage", 540000], ["prepaid", 420000]], null, null]]);
 });
 
-test("overage leads and prepaid stands beside it in the totals, the breakdowns, the runs and their details", async () => {
-  const { cdp, problems, logged, requests } = await open(pages.priced);
-  await clean(cdp, problems, logged, requests);
-  const tally = Object.entries(await tallyLines(cdp)).filter(([name]) => /cost|size/i.test(name));
-  assert.deepEqual(tally, [
-    ["Est. cost saved, overage", ["$0.6195", "with Namespace at overage rates; for 98% of Saved; the rest is not priced"]],
-    ["Est. cost saved, prepaid", ["$0.4863", "with Namespace at prepaid rates, for the same time"]],
-    ["Runner size not recorded", ["$0.04", "part of both estimates, at its published amount"]],
-  ]);
-  assert.equal(await textOf(cdp, "where-note"), "Select a name to show only its runs. A cost given once is the same in both estimates.");
-  // Every line of a breakdown adds up its own runs, whatever sizes they have.
+test("each breakdown prices its own group of runs at overage and prepaid rates", async () => {
   const history = await open(pages.history);
   const sums = (rows) => (rows.some((r) => overageOf(r) !== null) ? [[["overage", overMicros(rows)], ["prepaid", costMicros(rows)]], null, null] : [[], String(costMicros(rows)), null]);
   const groups = { source: (r) => r.run.ref_kind, workflow: (r) => r.run.workflow_id, pr: (r) => r.run.pr_number, branch: (r) => (r.run.ref_kind === "branch" ? r.branch : null) };
@@ -2248,6 +2238,18 @@ test("overage leads and prepaid stands beside it in the totals, the breakdowns, 
     assert.deepEqual(await costsOf(history.cdp, `#by-${name} td.c-cost:not([colspan])`), lines.map((g) => sums(by.get(g.key))), `by ${name}`);
   }
   assert.ok(FIXTURES.history.summary.by_pr.some((g) => !Object.hasOwn(g, "overage_added")), "a line with nothing to price again is among them");
+});
+
+test("overage leads and prepaid stands beside it in the totals, the runs and their details", async () => {
+  const { cdp, problems, logged, requests } = await open(pages.priced);
+  await clean(cdp, problems, logged, requests);
+  const tally = Object.entries(await tallyLines(cdp)).filter(([name]) => /cost|size/i.test(name));
+  assert.deepEqual(tally, [
+    ["Est. cost saved, overage", ["$0.6195", "with Namespace at overage rates; for 98% of Saved; the rest is not priced"]],
+    ["Est. cost saved, prepaid", ["$0.4863", "with Namespace at prepaid rates, for the same time"]],
+    ["Runner size not recorded", ["$0.04", "part of both estimates, at its published amount"]],
+  ]);
+  assert.equal(await textOf(cdp, "where-note"), "Select a name to show only its runs. A cost given once is the same in both estimates.");
   // A run with only Namespace time, one with some of GitHub's, one with no size recorded and one with no rate at all.
   assert.deepEqual(await costsOf(cdp, "#rows tr.run .c-cost"), PRICED.slice().sort(newest).map(costsIn));
   assert.deepEqual(PRICED.map(costsIn), [
