@@ -27,7 +27,7 @@ func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f
 type githubFake struct{}
 
 func (githubFake) Verify(_ context.Context, _ string) (oidc.Identity, error) {
-	return oidc.Identity{RepositoryID: "42", RunID: "123", RunAttempt: "1", ExpiresAt: time.Now().Add(time.Hour).Unix()}, nil
+	return oidc.Identity{Repository: "owner/repo", RepositoryID: "42", RunID: "123", RunAttempt: "1", ExpiresAt: time.Now().Add(time.Hour).Unix()}, nil
 }
 
 func sign(t *testing.T, key *rsa.PrivateKey, claims map[string]any, alg string) string {
@@ -204,7 +204,7 @@ func TestProviderVerification(t *testing.T) {
 	}
 	gh := common(githubIssuer)
 	id, e := v.Verify(context.Background(), sign(t, key, gh, "RS256"))
-	if e != nil || id.Tenant != "42" || id.Provider != GitHub {
+	if e != nil || id.Tenant != "42" || id.Provider != GitHub || id.Repository != "owner/repo" {
 		t.Fatalf("github=%+v %v", id, e)
 	}
 	crossHost = true

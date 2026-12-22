@@ -538,14 +538,14 @@ pub(super) fn valid_log(repo: &str, s: &str) -> bool {
     let Some((r, j)) = tail.split_once("/job/") else {
         return false;
     };
-    !r.is_empty()
-        && !j.is_empty()
-        && r.bytes().all(|b| b.is_ascii_digit())
-        && j.bytes().all(|b| b.is_ascii_digit())
-        && r.parse::<u64>().ok().is_some_and(|x| x > 0)
-        && j.parse::<u64>().ok().is_some_and(|x| x > 0)
+    r.parse::<u64>()
+        .ok()
+        .is_some_and(|x| x > 0 && x.to_string() == r)
+        && j.parse::<u64>()
+            .ok()
+            .is_some_and(|x| x > 0 && x.to_string() == j)
 }
-fn plan_entry(v: &Value, repo: &str) -> Option<Value> {
+fn plan_entry(v: &Value, repo: &str, shadow: bool) -> Option<Value> {
     let job = key(field(v, "job")?)?;
     let name = field(v, "name")?;
     let k = key(field(v, "key")?)?;
@@ -560,13 +560,27 @@ fn plan_entry(v: &Value, repo: &str) -> Option<Value> {
         .get("log")
         .and_then(Value::as_str)
         .filter(|s| valid_log(repo, s));
+    let reused = super::reused(v.get("reused")).ok()?;
+    if reused.as_ref().is_some_and(|refs| {
+        commands
+            .as_array()
+            .is_none_or(|items| items.len() < refs.len())
+            || log.is_none()
+            || !would_skip
+            || field(v, "reason") != Some("proved")
+            || !(decision == "skip" && !shadow || decision == "run" && shadow)
+    }) {
+        return None;
+    }
     // Old planner runner_class values described the execution platform.
     // Only a class derived from the actual declaration can price an omission.
     let declared = field(v, "declared_runner_class")
         .filter(|s| super::price::info(s, Some("private")).is_some());
-    Some(
-        json!({"job":job,"name":name,"key":k,"decision":decision,"would_skip":would_skip,"reason":why,"log":log,"commands":commands,"declared_runner_class":declared}),
-    )
+    let mut entry = json!({"job":job,"name":name,"key":k,"decision":decision,"would_skip":would_skip,"reason":why,"log":log,"commands":commands,"declared_runner_class":declared});
+    if let Some(reused) = reused {
+        entry["reused"] = json!(reused);
+    }
+    Some(entry)
 }
 
 #[derive(Default)]
@@ -809,7 +823,7 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
                         e.malformed = true;
                     }
                     for item in entries {
-                        if let Some(x) = plan_entry(item, repo) {
+                        if let Some(x) = plan_entry(item, repo, mode) {
                             e.plan.push(x)
                         } else {
                             e.malformed = true
@@ -2492,6 +2506,73 @@ mod tests {
         assert_eq!(e.plan[0]["reason"], "changed input");
         assert!(e.plan[0]["log"].is_null());
     }
+    #[test]
+    fn planner_reuse_keeps_only_valid_omission_or_shadow_evidence() {
+        let base = json!({"job":"test","name":"Test","key":"job-1",
+            "decision":"skip","would_skip":true,"reason":"proved",
+            "log":"https://github.com/example/project/actions/runs/12/job/34",
+            "commands":[{"key":"first","ms":20},{"key":"second","ms":30}],
+            "reused":["9/1","9/1"]});
+        let parsed = plan_entry(&base, "example/project", false).unwrap();
+        assert_eq!(parsed["reused"], json!(["9/1", "9/1"]));
+        assert_eq!(parsed["commands"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["log"], base["log"]);
+        let mut partial = base.clone();
+        partial["reused"] = json!(["9/1"]);
+        assert!(plan_entry(&partial, "example/project", false).is_some());
+        let mut excess = base.clone();
+        excess["reused"] = json!(["9/1", "9/1", "9/1"]);
+        assert!(plan_entry(&excess, "example/project", false).is_none());
+        for commands in [Value::Null, json!([])] {
+            let mut missing = base.clone();
+            missing["commands"] = commands;
+            assert!(plan_entry(&missing, "example/project", false).is_none());
+        }
+        let mut missing = base.clone();
+        missing.as_object_mut().unwrap().remove("commands");
+        assert!(plan_entry(&missing, "example/project", false).is_none());
+        let mut shadow = base.clone();
+        shadow["decision"] = json!("run");
+        assert!(plan_entry(&shadow, "example/project", true).is_some());
+        assert!(plan_entry(&shadow, "example/project", false).is_none());
+        for reused in [
+            json!([]),
+            json!(["01/1"]),
+            json!(["9/1", "0/1"]),
+            json!(null),
+        ] {
+            let mut bad = base.clone();
+            bad["reused"] = reused;
+            assert!(plan_entry(&bad, "example/project", false).is_none());
+        }
+        for log in [
+            "https://evil.example/actions/runs/12/job/34",
+            "https://github.com/example/project/actions/runs/12/job/34?x=1",
+            "https://github.com/example/project/actions/runs/012/job/34",
+        ] {
+            let mut bad = base.clone();
+            bad["log"] = json!(log);
+            assert!(plan_entry(&bad, "example/project", false).is_none());
+        }
+        let mut run = base.clone();
+        run["decision"] = json!("run");
+        run["would_skip"] = json!(false);
+        assert!(plan_entry(&run, "example/project", false).is_none());
+        run.as_object_mut().unwrap().remove("reused");
+        run.as_object_mut().unwrap().remove("commands");
+        run["reason"] = json!("changed input");
+        run["log"] = Value::Null;
+        let text = format!(
+            "stoop: ci-plan-v1 {}\n",
+            json!({"what_if":false,"entries":[base, run]})
+        );
+        let evidence = parse_log(text.as_bytes(), "example/project");
+        assert!(!evidence.malformed);
+        assert_eq!(evidence.plan.len(), 2);
+        assert_eq!(evidence.plan[0]["reused"], json!(["9/1", "9/1"]));
+        assert!(evidence.plan[1].get("reused").is_none());
+    }
+
     #[test]
     fn planner_prices_accept_only_an_allowlisted_declared_class() {
         let mut entry = json!({"job":"unit","name":"Unit","key":"job-1","decision":"skip",

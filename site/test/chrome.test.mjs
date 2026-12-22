@@ -4,9 +4,99 @@ import { chmod, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { launchChrome, newTarget, waitFor } from "./support/chrome.mjs";
+import { ensureBuilt, SITE_DIR } from "./support/build.mjs";
+import { launchChrome, newTarget, serveSite, waitFor } from "./support/chrome.mjs";
 
 const shellQuote = (text) => `'${text.replaceAll("'", "'\\''")}'`;
+
+// Where the letters of a header stand, from its rendered pixels at four to one: the top and the foot
+// of the wordmark's first o, which has neither ascender nor descender, and of the capital that
+// begins each word beside it. A row counts when it holds a pixel at least half as far from the
+// background as the box's strongest, so the edge is the letter's own and not its antialiasing.
+async function letters(cdp, words) {
+  const boxes = await cdp.evaluate(`document.fonts.ready.then(() => {
+    const header = document.querySelector(".bar, .rail"), svg = header.querySelector(".lockup svg").getBoundingClientRect();
+    // The o runs from x 197 to 247 in a drawing 149 high that starts at x 14.
+    const x = (at) => svg.left + (at - 14) * svg.height / 149;
+    return [{ left: x(197), right: x(247), top: svg.top, bottom: svg.bottom }, ...${JSON.stringify(words)}.map((word) => {
+      const walk = document.createTreeWalker(header, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walk.nextNode())) {
+        if (node.data.trim() !== word) continue;
+        const range = document.createRange(), start = node.data.indexOf(word);
+        range.setStart(node, start);
+        range.setEnd(node, start + 1);
+        const { left, right, top, bottom, width } = range.getBoundingClientRect();
+        if (width) return { left, right, top, bottom };
+      }
+      throw new Error("no " + word + " in the header");
+    })];
+  })`);
+  const { data } = await cdp.send("Page.captureScreenshot", { format: "png" });
+  return cdp.evaluate(`(async () => {
+    const image = new Image();
+    image.src = "data:image/png;base64,${data}";
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = image.width; canvas.height = image.height;
+    const paint = canvas.getContext("2d", { willReadFrequently: true });
+    paint.drawImage(image, 0, 0);
+    const scale = image.width / innerWidth;
+    return ${JSON.stringify(boxes)}.map((b) => {
+      const x = Math.round(b.left * scale), y = Math.round(b.top * scale), w = Math.round((b.right - b.left) * scale), h = Math.round((b.bottom - b.top) * scale);
+      const { data } = paint.getImageData(x, y, w, h);
+      const far = (i) => Math.abs(data[i] - data[0]) + Math.abs(data[i + 1] - data[1]) + Math.abs(data[i + 2] - data[2]);
+      const rows = Array.from({ length: h }, (_, r) => { let most = 0; for (let c = 0; c < w; c++) most = Math.max(most, far((r * w + c) * 4)); return most; });
+      const inked = Math.max(...rows) / 2;
+      return { top: (y + rows.findIndex((v) => v >= inked)) / scale, foot: (y + rows.findLastIndex((v) => v >= inked) + 1) / scale };
+    });
+  })()`);
+}
+
+test("the words of every header stand on the wordmark's line, their capitals as tall as its letters", async () => {
+  ensureBuilt();
+  const chrome = await launchChrome();
+  const site = await serveSite(SITE_DIR);
+  try {
+    const nav = ["How it works", "Totals", "CI", "Docs", "Roadmap", "GitHub", "Theme: System"];
+    for (const [path, width, theme, words] of [
+      ["index.html", 1440, "light", nav], ["index.html", 1440, "dark", nav], ["index.html", 1100, "light", nav],
+      ["index.html", 390, "light", ["Menu"]], ["docs/ci.html", 390, "light", ["CI recipes"]], ["docs/ci.html", 820, "dark", ["CI recipes"]],
+    ]) {
+      const cdp = await newTarget(chrome);
+      await cdp.send("Page.enable");
+      await cdp.intercept("https://metrics.stoop.build/*", () => null);
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width, height: 160, deviceScaleFactor: 4, mobile: width < 600 });
+      await cdp.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
+      const loaded = cdp.nextEvent("Page.loadEventFired");
+      await cdp.send("Page.navigate", { url: `${site.origin}/${path}` });
+      await loaded;
+      const apart = async () => {
+        const [mark, ...beside] = await letters(cdp, words);
+        return beside.map((l, i) => ({ word: words[i], top: Math.abs(l.top - mark.top), foot: Math.abs(l.foot - mark.foot) }));
+      };
+      for (const { word, top, foot } of await apart()) {
+        assert.ok(foot <= 0.75, `${word} on ${path} at ${width}px, ${theme}: its foot is ${foot}px off the wordmark's`);
+        assert.ok(top <= 1, `${word} on ${path} at ${width}px, ${theme}: its top is ${top}px off the wordmark's`);
+      }
+      // The measurement can fail: centred by its box alone, the lockup drops its letters about 5px.
+      await cdp.evaluate(`document.querySelector(".bar .lockup, .rail .lockup").style.translate = "none"`);
+      for (const { word, foot } of await apart()) assert.ok(foot > 4, `${word} on ${path}: ${foot}px off once the lift is gone`);
+      cdp.close();
+    }
+    // In the wide docs layout the lockup stands alone over the chapters, so it is not moved.
+    const cdp = await newTarget(chrome);
+    await cdp.send("Page.enable");
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    const loaded = cdp.nextEvent("Page.loadEventFired");
+    await cdp.send("Page.navigate", { url: `${site.origin}/docs/ci.html` });
+    await loaded;
+    assert.equal(await cdp.evaluate(`getComputedStyle(document.querySelector(".rail .lockup")).translate`), "none");
+  } finally {
+    await site.close();
+    await chrome.close();
+  }
+});
 
 test("a finished report test retires its pages, even with a disconnected client", async () => {
   const chrome = await launchChrome();

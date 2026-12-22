@@ -296,7 +296,9 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
                 .into_iter()
                 .map(|record| wire::Candidate {
                     pr_checkout: None,
+                    recorded_checkout: None,
                     producers: Vec::new(),
+                    reuses: Vec::new(),
                     pass: wire::Pass {
                         signature: record.envelope.signature.clone(),
                         proof_hash: record.envelope.proof_hash.clone(),
@@ -728,6 +730,7 @@ fn pass_reused_across_workspaces_and_byte_change_runs() {
                 key: published.key.clone(),
                 signature: published.signature.clone(),
                 proof_hash: published.proof_hash.clone(),
+                replay: false,
             }]
         );
         assert!(!state.find_probes.is_empty());

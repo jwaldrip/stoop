@@ -9,6 +9,14 @@
   const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   const THIN = "\u2009";
   const count = new Intl.NumberFormat("en-US");
+  // Electricity, emissions and driving are estimates from net hours and three published averages,
+  // never a meter reading. The first two are the ones the run reports use: a 2-vCPU Linux runner at
+  // half load, 2 x (0.78 + 0.5 x (3.76 - 0.78)) x 1.185 = 5.38 W with data center overhead, and the
+  // world's 2025 grid, 458.29 g CO2e per kWh. The third is the US EPA's average passenger vehicle,
+  // about 400 g of CO2 a mile. The page names the sources under "How the totals are counted".
+  const RUNNER_W = 5.4;
+  const GRID_G = 460;
+  const CAR_G = 400;
 
   // Bound both the response and body read. A stalled collector cannot stop future refreshes.
   async function read(origin, path) {
@@ -42,7 +50,8 @@
     const day = new Date(`${v}T00:00:00Z`);
     return Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === v;
   };
-  const counters = (m) => isObject(m) && COUNTERS.every((k) => whole(m[k])) && Number.isSafeInteger(m.net_saved_ms)
+  // The headline is the net and names the overhead taken off it, so the three have to agree.
+  const counters = (m) => isObject(m) && COUNTERS.every((k) => whole(m[k])) && m.net_saved_ms === m.saved_ms - m.overhead_ms
     && m.skipped <= m.checks && m.skipped_unknown <= m.skipped;
   // Timings cover only the jobs that timed every check. An older collector sends none; a group
   // that is sent must fit inside its period, and with no jobs it holds nothing.
@@ -86,23 +95,26 @@
   };
 
   // ---- Formatting. A number is rounded down to the precision it is shown at, so none is overstated.
-  function duration(ms) {
+  // Stoop's own time is a cost, so it rounds up instead.
+  function duration(ms, up = false) {
+    const cut = up ? Math.ceil : Math.floor;
     if (ms > 0 && ms < 1000) return `${ms}${THIN}ms`;
-    if (ms < 60_000) return `${Math.floor(ms / 1000)}${THIN}s`;
-    if (ms < 3_600_000) return `${Math.floor(ms / 60_000)}${THIN}min`;
-    const tenths = Math.floor(ms / 360_000);
+    if (ms < 60_000) return `${cut(ms / 1000)}${THIN}s`;
+    if (ms < 3_600_000) return `${cut(ms / 60_000)}${THIN}min`;
+    const tenths = cut(ms / 360_000);
     if (tenths < 1000) return `${Math.floor(tenths / 10)}.${tenths % 10}${THIN}h`;
-    return `${count.format(Math.floor(ms / 3_600_000))}${THIN}h`;
+    return `${count.format(cut(ms / 3_600_000))}${THIN}h`;
   }
   const many = (n, word) => `${count.format(n)} ${word}${n === 1 ? "" : "s"}`;
+  const figures = (v, digits) => new Intl.NumberFormat("en-US", { maximumSignificantDigits: digits }).format(v);
   // Saved as a share of Full, in tenths of a percent, from the same jobs' sums. Ran never
   // exceeds Full, so the share runs from 0 to 1000. It rounds down, so a saving is never
   // overstated, and BigInt keeps 1000 times a large sum exact.
   const share = (k) => (1000n * BigInt(k.baseline_ms - k.work_ms)) / BigInt(k.baseline_ms);
   const tenths = (x) => `${x / 10n}.${x % 10n}`;
-  // A headline's width in em, from the widest digit, the point and the percent sign. The style
-  // shrinks a long one to fit its column.
-  const fit = (text) => [...text].reduce((em, c) => em + (c >= "0" && c <= "9" ? 0.62 : 0.24), 0.5).toFixed(2);
+  // A headline's width in em, from the widest digit, the comma or point, and its smaller unit. The
+  // style shrinks a long one to fit its column.
+  const fit = (number, unit) => [...number].reduce((em, c) => em + (c >= "0" && c <= "9" ? 0.62 : 0.24), 0.2 + unit.length * 0.3).toFixed(2);
   // A bar's width for `parts` thousandths of Full. A positive figure always leaves a sliver, so a
   // small one is still drawn.
   const width = (parts, ms) => `${ms > 0 ? Math.max(0.6, parts / 10) : 0}%`;
@@ -126,16 +138,68 @@
   }
   const state = (text) => el("p", { class: "live-state" }, text);
   const asOf = (body) => el("p", { class: "asof" }, `As of ${moment(body.as_of)}.`);
+  const staleSince = (body) => el("p", { class: "asof stale" }, `Refresh failed. The totals below are stale; last successful count was ${moment(body.as_of)}.`);
 
   // A period with no counted jobs has nothing to show.
   const quiet = (w) => w.jobs === 0;
 
   const LABEL = { last_30_days: "Last 30 days", since_launch: "Since launch" };
+  const OVER = { last_30_days: "in the last 30 days", since_launch: "since launch" };
 
-  // Full against Ran, from the jobs that reported both: the share of Full saved, then the three
-  // figures on one zero and one scale, so Saved sits under the part of Full that Ran left. The
-  // lead's data-compare names what it shows. Without such jobs, or with no command work in them,
-  // it says why, and no other figure stands in for the share.
+  // The headline: net time saved over every counted job, which is what a README badge shows for one
+  // repository. A period that saved nothing says so, and by how much Stoop's own time outran it.
+  function headline(name, w) {
+    const net = w.net_saved_ms;
+    const across = `Across ${many(w.jobs, "job")}`;
+    const said = [];
+    let figure;
+    if (net > 0) {
+      const [number, unit] = duration(net).split(THIN);
+      figure = el("p", { class: "fig", style: `--fit:${fit(number, unit)}` }, number, el("span", { class: "unit" }, THIN + unit));
+      said.push(w.overhead_ms > 0 ? `${across}, after taking off ${duration(w.overhead_ms, true)} of Stoop's own overhead.` : `${across}, with no Stoop overhead recorded.`);
+    } else {
+      figure = el("p", { class: "fig none" }, "No net saving");
+      if (net < 0) said.push(`${across}, Stoop's overhead exceeded the time saved by ${duration(-net, true)}.`);
+      else said.push(w.saved_ms > 0 ? `${across}, Stoop's overhead used all ${duration(w.saved_ms)} saved by stooped checks.` : `${across}, no checks saved time.`);
+    }
+    if (w.skipped_unknown > 0) said.push(`${many(w.skipped_unknown, "stooped check")} had no recorded time and ${w.skipped_unknown === 1 ? "counts" : "count"} as no saving.`);
+    return el("div", { class: "net" },
+      figure,
+      el("p", { class: "of" }, net > 0 ? `net CI time saved ${OVER[name]}` : OVER[name]),
+      el("p", { class: "why" }, `${said.join(" ")} `, el("span", { class: "nobr" }, `${span(w)}.`)));
+  }
+
+  // What that net time comes to, each figure worked from the one before it. Results take two
+  // significant figures after "about", as in the run reports, and one too small to show reads as
+  // under the least shown, never as zero. The working beside each shows a digit or two more. With
+  // no net saving there is nothing to convert, so nothing is estimated.
+  function estimates(net) {
+    if (net <= 0) return el("p", { class: "sum none" }, "No electricity, emissions or driving estimate: this period has no net saving to convert.");
+    const hours = net / 3_600_000;
+    const kwh = (hours * RUNNER_W) / 1000;
+    const grams = kwh * GRID_G;
+    const miles = grams / CAR_G;
+    const about = (v, least, unit) => (v < least ? ["under", `${least}${THIN}${unit}`] : ["about", `${figures(v, 2)}${THIN}${unit}`]);
+    const kilos = (digits) => Number(grams.toPrecision(digits)) >= 1000;
+    const co2 = () => ["CO", el("sub", null, "2")];
+    const row = (label, [word, ...figure], ...how) => el("div", null,
+      el("dt", null, label),
+      el("dd", null, el("span", { class: "res" }, el("i", null, word), " ", ...figure), el("span", { class: "how" }, ...how)));
+    return el("div", { class: "sum" },
+      el("p", { class: "est" }, "Estimated from that time, not metered"),
+      el("dl", null,
+        row("Electricity", about(kwh, 0.0001, "kWh"),
+          `${hours < 1000 ? figures(hours, 4) : count.format(Math.floor(hours))} h × ${RUNNER_W} W ÷ 1,000`),
+        row("Emissions avoided", [...(kilos(2) ? about(grams / 1000, 0, "kg") : about(grams, 0.01, "g")), " ", ...co2(), "e"],
+          `${figures(kwh, 3)} kWh × ${GRID_G} g `, ...co2(), "e per kWh"),
+        row("Same as driving a typical car", about(miles, 0.01, figures(miles, 2) === "1" ? "mile" : "miles"),
+          `${kilos(3) ? `${figures(grams / 1000, 3)} kg` : `${figures(grams, 3)} g`} ÷ EPA's ${CAR_G} g `, ...co2(), " a mile")));
+  }
+
+  // Full against Ran, from the jobs that reported both: the share of Full that never ran, then one
+  // line as long as Full, with Ran from its start and Saved from its end. The block's data-compare
+  // names what it shows. Without such jobs, or with no command work in them, it says why, and no
+  // other figure stands in for the share.
   function compare(w) {
     const k = w.work;
     const unmeasured = (kind, text) => ({ kind, parts: [el("p", { class: "live-state unmeasured" }, text)] });
@@ -144,41 +208,36 @@
     if (k.jobs === 0) return unmeasured("none", `Full and Ran timings are not available for this period: ${covered} had complete timings.`);
     if (k.baseline_ms === 0) return unmeasured("zero", `There is no command work to compare for this period: the ${covered} with complete timings recorded none.`);
     const x = share(k);
-    const number = tenths(x);
-    const row = (name, label, ms, parts) => el("div", { class: name },
-      el("dt", null, label),
-      el("dd", null,
-        el("span", { class: "track", "aria-hidden": "true" }, el("span", { class: "fill", style: `width:${width(parts, ms)}` })),
-        el("span", { class: "v" }, duration(ms))));
+    const saved = k.baseline_ms - k.work_ms;
+    const fill = (name, parts, ms) => el("span", { class: `fill ${name}`, style: `width:${width(parts, ms)}` });
+    const row = (name, label, ms) => el("div", { class: name }, el("dt", null, label), el("dd", null, duration(ms)));
     return {
       kind: "ready",
       parts: [
-        el("p", { class: "rate", style: `--fit:${fit(number)}` }, number, el("span", { class: "pct" }, "%")),
-        el("p", { class: "rate-of" }, `Saved, as a share of Full, across ${covered} with complete timings.`),
-        el("dl", { class: "pair" },
-          row("full", "Full", k.baseline_ms, 1000),
-          row("stooped", "Ran", k.work_ms, Number(1000n - x)),
-          row("saved", "Saved", k.baseline_ms - k.work_ms, Number(x))),
+        el("p", { class: "rate" }, tenths(x), el("span", { class: "pct" }, "%")),
+        el("p", { class: "rate-of" }, `of command work never ran, in the ${covered} with complete timings. Stoop's own time is on neither side.`),
+        el("div", { class: "pair", style: `--saved:${width(Number(x), saved)}` },
+          el("dl", null, row("full", "Full", k.baseline_ms), row("ran", "Ran", k.work_ms), row("saved", "Saved", saved)),
+          el("div", { class: "track", "aria-hidden": "true" }, fill("ran", Number(1000n - x), k.work_ms), fill("saved", Number(x), saved))),
       ],
     };
   }
 
-  // One period: Full against Ran, the counts of checks, then the ledger of what the checks read.
+  // One period: the net time saved and what it comes to, the measured work, then the counts.
   function view(name, w) {
     if (quiet(w)) {
       return el("div", { class: "view", "data-period": name },
         state(name === "last_30_days" ? `No jobs counted in the last 30 days, ${span(w)}.` : `No jobs counted since launch, ${span(w)}.`));
     }
-    const ran = w.checks - w.skipped;
-    const row = (label, value, why) => el("div", null, el("dt", null, label), el("dd", null, value), why ? el("p", { class: "why" }, why) : null);
+    const row = (label, value, why) => el("div", null, el("dt", null, label), el("dd", null, value), el("dd", { class: "why" }, why));
     const ledger = el("dl", { class: "ledger" },
+      row("Checks", count.format(w.checks), `${count.format(w.skipped)} stooped and ${count.format(w.checks - w.skipped)} ran.`),
       name === "last_30_days" ? row("Repositories", count.format(w.projects), "That reported during these days, including their first day.") : null,
       row("Inputs checked", count.format(w.inputs_checked), "Stoop checks recorded inputs before reusing a result."),
       row("Longest unchanged", duration(w.longest_unchanged_s * 1000), "The age of the oldest result Stoop reused."));
     const { kind, parts } = compare(w);
-    const lead = el("div", { class: "lead", "data-compare": kind }, ...parts,
-      el("p", { class: "counts" }, `${many(w.checks, "check")} in ${many(w.jobs, "job")}: ${count.format(w.skipped)} stooped and ${count.format(ran)} ran, ${span(w)}.`));
-    return el("div", { class: "view", "data-period": name }, lead, ledger);
+    return el("div", { class: "view", "data-period": name },
+      headline(name, w), estimates(w.net_saved_ms), el("div", { class: "work", "data-compare": kind }, ...parts), ledger);
   }
 
   // Since-launch totals can miss days that expired before they were counted. Say so, and from
@@ -203,8 +262,9 @@
     }
   }
 
-  // Keep the period controls in place across refreshes, including keyboard focus.
-  function ready(region, body, selected, choose) {
+  // Keep the period controls in place across refreshes, including keyboard focus. When the numbers
+  // were counted, or that they are stale, stands beside the controls, before any of them.
+  function ready(region, body, selected, choose, stale = false) {
     let controls = region.querySelector(".periods");
     if (!controls) {
       const buttons = Object.keys(LABEL).map((name) => el("button", { type: "button", "data-period": name }, LABEL[name]));
@@ -213,14 +273,14 @@
       region.replaceChildren(controls);
     }
     for (const node of [...region.children]) if (node !== controls) node.remove();
+    region.append(stale ? staleSince(body) : asOf(body));
     for (const name of Object.keys(LABEL)) {
       const current = view(name, body[name]);
-      if (name === "since_launch") current.append(...[gaps(body.since_launch)].filter(Boolean));
+      if (name === "since_launch") current.prepend(...[gaps(body.since_launch)].filter(Boolean));
       current.hidden = name !== selected;
       region.append(current);
     }
     for (const button of controls.children) button.setAttribute("aria-pressed", String(button.dataset.period === selected));
-    region.append(asOf(body));
   }
 
   // The line under the hero names the 30-day skips, only once they have been read.
@@ -310,8 +370,7 @@
         region.dataset.state = "unavailable";
         clearTick();
         if (lastGood) {
-          ready(region, lastGood, selected, choose);
-          region.append(state(`Refresh failed. The totals above are stale; last successful count was ${moment(lastGood.as_of)}.`));
+          ready(region, lastGood, selected, choose, true);
         } else {
           region.replaceChildren(state(trouble(answer)));
         }
@@ -335,9 +394,23 @@
     refresh();
   }
 
+  // Stoop's own README badge, with the report it opens. The image loads without credentials once the
+  // reader comes near it. The caption beside it links the same report, so nothing is lost without it.
+  function badge(slot, origin) {
+    const says = (text) => slot.replaceChildren(text);
+    if (!origin) { says("This copy of the site asks the collector for nothing, so it shows no badge."); return; }
+    const image = el("img", { alt: slot.dataset.alt, height: "20", loading: "lazy", crossorigin: "anonymous" });
+    image.addEventListener("error", () => says("The badge could not be loaded."), { once: true });
+    image.src = origin + slot.dataset.badge;
+    slot.replaceChildren(el("a", { href: slot.dataset.report }, image));
+  }
+
   function init() {
     const region = document.querySelector('[data-live="totals"]');
-    if (region) totals(region);
+    if (!region) return;
+    totals(region);
+    const slot = document.querySelector('[data-live="badge"]');
+    if (slot) badge(slot, region.dataset.collector);
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
   else init();

@@ -9,12 +9,14 @@
 // reports carried a baseline, their checks, saved and overhead time, and that baseline, each
 // within its period's own sums. They carry no work group, as the collector did before it summed
 // Full and Ran. The totals-work files add one by hand to the work group's contract: the timed
-// jobs that also reported Ran, their Full and their Ran, within the timed group. Only the
-// work group's Full and Ran are drawn. Every answer carries the collector's CORS header, so the
-// page reads them as it would read the real collector. Expected text is written out by hand, so a
-// formatting change shows up here. One test builds the offline copy, which names no collector. The Pages
-// workflow uploads whatever the site tests leave in _site, so the hooks build the published site
-// before and after the tests, and the last hook checks that it names the collector.
+// jobs that also reported Ran, their Full and their Ran, within the timed group. The headline is
+// the period's own net, over every job, and the estimates come from it alone. The share, Full, Ran
+// and Saved come from the work group alone. The timed group's net is never drawn. Every answer
+// carries the collector's CORS header, so the page reads them as it would read the real collector.
+// Expected text is written out by hand, so a formatting change shows up here. One test builds the
+// offline copy, which names no collector. The Pages workflow uploads whatever the site tests leave
+// in _site, so the hooks build the published site before and after the tests, and the last hook
+// checks that it names the collector.
 import { test, before, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -47,6 +49,13 @@ const bare = (status) => ({ status, headers: { "access-control-allow-origin": "*
 const totalsAnswer = (reply) => (request) => (request.url === `${COLLECTOR}/v1/totals` ? reply : null);
 // Leaves the totals request pending, so the page stays in its loading state.
 const held = (request) => (request.url === `${COLLECTOR}/v1/totals` ? undefined : null);
+// Stoop's own README badge: its address, the report it opens, and an image to answer it with.
+const BADGE = `${COLLECTOR}/b/w62jzlh2cyxatx6qmrkvehe5ap.svg`;
+const REPORT = "https://reports.stoop.build/jwaldrip/stoop";
+const IMAGE = {
+  status: 200, headers: { "content-type": "image/svg+xml", "access-control-allow-origin": "*", "cache-control": "no-store" },
+  body: `<svg xmlns="http://www.w3.org/2000/svg" width="180" height="20"><rect width="180" height="20"/></svg>`,
+};
 
 let chrome;
 let site;
@@ -63,8 +72,9 @@ after(async () => {
 });
 
 // Opens the home page with the collector answered by `answer`, and waits for the totals to settle
-// unless `settle` is false.
-async function openHome(answer, { scripts = true, settle = true, clock = false } = {}) {
+// unless `settle` is false. The badge loads once the page is scrolled near it, whenever that is, so
+// it is answered by `badge` and listed apart: `requests` holds everything else asked of the collector.
+async function openHome(answer, { scripts = true, settle = true, clock = false, badge = IMAGE } = {}) {
   const cdp = await newTarget(chrome);
   await cdp.send("Page.enable");
   await cdp.send("Runtime.enable");
@@ -100,12 +110,17 @@ async function openHome(answer, { scripts = true, settle = true, clock = false }
   })()` });
   if (!scripts) await cdp.send("Emulation.setScriptExecutionDisabled", { value: true });
   const problems = cdp.trackProblems();
-  const requests = await cdp.intercept(`${COLLECTOR}/*`, answer);
+  const requests = [], badges = [];
+  await cdp.intercept(`${COLLECTOR}/*`, (request) => {
+    const own = request.url === BADGE;
+    (own ? badges : requests).push(request);
+    return own ? badge : answer(request);
+  });
   const loaded = cdp.nextEvent("Page.loadEventFired");
   await cdp.send("Page.navigate", { url: `${site.origin}/index.html` });
   await loaded;
   const state = scripts && settle ? await settled(cdp, '[data-live="totals"]', ["loading"]) : null;
-  return { cdp, problems, requests, state };
+  return { cdp, problems, requests, badges, state };
 }
 
 // Resolves with the element's data-state once it is set and no longer one of `pending`.
@@ -121,50 +136,54 @@ const settled = (cdp, selector, pending) => cdp.evaluate(`new Promise((resolve, 
 
 // The visible text of an element, one line per block.
 const textOf = (cdp, selector) => cdp.evaluate(`document.querySelector(${JSON.stringify(selector)}).innerText.replace(/\\n+/g, "\\n").trim()`);
-// What one period shows: what its lead compares, the share of Full saved and what it is of, the
-// comparison rows as [label, value, bar width], why no share is shown, the counts of checks, and
-// the ledger rows as [label, value, why].
+// What one period shows: the net headline as [figure, what it is, how it was reached]; what that
+// time comes to as [label, figure, working], or why nothing is estimated; what the work block
+// compares, the share of Full that never ran and of which jobs, the named figures as [label, value]
+// and the bar's parts as [part, width], or why there is no share; and the counts as [label, value,
+// why].
 const period = (cdp, name) => cdp.evaluate(`(() => {
   const view = document.querySelector('[data-live="totals"] .view[data-period="${name}"]');
   if (!view) return null;
-  const pair = view.querySelector(".pair");
+  const text = (selector, from = view) => from.querySelector(selector)?.textContent ?? null;
+  const list = (selector, read) => { const found = [...view.querySelectorAll(selector)]; return found.length ? found.map(read) : null; };
   return {
     hidden: view.hidden,
-    compare: view.querySelector(".lead")?.dataset.compare ?? null,
-    rate: view.querySelector(".rate")?.textContent ?? null,
-    of: view.querySelector(".rate-of")?.textContent ?? null,
-    pair: pair ? [...pair.children].map((row) => [row.querySelector("dt").textContent, row.querySelector(".v").textContent, row.querySelector(".fill").style.width]) : null,
-    unmeasured: view.querySelector(".unmeasured")?.textContent ?? null,
-    counts: view.querySelector(".counts")?.textContent ?? null,
-    rows: [...view.querySelectorAll(".ledger > div")].map((row) => [row.querySelector("dt").textContent, row.querySelector("dd").textContent, row.querySelector(".why")?.textContent ?? ""]),
-    note: view.querySelector(".note")?.textContent ?? null,
-    state: view.querySelector(":scope > .live-state")?.textContent ?? null,
+    net: view.querySelector(".net") ? [text(".fig"), text(".of"), text(".net .why")] : null,
+    estimates: list(".sum dl > div", (row) => [text("dt", row), text(".res", row), text(".how", row)]) ?? text(".sum"),
+    compare: view.querySelector(".work")?.dataset.compare ?? null,
+    rate: text(".rate"),
+    of: text(".rate-of"),
+    pair: list(".pair dl > div", (row) => [text("dt", row), text("dd", row)]),
+    bar: list(".track .fill", (part) => [part.classList[1], part.style.width]),
+    unmeasured: text(".unmeasured"),
+    rows: list(".ledger > div", (row) => [text("dt", row), text("dd", row), text(".why", row)]) ?? [],
+    note: text(".note"),
+    state: text(":scope > .live-state"),
   };
 })()`);
-// Where one period's comparison sits once shown, from its rendered boxes: whether the three tracks
-// share one scale, whether Full spans its track, Ran's share of its track, how far Saved starts
-// from where Ran ends, whether labels, tracks and values stay apart and inside the lead, and
-// whether anything runs past a value's box or the page.
+// Where one period's comparison sits once shown, from its rendered boxes: whether the bracket under
+// Full's name spans the bar, Ran's share of the bar, how far Saved starts from where Ran ends,
+// whether Saved reaches the bar's end, whether each name starts under its own part (or, when the
+// part is too short for it, ends with it), whether the names stay apart and inside the block, and
+// whether the page still fits.
 const geometry = (cdp, name) => cdp.evaluate(`(() => {
   document.querySelector('button[data-period="${name}"]').click();
   const view = document.querySelector('[data-live="totals"] .view[data-period="${name}"]');
   const box = (node) => node.getBoundingClientRect();
-  const rows = [...view.querySelectorAll(".pair > div")].map((row) => ({
-    label: box(row.querySelector("dt")), track: box(row.querySelector(".track")), fill: box(row.querySelector(".fill")),
-    value: box(row.querySelector(".v")), clipped: row.querySelector(".v").scrollWidth > row.querySelector(".v").clientWidth,
-  }));
-  const [full, stooped, saved] = rows;
-  const lead = box(view.querySelector(".lead"));
   const near = (a, b) => Math.abs(a - b) <= 0.75;
+  const inked = (row) => { const r = document.createRange(); r.setStartBefore(row.querySelector("dt")); r.setEndAfter(row.querySelector("dd")); return box(r); };
+  const work = box(view.querySelector(".work")), track = box(view.querySelector(".track"));
+  const ran = box(view.querySelector(".fill.ran")), saved = box(view.querySelector(".fill.saved"));
+  const [full, ranName, savedName] = [...view.querySelectorAll(".pair dl > div")].map(inked);
+  const bracket = box(view.querySelector(".pair .full"));
   return {
-    oneScale: rows.every((r) => near(r.track.left, full.track.left) && near(r.track.right, full.track.right)),
-    fullSpans: near(full.fill.left, full.track.left) && near(full.fill.right, full.track.right),
-    stoopedShare: Math.round((stooped.fill.width / stooped.track.width) * 1000) / 1000,
-    savedFromRan: Math.round(saved.fill.left - stooped.fill.right),
-    savedToEnd: near(saved.fill.right, saved.track.right),
-    apart: rows.every((r) => r.label.right <= r.track.left + 0.5 && r.track.right <= r.value.left + 0.5),
-    inLead: rows.every((r) => r.label.left >= lead.left - 0.5 && r.value.right <= lead.right + 0.5),
-    clipped: rows.some((r) => r.clipped),
+    fullSpans: near(bracket.left, track.left) && near(bracket.right, track.right) && near(ran.left, track.left),
+    ranShare: Math.round((ran.width / track.width) * 1000) / 1000,
+    savedFromRan: Math.round(saved.left - ran.right),
+    savedToEnd: near(saved.right, track.right),
+    named: near(ranName.left, track.left) && (near(savedName.left, saved.left) || (savedName.width > saved.width - 1 && near(savedName.right, track.right))),
+    apart: (ranName.right < savedName.left - 4 || ranName.bottom <= savedName.top) && full.bottom <= track.top && ranName.top >= track.bottom && savedName.top >= track.bottom,
+    inBlock: [full, ranName, savedName].every((r) => r.left >= work.left - 0.5 && r.right <= work.right + 0.5),
     pageFits: document.documentElement.scrollWidth <= document.documentElement.clientWidth,
   };
 })()`);
@@ -188,22 +207,39 @@ test("the published build names https://metrics.stoop.build as its only collecto
   assert.match(html, /<div class="board" data-live="totals" data-collector="https:\/\/metrics\.stoop\.build">/);
 });
 
-test("the section says which jobs count and that they are self-reported, and offers no badge to embed", async () => {
+test("the section says which jobs count, that they are self-reported, and how each figure is reached, with its sources", async () => {
   const { cdp, problems } = await openHome(totalsAnswer(json(fixture("totals-populated.json"))));
   const intro = await textOf(cdp, "#totals .head");
   assert.match(intro, /participating GitHub Actions workflows/);
-  assert.match(intro, /Every accepted job counts toward the checks, including a repository's first day\./);
-  assert.match(intro, /Full estimates the command work if every check ran, from each skip's recorded time\. Ran measures the actual command work\./);
-  assert.match(intro, /A check that runs in full counts the same on both sides, so Saved is work that never ran\./);
-  assert.match(intro, /Jobs without complete timings are left out of the comparison\./);
-  assert.match(intro, /Runner setup, checkout and Stoop's own time are excluded/);
-  assert.match(intro, /GitHub verifies the sender, not the measurements/);
-  assert.doesNotMatch(intro, /\bnet\b|overhead|percentage|without Stoop|with Stoop/i, "one reading of the comparison");
-  assert.match(await textOf(cdp, "#totals .facts"), /STOOP_REPORT=off or DO_NOT_TRACK=1 stops reporting when set on the job and its reporter\./);
+  assert.match(intro, /Jobs report their own timings\./);
+  const facts = Object.fromEntries(await cdp.evaluate(`[...document.querySelectorAll("#totals .fact")].map((f) => [f.querySelector("h4").textContent, f.querySelector("p").textContent])`));
+  const net = facts["Net time saved"];
+  assert.match(net, /recorded runtime minus the time Stoop took to reuse it/);
+  assert.match(net, /deduct Stoop's overhead on commands that ran/);
+  assert.match(net, /Every accepted job counts, including a repository's first day\. README badges count the same way\./);
+  const work = facts["Full, Ran and Saved"];
+  assert.match(work, /recorded runtimes of commands that stooped/);
+  assert.match(work, /Ran measures the actual command work\. Saved is the difference\./);
+  assert.match(work, /excludes runner setup, checkout, Stoop's own time and jobs without complete timings/);
+  assert.doesNotMatch(work, /\bnet\b|overhead|percentage|without Stoop|with Stoop/i, "one reading of the comparison");
+  assert.match(facts["Who can report"], /GitHub verifies the sender, not the measurements/);
+  assert.match(facts["Reporting controls"], /STOOP_REPORT=off or DO_NOT_TRACK=1 stops reporting when set on the job and its reporter\./);
+  // The model behind the estimates, and where each average is published.
+  const energy = facts["Electricity and emissions"];
+  assert.match(energy, /^These are estimates, not meter readings\./);
+  assert.match(energy, /one 2-vCPU Linux runner at half load: 5\.4 W with data center overhead/);
+  assert.match(energy, /460 g CO2e, rounded from Ember's 2025 world average of 458\.29 g/);
+  assert.match(energy, /Actual power and emissions vary by runner, workload and location\./);
+  assert.match(facts["Miles in a typical car"], /The US EPA says the average passenger vehicle emits about 400 g of CO2 per mile from its tailpipe\./);
+  assert.deepEqual(await cdp.evaluate(`[...document.querySelectorAll("#totals .fact a[href^='https:']")].map((a) => a.href)`), [
+    "https://docs.github.com/en/actions/reference/runners/github-hosted-runners",
+    "https://www.cloudcarbonfootprint.org/docs/methodology/",
+    "https://ourworldindata.org/grapher/carbon-intensity-electricity",
+    "https://www.epa.gov/greenvehicles/greenhouse-gas-emissions-typical-passenger-vehicle#driving",
+  ]);
   const badges = await textOf(cdp, "#totals .badges");
   assert.match(badges, /A badge shows one repository's net time saved over the last 30 UTC days, its first day included\./);
   assert.match(badges, /A repository's CI can claim its unlisted address unless the repository or owner is denied\./);
-  assert.match(await textOf(cdp, "#totals .badges figcaption"), /not any project's numbers/);
   assert.equal(await cdp.evaluate(`document.querySelectorAll("main form, main input").length`), 0);
   assert.deepEqual(problems, []);
   cdp.close();
@@ -219,17 +255,27 @@ test("the totals use a plain GET on load, and every number shown comes from the 
   const names = Object.keys(request.headers).map((name) => name.toLowerCase());
   for (const name of ["authorization", "cookie", "content-type"]) assert.ok(!names.includes(name), `no ${name} header`);
   assert.deepEqual(names.filter((name) => name.startsWith("x-")), [], "no custom headers");
-  // Full less Ran over Full, from the work group alone: 700,000,000 of 2,000,000,000 is 35.0%.
-  // The timed group's net saving, 31.2% of its own baseline, is neither shown nor kept anywhere.
+  // The headline is the period's own net, 1,014,908,300 ms over all 1,248 jobs, and the estimates
+  // follow it: 281.919 h at 5.4 W is 1.522 kWh, at 460 g is 700.3 g, and over 400 g is 1.75 miles.
+  // The share is Full less Ran over Full, from the work group alone: 700,000,000 of 2,000,000,000
+  // is 35.0%. The timed group's net saving, 31.2% of its own baseline, is neither shown nor kept
+  // anywhere.
   assert.deepEqual(await period(cdp, "last_30_days"), {
     hidden: false,
+    net: [`281${T}h`, "net CI time saved in the last 30 days", `Across 1,248 jobs, after taking off 6.1${T}h of Stoop's own overhead. 214 stooped checks had no recorded time and count as no saving. 4 Nov 2026 to 3 Dec 2026, UTC.`],
+    estimates: [
+      ["Electricity", `about 1.5${T}kWh`, "281.9 h × 5.4 W ÷ 1,000"],
+      ["Emissions avoided", `about 700${T}g CO2e`, "1.52 kWh × 460 g CO2e per kWh"],
+      ["Same as driving a typical car", `about 1.8${T}miles`, "700 g ÷ EPA's 400 g CO2 a mile"],
+    ],
     compare: "ready",
     rate: "35.0%",
-    of: "Saved, as a share of Full, across 600 of 1,248 jobs with complete timings.",
-    pair: [["Full", `555${T}h`, "100%"], ["Ran", `361${T}h`, "65%"], ["Saved", `194${T}h`, "35%"]],
+    of: "of command work never ran, in the 600 of 1,248 jobs with complete timings. Stoop's own time is on neither side.",
+    pair: [["Full", `555${T}h`], ["Ran", `361${T}h`], ["Saved", `194${T}h`]],
+    bar: [["ran", "65%"], ["saved", "35%"]],
     unmeasured: null,
-    counts: "9,862 checks in 1,248 jobs: 7,377 stooped and 2,485 ran, 4 Nov 2026 to 3 Dec 2026, UTC.",
     rows: [
+      ["Checks", "9,862", "7,377 stooped and 2,485 ran."],
       ["Repositories", "7", "That reported during these days, including their first day."],
       ["Inputs checked", "2,391,550", "Stoop checks recorded inputs before reusing a result."],
       ["Longest unchanged", `66.0${T}h`, "The age of the oldest result Stoop reused."],
@@ -239,44 +285,54 @@ test("the totals use a plain GET on load, and every number shown comes from the 
   });
   assert.deepEqual(await period(cdp, "since_launch"), {
     hidden: true,
+    net: [`803${T}h`, "net CI time saved since launch", `Across 3,904 jobs, after taking off 18.5${T}h of Stoop's own overhead. 1,830 stooped checks had no recorded time and count as no saving. 1 Sep 2026 to 3 Dec 2026, UTC.`],
+    estimates: [
+      ["Electricity", `about 4.3${T}kWh`, "803.1 h × 5.4 W ÷ 1,000"],
+      ["Emissions avoided", `about 2${T}kg CO2e`, "4.34 kWh × 460 g CO2e per kWh"],
+      ["Same as driving a typical car", `about 5${T}miles`, "1.99 kg ÷ EPA's 400 g CO2 a mile"],
+    ],
     compare: "ready",
     rate: "32.9%",
-    of: "Saved, as a share of Full, across 1,350 of 3,904 jobs with complete timings.",
-    pair: [["Full", `1,000${T}h`, "100%"], ["Ran", `671${T}h`, "67.1%"], ["Saved", `329${T}h`, "32.9%"]],
+    of: "of command work never ran, in the 1,350 of 3,904 jobs with complete timings. Stoop's own time is on neither side.",
+    pair: [["Full", `1,000${T}h`], ["Ran", `671${T}h`], ["Saved", `329${T}h`]],
+    bar: [["ran", "67.1%"], ["saved", "32.9%"]],
     unmeasured: null,
-    counts: "30,417 checks in 3,904 jobs: 22,105 stooped and 8,312 ran, 1 Sep 2026 to 3 Dec 2026, UTC.",
     rows: [
+      ["Checks", "30,417", "22,105 stooped and 8,312 ran."],
       ["Inputs checked", "7,114,902", "Stoop checks recorded inputs before reusing a result."],
       ["Longest unchanged", `144${T}h`, "The age of the oldest result Stoop reused."],
     ],
     note: null,
     state: null,
   });
+  // When the totals were counted stands with the controls, before any of the numbers.
   const text = await textOf(cdp, '[data-live="totals"]');
-  assert.ok(text.endsWith("As of 3 Dec 2026, 18:20:05 UTC."), text);
+  assert.ok(text.startsWith(`Last 30 days\nSince launch\nAs of 3 Dec 2026, 18:20:05 UTC.\n281${T}h\n`), text);
   assert.doesNotMatch(text, /incomplete/);
-  // Both periods, the hidden one included, hold only Full, Ran and Saved: no net figure, no
-  // overhead and no minus sign.
+  // Neither period, the hidden one included, holds the timed group's own net or a minus sign.
   const all = await cdp.evaluate(`document.querySelector('[data-live="totals"]').textContent`);
-  assert.doesNotMatch(all, /31\.2|27\.7|\bnet\b|overhead|\u2212/i);
+  assert.doesNotMatch(all, /31\.2|27\.7|217 ?h|217\u2009h|\u2212/i);
   assert.equal(await textOf(cdp, '[data-live="tick"]'), "7,377 of 9,862 checks stooped across 1,248 jobs in the last 30 days. See the totals");
   assert.deepEqual(problems, []);
   cdp.close();
 });
 
-test("Full, Ran and Saved share one scale, and Saved sits under the part of Full that Ran left, wide and narrow", async () => {
+test("the bar is as long as Full, Saved takes up where Ran ends, and each is named under its own part, wide and narrow", async () => {
   const { cdp, problems } = await openHome(totalsAnswer(json(fixture("totals-work.json"))));
-  const expected = { oneScale: true, fullSpans: true, savedFromRan: 0, savedToEnd: true, apart: true, inLead: true, clipped: false, pageFits: true };
+  const expected = { fullSpans: true, savedFromRan: 0, savedToEnd: true, named: true, apart: true, inBlock: true, pageFits: true };
   for (const metrics of [WIDE, { width: 960, height: 900, deviceScaleFactor: 1, mobile: false }, NARROW]) {
     await cdp.send("Emulation.setDeviceMetricsOverride", metrics);
-    assert.deepEqual(await geometry(cdp, "last_30_days"), { ...expected, stoopedShare: 0.65 }, `30 days at ${metrics.width}px`);
-    assert.deepEqual(await geometry(cdp, "since_launch"), { ...expected, stoopedShare: 0.671 }, `since launch at ${metrics.width}px`);
+    assert.deepEqual(await geometry(cdp, "last_30_days"), { ...expected, ranShare: 0.65 }, `30 days at ${metrics.width}px`);
+    assert.deepEqual(await geometry(cdp, "since_launch"), { ...expected, ranShare: 0.671 }, `since launch at ${metrics.width}px`);
   }
-  // The measurement can fail: a Ran bar drawn shorter than its figure leaves a gap before Saved.
-  await cdp.evaluate(`document.querySelector('.view[data-period="since_launch"] .pair .stooped .fill').style.width = "50%"`);
+  // The measurement can fail: Ran drawn shorter than its figure leaves a gap before Saved, and a
+  // name pushed off its part is noticed.
+  await cdp.evaluate(`document.querySelector('.view[data-period="since_launch"] .fill.ran').style.width = "50%"`);
   const broken = await geometry(cdp, "since_launch");
-  assert.equal(broken.stoopedShare, 0.5);
+  assert.equal(broken.ranShare, 0.5);
   assert.notEqual(broken.savedFromRan, 0);
+  await cdp.evaluate(`document.querySelector('.view[data-period="since_launch"] .pair').style.setProperty("--saved", "80%")`);
+  assert.equal((await geometry(cdp, "since_launch")).named, false);
   assert.deepEqual(problems, []);
   cdp.close();
 });
@@ -309,38 +365,89 @@ test("since-launch totals with gaps are marked incomplete, with the day from whi
   assert.equal(last.state, "No jobs counted in the last 30 days, 4 Nov 2026 to 3 Dec 2026, UTC.");
   assert.deepEqual(last.rows, []);
   const since = await period(cdp, "since_launch");
-  assert.deepEqual([since.compare, since.rate, since.pair], ["missing", null, null], "no Full and Ran, so no share");
+  assert.deepEqual([since.compare, since.rate, since.pair, since.bar], ["missing", null, null, null], "no Full and Ran, so no share");
   assert.equal(since.unmeasured, "Full and Ran timings are not available for this period.");
-  assert.equal(since.counts, "60 checks in 10 jobs: 40 stooped and 20 ran, 1 Sep 2026 to 3 Dec 2026, UTC.");
-  assert.deepEqual(since.rows.map(([label, value]) => [label, value]), [["Inputs checked", "12,000"], ["Longest unchanged", `2.0${T}h`]]);
+  assert.deepEqual(since.net, [`1.0${T}h`, "net CI time saved since launch", `Across 10 jobs, after taking off 2${T}min of Stoop's own overhead. 1 Sep 2026 to 3 Dec 2026, UTC.`]);
+  assert.deepEqual(since.rows.map(([label, value]) => [label, value]), [["Checks", "60"], ["Inputs checked", "12,000"], ["Longest unchanged", `2.0${T}h`]]);
   assert.equal(since.note, "The since-launch totals are incomplete: 3 days could not be verified, and 56 days are still being recovered. Days from 30 Oct 2026 on are complete.");
+  // The warning comes before the numbers it is about.
+  assert.equal(await cdp.evaluate(`document.querySelector('.view[data-period="since_launch"]').firstElementChild.className`), "note");
+  assert.deepEqual([last.net, last.estimates], [null, null], "a period with no jobs has no headline and no estimate");
   assert.equal(await cdp.evaluate(`document.querySelector('[data-live="tick"]').hidden`), true, "no 30-day claim when the 30 days are quiet");
   assert.deepEqual(problems, []);
   cdp.close();
 });
 
-test("a net loss in the counters never shows as a minus sign, and developer counters stay hidden", async () => {
+const NO_ESTIMATE = "No electricity, emissions or driving estimate: this period has no net saving to convert.";
+
+test("a net loss says so and by how much, with nothing estimated from it and no minus sign, and developer counters stay hidden", async () => {
   // The negative timed response, whose 30-day net counters are below zero, with a work group in
-  // each period. Full and Ran never go below zero, so nothing on the page does. The developer
-  // counters are the ones the collector's read contract test produces; developer machines do not
-  // report, so the page shows none of them.
+  // each period. Full and Ran never go below zero, so a period can save command work and still
+  // lose time net. The developer counters are the ones the collector's read contract test produces;
+  // developer machines do not report, so the page shows none of them and adds none of them in.
   const body = JSON.parse(fixture("totals-timed-negative.json"));
   body.last_30_days.work = { jobs: 30, baseline_ms: 20_000_000, work_ms: 19_990_000 };
   body.since_launch.work = { jobs: 120, baseline_ms: 200_000_000, work_ms: 0 };
   body.last_30_days.developer = { checks: 3, skipped: 2, skipped_unknown: 0, saved_ms: 90_000, overhead_ms: 10_000, net_saved_ms: 80_000, largest_saved_ms: 90_000, longest_unchanged_s: 17, inputs_checked: 7 };
   const { cdp, problems, state } = await openHome(totalsAnswer(json(JSON.stringify(body))));
   assert.equal(state, "ready");
+  // Overhead of 2,064,500 ms against 1,190,000 ms saved is a loss of 874,500 ms. A loss rounds up.
   // 10 seconds of 20,000 is 0.05%, which rounds down to 0.0%, and Saved still draws a sliver.
   const last = await period(cdp, "last_30_days");
-  assert.deepEqual([last.rate, last.pair], ["0.0%", [["Full", `5.5${T}h`, "100%"], ["Ran", `5.5${T}h`, "100%"], ["Saved", `10${T}s`, "0.6%"]]]);
-  // Everything skipped: Ran is zero and draws nothing, and Saved is all of Full.
+  assert.deepEqual(last.net, ["No net saving", "in the last 30 days", `Across 58 jobs, Stoop's overhead exceeded the time saved by 15${T}min. 4 Nov 2026 to 3 Dec 2026, UTC.`]);
+  assert.equal(last.estimates, NO_ESTIMATE);
+  assert.deepEqual([last.rate, last.pair, last.bar], ["0.0%", [["Full", `5.5${T}h`], ["Ran", `5.5${T}h`], ["Saved", `10${T}s`]], [["ran", "100%"], ["saved", "0.6%"]]]);
+  // Since launch: 54,860,000 ms net. Everything skipped in the work group: Ran is zero and draws
+  // nothing, and Saved is all of Full.
   const since = await period(cdp, "since_launch");
-  assert.deepEqual([since.rate, since.pair], ["100.0%", [["Full", `55.5${T}h`, "100%"], ["Ran", `0${T}s`, "0%"], ["Saved", `55.5${T}h`, "100%"]]]);
+  assert.equal(since.net[0], `15.2${T}h`);
+  assert.deepEqual([since.rate, since.pair, since.bar], ["100.0%", [["Full", `55.5${T}h`], ["Ran", `0${T}s`], ["Saved", `55.5${T}h`]], [["ran", "0%"], ["saved", "100%"]]]);
   const all = await cdp.evaluate(`document.querySelector('[data-live="totals"]').textContent`);
   assert.doesNotMatch(all, /\u2212|-\d/, "no minus sign anywhere");
   assert.doesNotMatch(all, /developer/i);
   assert.deepEqual(problems, []);
   cdp.close();
+});
+
+test("the net headline counts every job, takes off all of Stoop's overhead, and says what is unknown", async () => {
+  const HOUR = 3_600_000;
+  const shown = async (change) => {
+    const body = JSON.parse(fixture("totals-populated.json"));
+    for (const w of [body.last_30_days, body.since_launch]) { change(w); w.net_saved_ms = w.saved_ms - w.overhead_ms; }
+    const { cdp, problems, state } = await openHome(totalsAnswer(json(JSON.stringify(body))));
+    assert.equal(state, "ready");
+    const [last, since] = [await period(cdp, "last_30_days"), await period(cdp, "since_launch")];
+    assert.deepEqual(problems, []);
+    cdp.close();
+    // One reading of the same counters in both periods.
+    assert.deepEqual([since.net[0], since.estimates], [last.net[0], last.estimates]);
+    assert.equal(last.net[2].split(" 4 Nov")[0], since.net[2].split(" 12 Nov")[0]);
+    return [last.net[0], last.net[2].replace(" 4 Nov 2026 to 3 Dec 2026, UTC.", ""), last.estimates];
+  };
+  const jobs = (w, n) => Object.assign(w, { jobs: n, jobs_skipping: 0 });
+
+  // What was saved is all taken back, and nothing was skipped: neither is a saving.
+  assert.deepEqual(await shown((w) => Object.assign(w, { saved_ms: 5 * 60_000, overhead_ms: 5 * 60_000 })), ["No net saving", `Across 933 jobs, Stoop's overhead used all 5${T}min saved by stooped checks.`, NO_ESTIMATE]);
+  assert.deepEqual(await shown((w) => { jobs(w, 1); Object.assign(w, { saved_ms: 0, overhead_ms: 0 }); }), ["No net saving", "Across 1 job, no checks saved time.", NO_ESTIMATE]);
+  // Skips with no recorded time are named, one or many, whether or not anything was saved.
+  assert.equal((await shown((w) => Object.assign(w, { saved_ms: 0, overhead_ms: 90_000, skipped_unknown: 1 })))[1], `Across 933 jobs, Stoop's overhead exceeded the time saved by 2${T}min. 1 stooped check had no recorded time and counts as no saving.`);
+  // The smallest saving still counts, and reads as under the least figure shown, never as zero.
+  assert.deepEqual(await shown((w) => Object.assign(w, { saved_ms: 1, overhead_ms: 0 })), [`1${T}ms`, "Across 933 jobs, with no Stoop overhead recorded.", [
+    ["Electricity", `under 0.0001${T}kWh`, "0.0000002778 h × 5.4 W ÷ 1,000"],
+    ["Emissions avoided", `under 0.01${T}g CO2e`, "0.0000000015 kWh × 460 g CO2e per kWh"],
+    ["Same as driving a typical car", `under 0.01${T}miles`, "0.00000069 g ÷ EPA's 400 g CO2 a mile"],
+  ]]);
+  // A mile is one mile: 400 g over 460 g per kWh is 0.8696 kWh, which 5.4 W takes 161.03 h to use.
+  assert.deepEqual((await shown((w) => Object.assign(w, { saved_ms: 579_710_145, overhead_ms: 0 })))[2], [
+    ["Electricity", `about 0.87${T}kWh`, "161 h × 5.4 W ÷ 1,000"],
+    ["Emissions avoided", `about 400${T}g CO2e`, "0.87 kWh × 460 g CO2e per kWh"],
+    ["Same as driving a typical car", `about 1${T}mile`, "400 g ÷ EPA's 400 g CO2 a mile"],
+  ]);
+  assert.deepEqual(await shown((w) => Object.assign(w, { saved_ms: 1_248_500 * HOUR, overhead_ms: 13_000 * HOUR })), [`1,235,500${T}h`, `Across 933 jobs, after taking off 13,000${T}h of Stoop's own overhead.`, [
+    ["Electricity", `about 6,700${T}kWh`, "1,235,500 h × 5.4 W ÷ 1,000"],
+    ["Emissions avoided", `about 3,100${T}kg CO2e`, "6,670 kWh × 460 g CO2e per kWh"],
+    ["Same as driving a typical car", `about 7,700${T}miles`, "3,070 kg ÷ EPA's 400 g CO2 a mile"],
+  ]]);
 });
 
 test("subsecond Full, Ran and Saved keep their milliseconds instead of reading as zero", async () => {
@@ -349,27 +456,34 @@ test("subsecond Full, Ran and Saved keep their milliseconds instead of reading a
   body.since_launch.work = { jobs: 1, baseline_ms: 1000, work_ms: 999 };
   const { cdp, problems } = await openHome(totalsAnswer(json(JSON.stringify(body))));
   const last = await period(cdp, "last_30_days");
-  assert.deepEqual([last.rate, last.pair], ["55.4%", [["Full", `999${T}ms`, "100%"], ["Ran", `445${T}ms`, "44.6%"], ["Saved", `554${T}ms`, "55.4%"]]]);
+  assert.deepEqual([last.rate, last.pair, last.bar], ["55.4%", [["Full", `999${T}ms`], ["Ran", `445${T}ms`], ["Saved", `554${T}ms`]], [["ran", "44.6%"], ["saved", "55.4%"]]]);
   const since = await period(cdp, "since_launch");
-  assert.deepEqual([since.rate, since.pair], ["0.1%", [["Full", `1${T}s`, "100%"], ["Ran", `999${T}ms`, "99.9%"], ["Saved", `1${T}ms`, "0.6%"]]]);
+  assert.deepEqual([since.rate, since.pair, since.bar], ["0.1%", [["Full", `1${T}s`], ["Ran", `999${T}ms`], ["Saved", `1${T}ms`]], [["ran", "99.9%"], ["saved", "0.6%"]]]);
   assert.deepEqual(problems, []);
   cdp.close();
 });
 
-test("an older collector's totals keep their counts, and show no share and no Full or Ran", async () => {
+test("an older collector's totals keep their net and counts, and show no share and no Full or Ran", async () => {
   // These totals predate timings. Their 74.8% of checks skipped must not stand in for a share of
   // time, so neither period shows a percentage or a bar.
   const { cdp, problems, state } = await openHome(totalsAnswer(json(fixture("totals-populated.json"))));
   assert.equal(state, "ready");
   assert.deepEqual(await period(cdp, "last_30_days"), {
     hidden: false,
+    net: [`219${T}h`, "net CI time saved in the last 30 days", `Across 933 jobs, after taking off 4.4${T}h of Stoop's own overhead. 4 Nov 2026 to 3 Dec 2026, UTC.`],
+    estimates: [
+      ["Electricity", `about 1.2${T}kWh`, "219.8 h × 5.4 W ÷ 1,000"],
+      ["Emissions avoided", `about 550${T}g CO2e`, "1.19 kWh × 460 g CO2e per kWh"],
+      ["Same as driving a typical car", `about 1.4${T}miles`, "546 g ÷ EPA's 400 g CO2 a mile"],
+    ],
     compare: "missing",
     rate: null,
     of: null,
     pair: null,
+    bar: null,
     unmeasured: "Full and Ran timings are not available for this period.",
-    counts: "7,419 checks in 933 jobs: 5,553 stooped and 1,866 ran, 4 Nov 2026 to 3 Dec 2026, UTC.",
     rows: [
+      ["Checks", "7,419", "5,553 stooped and 1,866 ran."],
       ["Repositories", "5", "That reported during these days, including their first day."],
       ["Inputs checked", "1,763,820", "Stoop checks recorded inputs before reusing a result."],
       ["Longest unchanged", `22.0${T}h`, "The age of the oldest result Stoop reused."],
@@ -378,29 +492,31 @@ test("an older collector's totals keep their counts, and show no share and no Fu
     state: null,
   });
   const since = await period(cdp, "since_launch");
-  assert.deepEqual([since.compare, since.rate, since.pair], ["missing", null, null]);
+  assert.deepEqual([since.compare, since.rate, since.pair, since.bar], ["missing", null, null, null]);
   assert.equal(since.unmeasured, "Full and Ran timings are not available for this period.");
-  assert.equal(since.counts, "7,419 checks in 933 jobs: 5,553 stooped and 1,866 ran, 12 Nov 2026 to 3 Dec 2026, UTC.");
-  assert.equal(since.rows.length, 2, "no repository count for since launch");
+  assert.equal(since.net[2], `Across 933 jobs, after taking off 4.4${T}h of Stoop's own overhead. 12 Nov 2026 to 3 Dec 2026, UTC.`);
+  assert.deepEqual(since.rows.map(([label]) => label), ["Checks", "Inputs checked", "Longest unchanged"], "no repository count for since launch");
   assert.doesNotMatch(await cdp.evaluate(`document.querySelector('[data-live="totals"]').textContent`), /%/, "no percentage in either period");
   assert.equal(await textOf(cdp, '[data-live="tick"]'), "5,553 of 7,419 checks stooped across 933 jobs in the last 30 days. See the totals");
   assert.deepEqual(problems, []);
   cdp.close();
 });
 
-test("timings without Full and Ran show no share, never the older net one, and no minus sign", async () => {
+test("timings without Full and Ran show no share, never the timed group's own net, and no minus sign", async () => {
   // The collector before the work group: its timed group holds a net saving after overhead, 31.2%
-  // and 27.7% of its baselines in one response and a net loss in the other. None of it is drawn.
-  for (const name of ["totals-timed.json", "totals-timed-negative.json"]) {
+  // and 27.7% of its baselines in one response and a net loss in the other. None of it is drawn:
+  // the headline is the period's net over every job, with or without timings.
+  for (const [name, nets] of [["totals-timed.json", [`281${T}h`, `803${T}h`]], ["totals-timed-negative.json", ["No net saving", `15.2${T}h`]]]) {
     const { cdp, problems, state } = await openHome(totalsAnswer(json(fixture(name))));
     assert.equal(state, "ready", name);
     for (const p of ["last_30_days", "since_launch"]) {
       const shown = await period(cdp, p);
-      assert.deepEqual([shown.compare, shown.rate, shown.of, shown.pair], ["missing", null, null, null], `${name} ${p}`);
+      assert.deepEqual([shown.compare, shown.rate, shown.of, shown.pair, shown.bar], ["missing", null, null, null, null], `${name} ${p}`);
       assert.equal(shown.unmeasured, "Full and Ran timings are not available for this period.", `${name} ${p}`);
+      assert.equal(shown.net[0], nets[p === "last_30_days" ? 0 : 1], `${name} ${p}`);
     }
     const all = await cdp.evaluate(`document.querySelector('[data-live="totals"]').textContent`);
-    assert.doesNotMatch(all, /%|\u2212|-\d|\bnet\b|overhead|extra|spent/i, name);
+    assert.doesNotMatch(all, /%|\u2212|-\d|217\u2009h|extra|spent/i, name);
     assert.deepEqual(problems, [], name);
     cdp.close();
   }
@@ -410,11 +526,12 @@ test("with no jobs reporting Full and Ran, or no command work in them, a period 
   const { cdp, problems, state } = await openHome(totalsAnswer(json(fixture("totals-work-zero.json"))));
   assert.equal(state, "ready");
   const last = await period(cdp, "last_30_days");
-  assert.deepEqual([last.compare, last.rate, last.of, last.pair], ["none", null, null, null]);
+  assert.deepEqual([last.compare, last.rate, last.of, last.pair, last.bar], ["none", null, null, null, null]);
   assert.equal(last.unmeasured, "Full and Ran timings are not available for this period: 0 of 1,248 jobs had complete timings.");
-  assert.equal(last.counts, "9,862 checks in 1,248 jobs: 7,377 stooped and 2,485 ran, 4 Nov 2026 to 3 Dec 2026, UTC.");
+  assert.deepEqual(last.rows[0], ["Checks", "9,862", "7,377 stooped and 2,485 ran."]);
+  assert.equal(last.net[0], `281${T}h`, "the net does not depend on complete timings");
   const since = await period(cdp, "since_launch");
-  assert.deepEqual([since.compare, since.rate, since.of, since.pair], ["zero", null, null, null]);
+  assert.deepEqual([since.compare, since.rate, since.of, since.pair, since.bar], ["zero", null, null, null, null]);
   assert.equal(since.unmeasured, "There is no command work to compare for this period: the 2 of 3,904 jobs with complete timings recorded none.");
   assert.doesNotMatch(await cdp.evaluate(`document.querySelector('[data-live="totals"]').textContent`), /%/, "no percentage in either period");
   assert.equal(await textOf(cdp, '[data-live="tick"]'), "7,377 of 9,862 checks stooped across 1,248 jobs in the last 30 days. See the totals");
@@ -435,15 +552,126 @@ test("with no jobs reporting Full and Ran, or no command work in them, a period 
   }
 });
 
-// Whether a period's headline stays inside its column, measured on its rendered text.
-const headlineFits = (cdp, name) => cdp.evaluate(`document.fonts.ready.then(() => {
+// Whether a figure of a period stays inside its column, measured on its rendered text.
+const figureFits = (cdp, name, figure, column) => cdp.evaluate(`document.fonts.ready.then(() => {
   document.querySelector('button[data-period="${name}"]').click();
   const view = document.querySelector('[data-live="totals"] .view[data-period="${name}"]');
   const range = document.createRange();
-  range.selectNodeContents(view.querySelector(".rate"));
-  const text = range.getBoundingClientRect(), column = view.querySelector(".lead").getBoundingClientRect();
+  range.selectNodeContents(view.querySelector("${figure}"));
+  const text = range.getBoundingClientRect(), column = view.querySelector("${column}").getBoundingClientRect();
   return text.width > 0 && text.left >= column.left - 0.5 && text.right <= column.right + 0.5;
 })`);
+// The words of the section that touch the falcon in the photograph behind them. Its own box, as
+// fractions of the 1536 by 1024 photograph, was measured from its pixels.
+const wordsOnFalcon = (cdp) => cdp.evaluate(`document.fonts.ready.then(() => {
+  const img = document.querySelector("#totals .sky img"), b = img.getBoundingClientRect();
+  const [px, py] = getComputedStyle(img).objectPosition.split(" ").map((v) => parseFloat(v) / 100);
+  const k = Math.max(b.width / 1536, b.height / 1024), w = 1536 * k, h = 1024 * k;
+  const left = b.left + (b.width - w) * px, top = b.top + (b.height - h) * py;
+  const bird = { left: left + 0.7565 * w, right: left + 0.8203 * w, top: top + 0.1816 * h, bottom: top + 0.2569 * h };
+  const hits = [];
+  const walk = document.createTreeWalker(document.querySelector("#totals .inner"), NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walk.nextNode())) {
+    if (!node.data.trim()) continue;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    for (const r of range.getClientRects()) if (r.width > 1 && r.left < bird.right && r.right > bird.left && r.top < bird.bottom && r.bottom > bird.top) hits.push(node.data.trim());
+  }
+  return { inView: bird.left >= 0 && bird.right <= innerWidth, hits };
+})`);
+
+// Pairs of the totals' words drawn over one another, from their rendered boxes. The headline is
+// taken by its line, since its face's own box is far taller than its figures.
+const wordsOverWords = (cdp) => cdp.evaluate(`document.fonts.ready.then(() => {
+  const boxes = [], hits = [];
+  const walk = document.createTreeWalker(document.querySelector('[data-live="totals"]'), NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walk.nextNode())) {
+    if (!node.data.trim()) continue;
+    const line = node.parentElement.closest(".fig");
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    for (const r of line ? [line.getBoundingClientRect()] : range.getClientRects()) if (r.width > 1) boxes.push([node.data.trim(), r, line]);
+  }
+  for (const [i, [a, p, first]] of boxes.entries()) for (const [b, q, second] of boxes.slice(i + 1)) {
+    if (first && first === second) continue;
+    const wide = Math.min(p.right, q.right) - Math.max(p.left, q.left), high = Math.min(p.bottom, q.bottom) - Math.max(p.top, q.top);
+    if (wide > 1 && high > Math.min(p.height, q.height) * 0.45) hits.push(a + " over " + b);
+  }
+  return hits;
+})`);
+
+test("no words of the totals cross each other or the page's edge at any width, however long the figures grow", async () => {
+  const long = JSON.parse(fixture("totals-work.json"));
+  Object.assign(long.last_30_days, { jobs: 98_765_432, checks: 987_654_321, skipped: 876_543_210, skipped_unknown: 54_321, inputs_checked: 9_876_543_210_123, saved_ms: 1_248_500 * 3_600_000, overhead_ms: 13_000 * 3_600_000, net_saved_ms: 1_235_500 * 3_600_000 });
+  for (const body of [fixture("totals-work.json"), JSON.stringify(long), fixture("totals-timed-negative.json")]) {
+    const { cdp, problems } = await openHome(totalsAnswer(json(body)));
+    for (const width of [1920, 1440, 1100, 901, 820, 760, 700, 640, 600, 560, 521, 390, 320]) {
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: width < 600 });
+      assert.deepEqual(await wordsOverWords(cdp), [], `at ${width}px`);
+      assert.equal(await cdp.evaluate(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`), true, `at ${width}px`);
+    }
+    assert.deepEqual(problems, []);
+    cdp.close();
+  }
+  // The measurement can fail: three estimates forced across a phone run into each other.
+  const { cdp } = await openHome(totalsAnswer(json(fixture("totals-work.json"))));
+  await cdp.send("Emulation.setDeviceMetricsOverride", NARROW);
+  await cdp.evaluate(`(document.querySelector(".sum dl").style.cssText = "grid-template-columns: repeat(3, 60px)", true)`);
+  assert.notDeepEqual(await wordsOverWords(cdp), []);
+  cdp.close();
+});
+
+test("the headline is level with the falcon at a desk and clear of it everywhere, however long it grows", async () => {
+  const long = JSON.parse(fixture("totals-populated.json"));
+  Object.assign(long.last_30_days, { saved_ms: 1_248_500 * 3_600_000, overhead_ms: 13_000 * 3_600_000, net_saved_ms: 1_235_500 * 3_600_000, skipped_unknown: 5000 });
+  for (const [body, figure] of [[fixture("totals-work.json"), `281${T}h`], [JSON.stringify(long), `1,235,500${T}h`]]) {
+    const { cdp, problems } = await openHome(totalsAnswer(json(body)));
+    assert.equal((await period(cdp, "last_30_days")).net[0], figure);
+    for (const [width, height] of [[1920, 1080], [1440, 900], [1024, 768], [901, 900], [768, 1024], [390, 844], [320, 640]]) {
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 600 });
+      const at = `${figure} at ${width}px`;
+      assert.equal(await figureFits(cdp, "last_30_days", ".fig", ".net"), true, at);
+      assert.deepEqual(await wordsOnFalcon(cdp), { inView: true, hits: [] }, at);
+      assert.equal(await cdp.evaluate(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`), true, at);
+    }
+    // Both measurements can fail: a headline drawn past its column, and one drawn over the bird.
+    await cdp.send("Emulation.setDeviceMetricsOverride", WIDE);
+    await cdp.evaluate(`document.querySelector('.view[data-period="last_30_days"] .fig').style.fontSize = "60rem"`);
+    assert.equal(await figureFits(cdp, "last_30_days", ".fig", ".net"), false);
+    assert.notDeepEqual((await wordsOnFalcon(cdp)).hits, []);
+    assert.deepEqual(problems, []);
+    cdp.close();
+  }
+});
+
+test("the photograph ends above the words that follow when there are no numbers, and nothing below moves when they arrive", async () => {
+  // From the section's own top: the line under the hero appears with the numbers and moves it.
+  const edges = (cdp) => cdp.evaluate(`document.fonts.ready.then(() => {
+    const top = document.querySelector("#totals").getBoundingClientRect().top;
+    return { sky: Math.round(document.querySelector("#totals .sky").getBoundingClientRect().bottom - top), words: Math.round(document.querySelector("#totals .facts").getBoundingClientRect().top - top) };
+  })`);
+  for (const [name, reply] of [["paused", bare(410)], ["unreachable", null], ["empty", json(fixture("totals-empty.json"))], ["no jobs in the period shown", json(fixture("totals-incomplete.json"))]]) {
+    const { cdp, problems } = await openHome(totalsAnswer(reply));
+    await cdp.send("Emulation.setDeviceMetricsOverride", WIDE);
+    const { sky, words } = await edges(cdp);
+    assert.ok(sky <= words, `${name}: the photograph ends at ${sky} and the words start at ${words}`);
+    assert.deepEqual(problems, [], name);
+    cdp.close();
+  }
+  const { cdp, problems } = await openHome(held, { settle: false });
+  await cdp.send("Emulation.setDeviceMetricsOverride", WIDE);
+  const waiting = await edges(cdp);
+  cdp.close();
+  const second = await openHome(totalsAnswer(json(fixture("totals-work.json"))));
+  await second.cdp.send("Emulation.setDeviceMetricsOverride", WIDE);
+  const ready = await edges(second.cdp);
+  assert.equal(waiting.sky, ready.sky);
+  assert.ok(Math.abs(waiting.words - ready.words) <= 40, `the words start at ${waiting.words} while reading and ${ready.words} after`);
+  assert.deepEqual([problems, second.problems], [[], []]);
+  second.cdp.close();
+});
 
 test("the share is exact and rounds down, and the longest one still fits its column", async () => {
   const answer = (change) => {
@@ -459,28 +687,29 @@ test("the share is exact and rounds down, and the longest one still fits its col
     b.since_launch.work = { jobs: 1, baseline_ms: 9_007_199_254_740_991, work_ms: 8_007_400_137_464_741 };
   }));
   const last = await period(cdp, "last_30_days");
-  assert.deepEqual([last.rate, last.pair], ["0.0%", [["Full", `555${T}h`, "100%"], ["Ran", `555${T}h`, "100%"], ["Saved", `0${T}s`, "0%"]]]);
+  assert.deepEqual([last.rate, last.pair, last.bar], ["0.0%", [["Full", `555${T}h`], ["Ran", `555${T}h`], ["Saved", `0${T}s`]], [["ran", "100%"], ["saved", "0%"]]]);
   const since = await period(cdp, "since_launch");
-  assert.deepEqual([since.rate, since.pair.map(([label, , width]) => [label, width])], ["11.0%", [["Full", "100%"], ["Ran", "89%"], ["Saved", "11%"]]]);
+  assert.deepEqual([since.rate, since.bar], ["11.0%", [["ran", "89%"], ["saved", "11%"]]]);
   // The largest sums keep every figure whole and the page unscrolled at the narrowest width.
   await cdp.send("Emulation.setDeviceMetricsOverride", NARROW);
   const narrow = await geometry(cdp, "since_launch");
-  assert.deepEqual([narrow.oneScale, narrow.apart, narrow.inLead, narrow.clipped, narrow.pageFits], [true, true, true, false, true]);
+  assert.deepEqual([narrow.fullSpans, narrow.named, narrow.apart, narrow.inBlock, narrow.pageFits], [true, true, true, true, true]);
   assert.deepEqual(problems, []);
   cdp.close();
 
-  // Everything saved: Ran is zero, and the longest headline, 100.0%, fits beside the ledger,
-  // where the two columns are tightest, and on a phone.
+  // Everything saved: Ran is zero, and the longest share, 100.0%, fits beside the counts, where the
+  // two columns are tightest, and on a phone. Its names stay apart with no Ran left in the bar.
   ({ cdp, problems } = await openHome(answer((b) => { b.last_30_days.work.work_ms = 0; })));
   assert.equal((await period(cdp, "last_30_days")).rate, "100.0%");
   for (const metrics of [WIDE, { width: 920, height: 900, deviceScaleFactor: 1, mobile: false }, NARROW]) {
     await cdp.send("Emulation.setDeviceMetricsOverride", metrics);
-    assert.equal(await headlineFits(cdp, "last_30_days"), true, `at ${metrics.width}px`);
+    assert.equal(await figureFits(cdp, "last_30_days", ".rate", ".work"), true, `at ${metrics.width}px`);
+    assert.equal((await geometry(cdp, "last_30_days")).apart, true, `at ${metrics.width}px`);
   }
-  // The measurement can fail: a headline drawn larger than its column runs past it.
+  // The measurement can fail: a share drawn larger than its column runs past it.
   await cdp.send("Emulation.setDeviceMetricsOverride", WIDE);
   await cdp.evaluate(`document.querySelector('.view[data-period="last_30_days"] .rate').style.fontSize = "40rem"`);
-  assert.equal(await headlineFits(cdp, "last_30_days"), false);
+  assert.equal(await figureFits(cdp, "last_30_days", ".rate", ".work"), false);
   assert.deepEqual(problems, []);
   cdp.close();
 });
@@ -579,6 +808,10 @@ test("a paused, failing or unreachable collector, or an answer of the wrong shap
     ["unavailable", json("{"), unreadable],
     ["unavailable", altered((b) => { b.v = 2; }), unreadable],
     ["unavailable", altered((b) => { b.last_30_days.jobs = -1; }), unreadable],
+    // The headline is the net and names the overhead taken off it, so the three have to agree.
+    ["unavailable", altered((b) => { b.last_30_days.net_saved_ms += 1; }), unreadable],
+    ["unavailable", altered((b) => { b.since_launch.overhead_ms += 1; }), unreadable],
+    ["unavailable", altered((b) => { delete b.last_30_days.net_saved_ms; }), unreadable],
     // Out-of-range dates: a month that does not exist, a day past the end of its month, and an as-of stamp that is not a time.
     ["unavailable", altered((b) => { b.last_30_days.from = "2026-13-01"; }), unreadable],
     ["unavailable", altered((b) => { b.since_launch.complete_from = "2026-02-30"; }), unreadable],
@@ -609,8 +842,9 @@ test("visible refresh updates both periods and the hero while retaining selectio
   const first = JSON.parse(fixture("totals-populated.json"));
   const second = structuredClone(first);
   second.as_of = "2026-12-03T18:20:25Z";
-  Object.assign(second.last_30_days, { jobs: 1, jobs_skipping: 0, projects: 1, checks: 2, skipped: 0, skipped_unknown: 0, net_saved_ms: -51656 });
-  Object.assign(second.since_launch, { jobs: 1, jobs_skipping: 0, checks: 2, skipped: 0, skipped_unknown: 0, net_saved_ms: -51656 });
+  const lost = { jobs: 1, jobs_skipping: 0, checks: 2, skipped: 0, skipped_unknown: 0, saved_ms: 0, overhead_ms: 51656, net_saved_ms: -51656 };
+  Object.assign(second.last_30_days, lost, { projects: 1 });
+  Object.assign(second.since_launch, lost, { overhead_ms: 7_200_000, saved_ms: 10_800_000, net_saved_ms: 3_600_000 });
   let calls = 0;
   const { cdp, requests, problems } = await openHome(() => json(JSON.stringify(calls++ ? second : first)), { clock: true });
   await cdp.evaluate(`document.querySelector('button[data-period="since_launch"]').focus(); document.activeElement.click()`);
@@ -621,14 +855,24 @@ test("visible refresh updates both periods and the hero while retaining selectio
     { url: `${COLLECTOR}/v1/totals`, credentials: "omit", cache: "no-store", signal: true },
     { url: `${COLLECTOR}/v1/totals`, credentials: "omit", cache: "no-store", signal: true },
   ]);
-  assert.equal((await period(cdp, "since_launch")).hidden, false);
-  assert.equal((await period(cdp, "since_launch")).counts, "2 checks in 1 job: 0 stooped and 2 ran, 12 Nov 2026 to 3 Dec 2026, UTC.");
+  // Net and estimates move in both periods at once, each from its own counters.
+  const since = await period(cdp, "since_launch");
+  assert.equal(since.hidden, false);
+  assert.deepEqual(since.rows[0], ["Checks", "2", "0 stooped and 2 ran."]);
+  assert.deepEqual(since.net, [`1.0${T}h`, "net CI time saved since launch", `Across 1 job, after taking off 2.0${T}h of Stoop's own overhead. 12 Nov 2026 to 3 Dec 2026, UTC.`]);
+  assert.deepEqual(since.estimates, [
+    ["Electricity", `about 0.0054${T}kWh`, "1 h × 5.4 W ÷ 1,000"],
+    ["Emissions avoided", `about 2.5${T}g CO2e`, "0.0054 kWh × 460 g CO2e per kWh"],
+    ["Same as driving a typical car", `under 0.01${T}miles`, "2.48 g ÷ EPA's 400 g CO2 a mile"],
+  ]);
   assert.equal(await cdp.evaluate(`document.activeElement.dataset.period`), "since_launch");
   assert.equal(await textOf(cdp, '[data-live="tick"]'), "0 of 2 checks stooped across 1 job in the last 30 days. See the totals");
   await cdp.evaluate(`document.querySelector('button[data-period="last_30_days"]').click()`);
   const last = await period(cdp, "last_30_days");
-  assert.deepEqual(last.rows[0], ["Repositories", "1", "That reported during these days, including their first day."]);
-  assert.doesNotMatch(await cdp.evaluate(`document.querySelector('[data-live="totals"]').textContent`), /\u2212|-\d/, "the net loss in the counters is not shown");
+  assert.deepEqual(last.rows[1], ["Repositories", "1", "That reported during these days, including their first day."]);
+  assert.deepEqual(last.net, ["No net saving", "in the last 30 days", `Across 1 job, Stoop's overhead exceeded the time saved by 52${T}s. 4 Nov 2026 to 3 Dec 2026, UTC.`]);
+  assert.equal(last.estimates, NO_ESTIMATE, "the last estimate does not outlive the saving it came from");
+  assert.doesNotMatch(await cdp.evaluate(`document.querySelector('[data-live="totals"]').textContent`), /\u2212|-\d/, "a loss is said in words, not with a minus sign");
   assert.equal(requests.length, 2, "switching periods reads no new data");
   assert.deepEqual(problems, []);
   cdp.close();
@@ -667,13 +911,19 @@ test("failed refresh retains visibly stale values, recovers, and paused or empty
     await until(async () => (await cdp.evaluate(`document.querySelector('[data-live="totals"]').dataset.state`)) === expected);
   };
   await advance("unavailable");
-  assert.match(await textOf(cdp, '[data-live="totals"]'), /Refresh failed.*stale.*3 Dec 2026, 18:20:05 UTC/);
+  // The warning replaces the time they were counted, before the numbers, which lose their white.
+  const stale = await textOf(cdp, '[data-live="totals"]');
+  assert.match(stale, /^Last 30 days\nSince launch\nRefresh failed\. The totals below are stale; last successful count was 3 Dec 2026, 18:20:05 UTC\.\n219\u2009h\n/);
+  assert.doesNotMatch(stale, /As of/);
+  const ink = () => cdp.evaluate(`getComputedStyle(document.querySelector('.view:not([hidden]) .fig')).color`);
+  assert.equal(await ink(), "rgb(181, 193, 204)");
   assert.equal(await cdp.evaluate(`document.querySelector('[data-live="tick"]').hidden`), true);
   assert.equal(await numbersShown(cdp), true);
   await cdp.evaluate(`document.querySelector('button[data-period="since_launch"]').click()`);
   assert.match(await textOf(cdp, '[data-live="totals"]'), /stale/);
   await advance("ready");
   assert.doesNotMatch(await textOf(cdp, '[data-live="totals"]'), /stale/);
+  assert.equal(await ink(), "rgb(243, 246, 248)");
   assert.equal(await cdp.evaluate(`document.querySelector('[data-live="tick"]').hidden`), false);
   assert.equal((await period(cdp, "since_launch")).hidden, false);
   await advance("paused");
@@ -722,7 +972,7 @@ test("refreshes move between counts-only and Full and Ran totals in the chosen p
   await advance(async () => (await cdp.evaluate(`document.querySelector('${region}').dataset.state`)) === "unavailable");
   since = await period(cdp, "since_launch");
   assert.deepEqual([since.hidden, since.rate], [false, "32.9%"], "the last good share stays in view");
-  assert.match(await textOf(cdp, region), /Refresh failed\. The totals above are stale; last successful count was 3 Dec 2026, 18:20:15 UTC\./);
+  assert.match(await textOf(cdp, region), /Refresh failed\. The totals below are stale; last successful count was 3 Dec 2026, 18:20:15 UTC\./);
   assert.equal(await cdp.evaluate(`document.querySelector('[data-live="tick"]').hidden`), true);
 
   await advance(async () => (await textOf(cdp, region)).includes("18:20:35 UTC"));
@@ -774,18 +1024,55 @@ test("a stalled response times out and allows the next scheduled refresh", async
   cdp.close();
 });
 
+const toBadge = (cdp) => cdp.evaluate(`document.querySelector('[data-live="badge"]').scrollIntoView({ block: "center" })`);
+
+test("the page shows one badge, Stoop's own, asked for without credentials once the reader comes to it, and it opens the report", async () => {
+  const { cdp, problems, requests, badges } = await openHome(totalsAnswer(json(fixture("totals-populated.json"))));
+  assert.deepEqual([requests.map((r) => r.url), badges.length], [[`${COLLECTOR}/v1/totals`], 0], "only the totals on load");
+  await toBadge(cdp);
+  await until(() => badges.length > 0);
+  const [request] = badges;
+  assert.equal(request.method, "GET");
+  const names = Object.keys(request.headers).map((name) => name.toLowerCase());
+  for (const name of ["authorization", "cookie"]) assert.ok(!names.includes(name), `no ${name} header`);
+  await until(() => cdp.evaluate(`Boolean(document.querySelector("#totals .badge img")?.naturalWidth)`));
+  assert.deepEqual(await cdp.evaluate(`[...document.querySelectorAll("#totals .badges img")].map((i) => [i.alt, i.crossOrigin, i.naturalWidth, i.getBoundingClientRect().height, i.closest("a").href])`),
+    [["Net CI time saved in jwaldrip/stoop over the last 30 days", "anonymous", 180, 28, REPORT]]);
+  assert.equal(await textOf(cdp, "#totals .badges figcaption"), "Stoop's own README carries this badge. It opens the run history for jwaldrip/stoop.");
+  assert.doesNotMatch(await textOf(cdp, "#totals .badges"), /stoop local|sample|no reports yet/i, "no local badge and no gallery of states");
+  assert.deepEqual([requests.length, badges.length], [1, 1], "asked for once");
+  assert.deepEqual(problems, []);
+  cdp.close();
+});
+
+test("a badge that cannot be loaded says so, and its caption still opens the report", async () => {
+  // Refused, retired, and answered without the header that lets this site read it.
+  for (const badge of [null, bare(410), { ...IMAGE, headers: { "content-type": "image/svg+xml" } }]) {
+    const { cdp, problems } = await openHome(totalsAnswer(json(fixture("totals-populated.json"))), { badge });
+    await toBadge(cdp);
+    await until(async () => (await textOf(cdp, '[data-live="badge"]')) === "The badge could not be loaded.");
+    assert.equal(await cdp.evaluate(`document.querySelectorAll("#totals .badges img").length`), 0);
+    assert.equal(await cdp.evaluate(`document.querySelector("#totals .badges figcaption a").href`), REPORT);
+    assert.deepEqual(problems, []);
+    cdp.close();
+  }
+});
+
 test("without scripts the page asks for nothing", async () => {
-  const { cdp, requests } = await openHome(() => null, { scripts: false });
-  assert.equal(requests.length, 0);
+  const { cdp, requests, badges } = await openHome(() => null, { scripts: false });
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1000, height: 20000, deviceScaleFactor: 1, mobile: false });
+  assert.deepEqual([requests.length, badges.length], [0, 0], "not even the badge, with the whole page in view");
   cdp.close();
 });
 
 test("an offline copy, built with STOOP_SITE_COLLECTOR empty, asks for nothing and says so", async () => {
   assert.doesNotMatch(build(OFFLINE), /data-collector/);
-  const { cdp, problems, requests, state } = await openHome(() => null, { clock: true });
+  const { cdp, problems, requests, badges, state } = await openHome(() => null, { clock: true });
   assert.equal(state, "off");
   await cdp.evaluate("testVisibility(true); testVisibility(false); testRefresh()");
-  assert.equal(requests.length, 0, "no request to the collector");
+  await toBadge(cdp);
+  assert.equal(await textOf(cdp, '[data-live="badge"]'), "This copy of the site asks the collector for nothing, so it shows no badge.");
+  assert.deepEqual([requests.length, badges.length], [0, 0], "no request to the collector");
   assert.equal(await textOf(cdp, '[data-live="totals"]'), "This copy of the site was built without a collector, so it asks for nothing and shows no numbers.\nThe published site reads the totals from the collector each time the page loads. How they are counted");
   assert.equal(await cdp.evaluate(`document.querySelector('[data-live="totals"] a').getAttribute("href")`), "docs/privacy.html#totals");
   assert.equal(await numbersShown(cdp), false);

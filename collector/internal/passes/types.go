@@ -37,6 +37,7 @@ type Probe struct {
 }
 type Origin struct {
 	RepositoryID   string          `json:"-" firestore:"repository_id"`
+	Repository     string          `json:"-" firestore:"repository,omitempty"`
 	RunID          string          `json:"run_id" firestore:"run_id"`
 	RunAttempt     int64           `json:"run_attempt" firestore:"run_attempt"`
 	JobWorkflowRef string          `json:"-" firestore:"job_workflow_ref"`
@@ -70,8 +71,10 @@ type Usage struct {
 	Key       string `json:"key"`
 	Signature string `json:"signature"`
 	ProofHash string `json:"proof_hash"`
+	Replay    bool   `json:"replay,omitempty"`
 	idle      time.Duration
 	now       func() time.Time
+	reuse     *Origin
 }
 type Pass struct {
 	Signature   string  `json:"signature" firestore:"signature"`
@@ -86,11 +89,17 @@ type Producer struct {
 	Manifest  string `json:"-" firestore:"manifest,omitempty"`
 }
 
+type Reuse struct {
+	Origin    Origin `firestore:"origin"`
+	ProofHash string `firestore:"proof_hash"`
+}
+
 type Candidate struct {
 	Pass
 	Pathset   Pathset    `json:"pathset"`
 	Content   string     `json:"content"`
 	Producers []Producer `json:"producers,omitempty"`
+	Reuses    []Reuse    `json:"-"`
 }
 
 type CandidatePage struct {

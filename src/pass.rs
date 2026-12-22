@@ -152,6 +152,14 @@ pub(crate) struct Producer {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Reuse {
+    pub origin: Origin,
+    pub proof_hash: String,
+    pub checkout: PrCheckout,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Candidate {
     #[serde(flatten)]
     pub pass: Pass,
@@ -163,10 +171,18 @@ pub(crate) struct Candidate {
         deserialize_with = "deserialize_present_option"
     )]
     pub pr_checkout: Option<PrCheckout>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
+    pub recorded_checkout: Option<PrCheckout>,
     // A planner receipt must match the producer, even when it finished after
     // another runner published the same signature. All share the same veto.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub producers: Vec<Producer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reuses: Vec<Reuse>,
 }
 
 #[cfg(unix)]
@@ -305,11 +321,31 @@ pub(crate) fn valid_candidate_page(
         && candidates.iter().all(|candidate| {
             candidate.pass.valid()
                 && candidate.pr_checkout.as_ref().is_none_or(PrCheckout::valid)
+                && candidate.recorded_checkout.as_ref().is_none_or(|recorded| {
+                    recorded.valid()
+                        && candidate
+                            .pr_checkout
+                            .as_ref()
+                            .is_none_or(|pr| pr == recorded)
+                })
+                && (candidate.reuses.is_empty() || candidate.recorded_checkout.is_some())
                 && candidate.producers.len() <= 7
                 && candidate.producers.iter().all(|p| {
                     p.origin.valid()
                         && valid_hash(&p.proof_hash)
                         && p.pr_checkout.as_ref().is_none_or(PrCheckout::valid)
+                })
+                && candidate.reuses.len() <= 16
+                && candidate.reuses.iter().enumerate().all(|(i, reuse)| {
+                    reuse.origin.valid()
+                        && reuse.origin.run_id.bytes().all(|b| b.is_ascii_digit())
+                        && reuse.origin.run_id.parse::<u64>().is_ok_and(|id| id > 0)
+                        && reuse.checkout.valid()
+                        && reuse.proof_hash == candidate.pass.proof_hash
+                        && !candidate.reuses[..i].iter().any(|other| {
+                            other.origin == reuse.origin
+                                && other.checkout.job_id == reuse.checkout.job_id
+                        })
                 })
                 && candidate.pathset.valid()
                 && candidate.content.strip_prefix("c-").is_some_and(valid_hash)
@@ -463,6 +499,8 @@ pub(crate) enum Request {
         key: String,
         signature: String,
         proof_hash: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replay: bool,
     },
     Publish {
         publication_id: String,
@@ -524,6 +562,9 @@ pub(crate) enum Response {
     },
     /// Accepted into the relay's bounded queue; flush reports delivery failures.
     Queued {
+        instance_id: String,
+    },
+    ReplayQueued {
         instance_id: String,
     },
     Blob {
@@ -1093,17 +1134,42 @@ impl Client {
         signature: &str,
         proof_hash: &str,
     ) -> Result<(), CallError> {
+        self.notify_use(key, signature, proof_hash, false)
+            .map(|_| ())
+    }
+
+    /// True only when the relay explicitly accepted a replay notification.
+    pub(crate) fn record_replay(
+        &self,
+        key: &str,
+        signature: &str,
+        proof_hash: &str,
+    ) -> Result<bool, CallError> {
+        self.notify_use(key, signature, proof_hash, true)
+    }
+
+    fn notify_use(
+        &self,
+        key: &str,
+        signature: &str,
+        proof_hash: &str,
+        replay: bool,
+    ) -> Result<bool, CallError> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
         match self.call(
             &Request::Use {
                 key: key.into(),
                 signature: signature.into(),
                 proof_hash: proof_hash.into(),
+                replay,
             },
             Some(deadline),
         )? {
-            Response::Ok => Ok(()),
-            Response::Queued { instance_id } if valid_instance(&instance_id) => Ok(()),
+            Response::Ok => Ok(false),
+            Response::Queued { instance_id } if valid_instance(&instance_id) => Ok(false),
+            Response::ReplayQueued { instance_id } if replay && valid_instance(&instance_id) => {
+                Ok(true)
+            }
             _ => Err(invalid_response()),
         }
     }
@@ -1594,6 +1660,61 @@ pub(crate) mod tests {
         row.producers[0].origin.run_attempt = 2;
         row.producers = vec![row.producers[0].clone(); 8];
         assert!(!valid(&row));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reuse_witnesses_are_bounded_and_bound_to_the_winning_record() {
+        let mut row = candidate_json(1);
+        let checkout = serde_json::json!({"sha": "a".repeat(40), "job_id": "10"});
+        row["recorded_checkout"] = checkout.clone();
+        row["reuses"] = serde_json::json!([{
+            "origin": {"run_id": "43", "run_attempt": 2},
+            "proof_hash": format!("{:064x}", 1),
+            "checkout": {"sha": "b".repeat(40), "job_id": "11"}
+        }]);
+        let valid = |value| {
+            serde_json::from_value::<Candidate>(value)
+                .is_ok_and(|candidate| valid_candidate_page(&[candidate], None, None))
+        };
+        assert!(valid(row.clone()));
+        let mut pr = row.clone();
+        pr["pr_checkout"] = checkout;
+        assert!(valid(pr.clone()));
+        pr["pr_checkout"]["job_id"] = serde_json::json!("12");
+        assert!(!valid(pr));
+        let mut missing = row.clone();
+        missing.as_object_mut().unwrap().remove("recorded_checkout");
+        assert!(!valid(missing));
+        let mut null = row.clone();
+        null["recorded_checkout"] = serde_json::Value::Null;
+        assert!(!valid(null));
+        let mut wrong_hash = row.clone();
+        wrong_hash["reuses"][0]["proof_hash"] = serde_json::json!("f".repeat(64));
+        assert!(!valid(wrong_hash));
+        let mut wrong_origin = row.clone();
+        wrong_origin["reuses"][0]["origin"]["run_id"] =
+            serde_json::json!("12345678-1234-1234-1234-123456789abc");
+        assert!(!valid(wrong_origin));
+        let mut duplicate = row.clone();
+        duplicate["reuses"]
+            .as_array_mut()
+            .unwrap()
+            .push(row["reuses"][0].clone());
+        assert!(!valid(duplicate));
+        let mut overflow = row.clone();
+        overflow["reuses"] = serde_json::json!((1..=17)
+            .map(|job| serde_json::json!({
+                "origin": {"run_id": "43", "run_attempt": 2},
+                "proof_hash": format!("{:064x}", 1),
+                "checkout": {"sha": "b".repeat(40), "job_id": job.to_string()}
+            }))
+            .collect::<Vec<_>>());
+        assert!(!valid(overflow));
+        let mut legacy = row;
+        legacy.as_object_mut().unwrap().remove("recorded_checkout");
+        legacy.as_object_mut().unwrap().remove("reuses");
+        assert!(valid(legacy));
     }
 
     #[cfg(unix)]
@@ -2386,6 +2507,34 @@ pub(crate) mod tests {
         assert!(read_frame::<Request>(&mut [0, 0, 0, 0].as_slice()).is_err());
         assert!(read_frame::<Request>(&mut u32::MAX.to_be_bytes().as_slice()).is_err());
         assert!(read_frame::<Request>(&mut [0, 0, 0, 1, b'{'].as_slice()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_relay_use_acknowledges_without_claiming_replay_support() {
+        use std::os::unix::net::UnixListener;
+        let root = std::env::temp_dir().join(format!("stoop-legacy-use-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("relay.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request: Request = read_frame(&mut stream).unwrap();
+            assert!(matches!(request, Request::Use { replay: true, .. }));
+            write_frame(
+                &mut stream,
+                &Response::Queued {
+                    instance_id: "a".repeat(32),
+                },
+            )
+            .unwrap();
+        });
+        let client = Client::for_test(path);
+        assert!(!client
+            .record_replay("sh-key", "s-signature", "hash")
+            .unwrap());
+        server.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
