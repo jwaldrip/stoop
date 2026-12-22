@@ -810,6 +810,38 @@ pub(crate) fn with_job_log(
     )
 }
 
+fn protected_cause(input: &Input) -> Option<Cause> {
+    (crate::input::protected_id(&input.id) || crate::capture_guard::protected_input(&input.path))
+        .then(|| {
+            if matches!(input.id.as_str(), "n" | "a") {
+                Cause::ProtectedAbsence
+            } else {
+                Cause::ProtectedFingerprint
+            }
+        })
+}
+
+/// Whether a verified proof names a protected prior or input that needs a checkout comparison.
+#[cfg(unix)]
+pub(crate) fn needs_checkout(proof: &Proof, step: usize) -> Option<Decision> {
+    if let Some(cause) = proof.priors.iter().flatten().find_map(protected_cause) {
+        return Some(
+            decision(
+                Code::Unplannable,
+                format!("step {step}: a protected prior needs a checkout comparison"),
+            )
+            .with_cause(cause, step, None),
+        );
+    }
+    proof.inputs.iter().find_map(protected_cause).map(|cause| {
+        decision(
+            Code::Unplannable,
+            format!("step {step}: a protected input needs a checkout comparison"),
+        )
+        .with_cause(cause, step, None)
+    })
+}
+
 fn evaluate(
     spec: &JobSpec,
     ctx: &mut PlanCtx<'_>,
@@ -967,14 +999,7 @@ fn evaluate(
             for prior in priors {
                 // A Git tree says nothing about the previous contents of a
                 // protected checkout file. This also covers legacy Git markers.
-                if crate::input::protected_id(&prior.id)
-                    || crate::capture_guard::protected_input(&prior.path)
-                {
-                    let cause = if matches!(prior.id.as_str(), "n" | "a") {
-                        Cause::ProtectedAbsence
-                    } else {
-                        Cause::ProtectedFingerprint
-                    };
+                if let Some(cause) = protected_cause(prior) {
                     return decision(
                         Code::Unplannable,
                         format!("step {index}: a protected prior needs a checkout comparison"),
@@ -999,15 +1024,8 @@ fn evaluate(
             };
         }
         for input in &proof.inputs {
-            if crate::input::protected_id(&input.id)
-                || crate::capture_guard::protected_input(&input.path)
-            {
+            if let Some(cause) = protected_cause(input) {
                 // Never tag a protected name, even when the caller supplies a salt.
-                let cause = if matches!(input.id.as_str(), "n" | "a") {
-                    Cause::ProtectedAbsence
-                } else {
-                    Cause::ProtectedFingerprint
-                };
                 stop!(decision(
                     Code::Unplannable,
                     format!("step {index}: a protected input needs a checkout comparison"),
@@ -2107,14 +2125,21 @@ mod tests {
             ),
         ] {
             let mut f = Fixture::new();
-            f.install(vec![proof(vec![input(".env.local", &id)])]);
+            let p = proof(vec![input(".env.local", &id)]);
+            let pre = needs_checkout(&p, 1).unwrap();
+            f.install(vec![p]);
             let result = f.decide(BTreeMap::new());
             assert_eq!(result.code, Code::Unplannable);
             assert_cause(&result, cause, 1, None);
             let expected = format!("unplannable: {label}, step 1");
             assert_eq!(result.safe_reason(None), expected);
             assert_eq!(result.safe_reason(Some(b"salt")), expected);
+            assert_eq!(pre.code, result.code);
+            assert_eq!(pre.cause, result.cause);
+            assert_eq!(pre.safe_reason(None), expected);
+            assert_eq!(pre.safe_reason(Some(b"salt")), expected);
         }
+        assert!(needs_checkout(&proof(vec![input("dir/a", &file_id(b"tracked"))]), 1).is_none());
     }
 
     #[test]
@@ -2131,6 +2156,7 @@ mod tests {
             let mut p = proof(vec![]);
             p.removed.push(".env.local".into());
             p.priors = Some(vec![input(".env.local", &id)]);
+            let pre = needs_checkout(&p, 1).unwrap();
             f.install(vec![p]);
             let result = f.decide(BTreeMap::new());
             assert_eq!(result.code, Code::Unplannable);
@@ -2142,7 +2168,20 @@ mod tests {
             assert_cause(&result, cause, 1, None);
             assert!(!result.detail.contains(".env.local"));
             assert!(!result.safe_reason(Some(b"salt")).contains(".env.local"));
+            assert_eq!(pre.code, result.code);
+            assert_eq!(pre.cause, result.cause);
+            assert_eq!(
+                pre.safe_reason(Some(b"salt")),
+                result.safe_reason(Some(b"salt"))
+            );
+            assert!(!pre.detail.contains(".env.local"));
         }
+        let mut both = proof(vec![input(".env.local", &format!("pf:{}", "1".repeat(64)))]);
+        both.priors = Some(vec![input(".env.local", "n")]);
+        assert_eq!(
+            needs_checkout(&both, 1).unwrap().safe_reason(None),
+            "unplannable: protected-absence, step 1"
+        );
     }
 
     #[test]

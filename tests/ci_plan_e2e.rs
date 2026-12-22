@@ -30,7 +30,7 @@ struct ManagedFixture {
     second_envelope: Option<Value>,
     pr_envelope: Option<Value>,
     extra_producers: BTreeMap<String, Vec<Value>>,
-    extra_candidate: Option<Value>,
+    extra_candidates: BTreeMap<String, Vec<Value>>,
     blobs: BTreeMap<String, (String, u64)>,
     withheld_blob: Option<String>,
     scenario: String,
@@ -157,8 +157,8 @@ impl ManagedFixture {
             Some(candidate)
         });
         let mut candidates: Vec<_> = candidate.into_iter().collect();
-        if let Some(extra) = &self.extra_candidate {
-            candidates.push(extra.clone());
+        if let Some(extra) = self.extra_candidates.get(key) {
+            candidates.extend(extra.iter().cloned());
             candidates.sort_by(|a, b| a["signature"].as_str().cmp(&b["signature"].as_str()));
         }
         json!({"candidates":candidates, "next_cursor":null})
@@ -1903,7 +1903,10 @@ jobs:
             .map(|i| json!({"leg":{"id":format!("role-{i}"),"install":"one"}}))
             .collect()
     } else if mode == "checkout" {
-        vec![json!({"leg":{"id":"a","install":"one"}})]
+        vec![
+            json!({"leg":{"id":"a","install":"one"}}),
+            json!({"leg":{"id":"b","install":"two"}}),
+        ]
     } else {
         vec![
             json!({"leg":{"id":"a","install":"one"}}),
@@ -1935,6 +1938,7 @@ jobs:
     let (managed_state, managed_worker) = managed_relay(&managed_socket);
     let mut expected_uses = Vec::new();
     let mut checkout_sha = String::new();
+    let mut checkout_hashes = Vec::new();
     for (index, leg) in legs.iter().enumerate() {
         if mode == "refused" {
             break;
@@ -1997,56 +2001,6 @@ jobs:
             format!("2026-01-01T00:00:00.001Z {receipt}\n"),
         )
         .unwrap();
-        if mode == "checkout" {
-            // Only runs 11 and 12 look for the protected file. Run 10
-            // reads just the tracked input, which the consumer restores.
-            fs::write(root.join("input"), "optional").unwrap();
-            git(&["commit", "-qam", "look for optional settings"]);
-            checkout_sha = git(&["rev-parse", "HEAD"]);
-            let mut later = Vec::new();
-            for (run_id, job_id) in [("11", 30), ("12", 40)] {
-                managed_state.lock().unwrap().scenario = "force-miss".into();
-                let result = hosted(run_id)
-                    .env("GITHUB_SHA", &checkout_sha)
-                    .env("GITHUB_WORKFLOW_SHA", &checkout_sha)
-                    .env("STOOP_STORE", dir.0.join(format!("producer-{run_id}")))
-                    .output()
-                    .unwrap();
-                let stderr = String::from_utf8(result.stderr).unwrap();
-                assert!(result.status.success(), "{stderr}");
-                let receipt = stderr
-                    .lines()
-                    .find(|line| line.starts_with("stoop: ci-pass-v2 "))
-                    .unwrap_or_else(|| panic!("{stderr}"));
-                fs::write(
-                    dir.0.join(format!("log{job_id}")),
-                    format!("2026-01-01T00:00:00.001Z {receipt}\n"),
-                )
-                .unwrap();
-                later.push(
-                    managed_state
-                        .lock()
-                        .unwrap()
-                        .second_envelope
-                        .take()
-                        .unwrap(),
-                );
-            }
-            let mut state = managed_state.lock().unwrap();
-            let first = &later[0];
-            assert_eq!(first["key"], key);
-            assert_eq!(later[1]["key"], key);
-            assert_eq!(first["signature"], later[1]["signature"]);
-            assert_ne!(first["pathset"], state.envelopes[key]["pathset"]);
-            state.extra_candidate = Some(json!({
-                "signature":first["signature"], "pathset":first["pathset"],
-                "content":first["content"], "proof_hash":first["proof_hash"],
-                "origin":{"run_id":"11","run_attempt":1}, "contested_by":null,
-                "producers":[{"origin":{"run_id":"12","run_attempt":1},"proof_hash":later[1]["proof_hash"]}]
-            }));
-            fs::write(root.join("input"), "first").unwrap();
-            git(&["commit", "-qam", "restore tracked input"]);
-        }
         if mode == "turns" {
             // Each newer candidate must really belong to that run and leg.
             // Only its GitHub log will be changed or withheld below.
@@ -2079,6 +2033,77 @@ jobs:
                     }));
             }
         }
+    }
+    if mode == "checkout" {
+        // Only runs 11 and 12 on leg a look for the protected file. Run 10
+        // reads just the tracked input for both legs, which the consumer restores.
+        let leg = &legs[0];
+        let id = leg["leg"]["id"].as_str().unwrap();
+        let key = expected_uses[0]["key"].as_str().unwrap();
+        fs::write(root.join("input"), "optional").unwrap();
+        git(&["commit", "-qam", "look for optional settings"]);
+        checkout_sha = git(&["rev-parse", "HEAD"]);
+        let mut later = Vec::new();
+        for (run_id, job_id) in [("11", 30), ("12", 40)] {
+            managed_state.lock().unwrap().scenario = "force-miss".into();
+            let result = stoop()
+                .env("GITHUB_JOB", "test")
+                .env("GITHUB_RUN_ATTEMPT", "1")
+                .env("GITHUB_EVENT_NAME", "merge_group")
+                .env("GITHUB_SHA", &checkout_sha)
+                .env("GITHUB_WORKFLOW_SHA", &checkout_sha)
+                .env("STOOP_MATRIX", json!(id).to_string())
+                .env("STOOP_MATRIX_CONTEXT", leg.to_string())
+                .env("STOOP_PASS_SEALED", "1")
+                .env("STOOP_PASS_MODE", "on")
+                .env("STOOP_PASS", &managed_socket)
+                .env("GITHUB_RUN_ID", run_id)
+                .env("STOOP_STORE", dir.0.join(format!("producer-{run_id}")))
+                .arg("sh")
+                .arg(dir.0.join("script"))
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8(result.stderr).unwrap();
+            assert!(result.status.success(), "{stderr}");
+            let receipt = stderr
+                .lines()
+                .find(|line| line.starts_with("stoop: ci-pass-v2 "))
+                .unwrap_or_else(|| panic!("{stderr}"));
+            fs::write(
+                dir.0.join(format!("log{job_id}")),
+                format!("2026-01-01T00:00:00.001Z {receipt}\n"),
+            )
+            .unwrap();
+            later.push(
+                managed_state
+                    .lock()
+                    .unwrap()
+                    .second_envelope
+                    .take()
+                    .unwrap(),
+            );
+        }
+        let mut state = managed_state.lock().unwrap();
+        let first = &later[0];
+        assert_eq!(first["key"], key);
+        assert_eq!(later[1]["key"], key);
+        assert_eq!(first["signature"], later[1]["signature"]);
+        assert_ne!(first["pathset"], state.envelopes[key]["pathset"]);
+        checkout_hashes = later
+            .iter()
+            .map(|entry| entry["proof_hash"].as_str().unwrap().to_owned())
+            .collect();
+        state.extra_candidates.insert(
+            key.to_owned(),
+            vec![json!({
+                "signature":first["signature"], "pathset":first["pathset"],
+                "content":first["content"], "proof_hash":first["proof_hash"],
+                "origin":{"run_id":"11","run_attempt":1}, "contested_by":null,
+                "producers":[{"origin":{"run_id":"12","run_attempt":1},"proof_hash":later[1]["proof_hash"]}]
+            })],
+        );
+        fs::write(root.join("input"), "first").unwrap();
+        git(&["commit", "-qam", "restore tracked input"]);
     }
     let now = Command::new("date")
         .args(["-u", "+%Y-%m-%dT%H:%M:%SZ"])
@@ -2536,7 +2561,7 @@ exec cat "$HOME/$name"
             write_history(&format!("jobs{id}"), id, first_job, 1);
             runs.push(newer);
         }
-        let inspect = |history: &[Value], expected_logs: &[usize]| {
+        let inspect = |universe: &[Value], history: &[Value], expected_waves: &[&[usize]]| {
             fs::write(
                 dir.0.join("runs"),
                 json!({"total_count":history.len(),"workflow_runs":history}).to_string(),
@@ -2545,19 +2570,32 @@ exec cat "$HOME/$name"
             let calls = dir.0.join("gh-calls");
             fs::write(&calls, "").unwrap();
             managed_state.lock().unwrap().begin_plan("batch");
-            let result = plan(&legs, false, Some(&managed_socket));
+            let result = plan(universe, false, Some(&managed_socket));
             let requests = fs::read_to_string(calls).unwrap();
-            let logs: Vec<usize> = requests
+            let mut logs: Vec<usize> = requests
                 .lines()
                 .filter(|s| s.ends_with("/logs"))
                 .map(|s| s.split('/').nth_back(1).unwrap().parse().unwrap())
                 .collect();
-            assert_eq!(logs, expected_logs);
+            let expected_count: usize = expected_waves.iter().map(|wave| wave.len()).sum();
+            assert_eq!(logs.len(), expected_count, "got {logs:?}");
+            let mut rest = logs.as_mut_slice();
+            for expected in expected_waves {
+                let (wave, tail) = rest.split_at_mut(expected.len());
+                wave.sort_unstable();
+                assert_eq!(wave, *expected, "actual wave {wave:?}");
+                rest = tail;
+            }
             result
         };
-        // There is no alternative to the disk check. Don't fetch run 11.
-        let (report, remaining) = inspect(&runs, &[40]);
-        assert_eq!(remaining.unwrap()["include"], json!(legs));
+        let saved_log30 = fs::read(dir.0.join("log30")).unwrap();
+        let saved_log40 = fs::read(dir.0.join("log40")).unwrap();
+        let saved_log21 = fs::read(dir.0.join("log21")).unwrap();
+        let key_a = expected_uses[0]["key"].as_str().unwrap();
+
+        // Below pressure, there is no alternative to the disk check. Don't fetch run 11.
+        let (report, remaining) = inspect(&legs[..1], &runs, &[&[40]]);
+        assert_eq!(remaining.unwrap()["include"], json!(&legs[..1]));
         assert_eq!(
             report["jobs"][0]["legs"][0]["reason"],
             "unplannable: protected-absence, step 1"
@@ -2568,27 +2606,285 @@ exec cat "$HOME/$name"
         // Run 10 has a different list. Run 11 must now be read as an
         // intervening result, not as an independent source.
         runs.push(run.clone());
-        let (report, remaining) = inspect(&runs, &[40, 30, 20]);
+        let (report, remaining) = inspect(&legs[..1], &runs, &[&[40], &[30], &[20]]);
         assert!(remaining.is_none(), "{report}");
         assert_eq!(
             report["jobs"][0]["legs"][0]["log"],
             "https://github.com/example/project/actions/runs/10/job/20"
         );
-        assert_eq!(managed_state.lock().unwrap().uses, expected_uses);
+        assert_eq!(managed_state.lock().unwrap().uses, expected_uses[..1]);
 
-        let key = expected_uses[0]["key"].as_str().unwrap();
         fs::write(
             dir.0.join("log30"),
-            format!("2026-01-01T00:00:00.001Z stoop: run {key}: no pass\n"),
+            format!("2026-01-01T00:00:00.001Z stoop: run {key_a}: no pass\n"),
         )
         .unwrap();
-        let (vetoed, remaining) = inspect(&runs, &[40, 30]);
-        assert_eq!(remaining.unwrap()["include"], json!(legs));
+        let (vetoed, remaining) = inspect(&legs[..1], &runs, &[&[40], &[30]]);
+        assert_eq!(remaining.unwrap()["include"], json!(&legs[..1]));
         assert_eq!(
             vetoed["jobs"][0]["legs"][0]["reason"],
             "later-outcome-unknown"
         );
         assert!(managed_state.lock().unwrap().uses.is_empty());
+        fs::write(dir.0.join("log30"), &saved_log30).unwrap();
+
+        // Leg a has only protected runs 12 and 11; leg b is clean on run 10 (job 21).
+        // Cost is 3 non-inert eligible rows. Below/at threshold (3 <= remaining),
+        // log 40 is still read first; under pressure (3 > remaining), precheck
+        // drops the disk-only list before reading log 40 so b keeps the last read.
+        let run10_only_b = json!({"total_count":1,"jobs":[{
+            "id":21,"run_id":10,"run_attempt":1,"name":"Part b",
+            "status":"completed","conclusion":"success",
+            "steps":[{"number":3,"name":"Check input","status":"completed","conclusion":"success"}]
+        }]});
+        fs::write(dir.0.join("jobs"), run10_only_b.to_string()).unwrap();
+
+        let (cheap, remaining) = inspect(&legs, &runs, &[&[21, 40]]);
+        assert_eq!(remaining.unwrap()["include"], json!([legs[0]]));
+        assert_eq!(
+            cheap["jobs"][0]["legs"][0]["reason"],
+            "unplannable: protected-absence, step 1"
+        );
+        assert_eq!(cheap["jobs"][0]["legs"][1]["decision"], "skip");
+        assert_eq!(
+            cheap["jobs"][0]["legs"][1]["log"],
+            "https://github.com/example/project/actions/runs/10/job/21"
+        );
+        assert_eq!(managed_state.lock().unwrap().uses, expected_uses[1..]);
+
+        let history = last_reach.borrow().as_ref().unwrap()["github"]["history"]
+            .as_u64()
+            .unwrap();
+        let rate = dir.0.join("rate");
+        let set_allowance = |extra: u64| {
+            fs::write(
+                &rate,
+                json!({"resources":{"core":{"limit":5000,"remaining":2500 + history + extra}}})
+                    .to_string(),
+            )
+            .unwrap();
+        };
+
+        // At cost == remaining (3 == 3), keep the ordinary log-first path.
+        set_allowance(3);
+        let (boundary, remaining) = inspect(&legs, &runs, &[&[21, 40]]);
+        assert_eq!(remaining.unwrap()["include"], json!([legs[0]]));
+        assert_eq!(
+            boundary["jobs"][0]["legs"][0]["reason"],
+            "unplannable: protected-absence, step 1"
+        );
+        assert_eq!(boundary["jobs"][0]["legs"][1]["decision"], "skip");
+        assert_eq!(managed_state.lock().unwrap().uses, expected_uses[1..]);
+        {
+            let reach = last_reach.borrow();
+            let reach = reach.as_ref().unwrap();
+            assert_eq!(reach["github"]["logs"], 2);
+            assert_eq!(reach["github"]["used"], history + 2);
+        }
+
+        // With 1 or 2 reads left (cost 3 > remaining), precheck rejects a's
+        // protected list without spending a log read, and b skips on job 21.
+        for extra in [1_u64, 2] {
+            set_allowance(extra);
+            let (pressured, remaining) = inspect(&legs, &runs, &[&[21]]);
+            assert_eq!(remaining.unwrap()["include"], json!([legs[0]]));
+            assert_eq!(pressured["skip"], ",");
+            assert_eq!(pressured["jobs"][0]["legs"][0]["decision"], "run");
+            assert_eq!(
+                pressured["jobs"][0]["legs"][0]["reason"],
+                "unplannable: protected-absence, step 1"
+            );
+            assert_eq!(pressured["jobs"][0]["legs"][1]["decision"], "skip");
+            assert_eq!(
+                pressured["jobs"][0]["legs"][1]["log"],
+                "https://github.com/example/project/actions/runs/10/job/21"
+            );
+            assert_eq!(managed_state.lock().unwrap().uses, expected_uses[1..]);
+            let reach = last_reach.borrow();
+            let reach = reach.as_ref().unwrap();
+            assert_eq!(reach["github"]["logs"], 1);
+            assert_eq!(reach["github"]["used"], history + 1);
+            assert_eq!(reach["github"]["cap"], history + extra);
+            assert_eq!(reach["legs"]["unreached"]["github_requests"], 0);
+            assert_eq!(reach["revalidation"]["omitted_commands"], 1);
+            assert_eq!(reach["service"]["blobs"], 2);
+        }
+
+        // Pressured precheck negatives with 1 log read remaining: transport
+        // failure and metadata/source mismatches decide nothing, fall back to
+        // log 40 with no duplicate blob transfer, and receipt absence on b
+        // still forces b to run.
+        // Keep the number of history reads fixed but remove run 11 as
+        // a fallback. Otherwise it consumes the remaining search turn and
+        // the budget diagnostic masks the failed transfer from run 12.
+        let jobs11 = dir.0.join("jobs11");
+        let saved_jobs11 = fs::read(&jobs11).unwrap();
+        let mut unavailable: Value = serde_json::from_slice(&saved_jobs11).unwrap();
+        unavailable["jobs"][0]["conclusion"] = json!("failure");
+        fs::write(&jobs11, unavailable.to_string()).unwrap();
+        set_allowance(1);
+        managed_state.lock().unwrap().withheld_blob = Some(checkout_hashes[1].clone());
+        let (withheld, remaining) = inspect(&legs, &runs, &[&[40]]);
+        assert_eq!(remaining.unwrap()["include"], json!(legs));
+        assert_eq!(
+            withheld["jobs"][0]["legs"][0]["reason"],
+            "recorded proof unavailable"
+        );
+        assert_eq!(
+            withheld["jobs"][0]["legs"][1]["reason"],
+            "GitHub request budget exhausted"
+        );
+        assert_eq!(last_reach.borrow().as_ref().unwrap()["service"]["blobs"], 1);
+        assert!(managed_state.lock().unwrap().uses.is_empty());
+        managed_state.lock().unwrap().withheld_blob = None;
+
+        let saved_extra = managed_state.lock().unwrap().extra_candidates[key_a].clone();
+        for label in ["pathset", "content", "signature", "source"] {
+            {
+                let mut state = managed_state.lock().unwrap();
+                let entry = &mut state.extra_candidates.get_mut(key_a).unwrap()[0];
+                match label {
+                    "pathset" => {
+                        entry["pathset"] = json!({
+                            "id": format!("ps-{}", "0".repeat(64)),
+                            "blob_hash": "0".repeat(64),
+                        });
+                    }
+                    "content" => entry["content"] = json!(format!("c-{}", "a".repeat(64))),
+                    "signature" => entry["signature"] = json!(format!("s-{}", "0".repeat(64))),
+                    "source" => entry["producers"][0]["proof_hash"] = json!(checkout_hashes[0]),
+                    _ => unreachable!(),
+                }
+            }
+            let (mismatch, remaining) = inspect(&legs, &runs, &[&[40]]);
+            assert_eq!(remaining.unwrap()["include"], json!(legs), "{label}");
+            assert_eq!(
+                mismatch["jobs"][0]["legs"][0]["reason"], "recorded proof unavailable",
+                "{label}"
+            );
+            assert_eq!(
+                mismatch["jobs"][0]["legs"][1]["reason"], "GitHub request budget exhausted",
+                "{label}"
+            );
+            assert_eq!(
+                last_reach.borrow().as_ref().unwrap()["service"]["blobs"],
+                1,
+                "{label}"
+            );
+            assert!(managed_state.lock().unwrap().uses.is_empty(), "{label}");
+            managed_state
+                .lock()
+                .unwrap()
+                .extra_candidates
+                .insert(key_a.to_owned(), saved_extra.clone());
+        }
+
+        fs::write(&jobs11, saved_jobs11).unwrap();
+        fs::write(
+            dir.0.join("log21"),
+            "2026-01-01T00:00:00.001Z unrelated step\n",
+        )
+        .unwrap();
+        let (no_receipt, remaining) = inspect(&legs, &runs, &[&[21]]);
+        assert_eq!(remaining.unwrap()["include"], json!(legs));
+        assert_eq!(
+            no_receipt["jobs"][0]["legs"][0]["reason"],
+            "unplannable: protected-absence, step 1"
+        );
+        assert_eq!(no_receipt["jobs"][0]["legs"][1]["decision"], "run");
+        assert_eq!(
+            no_receipt["jobs"][0]["legs"][1]["reason"],
+            "leg value changed"
+        );
+        assert_eq!(last_reach.borrow().as_ref().unwrap()["service"]["blobs"], 2);
+        assert!(managed_state.lock().unwrap().uses.is_empty());
+        fs::write(dir.0.join("log21"), &saved_log21).unwrap();
+
+        // Pressured older viable source with enough non-inert history (4 > 3)
+        // for pressure while still allowing a's full 3-log chain [40, 30, 20].
+        let run10_a_and_failed_b = json!({"total_count":2,"jobs":[
+            {
+                "id":20,"run_id":10,"run_attempt":1,"name":"Part a",
+                "status":"completed","conclusion":"success",
+                "steps":[{"number":3,"name":"Check input","status":"completed","conclusion":"success"}]
+            },
+            {
+                "id":21,"run_id":10,"run_attempt":1,"name":"Part b",
+                "status":"completed","conclusion":"failure",
+                "steps":[{"number":3,"name":"Check input","status":"completed","conclusion":"failure"}]
+            }
+        ]});
+        fs::write(dir.0.join("jobs"), run10_a_and_failed_b.to_string()).unwrap();
+        set_allowance(3);
+
+        let (older_ok, remaining) = inspect(&legs, &runs, &[&[40], &[30], &[20]]);
+        assert_eq!(remaining.unwrap()["include"], json!([legs[1]]));
+        assert_eq!(older_ok["jobs"][0]["legs"][0]["decision"], "skip");
+        assert_eq!(
+            older_ok["jobs"][0]["legs"][0]["log"],
+            "https://github.com/example/project/actions/runs/10/job/20"
+        );
+        assert_eq!(
+            older_ok["jobs"][0]["legs"][1]["reason"],
+            "no candidate: no successful prior job"
+        );
+        // Verifying both later receipts needs both later proofs, even
+        // though they share a path list. Only the first is already cached.
+        assert_eq!(last_reach.borrow().as_ref().unwrap()["service"]["blobs"], 3);
+        assert_eq!(
+            last_reach.borrow().as_ref().unwrap()["github"]["used"],
+            history + 3
+        );
+        assert_eq!(managed_state.lock().unwrap().uses, expected_uses[..1]);
+
+        // Even though run 12 was preflight-rejected, its log 40 must still be
+        // read as an intervening result: a matching failure contradicts run 10,
+        // and an unknown marker stops before reading 30 or 20.
+        let fail_line = json!({"key": key_a, "signature": expected_uses[0]["signature"]});
+        fs::write(
+            dir.0.join("log40"),
+            format!("2026-01-01T00:00:00.001Z stoop: ci-fail-v1 {fail_line}\n"),
+        )
+        .unwrap();
+        let (contradicted, remaining) = inspect(&legs, &runs, &[&[40], &[30], &[20]]);
+        assert_eq!(remaining.unwrap()["include"], json!(legs));
+        assert_eq!(
+            contradicted["jobs"][0]["legs"][0]["reason"],
+            "pass-contradicted"
+        );
+        assert_eq!(last_reach.borrow().as_ref().unwrap()["service"]["blobs"], 2);
+        assert!(managed_state.lock().unwrap().uses.is_empty());
+
+        fs::write(
+            dir.0.join("log40"),
+            format!("2026-01-01T00:00:00.001Z stoop: run {key_a}: no pass\n"),
+        )
+        .unwrap();
+        let (unknown, remaining) = inspect(&legs, &runs, &[&[40]]);
+        assert_eq!(remaining.unwrap()["include"], json!(legs));
+        assert_eq!(
+            unknown["jobs"][0]["legs"][0]["reason"],
+            "later-outcome-unknown"
+        );
+        assert_eq!(last_reach.borrow().as_ref().unwrap()["service"]["blobs"], 2);
+        assert!(managed_state.lock().unwrap().uses.is_empty());
+
+        fs::write(dir.0.join("log40"), &saved_log40).unwrap();
+        fs::write(
+            dir.0.join("log30"),
+            format!("2026-01-01T00:00:00.001Z stoop: run {key_a}: no pass\n"),
+        )
+        .unwrap();
+        let (later_unknown, remaining) = inspect(&legs, &runs, &[&[40], &[30]]);
+        assert_eq!(remaining.unwrap()["include"], json!(legs));
+        assert_eq!(
+            later_unknown["jobs"][0]["legs"][0]["reason"],
+            "later-outcome-unknown"
+        );
+        assert_eq!(last_reach.borrow().as_ref().unwrap()["service"]["blobs"], 2);
+        assert!(managed_state.lock().unwrap().uses.is_empty());
+        fs::write(dir.0.join("log30"), &saved_log30).unwrap();
+        let _ = fs::remove_file(&rate);
     }
     if mode == "turns" {
         write_jobs(legs.len());
@@ -2919,7 +3215,10 @@ exec cat "$HOME/$name"
             assert_eq!(reach["github"]["cap"], cap);
             assert_eq!(reach["second_pass"], json!({"legs":7,"unreached":5}));
             assert_eq!(reach["first_pass"], json!({"legs":24,"commands":24}));
-            assert_eq!(managed_state.lock().unwrap().blob_reads, 16);
+            assert_eq!(
+                managed_state.lock().unwrap().blob_reads,
+                legs.len() + extra as usize
+            );
             for i in [0, 1, 5, 6, 7] {
                 assert_eq!(
                     limited["jobs"][0]["legs"][i]["reason"],
