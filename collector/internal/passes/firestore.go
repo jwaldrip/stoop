@@ -35,6 +35,7 @@ type storedPass struct {
 	Manifest    string     `firestore:"manifest,omitempty"`
 	LogVerified *bool      `firestore:"log_verified,omitempty"`
 	Producers   []Producer `firestore:"producers,omitempty"`
+	Reuses      []Reuse    `firestore:"reuses,omitempty"`
 }
 
 // A veto occupies the same document as the eventual pass so Firestore retries
@@ -225,7 +226,7 @@ func candidateFromStored(signature string, item storedPass) (Candidate, error) {
 		!hashPattern.MatchString(item.Pass.ProofHash) || !pathsetPattern.MatchString(item.Pathset) ||
 		!contentPattern.MatchString(item.Content) || item.Pass.Origin.RunID == "" || item.Pass.Origin.RunAttempt <= 0 ||
 		(item.Pass.ContestedBy != nil && (item.Pass.ContestedBy.RunID == "" || item.Pass.ContestedBy.RunAttempt <= 0)) ||
-		!validProducers(item) {
+		!validProducers(item) || !validReuses(item) {
 		return Candidate{}, ErrInvalid
 	}
 	return Candidate{
@@ -233,7 +234,26 @@ func candidateFromStored(signature string, item storedPass) (Candidate, error) {
 		Pathset:   Pathset{ID: item.Pathset, BlobHash: item.Pathset[3:]},
 		Content:   item.Content,
 		Producers: item.Producers,
+		Reuses:    item.Reuses,
 	}, nil
+}
+
+func validReuses(item storedPass) bool {
+	if len(item.Reuses) > 16 {
+		return false
+	}
+	for i, reuse := range item.Reuses {
+		if reuse.ProofHash != item.Pass.ProofHash || reuse.Origin.RunID == "" ||
+			reuse.Origin.RunAttempt <= 0 || reuse.Origin.JobID == "" {
+			return false
+		}
+		for _, prior := range item.Reuses[:i] {
+			if sameReuse(prior.Origin, reuse.Origin) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func sameProducer(a, b Producer) bool {
@@ -423,6 +443,7 @@ func publishDuplicateUpdates(old storedPass, env Envelope, origin Origin, durati
 		updates = append(updates,
 			firestore.Update{Path: "pass.proof_hash", Value: env.ProofHash},
 			firestore.Update{Path: "pass.origin", Value: origin},
+			firestore.Update{Path: "reuses", Value: firestore.Delete},
 			firestore.Update{Path: "log_verified", Value: true})
 		if old.Manifest != env.manifest {
 			updates = append(updates, firestore.Update{Path: "manifest", Value: env.manifest})

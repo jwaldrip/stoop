@@ -205,6 +205,32 @@ test("the verbatim agent guide recommends the same published Action as the READM
   assert.deepEqual(guide.match(pin), expected);
 });
 
+test("the home page shows the one badge the README carries, with the same report behind it", () => {
+  const readme = readFileSync(join(SITE, "..", "README.md"), "utf8");
+  const carried = [...readme.matchAll(/<a href="(https:\/\/reports\.stoop\.build\/[^"]+)"><img src="(https:\/\/metrics\.stoop\.build)(\/b\/[a-z0-9]+\.svg)"/g)];
+  assert.equal(carried.length, 1, "the README carries one savings badge");
+  const [, report, collector, address] = carried[0];
+  const html = read("index.html");
+  const slots = findAll(parseHtml(html), (n) => n.tag === "p" && n.attrs["data-live"] === "badge");
+  assert.equal(slots.length, 1);
+  assert.deepEqual([slots[0].attrs["data-badge"], slots[0].attrs["data-report"]], [address, report]);
+  assert.ok(html.includes(` data-collector="${collector}"`), "read from the collector the README names");
+  // No sample of another state or of the local badge, on the page or among the files served.
+  assert.doesNotMatch(html, /images\/badges|stoop local/);
+  assert.equal(existsSync(join(SITE_DIR, "images", "badges")), false);
+});
+
+test("the Markdown twin of the home page carries the estimate's method and every source, and no reading of the totals", () => {
+  const twin = read("index.md");
+  assert.ok(twin.includes("These are estimates, not meter readings."));
+  for (const source of ["https://docs.github.com/en/actions/reference/runners/github-hosted-runners", "https://www.cloudcarbonfootprint.org/docs/methodology/",
+    "https://ourworldindata.org/grapher/carbon-intensity-electricity", "https://www.epa.gov/greenvehicles/greenhouse-gas-emissions-typical-passenger-vehicle#driving"]) {
+    assert.ok(twin.includes(`](${source})`), `the twin links ${source}`);
+  }
+  assert.ok(twin.includes("](https://reports.stoop.build/jwaldrip/stoop)"), "and the report the badge opens");
+  assert.doesNotMatch(twin, /net CI time saved in|\d kWh of|As of \d/, "numbers are read in the browser, never built in");
+});
+
 test("a token configured in the file is written into the head of every page, once", () => {
   const dir = mkdtempSync(join(tmpdir(), "stoop-token-"));
   const file = join(dir, "token.txt");

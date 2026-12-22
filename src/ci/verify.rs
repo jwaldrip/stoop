@@ -65,6 +65,8 @@ struct Omitted {
     name: String,
     digest: Option<String>,
     log: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reused: Option<Vec<String>>,
 }
 #[derive(Serialize)]
 struct Report {
@@ -109,7 +111,8 @@ fn original_log(url: &str, repo: &str, current: u64) -> bool {
     let Some((run, job)) = rest.split_once("/job/") else {
         return false;
     };
-    positive(run).is_some_and(|run| run != current) && positive(job).is_some()
+    positive(run).is_some_and(|n| n != current && n.to_string() == run)
+        && positive(job).is_some_and(|n| n.to_string() == job)
 }
 fn has_need(job: &Value, plan: &str) -> bool {
     job["needs"].as_str() == Some(plan)
@@ -429,6 +432,39 @@ fn run(o: &Options) -> Result<Report, String> {
                 problem(&mut row, "unexpected leg digest");
             }
             let reason = leg["reason"].as_str().filter(|s| !s.is_empty());
+            let reused = crate::report::reused(leg.get("reused"));
+            let invalid_reused = reused.is_err()
+                || reused
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|refs| {
+                        leg["decision"] != "skip"
+                            || expected_leg.is_none_or(|expected| {
+                                // The compact Actions output omits command keys. Bind
+                                // slots to the independently expanded workflow in both
+                                // formats, and check any full list against that source.
+                                expected.commands.len() < refs.len()
+                                    || leg.get("commands").is_some_and(|commands| {
+                                        commands.as_array().is_none_or(|keys| {
+                                            keys.len() != expected.commands.len()
+                                                || keys.iter().zip(&expected.commands).any(
+                                                    |(key, expected)| {
+                                                        key.as_str() != Some(expected.as_str())
+                                                    },
+                                                )
+                                        })
+                                    })
+                            })
+                            || refs.iter().any(|item| {
+                                item.split_once('/')
+                                    .and_then(|(id, _)| id.parse::<u64>().ok())
+                                    == Some(run_id)
+                            })
+                    });
+            if invalid_reused {
+                problem(&mut row, "invalid reused evidence");
+            }
             match leg["decision"].as_str() {
                 Some("skip") => {
                     row.omitted += 1;
@@ -439,6 +475,7 @@ fn run(o: &Options) -> Result<Report, String> {
                         || entry.reason.is_some()
                         || expected_leg.is_none_or(|l| l.unresolved.is_some())
                         || !job["reason"].is_null()
+                        || invalid_reused
                     {
                         problem(&mut row, "invalid skipped leg evidence");
                     } else {
@@ -447,6 +484,7 @@ fn run(o: &Options) -> Result<Report, String> {
                             name: name.into(),
                             digest: digest.map(str::to_owned),
                             log: log.into(),
+                            reused: reused.ok().flatten(),
                         });
                     }
                 }
@@ -483,7 +521,13 @@ fn run(o: &Options) -> Result<Report, String> {
         if row.ran + row.omitted != row.universe {
             problem(&mut row, "leg accounting mismatch");
         }
+        if !row.problems.is_empty() {
+            out.omitted.retain(|item| item.job != id);
+        }
         out.jobs.push(row);
+    }
+    if !out.problems.is_empty() {
+        out.omitted.clear();
     }
     out.ok = out.problems.is_empty() && out.jobs.iter().all(|j| j.problems.is_empty());
     Ok(out)
@@ -523,6 +567,17 @@ pub(crate) fn cmd(args: &[OsString]) -> i32 {
                 eprintln!("{}: {p}", job.id);
             }
         }
+        for omitted in &report.omitted {
+            if let Some(reused) = &omitted.reused {
+                println!(
+                    "{} / {}: {} ({})",
+                    omitted.job,
+                    omitted.name,
+                    crate::report::reuse_label(&omitted.log, reused),
+                    omitted.log
+                );
+            }
+        }
         println!(
             "{}",
             if report.ok {
@@ -541,7 +596,7 @@ pub(crate) fn cmd(args: &[OsString]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_emitted, model, original_log, valid_attempt, Job};
+    use super::{check_emitted, model, original_log, valid_attempt, Job, Omitted};
     use serde_json::json;
     use std::collections::BTreeSet;
 
@@ -590,5 +645,55 @@ mod tests {
             "example/project",
             10
         ));
+        for url in [
+            "https://github.com/example/project/actions/runs/09/job/12",
+            "https://github.com/example/project/actions/runs/9/job/012",
+            "https://github.com/example/project/actions/runs/9/job/12?token=x",
+            "https://github.com/example/project/actions/runs/9/job/12/extra",
+        ] {
+            assert!(!original_log(url, "example/project", 10));
+        }
+    }
+
+    #[test]
+    fn reused_sources_preserve_canonical_run_attempt_pairs_per_command() {
+        let leg = json!({
+            "commands": [{"key":"first"}, {"key":"second"}],
+            "reused": ["9/1", "9/1"]
+        });
+        let omitted = Omitted {
+            job: "build".into(),
+            name: "Build".into(),
+            digest: None,
+            log: "https://github.com/example/project/actions/runs/10/job/11".into(),
+            reused: crate::report::reused(leg.get("reused")).unwrap(),
+        };
+        assert_eq!(leg["commands"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            serde_json::to_value(omitted).unwrap()["reused"],
+            json!(["9/1", "9/1"])
+        );
+        assert_eq!(
+            crate::report::reused(Some(&json!(["9/1", "9/1", "8/2"]))).unwrap(),
+            Some(vec![
+                "9/1".to_string(),
+                "9/1".to_string(),
+                "8/2".to_string()
+            ])
+        );
+        for value in [
+            json!([]),
+            json!(null),
+            json!(["0/1"]),
+            json!(["1/0"]),
+            json!(["01/1"]),
+            json!(["1/01"]),
+            json!(["1/1/2"]),
+            json!([1]),
+            json!("1/1"),
+        ] {
+            assert!(crate::report::reused(Some(&value)).is_err(), "{value}");
+        }
+        assert_eq!(crate::report::reused(None), Ok(None));
     }
 }

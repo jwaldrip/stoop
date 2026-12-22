@@ -371,6 +371,7 @@ pub(super) fn normalize(data: &mut Value) -> Result<(), String> {
         .to_owned();
     let runs = data["runs"].as_array_mut().ok_or("missing runs")?;
     for run in runs {
+        let current_run = run["id"].as_u64();
         let attempt = run["attempt"].as_u64().unwrap_or(1);
         if attempt > 1 {
             scope_rerun(run, attempt)?;
@@ -397,6 +398,7 @@ pub(super) fn normalize(data: &mut Value) -> Result<(), String> {
             .get_mut("plan")
             .and_then(Value::as_object_mut)
             .ok_or("invalid plan")?;
+        let shadow = plan.get("state").and_then(Value::as_str) == Some("shadow");
         plan.entry("jobs").or_insert(json!([]));
         // Reconcile all legs together on every read, including previously
         // withheld legs: an overlapping key still makes both ambiguous.
@@ -442,12 +444,52 @@ pub(super) fn normalize(data: &mut Value) -> Result<(), String> {
                 .ok_or("invalid planner entry")?;
             let checked = commands(entry.get("commands"), would_skip)?;
             entry.insert("commands".into(), checked);
+            entry.remove("log_label");
+            if entry
+                .get("reuse_withheld")
+                .is_some_and(|v| v != &json!(true))
+                || entry.contains_key("reuse_withheld") && entry.contains_key("reused")
+            {
+                return Err("invalid reused evidence".into());
+            }
+            if let Some(reused) = super::reused(entry.get("reused"))? {
+                let decision = entry.get("decision").and_then(Value::as_str);
+                let valid_decision =
+                    decision == Some("skip") && !shadow || decision == Some("run") && shadow;
+                let log = entry
+                    .get("log")
+                    .and_then(Value::as_str)
+                    .filter(|s| super::github::valid_log(&repo, s))
+                    .ok_or("invalid reused evidence")?;
+                let log_run = log
+                    .split_once("/actions/runs/")
+                    .and_then(|(_, tail)| tail.split_once("/job/"))
+                    .and_then(|(id, _)| id.parse::<u64>().ok());
+                if entry
+                    .get("commands")
+                    .and_then(Value::as_array)
+                    .is_none_or(|commands| commands.len() < reused.len())
+                    || current_run.is_none()
+                    || log_run == current_run
+                    || reused.iter().any(|item| {
+                        item.split_once('/')
+                            .and_then(|(id, _)| id.parse::<u64>().ok())
+                            == current_run
+                    })
+                    || !valid_decision
+                    || !would_skip
+                    || entry.get("reason").and_then(Value::as_str) != Some("proved")
+                {
+                    return Err("invalid reused evidence".into());
+                }
+            }
         }
         assign_reporter(run, &repo);
         let result = reconcile(run, &repo)?;
         if attempt > 1 {
             result.receipts.scope(&mut run["plan"]);
         }
+        result.receipts.withhold_reuse(&mut run["plan"]);
         run["savings"] = result.savings;
         run["outcomes"] = json!(result.outcomes);
         if let Some(comparison) = result.comparison {
@@ -514,6 +556,30 @@ struct Receipts {
 }
 
 impl Receipts {
+    // Retain provenance only on decisions reconciled to this attempt. The
+    // marker keeps an offline reload from treating a withheld reuse as a
+    // newly established ordinary recording.
+    fn withhold_reuse(&self, plan: &mut Value) {
+        for name in ["entries", "unverified_entries"] {
+            if let Some(entries) = plan.get_mut(name).and_then(Value::as_array_mut) {
+                for entry in entries {
+                    let eligible = name == "entries"
+                        && self.attributed
+                        && entry["key"]
+                            .as_str()
+                            .is_some_and(|key| self.eligible.contains(key));
+                    if !eligible {
+                        if let Some(obj) = entry.as_object_mut() {
+                            if obj.remove("reused").is_some() {
+                                obj.insert("reuse_withheld".into(), json!(true));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // The renderer counts every listed skip as an omission. Keep the
     // unverified receipts separately for inspection and offline recounts.
     fn scope(&self, plan: &mut Value) {
@@ -803,11 +869,16 @@ fn reconcile(run: &Value, repo: &str) -> Result<Reconciled, String> {
     let mut omissions = BTreeMap::new();
     for ((family, name, leg_key), copies) in &groups {
         let first = copies[0];
+        if copies.iter().any(|e| e["reuse_withheld"] == true) {
+            unverified += 1;
+            continue;
+        }
         if copies.iter().skip(1).any(|e| {
             e["decision"] != first["decision"]
                 || e["would_skip"] != first["would_skip"]
                 || e["commands"] != first["commands"]
                 || e["log"] != first["log"]
+                || e["reused"] != first["reused"]
         }) {
             conflicts += 1;
             continue;
@@ -849,6 +920,17 @@ fn reconcile(run: &Value, repo: &str) -> Result<Reconciled, String> {
         // A rerun cannot book a pass from the same run: the receipt might be inherited
         // from an earlier attempt rather than an omission made in this attempt.
         let current = run["id"].as_u64().unwrap_or(0);
+        if first["reused"].as_array().is_some_and(|refs| {
+            refs.iter().any(|item| {
+                item.as_str()
+                    .and_then(|s| s.split_once('/'))
+                    .and_then(|(id, _)| id.parse::<u64>().ok())
+                    == Some(current)
+            })
+        }) {
+            unverified += 1;
+            continue;
+        }
         if link
             .and_then(|s| s.split("/actions/runs/").nth(1))
             .and_then(|s| s.split('/').next())
@@ -911,9 +993,7 @@ fn reconcile(run: &Value, repo: &str) -> Result<Reconciled, String> {
                 unverified += 1;
                 continue;
             }
-            if rerun {
-                eligible.insert(leg_key.clone());
-            }
+            eligible.insert(leg_key.clone());
             omissions.insert(name.as_str(), family.as_str());
             if let Some(commands) = commands {
                 // A class disagreement invalidates the price, not the recorded time.
@@ -977,9 +1057,7 @@ fn reconcile(run: &Value, repo: &str) -> Result<Reconciled, String> {
                 unverified += 1;
                 continue;
             }
-            if rerun {
-                eligible.insert(leg_key.clone());
-            }
+            eligible.insert(leg_key.clone());
             for c in commands {
                 let a = actual.iter().find(|a| a["key"] == c["key"]).unwrap();
                 if a["decision"] == "skip" {
@@ -1044,6 +1122,135 @@ mod tests {
         normalize(data).unwrap();
         data["runs"][0]["savings"].clone()
     }
+    #[test]
+    fn reuse_evidence_preserves_mixed_origins_and_never_credits_invalid_data() {
+        let mut data = report();
+        data["runs"][0]["plan"]["entries"][0]["reason"] = json!("proved");
+        data["runs"][0]["plan"]["entries"][0]["reused"] = json!(["1/1", "1/1"]);
+        assert_eq!(calc(&mut data)["planner_ms"], 50);
+        assert_eq!(
+            data["runs"][0]["plan"]["entries"][0]["reused"],
+            json!(["1/1", "1/1"])
+        );
+        assert_eq!(
+            data["runs"][0]["plan"]["entries"][0]["commands"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let mut partial = data.clone();
+        partial["runs"][0]["plan"]["entries"][0]["reused"] = json!(["1/1"]);
+        assert_eq!(calc(&mut partial)["planner_ms"], 50);
+        let mut excess = data.clone();
+        excess["runs"][0]["plan"]["entries"][0]["reused"] = json!(["1/1", "1/1", "1/1"]);
+        assert!(normalize(&mut excess).is_err());
+        for commands in [Value::Null, json!([])] {
+            let mut missing = data.clone();
+            missing["runs"][0]["plan"]["entries"][0]["commands"] = commands;
+            assert!(normalize(&mut missing).is_err());
+        }
+        let mut missing = data.clone();
+        missing["runs"][0]["plan"]["entries"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("commands");
+        assert!(normalize(&mut missing).is_err());
+
+        let mut same_run = data.clone();
+        same_run["runs"][0]["plan"]["entries"][0]["reused"] = json!(["2/1"]);
+        assert!(normalize(&mut same_run).is_err());
+
+        for bad in [
+            json!(["01/1"]),
+            json!([]),
+            json!(["1/1", "0/1"]),
+            json!(null),
+        ] {
+            let mut invalid = data.clone();
+            invalid["runs"][0]["plan"]["entries"][0]["reused"] = bad;
+            assert!(normalize(&mut invalid).is_err());
+        }
+        let mut forged = data.clone();
+        forged["runs"][0]["plan"]["entries"][0]["log"] = json!("https://example.com/");
+        assert!(normalize(&mut forged).is_err());
+
+        let mut conflict = data.clone();
+        let mut copy = conflict["runs"][0]["plan"]["entries"][0].clone();
+        copy["reused"] = json!(["4/1"]);
+        conflict["runs"][0]["plan"]["entries"]
+            .as_array_mut()
+            .unwrap()
+            .push(copy);
+        let savings = calc(&mut conflict);
+        assert_eq!(savings["planner_ms"], 0);
+        assert_eq!(savings["conflicts"], 1);
+    }
+
+    #[test]
+    fn replay_provenance_is_withheld_when_the_claimed_omission_started() {
+        let mut data = report();
+        data["runs"][0]["plan"]["entries"][0]["reason"] = json!("proved");
+        data["runs"][0]["plan"]["entries"][0]["reused"] = json!(["1/1", "1/1"]);
+        data["runs"][0]["jobs"].as_array_mut().unwrap().push(json!({
+            "id":11,"name":"Test A","family":"test","conclusion":"success",
+            "coverage":"complete","commands":[
+                {"key":"cmd-a","decision":"run","without_ms":20,"with_ms":20},
+                {"key":"cmd-b","decision":"run","without_ms":30,"with_ms":30}
+            ],"totals":null
+        }));
+        assert_eq!(calc(&mut data)["planner_ms"], 0);
+        let entry = &data["runs"][0]["plan"]["entries"][0];
+        assert!(entry.get("reused").is_none());
+        assert_eq!(entry["reuse_withheld"], true);
+        assert_eq!(calc(&mut data)["planner_ms"], 0);
+        assert!(data["runs"][0]["plan"]["entries"][0]
+            .get("reused")
+            .is_none());
+    }
+
+    #[test]
+    fn withheld_shadow_reuse_reloads_without_projection() {
+        let mut data = rerun();
+        data["runs"][0]["plan"]["state"] = json!("shadow");
+        data["runs"][0]["plan"]["jobs"] = json!([]);
+        let entry = &mut data["runs"][0]["plan"]["entries"][0];
+        entry["reason"] = json!("proved");
+        entry["decision"] = json!("run");
+        entry["reused"] = json!(["1/1", "1/1"]);
+        assert_eq!(calc(&mut data)["projected_ms"], 0);
+        assert_eq!(data["runs"][0]["plan"]["state"], "unknown");
+        let held = &data["runs"][0]["plan"]["unverified_entries"][0];
+        assert!(held.get("reused").is_none());
+        assert_eq!(held["reuse_withheld"], true);
+        assert_eq!(calc(&mut data)["projected_ms"], 0);
+        assert!(data["runs"][0]["plan"]["unverified_entries"][0]
+            .get("reused")
+            .is_none());
+    }
+
+    #[test]
+    fn attributed_shadow_recommendation_keeps_reuse() {
+        let mut data = report();
+        data["runs"][0]["plan"]["state"] = json!("shadow");
+        let entry = &mut data["runs"][0]["plan"]["entries"][0];
+        entry["reason"] = json!("proved");
+        entry["decision"] = json!("run");
+        entry["reused"] = json!(["1/1", "1/1"]);
+        data["runs"][0]["jobs"].as_array_mut().unwrap().push(json!({
+            "id":11,"name":"Test A","family":"test","conclusion":"success",
+            "coverage":"complete","commands":[
+                {"key":"cmd-a","decision":"run","without_ms":20,"with_ms":20},
+                {"key":"cmd-b","decision":"run","without_ms":30,"with_ms":30}
+            ],"totals":null
+        }));
+        assert_eq!(calc(&mut data)["projected_ms"], 50);
+        assert_eq!(
+            data["runs"][0]["plan"]["entries"][0]["reused"],
+            json!(["1/1", "1/1"])
+        );
+    }
+
     #[test]
     fn comparison_recomputes_actual_pairs_and_verified_omissions() {
         let mut data = report();

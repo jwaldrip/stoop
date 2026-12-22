@@ -150,7 +150,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.batchCandidates(ctx, w, id.Tenant, entries, now)
 		return
 	}
-	origin := Origin{RepositoryID: id.Tenant, RunID: id.RunID, RunAttempt: id.RunAttempt, Provider: id.Provider, Issuer: id.Issuer, JobID: id.JobID, ConfigRef: id.Config, JobWorkflowRef: id.JobWorkflowRef, WorkflowSHA: id.WorkflowSHA, Event: id.Event, Ref: id.Ref, SHA: id.SHA, Actor: id.Actor}
+	origin := Origin{RepositoryID: id.Tenant, Repository: id.Repository, RunID: id.RunID, RunAttempt: id.RunAttempt, Provider: id.Provider, Issuer: id.Issuer, JobID: id.JobID, ConfigRef: id.Config, JobWorkflowRef: id.JobWorkflowRef, WorkflowSHA: id.WorkflowSHA, Event: id.Event, Ref: id.Ref, SHA: id.SHA, Actor: id.Actor}
 	if isVeto {
 		if err := h.Index.Contradict(ctx, id.Tenant, veto.Key, veto.Signature, origin, now); err != nil {
 			replyError(w, err)
@@ -418,12 +418,20 @@ type candidateProducerResponse struct {
 	PRCheckout *candidateCheckout `json:"pr_checkout,omitempty"`
 }
 
+type candidateReuseResponse struct {
+	Origin    Origin            `json:"origin"`
+	ProofHash string            `json:"proof_hash"`
+	Checkout  candidateCheckout `json:"checkout"`
+}
+
 type candidateResponse struct {
 	Pass
-	Pathset    Pathset                     `json:"pathset"`
-	Content    string                      `json:"content"`
-	Producers  []candidateProducerResponse `json:"producers,omitempty"`
-	PRCheckout *candidateCheckout          `json:"pr_checkout,omitempty"`
+	Pathset          Pathset                     `json:"pathset"`
+	Content          string                      `json:"content"`
+	Producers        []candidateProducerResponse `json:"producers,omitempty"`
+	PRCheckout       *candidateCheckout          `json:"pr_checkout,omitempty"`
+	RecordedCheckout *candidateCheckout          `json:"recorded_checkout,omitempty"`
+	Reuses           []candidateReuseResponse    `json:"reuses,omitempty"`
 }
 
 type candidatePageResponse struct {
@@ -458,6 +466,56 @@ func checkoutForOrigin(origin Origin, tenant string) *candidateCheckout {
 	return &candidateCheckout{SHA: origin.SHA, JobID: origin.JobID}
 }
 
+// replayCheckoutForOrigin only projects authenticated, same-repository GitHub
+// jobs. Pull requests retain their stricter actor, ref and SHA checks.
+func replayCheckoutForOrigin(origin Origin, tenant string) *candidateCheckout {
+	if origin.Provider != ciauth.GitHub || origin.Issuer != "https://token.actions.githubusercontent.com" ||
+		origin.RepositoryID != tenant || !positiveIDPattern.MatchString(origin.RunID) ||
+		origin.RunAttempt <= 0 || !positiveIDPattern.MatchString(origin.JobID) ||
+		!prSHAPattern.MatchString(origin.SHA) {
+		return nil
+	}
+	if _, err := strconv.ParseUint(origin.RunID, 10, 64); err != nil {
+		return nil
+	}
+	if _, err := strconv.ParseUint(origin.JobID, 10, 64); err != nil {
+		return nil
+	}
+	workflow, ref, ok := strings.Cut(origin.ConfigRef, "@")
+	repository, _, hasPath := strings.Cut(workflow, "/.github/workflows/")
+	if !ok || ref != origin.Ref || !prWorkflowPattern.MatchString(workflow) ||
+		!hasPath || origin.Repository == "" || !strings.EqualFold(repository, origin.Repository) ||
+		(origin.JobWorkflowRef != "" && origin.JobWorkflowRef != origin.ConfigRef) {
+		return nil
+	}
+	switch origin.Event {
+	case "pull_request":
+		return checkoutForOrigin(origin, tenant)
+	case "push":
+		if !(strings.HasPrefix(origin.Ref, "refs/heads/") && len(origin.Ref) > len("refs/heads/")) &&
+			!(strings.HasPrefix(origin.Ref, "refs/tags/") && len(origin.Ref) > len("refs/tags/")) {
+			return nil
+		}
+	case "merge_group":
+		if !strings.HasPrefix(origin.Ref, "refs/heads/") || len(origin.Ref) == len("refs/heads/") {
+			return nil
+		}
+	default:
+		return nil
+	}
+	return &candidateCheckout{SHA: origin.SHA, JobID: origin.JobID}
+}
+
+// Legacy stored origins lack the repository name, but preserve the signed
+// workflow ref. Bind it to the current witness's signed repository name.
+func recordedCheckoutForOrigin(origin Origin, tenant, repository string) *candidateCheckout {
+	if repository == "" || (origin.Repository != "" && !strings.EqualFold(origin.Repository, repository)) {
+		return nil
+	}
+	origin.Repository = repository
+	return replayCheckoutForOrigin(origin, tenant)
+}
+
 func sealedCandidatePage(page CandidatePage, tenant string) candidatePageResponse {
 	result := candidatePageResponse{NextCursor: page.NextCursor}
 	if page.Candidates != nil {
@@ -472,6 +530,18 @@ func sealedCandidatePage(page CandidatePage, tenant string) candidatePageRespons
 			row.Producers = append(row.Producers, candidateProducerResponse{
 				Producer: producer, PRCheckout: checkoutForOrigin(producer.Origin, tenant),
 			})
+		}
+		if candidate.ContestedBy == nil {
+			for _, reuse := range candidate.Reuses {
+				checkout := replayCheckoutForOrigin(reuse.Origin, tenant)
+				recorded := recordedCheckoutForOrigin(candidate.Origin, tenant, reuse.Origin.Repository)
+				if checkout != nil && recorded != nil && reuse.ProofHash == candidate.ProofHash {
+					row.RecordedCheckout = recorded
+					row.Reuses = append(row.Reuses, candidateReuseResponse{
+						Origin: reuse.Origin, ProofHash: reuse.ProofHash, Checkout: *checkout,
+					})
+				}
+			}
 		}
 		result.Candidates = append(result.Candidates, row)
 	}
@@ -673,6 +743,9 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			return
 		}
 		req.idle, req.now = idleWindow(h.Idle), h.now
+		if h.Sealed && req.Replay && replayCheckoutForOrigin(origin, repo) != nil {
+			req.reuse = &origin
+		}
 		err := h.Index.Use(ctx, repo, req, func(hashes map[string]struct{}, until time.Time) error {
 			return h.retainAll(ctx, repo, hashes, until)
 		})

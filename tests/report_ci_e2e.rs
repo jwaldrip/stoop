@@ -75,7 +75,7 @@ EOF
 2024-01-01T00:00:00.0000001Z aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 2024-01-01T00:00:00.0000002Z stoop: skip build-123: 1 inputs unchanged since yesterday (8ms); the recorded run took 42ms
 2024-01-01T00:00:00.0000003Z stoop: totals {"job":"build","commands":1,"skipped":1,"ran":0,"recorded":0,"failed":0,"exited_early":0,"command_ms":0,"saved_ms":42,"lookup_ms":8,"would_skip":0,"would_skip_failed":0,"untraced":0,"plain":0,"off":0,"mode":"on","store":"verified","full":false,"scope":"test"}
-2024-01-01T00:00:00.0000004Z stoop: ci-plan-v1 {"what_if":false,"entry":{"job":"other","name":"Other","key":"job-124","decision":"skip","would_skip":true,"reason":"proved","log":"https://github.com/example/project/actions/runs/101/job/201"}}
+2024-01-01T00:00:00.0000004Z stoop: ci-plan-v1 {"what_if":false,"entry":{"job":"other","name":"Other","key":"job-124","decision":"skip","would_skip":true,"reason":"proved","log":"https://github.com/example/project/actions/runs/101/job/201","commands":[{"key":"first","ms":20},{"key":"second","ms":30}],"reused":["99/1","99/1"]}}
 EOF
     ;;
   '/repos/example/project/contents/.github/workflows/check.yml?ref=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
@@ -122,6 +122,18 @@ fn collect_two_attempts_with_log_gaps_and_planner_states() {
     assert_eq!(report["schema"], "stoop.ci.report/1");
     assert_eq!(report["runs"][0]["plan"]["state"], "shadow");
     assert_eq!(report["runs"][1]["plan"]["state"], "active");
+    assert_eq!(
+        report["runs"][1]["plan"]["entries"][0]["reused"],
+        json!(["99/1", "99/1"])
+    );
+    assert_eq!(
+        report["runs"][1]["plan"]["entries"][0]["commands"],
+        json!([{"key":"first","ms":20},{"key":"second","ms":30}])
+    );
+    assert_eq!(
+        report["runs"][1]["plan"]["entries"][0]["log"],
+        "https://github.com/example/project/actions/runs/101/job/201"
+    );
     assert_eq!(report["runs"][0]["jobs"][0]["family"], "build");
     assert_eq!(report["runs"][0]["jobs"][0]["commands"][0]["ms"], 42);
     assert_eq!(report["runs"][0]["jobs"][1]["coverage"], "unavailable");
@@ -156,6 +168,63 @@ fn collect_two_attempts_with_log_gaps_and_planner_states() {
     assert!(report["runs"][1]["jobs"][0]["commands"][0]["ms"].is_null());
     assert_eq!(report["runs"][1]["jobs"][0]["commands"][0]["lookup_ms"], 8);
     assert_eq!(report["runs"][1]["jobs"][0]["commands"][0]["prior_ms"], 42);
+}
+
+#[test]
+fn withheld_rerun_shadow_reloads_from_its_own_json() {
+    let d = fixture();
+    let first_path = d.0.join("first.json");
+    let second_path = d.0.join("second.json");
+    let input = json!({
+        "schema":"stoop.ci.report/1","repo":"example/project","runs":[{
+            "id":2,"attempt":2,
+            "started":"2024-01-01T00:01:00Z","completed":"2024-01-01T00:02:00Z",
+            "plan":{"state":"shadow","jobs":[],"entries":[{
+                "job":"test","name":"Test A","key":"job-a","decision":"run",
+                "would_skip":true,"reason":"proved",
+                "commands":[{"key":"cmd-a","ms":20},{"key":"cmd-b","ms":30}],
+                "log":"https://github.com/example/project/actions/runs/1/job/10",
+                "reused":["1/1","1/1"]
+            }]},
+            "jobs":[{"id":10,"attempt":2,"name":"Plan","family":"plan",
+                "conclusion":"success","coverage":"untracked","commands":[],"totals":null,
+                "started":"2024-01-01T00:01:02Z","completed":"2024-01-01T00:01:04Z"}],
+            "warnings":[]
+        }]
+    });
+    fs::write(&first_path, input.to_string()).unwrap();
+    let render = |path: &PathBuf| {
+        Command::new(env!("CARGO_BIN_EXE_stoop"))
+            .args(["report", "ci", "--input"])
+            .arg(path)
+            .args(["--format", "json"])
+            .output()
+            .unwrap()
+    };
+    let first = render(&first_path);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let rendered: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(rendered["runs"][0]["savings"]["projected_ms"], 0);
+    assert_eq!(rendered["runs"][0]["plan"]["state"], "unknown");
+    assert!(rendered["runs"][0]["plan"]["unverified_entries"][0]
+        .get("reused")
+        .is_none());
+    fs::write(&second_path, &first.stdout).unwrap();
+    let second = render(&second_path);
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let reloaded: Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(reloaded["runs"][0]["savings"]["projected_ms"], 0);
+    assert!(reloaded["runs"][0]["plan"]["unverified_entries"][0]
+        .get("reused")
+        .is_none());
 }
 
 fn rerun(jobs: &[Value]) -> (Value, String) {

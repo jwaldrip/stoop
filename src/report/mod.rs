@@ -20,6 +20,47 @@ second. Keep the report private: it includes job names and links to the runs.
 --input reads a previous JSON report without contacting GitHub.";
 const MAX_INPUT: u64 = 64 * 1024 * 1024;
 
+// Reuse references are canonical run/attempt pairs, never arbitrary log text.
+pub(crate) fn reused(value: Option<&Value>) -> Result<Option<Vec<String>>, &'static str> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let list = value.as_array().ok_or("invalid reused evidence")?;
+    if list.is_empty() || list.len() > 256 {
+        return Err("invalid reused evidence");
+    }
+    let mut result = Vec::with_capacity(list.len());
+    for item in list {
+        let s = item.as_str().ok_or("invalid reused evidence")?;
+        let (run, attempt) = s.split_once('/').ok_or("invalid reused evidence")?;
+        let canonical = |part: &str| {
+            part.parse::<u64>()
+                .ok()
+                .is_some_and(|n| n > 0 && n.to_string() == part)
+        };
+        if !canonical(run) || !canonical(attempt) {
+            return Err("invalid reused evidence");
+        }
+        result.push(s.to_owned());
+    }
+    Ok(Some(result))
+}
+
+pub(crate) fn reuse_label(log: &str, reused: &[String]) -> String {
+    let run = log
+        .split_once("/actions/runs/")
+        .and_then(|(_, tail)| tail.split_once("/job/"))
+        .map(|(run, _)| run)
+        .unwrap_or("");
+    let originals = reused
+        .iter()
+        .filter_map(|item| item.split_once('/'))
+        .map(|(run, attempt)| format!("run {run} attempt {attempt}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("Replay job log, run {run}; original recordings: {originals}")
+}
+
 type Attempt = (u64, Option<u64>);
 
 enum Source {

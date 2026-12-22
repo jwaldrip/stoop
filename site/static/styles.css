@@ -163,6 +163,10 @@ p { margin: 0 0 1em; }
 .lockup { display: inline-flex; color: var(--ink); }
 .lockup svg { display: block; height: 100%; width: auto; }
 .lockup .ink { fill: var(--ink); }
+/* Beside words, the lockup stands on their line. Its box is centred on the whole drawing, tail to
+   descender, which leaves its letters low: their middle is 65.1% of the way down (y 99 in a box from
+   2 to 151). Lifted by the difference, its x-height meets the words' capitals, top and foot. */
+.lockup { --lift: -15.1%; }
 
 /* The maker's seal: The Bushido Collective's seal, pressed small and quiet in the ink of the
    page. It is a mask over currentColor, so it follows the theme like the lockup does. No words
@@ -357,7 +361,7 @@ p { margin: 0 0 1em; }
     display: flex; align-items: center; justify-content: space-between; gap: 1rem;
     padding: 0.8rem 1.25rem; border-right: 0; border-bottom: 1px solid var(--line);
   }
-  .rail .lockup { height: 2.3rem; margin: 0; }
+  .rail .lockup { height: 2.3rem; margin: 0; translate: 0 var(--lift); }
   .chapters > summary {
     display: flex; align-items: center; gap: 0.55rem; padding: 0.6rem 0.1rem;
     list-style: none; cursor: pointer; font-weight: 600; color: var(--ink);
@@ -406,11 +410,13 @@ html:has(body.home) { scroll-padding-top: calc(60px + 1rem); }
   -webkit-backdrop-filter: blur(10px) saturate(1.2); backdrop-filter: blur(10px) saturate(1.2);
   border-bottom: 1px solid var(--line);
 }
-.home .bar .lockup { height: 2.1rem; flex: none; }
+.home .bar .lockup { height: 2.1rem; flex: none; translate: 0 var(--lift); }
 .home .bar nav { display: flex; gap: 1.4rem; font-size: 0.95rem; }
 .home .bar nav a { color: var(--ink); text-decoration: none; }
 .home .bar nav a:hover { text-decoration: underline; text-decoration-color: var(--cere); }
 .home .bar .out { margin-left: 0; gap: 1rem; align-items: center; }
+/* As tall as the search field and the menu button, with its label on the bar's line. */
+.home .bar .theme-toggle { height: 36px; padding-block: 0; font-size: 0.9rem; line-height: 1.32; }
 .home .bar .gh code { background: none; color: var(--soft); font-size: 0.8rem; padding: 0; }
 .home .search { position: relative; margin-left: auto; width: 270px; display: none; }
 .home .search.ready { display: block; }
@@ -522,64 +528,118 @@ html:has(body.home) { scroll-padding-top: calc(60px + 1rem); }
 .home .calls dt:nth-last-of-type(1), .home .calls dd:last-of-type { border-bottom: 0; }
 .home .panels .term { margin: 0 0 1.2rem; }
 
-/* The totals: always dark, under the dusk photograph. */
+/* The totals: always dark, over the dusk photograph. The net time saved shares its sky with the
+   falcon, what that time comes to runs along its horizon, and the measured work and the counts
+   stand on the dark ground under it. The cere marks Saved and nothing else. */
 .home .tally { position: relative; overflow: hidden; background: #10161c; color: #dde4ea; padding-top: 0; padding-bottom: 6rem; --link: #b9d0e6; --focus: var(--cere); }
 .home .tally a { color: #b9d0e6; }
-.home .tally .sky { position: absolute; inset: 0 0 auto 0; height: 560px; }
-.home .tally .sky img { width: 100%; height: 100%; object-fit: cover; object-position: 50% 35%; border-radius: 0; }
-.home .tally .sky::after { content: ""; position: absolute; inset: 0; background: linear-gradient(to bottom, rgb(16 22 28 / 0.35), rgb(16 22 28 / 0.55) 45%, #10161c 98%); }
-.home .tally .inner { position: relative; padding-top: 7rem; }
-.home .tally .head { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 3rem; align-items: end; }
-.home .tally h2 { color: #f3f6f8; font-size: clamp(2.4rem, 5vw, 4.4rem); }
-.home .tally .head p { color: #c9d4de; font-size: 1.08rem; }
-.home .tally .head .self { font-size: 0.95rem; color: #a9b8c6; margin: 0; }
+/* The photograph starts lower than its sky, so the falcon flies level with the headline. Above it
+   the ground carries the colours of the photograph's own top edge, and the two are blended. */
+.home .tally .sky { --drop: 8.4rem; --photo: 76rem; position: absolute; inset: 0 0 auto 0; height: calc(var(--photo) + var(--drop)); background: linear-gradient(to right, #38568a, #35527f 50%, #304a70); }
+.home .tally .sky img {
+  width: 100%; height: calc(100% - var(--drop)); margin-top: var(--drop); object-fit: cover; object-position: 85% 35%; border-radius: 0;
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 9rem); mask-image: linear-gradient(to bottom, transparent, #000 9rem);
+}
+/* The shade the words are read against, thinner around the falcon, where there are none. */
+.home .tally .sky::after {
+  content: ""; position: absolute; inset: 0;
+  background: linear-gradient(to bottom, rgb(16 22 28 / 0.38), rgb(16 22 28 / 0.4) 38%, rgb(16 22 28 / 0.58) 58%, rgb(16 22 28 / 0.66) 72%, rgb(16 22 28 / 0.78) 86%, #10161c);
+  --falcon: radial-gradient(22rem 15rem at calc(85% - 7rem) calc(var(--drop) + 16.6rem), rgb(0 0 0 / 0.45), #000);
+  -webkit-mask-image: var(--falcon); mask-image: var(--falcon);
+}
+/* With no numbers to hold, the photograph ends above the words that follow. While they are being
+   read it keeps its size, and the board their space, so nothing moves when they arrive. */
+.home .tally:not(:has(.view:not([hidden]) .net, [data-state="loading"])) .sky { --photo: 24rem; --falcon: none; }
+.home .board[data-state="loading"] { min-height: 60rem; }
+.home .tally .inner { position: relative; padding-top: 6rem; }
+.home .tally h2 { color: #f3f6f8; font-size: clamp(2.4rem, 5vw, 4.4rem); margin-bottom: 0.8rem; }
+.home .tally .head p { color: #f3f6f8; font-size: 1.05rem; margin: 0; }
 .home .tally :not(pre) > code { background: #1c262f; color: #e6ebef; }
-.home .board { margin-top: 3rem; min-height: 14rem; }
+.home .board { margin-top: 1.5rem; }
+.home .board:not([data-state="loading"]) { min-height: 14rem; }
 .home .board .live-state { font: italic 400 clamp(1.5rem, 2.6vw, 1.9rem)/1.3 var(--display); color: #e8edf1; max-width: 24em; margin: 0 0 0.8rem; }
-.home .board .asof { margin: 1.6rem 0 0; font-size: 0.88rem; color: #8796a5; }
-.home .board .live-state + .asof { margin-top: 0; }
-.home .periods { display: inline-flex; border: 1px solid #2a3540; border-radius: 4px; overflow: hidden; margin-bottom: 2.4rem; position: relative; z-index: 1; }
-.home .periods button { font: 500 0.88rem var(--text); color: #8796a5; background: #161e26; border: 0; border-right: 1px solid #2a3540; padding: 0.55rem 0.95rem; cursor: pointer; }
+.home .board .asof { margin: 0; font-size: 0.88rem; color: #dde4ea; }
+.home .board .periods + .asof { display: inline-block; margin: 0.6rem 0; }
+/* Stale numbers never pass for fresh ones: the warning stands in place of the time they were
+   counted, and the figures lose their white. */
+.home .board .stale { max-width: 40em; padding: 0.5rem 0.9rem; border-left: 3px solid #f3f6f8; background: rgb(16 22 28 / 0.72); color: #f3f6f8; font-weight: 500; }
+.home .board[data-state="unavailable"] :is(.fig, .of, .res, .rate) { color: #b5c1cc; }
+.home .periods { display: inline-flex; border: 1px solid #2a3540; border-radius: 4px; overflow: hidden; margin-right: 1.4rem; vertical-align: middle; }
+.home .periods button { font: 500 0.88rem var(--text); color: #c9d4de; background: #161e26; border: 0; border-right: 1px solid #2a3540; padding: 0.55rem 0.95rem; cursor: pointer; }
 .home .periods button:last-child { border-right: 0; }
-.home .periods button[aria-pressed="true"] { color: #10161c; background: var(--cere); }
-.home .view { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 2rem 4rem; align-items: start; }
+.home .periods button[aria-pressed="true"] { color: #10161c; background: #e8edf1; }
+.home .view { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 0 clamp(2.5rem, 6vw, 6rem); align-items: start; margin-top: 2.4rem; }
 .home .view[hidden] { display: none; }
-.home .view > .live-state { grid-column: 1 / -1; }
-.home .rate { font: 700 clamp(5.5rem, 14vw, 12rem)/0.86 var(--display); letter-spacing: -0.04em; color: var(--cere); font-variation-settings: "opsz" 96; margin: 0; }
-.home .rate .pct { font-size: 0.42em; font-weight: 500; letter-spacing: 0; margin-left: 0.04em; }
-/* A long share, such as a large negative one, shrinks to its column instead of running into the ledger. */
-.home .lead { container-type: inline-size; }
-.home .lead .rate { font-size: min(clamp(5.5rem, 14vw, 12rem), 100cqi / var(--fit, 2.6)); }
-.home .rate-of { font-size: 1.2rem; color: #e8edf1; margin: 1.3rem 0 1.8rem; max-width: 26em; }
-/* Full, Stooped and Saved on one zero and one scale, drawn with the benchmark's track and fill.
-   The rows share their columns, so every track has the same width, and Saved sits under the part
-   of Full that Stooped left. */
-.home .pair { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0.75rem 1rem; align-items: center; margin: 0; }
-.home .pair > div { grid-column: 1 / -1; display: grid; grid-template-columns: 5.5rem minmax(0, 1fr); grid-template-columns: subgrid; align-items: center; }
-.home .pair dt { font: 500 0.95rem var(--text); color: #e8edf1; }
-.home .pair dd { grid-column: 2 / -1; display: grid; grid-template-columns: minmax(0, 1fr) 5.5rem; grid-template-columns: subgrid; align-items: center; margin: 0; }
-.home .pair .track { height: 18px; background: #19222b; }
-.home .pair .fill { background: #8796a5; }
-.home .pair .saved .fill { inset: 0 0 0 auto; background: var(--cere); }
-.home .pair .v { font: 500 1.05rem/1 var(--mono); letter-spacing: -0.02em; color: #f3f6f8; text-align: right; white-space: nowrap; }
-.home .pair .saved .v { color: var(--cere); }
-.home .lead .counts { margin: 1.4rem 0 0; font-size: 0.95rem; color: #a9b8c6; max-width: 34em; }
-.home .ledger { margin: 0; border-top: 1px solid #2a3540; }
-.home .ledger > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.2rem 1.5rem; padding: 1rem 0; border-bottom: 1px solid #2a3540; }
-.home .ledger dt { color: #e8edf1; }
-.home .ledger dd { margin: 0; grid-row: span 2; align-self: center; text-align: right; white-space: nowrap; font: 500 1.6rem/1.1 var(--mono); letter-spacing: -0.02em; color: #f3f6f8; }
-.home .ledger .why { grid-column: 1; margin: 0; font-size: 0.85rem; color: #8796a5; }
-.home .board .note { grid-column: 1 / -1; margin: 0.4rem 0 0; padding: 0.9rem 1rem; border-left: 3px solid #5a6878; background: #161e26; color: #c9d4de; font-size: 0.92rem; max-width: 40em; }
+.home .view > :not(.work, .ledger) { grid-column: 1 / -1; }
+/* The headline: net time saved, then what it is. It keeps to the open sky left of the falcon, and a
+   long figure shrinks to fit there. */
+.home .net { container-type: inline-size; max-width: min(50rem, 60vw); }
+.home .fig { margin: 0; font: 700 clamp(5.5rem, 15vw, 13rem)/0.82 var(--display); font-size: min(clamp(5.5rem, 15vw, 13rem), 100cqi / var(--fit, 2.6)); font-variation-settings: "opsz" 96; letter-spacing: -0.03em; color: #f3f6f8; white-space: nowrap; }
+.home .fig .unit { font-size: 0.5em; font-weight: 500; letter-spacing: 0; }
+.home .fig.none { font-size: clamp(3.4rem, 9vw, 7rem); line-height: 0.95; white-space: normal; }
+.home .net .of { margin: 1.2rem 0 0.6rem; font: italic 500 clamp(1.6rem, 2.6vw, 2.3rem)/1.18 var(--display); color: #f3f6f8; text-wrap: balance; }
+.home .net .why { margin: 0; max-width: 36em; color: #f3f6f8; font-size: 1.05rem; line-height: 1.55; }
+/* What that time comes to: one rule, each figure worked from the one before it. */
+.home .sum { container-type: inline-size; margin-top: 3.6rem; }
+.home .sum .est { margin: 0 0 0.8rem; color: #f3f6f8; font: italic 500 1.35rem/1.25 var(--display); text-wrap: balance; }
+.home .sum dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 clamp(1.5rem, 3vw, 3rem); margin: 0; padding-top: 1.1rem; border-top: 1px solid rgb(232 237 241 / 0.55); }
+.home .sum dt { color: #f3f6f8; font-size: 1rem; text-wrap: balance; }
+.home .sum dd { margin: 0; }
+.home .sum .res { display: block; margin: 0.15rem 0 0.45rem; font: 600 clamp(1.8rem, 2.9vw, 2.6rem)/1.1 var(--display); font-variation-settings: "opsz" 60; color: #f3f6f8; white-space: nowrap; }
+.home .sum .res i { font-weight: 400; font-size: 0.62em; margin-right: 0.12em; }
+.home .sum sub { font-size: 0.65em; line-height: 0; vertical-align: -0.2em; }
+.home .sum .how { display: block; font: 400 0.88rem/1.45 var(--mono); letter-spacing: -0.01em; color: #f3f6f8; }
+.home .sum.none { margin: 1rem 0 0; max-width: 36em; color: #f3f6f8; font-size: 1.05rem; }
+/* With no room for three across: one estimate to a line, its figure at the end and its working
+   under both. */
+@container (max-width: 50rem) {
+  .home .sum dl { grid-template-columns: minmax(0, 1fr); padding-top: 0; }
+  .home .sum dl > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 1rem; align-items: baseline; padding: 0.8rem 0; border-bottom: 1px solid #3a4754; }
+  .home .sum dd { display: contents; }
+  .home .sum .res { margin: 0; font-size: clamp(1.3rem, 7cqi, 1.6rem); }
+  .home .sum .how { grid-column: 1 / -1; font-size: 0.8rem; }
+}
+/* The measured work: one bar as long as Full, bracketed by its name, with Ran from its start and
+   Saved from its end. Each is named under its own part: Saved's name starts where its part does, or
+   ends with it when the part is too short to hold it. Names with no room side by side take a line
+   each. */
+.home .work { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 1.4rem; align-items: end; align-items: last baseline; margin-top: 5rem; }
+.home .work .rate { margin: 0; font: 700 clamp(3rem, 4.6vw, 4rem)/1 var(--display); font-variation-settings: "opsz" 96; letter-spacing: -0.02em; color: #f3f6f8; }
+.home .work .pct { font-size: 0.55em; font-weight: 500; letter-spacing: 0; margin-left: 0.04em; }
+.home .work .rate-of { margin: 0; color: #e8edf1; font-size: 1rem; line-height: 1.5; }
+.home .work .unmeasured { grid-column: 1 / -1; margin: 0; }
+.home .work .pair { grid-column: 1 / -1; display: flex; flex-wrap: wrap; margin-top: 1.8rem; }
+.home .pair dl { display: contents; }
+.home .work .track { flex: 1 0 100%; order: 1; height: 3.2rem; margin: 0.35rem 0 0.7rem; background: #19222b; }
+.home .work .fill.ran { background: #8796a5; }
+.home .work .fill.saved { inset: 0 0 0 auto; background: var(--cere); }
+.home .pair dl > div { display: flex; align-items: baseline; gap: 0.55rem; white-space: nowrap; }
+.home .pair dl > .full { flex: 1 0 100%; flex-wrap: wrap; row-gap: 0.4rem; }
+.home .pair dl > .full::after { content: ""; flex: 1 0 100%; height: 0.45rem; border: 1px solid #8796a5; border-bottom: 0; }
+.home .pair dl > .ran { flex: 1 0 auto; order: 2; padding-right: 1.2rem; }
+.home .pair dl > .saved { order: 3; min-width: var(--saved, 0%); margin-left: auto; }
+.home .pair dt { color: #c9d4de; font-size: 1rem; }
+.home .pair dd { margin: 0; font: 500 1.15rem/1.3 var(--mono); letter-spacing: -0.02em; color: #f3f6f8; }
+.home .pair :is(.ran, .saved) dt::before { content: ""; display: inline-block; width: 0.7em; height: 0.7em; margin-right: 0.45em; background: #8796a5; }
+.home .pair .saved dt::before { background: var(--cere); }
+/* The counts, on ruled lines. */
+.home .ledger { margin: 5rem 0 0; border-top: 1px solid #3a4754; }
+.home .ledger > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.05rem 1.2rem; align-items: baseline; padding: 0.7rem 0 0.75rem; border-bottom: 1px solid #2a3540; }
+.home .ledger dt { color: #e8edf1; font-size: 1rem; }
+.home .ledger dd { margin: 0; font: 400 1.1rem/1.3 var(--mono); letter-spacing: -0.02em; color: #e8edf1; }
+.home .ledger .why { grid-column: 1 / -1; font: 400 0.85rem/1.5 var(--text); letter-spacing: 0; color: #b5c1cc; }
+.home .board .note { margin: 0 0 2rem; padding: 0.9rem 1rem; border-left: 3px solid #c9d4de; background: rgb(16 22 28 / 0.72); color: #f3f6f8; font-size: 0.95rem; max-width: 40em; }
 .home .facts, .home .badges { display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1fr) minmax(0, 1fr); gap: 2rem 3rem; margin-top: 4.5rem; padding-top: 3rem; border-top: 1px solid #2a3540; }
 .home .facts h3, .home .badges h3 { color: #f3f6f8; font-size: 2rem; margin: 0; grid-row: span 2; }
 .home .fact h4 { font: 600 1rem var(--text); color: #e8edf1; margin: 0 0 0.3rem; }
 .home .fact p { margin: 0; font-size: 0.95rem; color: #b5c1cc; }
-.home .badges { grid-template-columns: minmax(0, 0.9fr) minmax(0, 2fr); }
-.home .badges h3 { grid-row: auto; margin-bottom: 1rem; }
-.home .badges p { color: #c9d4de; }
-.home .samples { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 1rem 1.6rem; align-items: center; }
-.home .samples img { height: 28px; width: auto; border-radius: 0; }
-.home .badges figcaption { margin-top: 1rem; font-size: 0.88rem; color: #8796a5; }
+.home .badges h3 { grid-row: auto; }
+.home .badges p { font-size: 0.95rem; color: #b5c1cc; }
+.home .badges p:last-child { margin: 0; }
+.home .badge { min-height: 28px; }
+.home .badge a { display: inline-block; }
+.home .badge img { height: 28px; width: auto; border-radius: 0; }
+.home .badges figcaption { margin-top: 0.9rem; font-size: 0.95rem; color: #b5c1cc; }
 
 /* CI: four recipes as tabs beside the city ledge. */
 .home .lines { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 4rem; align-items: start; padding-top: 6.5rem; padding-bottom: 6.5rem; }
@@ -653,7 +713,7 @@ html:has(body.home) { scroll-padding-top: calc(60px + 1rem); }
   .home .bar.open .search.ready { display: block; width: 100%; order: 4; margin-left: 0; }
 }
 @media (max-width: 900px) {
-  .home .hero, .home .bench, .home .flock .over, .home .flight .top, .home .beats, .home .tally .head, .home .view,
+  .home .hero, .home .bench, .home .flock .over, .home .flight .top, .home .beats, .home .view,
   .home .facts, .home .badges, .home .lines, .home .sight, .home .against .intro, .home .guide, .home .ahead, .home .foot { grid-template-columns: minmax(0, 1fr); gap: 2rem; }
   .home .shot .photo { aspect-ratio: 4 / 3.6; }
   .home .shot .term { margin: -4rem 0.75rem 0; }
@@ -668,8 +728,20 @@ html:has(body.home) { scroll-padding-top: calc(60px + 1rem); }
   .home .calls dd { padding-left: 1rem; }
   .home .lines figure { position: static; }
   .home .lines figure img { aspect-ratio: 3 / 2; }
-  .home .tally .sky { height: 420px; }
+  .home .tally .sky { --drop: 0rem; height: 38rem; }
+  .home .tally .sky img { object-position: 75% 35%; -webkit-mask-image: none; mask-image: none; }
+  .home .tally .sky::after {
+    background: linear-gradient(to bottom, rgb(16 22 28 / 0.32), rgb(16 22 28 / 0.42) 42%, rgb(16 22 28 / 0.68) 70%, #10161c);
+    --falcon: radial-gradient(9rem 6rem at calc(75% + 2.2rem) 8.3rem, rgb(0 0 0 / 0.3), #000);
+  }
   .home .tally .inner { padding-top: 5rem; }
+  /* The falcon keeps the sky to the right of these words. */
+  .home .tally .head p { max-width: min(28rem, 64vw); }
+  .home .net { max-width: none; }
+  .home .view { margin-top: 1.4rem; }
+  .home .sum { margin-top: 0.6rem; }
+  .home .work { margin-top: 1.6rem; }
+  .home .ledger { margin-top: 0.6rem; }
   .home .sight table, .home .sight tbody, .home .sight tr, .home .sight th, .home .sight td { display: block; width: auto; padding-right: 0; }
   .home .sight tbody th { border-bottom: 0; padding-bottom: 0.2rem; width: auto; }
   .home .against table, .home .against thead, .home .against tbody, .home .against tr, .home .against th, .home .against td { display: block; width: auto; }
@@ -684,6 +756,7 @@ html:has(body.home) { scroll-padding-top: calc(60px + 1rem); }
 @media (max-width: 520px) {
   .home [role="tab"] { padding: 0.6rem 0.7rem; font-size: 0.8rem; }
   .home .install pre { font-size: 0.8rem; }
-  .home .ledger dd { font-size: 1.3rem; }
+  .home .work { grid-template-columns: minmax(0, 1fr); }
+  .home .work .rate-of { margin-top: 0.5rem; }
   .home .bar .theme-toggle span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 }

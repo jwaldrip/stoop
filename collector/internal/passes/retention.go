@@ -229,9 +229,30 @@ func (s *Firestore) loadManifests(ctx context.Context, ref *firestore.DocumentRe
 	return updates, hashes, nil
 }
 
-// Use protects objects outside the retryable transaction. A competing
-// publication, rotation, contradiction or expiry must not inherit that work.
+// Use keeps ordinary retention independent of witness registration.
 func (s *Firestore) Use(ctx context.Context, repo string, u Usage, retain func(map[string]struct{}, time.Time) error) error {
+	var original storedPass
+	if u.reuse != nil {
+		ref := s.key(repo, u.Key).Collection("passes").Doc(u.Signature)
+		var err error
+		original, err = readUsagePass(ref.Get(ctx))
+		if err != nil {
+			return err
+		}
+	}
+	if err := s.useRetention(ctx, repo, u, retain); err != nil {
+		return err
+	}
+	if u.reuse == nil || original.Pass.ProofHash != u.ProofHash ||
+		recordedCheckoutForOrigin(original.Pass.Origin, repo, u.reuse.Repository) == nil {
+		return nil
+	}
+	return s.registerReuse(ctx, repo, u, original)
+}
+
+// useRetention protects objects outside the retryable transaction. A competing
+// publication, rotation, contradiction or expiry must not inherit that work.
+func (s *Firestore) useRetention(ctx context.Context, repo string, u Usage, retain func(map[string]struct{}, time.Time) error) error {
 	key := s.key(repo, u.Key)
 	ref := key.Collection("passes").Doc(u.Signature)
 	old, err := readUsagePass(ref.Get(ctx))
@@ -286,4 +307,59 @@ func (s *Firestore) Use(ctx context.Context, repo string, u Usage, retain func(m
 		}
 		return tx.Update(ref, expiry)
 	})
+}
+
+// registerReuse checks the original winner again inside its own transaction,
+// including when no object retention extension was necessary.
+func (s *Firestore) registerReuse(ctx context.Context, repo string, u Usage, original storedPass) error {
+	ref := s.key(repo, u.Key).Collection("passes").Doc(u.Signature)
+	return s.Client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		current, err := readUsagePass(tx.Get(ref))
+		if err != nil {
+			return err
+		}
+		if _, err := u.deadline(current, u.now()); err != nil {
+			return err
+		}
+		if current.Pass != original.Pass || current.Pathset != original.Pathset ||
+			current.Content != original.Content || current.Manifest != original.Manifest ||
+			(current.RetainUntil == nil) != (original.RetainUntil == nil) ||
+			(current.RetainUntil != nil && !current.RetainUntil.Equal(*original.RetainUntil)) {
+			return ErrNotFound
+		}
+		next, err := mergeReuses(current, *u.reuse, u.ProofHash)
+		if err != nil {
+			return err
+		}
+		if !current.ExpireAt.After(u.now()) {
+			return ErrNotFound
+		}
+		return tx.Update(ref, []firestore.Update{{Path: "reuses", Value: next}})
+	})
+}
+
+func mergeReuses(item storedPass, origin Origin, proof string) ([]Reuse, error) {
+	if len(item.Reuses) > 16 {
+		return nil, ErrInvalid
+	}
+	next := make([]Reuse, 0, 16)
+	next = append(next, Reuse{Origin: origin, ProofHash: proof})
+	for i, prior := range item.Reuses {
+		if prior.ProofHash != item.Pass.ProofHash {
+			return nil, ErrInvalid
+		}
+		for _, earlier := range item.Reuses[:i] {
+			if sameReuse(prior.Origin, earlier.Origin) {
+				return nil, ErrInvalid
+			}
+		}
+		if !sameReuse(prior.Origin, origin) && len(next) < 16 {
+			next = append(next, prior)
+		}
+	}
+	return next, nil
+}
+
+func sameReuse(a, b Origin) bool {
+	return a.RunID == b.RunID && a.RunAttempt == b.RunAttempt && a.JobID == b.JobID
 }

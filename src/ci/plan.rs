@@ -36,6 +36,7 @@ use std::{
 const HELP: &str = "stoop plan --ci [--workflow PATH] [--plan-job ID] [--matrix JOB=FILE]... [--runner LABEL=PLATFORM]... [--neutral-setup ID]... [--setup-input PATH]... [--budget SECS] [--max-age DUR] [--format text|json|github] [--output FILE]\nOnly a verified prior run with matching command proofs and an available job log can skip. Declare tracked setup files or directories with --setup-input for jobs using --neutral-setup.";
 const PREFIX: &str = "stoop: ci-pass-v1 ";
 const PREFIX_V2: &str = "stoop: ci-pass-v2 ";
+const REUSE_PREFIX: &str = "stoop: ci-reuse-v1 ";
 const FAIL_PREFIX: &str = "stoop: ci-fail-v1 ";
 const MAX_OUTPUT: usize = 450 * 1024;
 
@@ -47,7 +48,11 @@ fn hex(s: &str, n: usize) -> bool {
 
 /// Never print the invocation, identity variables, matrix or proof body.
 pub(crate) fn receipt(outcome: &run::Outcome) {
-    let run::How::Recorded { proof } = &outcome.how else {
+    let (proof, reused) = if let Some(proof) = &outcome.report.replayed {
+        (proof, true)
+    } else if let run::How::Recorded { proof } = &outcome.how {
+        (proof, false)
+    } else {
         return;
     };
     let (Some(job), Some(sha)) = (run::env_str("GITHUB_JOB"), run::env_str("GITHUB_SHA")) else {
@@ -62,7 +67,14 @@ pub(crate) fn receipt(outcome: &run::Outcome) {
             .filter(|s| s.len() <= 64 * 1024)
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .filter(Value::is_object);
-        if let Some(matrix) = matrix {
+        if reused {
+            let digest = matrix.as_ref().map(model::leg_digest);
+            eprintln!(
+                "{REUSE_PREFIX}{job} {sha} {} {proof} {}",
+                outcome.key,
+                digest.as_deref().unwrap_or("-")
+            );
+        } else if let Some(matrix) = matrix {
             eprintln!(
                 "{PREFIX_V2}{job} {sha} {} {proof} {}",
                 outcome.key,
@@ -110,6 +122,26 @@ fn pass_receipt<'a>(
     Some((key, digest))
 }
 
+fn reuse_receipt<'a>(
+    job: &PastJob,
+    id: &str,
+    text: &'a str,
+    leg_digest: Option<&str>,
+) -> Option<(&'a str, &'a str)> {
+    let mut parts = text.strip_prefix(REUSE_PREFIX)?.split_ascii_whitespace();
+    if parts.next()? != id || parts.next()? != job.sha {
+        return None;
+    }
+    let (key, digest) = (parts.next()?, parts.next()?);
+    if !digest.strip_prefix("p-").is_some_and(|s| hex(s, 32))
+        || parts.next()? != leg_digest.unwrap_or("-")
+        || parts.next().is_some()
+    {
+        return None;
+    }
+    Some((key, digest))
+}
+
 fn receipts(
     job: &PastJob,
     id: &str,
@@ -122,17 +154,26 @@ fn receipts(
         let Some((stamp, text)) = line.split_once(' ') else {
             continue;
         };
-        if !text.starts_with(PREFIX_V2) && !text.starts_with(PREFIX) {
+        let reused = text.starts_with(REUSE_PREFIX);
+        if !reused && !text.starts_with(PREFIX_V2) && !text.starts_with(PREFIX) {
             continue;
         }
-        let (key, digest) = pass_receipt(job, id, text, leg_digest)?;
+        let (key, digest) = if reused {
+            reuse_receipt(job, id, text, leg_digest)?
+        } else {
+            pass_receipt(job, id, text, leg_digest)?
+        };
         if !stamp.ends_with('Z') || !stamp.contains('T') || keys.get(steps.len())? != key {
             return None;
         }
         steps.push(StepRecord {
             key: key.to_owned(),
             proof: digest.to_owned(),
-            how: StepHow::Ran,
+            how: if reused {
+                StepHow::Skipped
+            } else {
+                StepHow::Ran
+            },
         });
     }
     (!steps.is_empty() && steps.len() == keys.len()).then_some(steps)
@@ -822,6 +863,7 @@ impl CandidateFailures {
 
 struct Proven {
     url: String,
+    reused: Vec<String>,
     // In command order. Missing duration is different from a measured zero.
     durations: Vec<Option<u64>>,
     managed: Vec<ManagedSelection>,
@@ -844,6 +886,11 @@ struct ManagedSelection {
     pathset: crate::pass::PathsetRef,
     content: String,
     hash: String,
+    reuse: Option<(
+        crate::pass::PrCheckout,
+        crate::pass::Origin,
+        crate::pass::PrCheckout,
+    )>,
 }
 
 // History is newest first. Only a strictly later stage can replace the
@@ -859,6 +906,9 @@ enum Rejection {
         setup: bool,
     },
     NoProducer,
+    KnownChangedSource {
+        setup: bool,
+    },
     Recording(String),
 }
 
@@ -875,7 +925,13 @@ impl Rejection {
                 5,
                 "no candidate: no hosted pass from a prior run of this job",
             ),
-            Self::Recording(error) => (6, error),
+            Self::KnownChangedSource { setup: true } => {
+                (6, "pass found, but setup changed or source unavailable")
+            }
+            Self::KnownChangedSource { setup: false } => {
+                (6, "pass found, but workflow changed or source unavailable")
+            }
+            Self::Recording(error) => (7, error),
         }
     }
 
@@ -923,6 +979,94 @@ fn later_veto(
         }
     }
     LaterVeto::Clear
+}
+
+// History is newest first. Each reused command has its own original boundary;
+// if that run is outside the retained window, inspect the entire remaining
+// window instead. An ambiguous attempt or an original newer than its replay
+// is not evidence of the interval.
+fn replay_outcomes(
+    mut outcomes: BTreeMap<String, Vec<LaterOutcome>>,
+    keys: &[String],
+    indices: &[usize],
+) -> Result<BTreeMap<String, Vec<LaterOutcome>>, &'static str> {
+    let active: BTreeSet<_> = indices.iter().map(|i| keys[*i].as_str()).collect();
+    outcomes.retain(|key, _| active.contains(key.as_str()));
+    if active
+        .iter()
+        .any(|key| outcomes.get(*key).is_none_or(Vec::is_empty))
+    {
+        return Err("later-outcome-unknown");
+    }
+    Ok(outcomes)
+}
+
+fn replay_interval(
+    history: &[PastJob],
+    replay: &PastJob,
+    selections: &[ManagedSelection],
+    current_run: u64,
+) -> Result<Vec<(PastJob, Vec<usize>)>, &'static str> {
+    let jobs: Vec<_> = history
+        .iter()
+        .filter(|job| job.name == replay.name)
+        .collect();
+    let position = jobs
+        .iter()
+        .position(|job| {
+            job.run_id == replay.run_id
+                && job.attempt == replay.attempt
+                && job.job_id == replay.job_id
+        })
+        .ok_or("later-outcome-unknown")?;
+    let mut ends = Vec::new();
+    for (i, selection) in selections.iter().enumerate() {
+        let Some((_, origin, _)) = &selection.reuse else {
+            continue;
+        };
+        let run = origin
+            .run_id
+            .parse::<u64>()
+            .map_err(|_| "later-outcome-unknown")?;
+        if run == 0
+            || run == current_run
+            || run == replay.run_id
+            || run.to_string() != origin.run_id
+        {
+            return Err("later-outcome-unknown");
+        }
+        let matching: Vec<_> = jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, job)| job.run_id == run)
+            .collect();
+        let end = match matching.as_slice() {
+            [] => jobs.len(),
+            [(index, job)] if *index > position && job.attempt == origin.run_attempt => *index,
+            _ => return Err("later-outcome-unknown"),
+        };
+        ends.push((i, end));
+    }
+    let mut interval = Vec::new();
+    for (index, job) in jobs.iter().enumerate().skip(position + 1) {
+        let active: Vec<_> = ends
+            .iter()
+            .filter_map(|(i, end)| (index < *end).then_some(*i))
+            .collect();
+        if active.is_empty() {
+            break;
+        }
+        if jobs
+            .get(index + 1)
+            .is_some_and(|next| next.run_id == job.run_id)
+        {
+            return Err("later-outcome-unknown");
+        }
+        if !job.inert {
+            interval.push(((*job).clone(), active));
+        }
+    }
+    Ok(interval)
 }
 
 fn failure_block(signature: &str, expected: &str, changed_input: bool) -> Option<&'static str> {
@@ -1019,6 +1163,19 @@ fn later_outcomes(
                     .or_default()
                     .push(LaterOutcome::Skipped);
             }
+        } else if let Some(rest) = text.strip_prefix(REUSE_PREFIX) {
+            // A replay is never evidence that a newer execution succeeded.
+            // In particular it must not clear a prior unknown or failure.
+            if let Some(key) = rest.split_ascii_whitespace().nth(2) {
+                if keys.iter().any(|k| k == key)
+                    && reuse_receipt(job, id, text, leg_digest).is_none()
+                {
+                    outcomes
+                        .entry(key.to_owned())
+                        .or_default()
+                        .push(LaterOutcome::Unknown);
+                }
+            }
         } else if let Some(rest) = text
             .strip_prefix(PREFIX_V2)
             .or_else(|| text.strip_prefix(PREFIX))
@@ -1075,6 +1232,43 @@ fn producer_evidence<'a>(
 // A GitHub PR run lists the contributor's HEAD, but Actions normally tested
 // a synthetic merge. Only the service's authenticated check can identify it.
 // A log line, even a valid receipt, is never the source of this SHA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvidenceKind {
+    Recorded,
+    Reused,
+}
+
+fn matching_evidence<'a>(
+    rows: &'a [crate::pass::Candidate],
+    run_id: &'a str,
+    attempt: u64,
+    recorded_checkout: Option<&'a crate::pass::PrCheckout>,
+    replay_checkout: &'a crate::pass::PrCheckout,
+    allow_reuse: bool,
+) -> impl Iterator<Item = (&'a crate::pass::Candidate, &'a str, EvidenceKind)> {
+    uncontested(rows).flat_map(move |candidate| {
+        let recorded =
+            candidate
+                .evidence_for(run_id, attempt)
+                .filter_map(move |(hash, expected)| {
+                    (expected == recorded_checkout).then_some((
+                        candidate,
+                        hash,
+                        EvidenceKind::Recorded,
+                    ))
+                });
+        let reused = candidate.reuses.iter().filter_map(move |reuse| {
+            (allow_reuse
+                && reuse.origin.run_id == run_id
+                && reuse.origin.run_attempt == attempt
+                && &reuse.checkout == replay_checkout
+                && reuse.proof_hash == candidate.pass.proof_hash)
+                .then_some((candidate, reuse.proof_hash.as_str(), EvidenceKind::Reused))
+        });
+        recorded.chain(reused)
+    })
+}
+
 fn checked_merge<'a>(
     commands: impl IntoIterator<Item = &'a [crate::pass::Candidate]>,
     run: &'a str,
@@ -1086,7 +1280,16 @@ fn checked_merge<'a>(
     // Check agreement across the entire job. A conflict within one command
     // cannot be treated as a cache hit just because another command agrees.
     for candidate in commands.into_iter().flat_map(uncontested) {
-        for (_, checkout) in candidate.evidence_for(run, attempt) {
+        for checkout in candidate
+            .evidence_for(run, attempt)
+            .map(|(_, checkout)| checkout)
+            .chain(candidate.reuses.iter().filter_map(|reuse| {
+                (reuse.origin.run_id == run
+                    && reuse.origin.run_attempt == attempt
+                    && reuse.proof_hash == candidate.pass.proof_hash)
+                    .then_some(Some(&reuse.checkout))
+            }))
+        {
             missing = Rejection::Unattested;
             let Some(checkout) = checkout.filter(|c| c.job_id == job_id) else {
                 continue;
@@ -1114,9 +1317,22 @@ impl ManagedSelection {
             candidate.pass.signature == self.signature
                 && candidate.pathset == self.pathset
                 && candidate.content == self.content
-                && candidate
-                    .evidence_for(&self.run_id, self.attempt)
-                    .any(|(hash, checkout)| hash == self.hash && checkout == self.checkout.as_ref())
+                && match &self.reuse {
+                    Some((checkout, origin, original)) => {
+                        candidate.pass.origin == *origin
+                            && candidate.recorded_checkout.as_ref() == Some(original)
+                            && candidate.pass.proof_hash == self.hash
+                            && candidate.reuses.iter().any(|reuse| {
+                                reuse.origin.run_id == self.run_id
+                                    && reuse.origin.run_attempt == self.attempt
+                                    && reuse.checkout == *checkout
+                                    && reuse.proof_hash == self.hash
+                            })
+                    }
+                    None => candidate.evidence_for(&self.run_id, self.attempt).any(
+                        |(hash, checkout)| hash == self.hash && checkout == self.checkout.as_ref(),
+                    ),
+                }
         }) {
             return Err(UNAVAILABLE);
         }
@@ -1300,7 +1516,7 @@ impl<'s> Sources<'s> {
         leg: &Leg,
         job: &PastJob,
         i: usize,
-        digest: &str,
+        (digest, how): (&str, &StepHow),
         selected: &mut Vec<ManagedSelection>,
     ) -> Result<proof::Proof, String> {
         let key = &leg.commands[i];
@@ -1313,12 +1529,63 @@ impl<'s> Sources<'s> {
             .managed_candidates
             .get(key)
             .ok_or("no hosted candidate")?;
-        let producer = proof::actions_source(self.repo, job.run_id, job.attempt, id, &job.sha);
         let run_id = job.run_id.to_string();
         let expected = expected_checkout(job);
-        for (candidate, hash) in
-            producer_evidence(candidates, &run_id, job.attempt, expected.as_ref())
+        let replay_checkout = crate::pass::PrCheckout {
+            sha: job.sha.clone(),
+            job_id: job.job_id.to_string(),
+        };
+        for (candidate, hash, kind) in matching_evidence(
+            candidates,
+            &run_id,
+            job.attempt,
+            expected.as_ref(),
+            &replay_checkout,
+            *how == StepHow::Skipped,
+        )
+        .filter(|(_, _, kind)| (*kind == EvidenceKind::Reused) == (*how == StepHow::Skipped))
         {
+            let (producer, reuse) = if kind == EvidenceKind::Reused {
+                let Some(original) = candidate.recorded_checkout.as_ref() else {
+                    continue;
+                };
+                let Ok(run) = candidate.pass.origin.run_id.parse::<u64>() else {
+                    continue;
+                };
+                if run == 0
+                    || run.to_string() != candidate.pass.origin.run_id
+                    || candidate.pass.origin.run_attempt == 0
+                {
+                    continue;
+                }
+                // The source hash includes the exact logical YAML job ID.
+                // Renamed jobs cannot inherit reuse, even if their commands match.
+                let current = run::env_str("GITHUB_RUN_ID")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .filter(|value| *value > 0);
+                if current.is_none_or(|current| current == run) || run == job.run_id {
+                    continue;
+                }
+                (
+                    proof::actions_source(
+                        self.repo,
+                        run,
+                        candidate.pass.origin.run_attempt,
+                        id,
+                        &original.sha,
+                    ),
+                    Some((
+                        replay_checkout.clone(),
+                        candidate.pass.origin.clone(),
+                        original.clone(),
+                    )),
+                )
+            } else {
+                (
+                    proof::actions_source(self.repo, job.run_id, job.attempt, id, &job.sha),
+                    None,
+                )
+            };
             let slot = blob_slot(&mut self.managed_blobs, hash);
             let value = slot.get_or_init(|| {
                 fetch_blob(client, hash, self.deadline, |start, end| {
@@ -1329,6 +1596,7 @@ impl<'s> Sources<'s> {
                 continue;
             };
             if p.digest() != digest
+                || (kind == EvidenceKind::Reused && p.log.is_none())
                 || p.signature(key) != candidate.pass.signature
                 || verify_command(p, &producer, &self.scope, leg, i).is_err()
                 || p.shared_index().is_none_or(|(pathset, content)| {
@@ -1351,6 +1619,7 @@ impl<'s> Sources<'s> {
                 pathset: candidate.pathset.clone(),
                 content: candidate.content.clone(),
                 hash: hash.to_owned(),
+                reuse,
             });
             return Ok(p.clone());
         }
@@ -1427,7 +1696,13 @@ impl<'s> Sources<'s> {
                 return Err("no candidate: no usable hosted pass".into());
             }
             if !usable.any(|c| {
-                c.evidence_for(&run_id, job.attempt).next().is_some()
+                (c.evidence_for(&run_id, job.attempt).next().is_some()
+                    || c.reuses.iter().any(|reuse| {
+                        reuse.origin.run_id == run_id
+                            && reuse.origin.run_attempt == job.attempt
+                            && reuse.checkout.job_id == job.job_id.to_string()
+                            && reuse.proof_hash == c.pass.proof_hash
+                    }))
                     && !walk.checkout_only.contains(&c.pathset.id)
             }) {
                 return Ok(false);
@@ -1442,10 +1717,21 @@ impl<'s> Sources<'s> {
         }
         let run_id = job.run_id.to_string();
         let expected = expected_checkout(job);
+        let replay_checkout = crate::pass::PrCheckout {
+            sha: job.sha.clone(),
+            job_id: job.job_id.to_string(),
+        };
         leg.commands.iter().all(|key| {
             self.managed_candidates.get(key).is_some_and(|rows| {
-                producer_evidence(rows, &run_id, job.attempt, expected.as_ref())
-                    .any(|(candidate, _)| !walk.checkout_only.contains(&candidate.pathset.id))
+                matching_evidence(
+                    rows,
+                    &run_id,
+                    job.attempt,
+                    expected.as_ref(),
+                    &replay_checkout,
+                    true,
+                )
+                .any(|(candidate, _, _)| !walk.checkout_only.contains(&candidate.pathset.id))
             })
         })
     }
@@ -1512,9 +1798,12 @@ impl<'s> Sources<'s> {
                 continue;
             }
             if !self.source_matches(id, &source, &gate)? {
-                walk.reason.note(Rejection::ChangedSource {
-                    setup: self.neutral.contains(id),
-                });
+                let setup = self.neutral.contains(id);
+                if self.managed.is_some() && self.has_exact_producer(leg, &source, walk) {
+                    walk.reason.note(Rejection::KnownChangedSource { setup });
+                } else {
+                    walk.reason.note(Rejection::ChangedSource { setup });
+                }
                 continue;
             }
             if job.pr_head.is_none() && !self.has_producer(leg, job, &gate, walk)? {
@@ -1570,6 +1859,18 @@ impl<'s> Sources<'s> {
         let current = &target.job;
         let leg = target.leg;
         if target.producer {
+            if steps
+                .as_ref()
+                .is_some_and(|steps| steps.iter().any(|step| step.how == StepHow::Skipped))
+                && outcomes.values().flatten().any(|outcome| {
+                    matches!(
+                        outcome,
+                        LaterOutcome::Failed(_) | LaterOutcome::Unknown | LaterOutcome::Unbound
+                    )
+                })
+            {
+                return Err("later-outcome-unknown".into());
+            }
             match self.check_recording(target.id, leg, current, steps, walk) {
                 Ok(proven) => return Ok(Some(proven)),
                 Err(err)
@@ -1635,18 +1936,38 @@ impl<'s> Sources<'s> {
         }
         let run = bound.run_id.to_string();
         let expected = expected_checkout(bound);
-        let (candidate, hash) = producer_evidence(
+        let replay_checkout = crate::pass::PrCheckout {
+            sha: bound.sha.clone(),
+            job_id: bound.job_id.to_string(),
+        };
+        let (candidate, hash, kind) = matching_evidence(
             self.managed_candidates.get(key)?,
             &run,
             bound.attempt,
             expected.as_ref(),
+            &replay_checkout,
+            true,
         )
-        .find(|(candidate, _)| !checkout_only.contains(&candidate.pathset.id))?;
+        .find(|(candidate, _, _)| !checkout_only.contains(&candidate.pathset.id))?;
         let signature = candidate.pass.signature.clone();
         let pathset_id = candidate.pathset.id.clone();
         let content = candidate.content.clone();
-        let producer =
-            proof::actions_source(self.repo, bound.run_id, bound.attempt, id, &bound.sha);
+        let producer = if kind == EvidenceKind::Reused {
+            let original = candidate.recorded_checkout.as_ref()?;
+            let run = candidate.pass.origin.run_id.parse::<u64>().ok()?;
+            if run == 0 || run.to_string() != candidate.pass.origin.run_id {
+                return None;
+            }
+            proof::actions_source(
+                self.repo,
+                run,
+                candidate.pass.origin.run_attempt,
+                id,
+                &original.sha,
+            )
+        } else {
+            proof::actions_source(self.repo, bound.run_id, bound.attempt, id, &bound.sha)
+        };
         let hash = hash.to_owned();
         let slot = blob_slot(&mut self.managed_blobs, &hash).clone();
         Some(FirstBlob {
@@ -2011,7 +2332,7 @@ impl<'s> Sources<'s> {
         leg: &Leg,
         job: &PastJob,
         i: usize,
-        digest: &str,
+        (digest, how): (&str, &StepHow),
         selected: &mut Vec<ManagedSelection>,
     ) -> Result<proof::Proof, String> {
         let key = &leg.commands[i];
@@ -2019,7 +2340,10 @@ impl<'s> Sources<'s> {
             return Err("command pass refused".into());
         }
         if self.managed.is_some() {
-            return self.load_managed_pass(id, leg, job, i, digest, selected);
+            return self.load_managed_pass(id, leg, job, i, (digest, how), selected);
+        }
+        if *how == StepHow::Skipped {
+            return Err("recorded proof unavailable".into());
         }
         let producer = proof::actions_source(self.repo, job.run_id, job.attempt, id, &job.sha);
         let arch =
@@ -2084,7 +2408,14 @@ impl<'s> Sources<'s> {
         let mut passes = Vec::with_capacity(steps.len());
         let mut managed_selected = Vec::new();
         for (i, step) in steps.iter().enumerate() {
-            let p = self.load_pass(id, leg, job, i, &step.proof, &mut managed_selected)?;
+            let p = self.load_pass(
+                id,
+                leg,
+                job,
+                i,
+                (&step.proof, &step.how),
+                &mut managed_selected,
+            )?;
             let signature = p.signature(&step.key);
             created = created.min(p.created);
             durations.push(p.duration_ms);
@@ -2174,7 +2505,43 @@ impl<'s> Sources<'s> {
             }
         }
         let mut later_managed = Vec::new();
-        for (newer, outcomes) in &walk.later {
+        let mut replay_later = Vec::new();
+        if managed_selected
+            .iter()
+            .any(|selection| selection.reuse.is_some())
+        {
+            let reused_indices: Vec<_> = managed_selected
+                .iter()
+                .enumerate()
+                .filter_map(|(index, selection)| selection.reuse.is_some().then_some(index))
+                .collect();
+            for (_, outcomes) in &walk.later {
+                if reused_indices
+                    .iter()
+                    .any(|index| outcomes.get(&keys[*index]).is_none_or(Vec::is_empty))
+                {
+                    return Err("later-outcome-unknown".into());
+                }
+            }
+            let current = run::env_str("GITHUB_RUN_ID")
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|value| *value > 0)
+                .ok_or("later-outcome-unknown")?;
+            for (older, indices) in replay_interval(self.history, job, &managed_selected, current)?
+            {
+                if Instant::now() >= self.deadline {
+                    return Err("budget exhausted".into());
+                }
+                let bound = Self::bound_job(&older, keys, &self.managed_candidates).into_owned();
+                let log = self.timing.github.measure(Instant::now, || {
+                    history::job_log(self.repo, older.job_id, self.deadline, self.github)
+                })?;
+                let outcomes = later_outcomes(&log, &bound, id, keys, leg.digest.as_deref())?;
+                let outcomes = replay_outcomes(outcomes, keys, &indices)?;
+                replay_later.push((Cow::Owned(bound), outcomes));
+            }
+        }
+        for (newer, outcomes) in walk.later.iter().chain(&replay_later) {
             // A PR checkout used to distinguish a failure must also have a
             // logged producer that we authenticate and revalidate below.
             let checked = newer.pr_head.is_none()
@@ -2199,7 +2566,14 @@ impl<'s> Sources<'s> {
                         }
                         LaterOutcome::Passed(digest) => {
                             if self
-                                .load_pass(id, leg, newer, i, digest, &mut later_managed)
+                                .load_pass(
+                                    id,
+                                    leg,
+                                    newer,
+                                    i,
+                                    (digest, &StepHow::Ran),
+                                    &mut later_managed,
+                                )
                                 .is_err()
                             {
                                 return Err("later-outcome-unknown".into());
@@ -2213,8 +2587,18 @@ impl<'s> Sources<'s> {
         if Instant::now() >= self.final_deadline {
             return Err("budget exhausted".into());
         }
+        let reused = managed_selected
+            .iter()
+            .filter_map(|selection| {
+                selection
+                    .reuse
+                    .as_ref()
+                    .map(|(_, origin, _)| format!("{}/{}", origin.run_id, origin.run_attempt))
+            })
+            .collect();
         Ok(Proven {
             url: job.url.clone(),
+            reused,
             durations,
             managed: managed_selected,
             later_managed,
@@ -2388,7 +2772,9 @@ fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven,
             let omit = match &mut result {
                 Ok(pass) if job.gated => {
                     for selected in pass.managed.drain(..) {
-                        used.insert((selected.key, selected.signature, selected.hash));
+                        if selected.reuse.is_none() {
+                            used.insert((selected.key, selected.signature, selected.hash));
+                        }
                     }
                     true
                 }
@@ -2410,10 +2796,22 @@ fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven,
                 let recorded = total
                     .map(|ms| format!(", recorded {}", crate::metrics::format::fmt_duration(ms)))
                     .unwrap_or_default();
-                summary.push_str(&format!(
-                    "* `{}` `{}`: skip, [original job log]({}){recorded}\n",
-                    job.id, leg.key, pass.url
-                ));
+                if pass.reused.is_empty() {
+                    summary.push_str(&format!(
+                        "* `{}` `{}`: skip, [original job log]({}){recorded}\n",
+                        job.id, leg.key, pass.url
+                    ));
+                } else {
+                    let originals = pass.reused.iter().map(|source| {
+                        let (run, attempt) = source.split_once('/').expect("verified origin");
+                        let original = pass.url.split("/actions/runs/").next().unwrap_or("");
+                        format!("[run {run}, attempt {attempt}]({original}/actions/runs/{run}/attempts/{attempt})")
+                    }).collect::<Vec<_>>().join(", ");
+                    summary.push_str(&format!(
+                        "* `{}` `{}`: skip, [replay job log]({}); recorded in {originals}{recorded}\n",
+                        job.id, leg.key, pass.url
+                    ));
+                }
                 // The log is evidence for the final report, not an addition
                 // to the bounded matrix and required-check job outputs.
                 Some(
@@ -2432,8 +2830,16 @@ fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven,
                 ));
                 None
             };
-            rows.push(json!({"name":leg.name,"key":leg.key,"digest":leg.digest,"commands":leg.commands,"decision":action,"would_skip":result.is_ok(),"reason":reason,"log":source}));
-            logs.push(json!({"what_if":false,"entry":{"job":job.id,"name":leg.name,"key":leg.key,"decision":action,"would_skip":result.is_ok(),"reason":reason,"log":source,"commands":measurements,"declared_runner_class":leg.declared_runner_class}}));
+            let mut row = json!({"name":leg.name,"key":leg.key,"digest":leg.digest,"commands":leg.commands,"decision":action,"would_skip":result.is_ok(),"reason":reason,"log":source});
+            let mut log = json!({"what_if":false,"entry":{"job":job.id,"name":leg.name,"key":leg.key,"decision":action,"would_skip":result.is_ok(),"reason":reason,"log":source,"commands":measurements,"declared_runner_class":leg.declared_runner_class}});
+            if let Ok(pass) = &result {
+                if omit && !pass.reused.is_empty() {
+                    row["reused"] = json!(pass.reused);
+                    log["entry"]["reused"] = json!(pass.reused);
+                }
+            }
+            rows.push(row);
+            logs.push(log);
         }
         let mut emitted = None;
         if job.gated && !job.legs.is_empty() {
@@ -2949,6 +3355,7 @@ jobs:
     fn timed(url: &str, leg: &Leg) -> Proven {
         Proven {
             url: url.to_owned(),
+            reused: Vec::new(),
             durations: vec![Some(1_200); leg.commands.len()],
             managed: Vec::new(),
             later_managed: Vec::new(),
@@ -2964,6 +3371,7 @@ jobs:
             if leg.value["n"] == 1 {
                 Ok(Proven {
                     url: url.into(),
+                    reused: Vec::new(),
                     durations: vec![Some(0), None],
                     managed: Vec::new(),
                     later_managed: Vec::new(),
@@ -3511,6 +3919,7 @@ jobs:
                 .map(|key| {
                     Ok(Proven {
                         url: String::new(),
+                        reused: Vec::new(),
                         durations: vec![None],
                         managed: vec![ManagedSelection {
                             key: key.clone(),
@@ -3521,6 +3930,7 @@ jobs:
                             pathset: client.candidate.pathset.clone(),
                             content: client.candidate.content.clone(),
                             hash: client.candidate.pass.proof_hash.clone(),
+                            reuse: None,
                         }],
                         later_managed: Vec::new(),
                     })
@@ -3799,6 +4209,7 @@ jobs:
             pathset: row.pathset.clone(),
             content: row.content.clone(),
             hash,
+            reuse: None,
         };
         assert!(selection.revalidate(rows[0]).is_ok());
         let mut updated = row.clone();
@@ -4029,6 +4440,274 @@ jobs:
             outcomes["sh-one"],
             [LaterOutcome::Passed(format!("p-{}", "b".repeat(32)))]
         );
+    }
+
+    #[test]
+    fn replay_intervals_follow_each_original_and_reject_ambiguous_runs() {
+        let job = |run, attempt| PastJob {
+            run_id: run,
+            attempt,
+            job_id: run,
+            sha: "a".repeat(40),
+            pr_head: None,
+            name: "same".into(),
+            url: String::new(),
+            elapsed: None,
+            success: true,
+            inert: false,
+            steps: Vec::new(),
+        };
+        let selection = |run: &str, attempt| ManagedSelection {
+            key: "key".into(),
+            run_id: "30".into(),
+            attempt: 1,
+            checkout: None,
+            signature: "signature".into(),
+            pathset: serde_json::from_value(json!({
+                "id":format!("ps-{}", "3".repeat(64)), "blob_hash":"3".repeat(64)
+            }))
+            .unwrap(),
+            content: "content".into(),
+            hash: "hash".into(),
+            reuse: Some((
+                crate::pass::PrCheckout {
+                    sha: "a".repeat(40),
+                    job_id: "30".into(),
+                },
+                crate::pass::Origin {
+                    run_id: run.into(),
+                    run_attempt: attempt,
+                },
+                crate::pass::PrCheckout {
+                    sha: "b".repeat(40),
+                    job_id: "1".into(),
+                },
+            )),
+        };
+        let history = vec![
+            job(40, 1),
+            job(30, 1),
+            job(25, 1),
+            job(20, 1),
+            job(15, 1),
+            job(10, 1),
+        ];
+        let selections = vec![selection("20", 1), selection("10", 1), selection("1", 1)];
+        let interval = replay_interval(&history, &history[1], &selections, 50).unwrap();
+        assert_eq!(
+            interval
+                .iter()
+                .map(|(job, indices)| (job.run_id, indices.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (25, vec![0, 1, 2]),
+                (20, vec![1, 2]),
+                (15, vec![1, 2]),
+                (10, vec![2])
+            ]
+        );
+        assert!(replay_interval(&history, &history[1], &[selection("50", 1)], 50).is_err());
+        assert!(replay_interval(&history, &history[1], &[selection("30", 2)], 50).is_err());
+        assert!(replay_interval(&history, &history[1], &[selection("40", 1)], 50).is_err());
+        assert!(replay_interval(&history, &history[1], &[selection("20", 2)], 50).is_err());
+        let mut ambiguous = history.clone();
+        ambiguous.insert(3, job(25, 1));
+        assert!(replay_interval(&ambiguous, &ambiguous[1], &[selection("10", 1)], 50).is_err());
+    }
+
+    #[test]
+    fn replay_interval_requires_outcomes_for_each_active_command() {
+        let keys = vec!["one".into(), "two".into()];
+        let outcomes = BTreeMap::from([
+            ("one".into(), vec![LaterOutcome::Skipped]),
+            ("two".into(), vec![LaterOutcome::Failed("bad".into())]),
+        ]);
+        let first = replay_outcomes(outcomes.clone(), &keys, &[0]).unwrap();
+        assert_eq!(later_veto(&keys, &first, |_| false), LaterVeto::Clear);
+        let both = replay_outcomes(outcomes, &keys, &[0, 1]).unwrap();
+        assert_eq!(
+            later_veto(&keys, &both, |_| false),
+            LaterVeto::CompareFailure
+        );
+        assert!(replay_outcomes(first, &keys, &[0, 1]).is_err());
+    }
+
+    #[test]
+    fn replay_witness_binds_exact_job_hash_origin_and_survives_revalidation() {
+        let sha = "a".repeat(40);
+        let original_sha = "b".repeat(40);
+        let winning = "5".repeat(64);
+        let row: crate::pass::Candidate = serde_json::from_value(json!({
+            "signature":format!("s-{}", "1".repeat(64)),
+            "origin":{"run_id":"10","run_attempt":1},
+            "proof_hash":winning,
+            "contested_by":null,
+            "pathset":{"id":format!("ps-{}", "3".repeat(64)), "blob_hash":"3".repeat(64)},
+            "content":format!("c-{}", "4".repeat(64)),
+            "recorded_checkout":{"sha":original_sha,"job_id":"19"},
+            "reuses":[{
+                "origin":{"run_id":"11","run_attempt":2},
+                "proof_hash":winning,
+                "checkout":{"sha":sha,"job_id":"20"}
+            }]
+        }))
+        .unwrap();
+        let replay = crate::pass::PrCheckout {
+            sha: sha.clone(),
+            job_id: "20".into(),
+        };
+        let witness = |rows: &[crate::pass::Candidate],
+                       run: &str,
+                       attempt,
+                       check: &crate::pass::PrCheckout| {
+            matching_evidence(rows, run, attempt, None, check, true)
+                .any(|(_, _, kind)| kind == EvidenceKind::Reused)
+        };
+        assert!(witness(std::slice::from_ref(&row), "11", 2, &replay));
+        assert!(!witness(std::slice::from_ref(&row), "11", 1, &replay));
+        assert!(!witness(std::slice::from_ref(&row), "12", 2, &replay));
+        let mut wrong = replay.clone();
+        wrong.job_id = "21".into();
+        assert!(!witness(std::slice::from_ref(&row), "11", 2, &wrong));
+        wrong = replay.clone();
+        wrong.sha = "c".repeat(40);
+        assert!(!witness(std::slice::from_ref(&row), "11", 2, &wrong));
+        let original = row.recorded_checkout.clone().unwrap();
+        let selection = ManagedSelection {
+            key: "sh-test".into(),
+            run_id: "11".into(),
+            attempt: 2,
+            checkout: None,
+            signature: row.pass.signature.clone(),
+            pathset: row.pathset.clone(),
+            content: row.content.clone(),
+            hash: winning,
+            reuse: Some((replay, row.pass.origin.clone(), original)),
+        };
+        assert!(selection.revalidate(std::slice::from_ref(&row)).is_ok());
+        let mut changed = row.clone();
+        changed.reuses.clear();
+        assert!(selection.revalidate(&[changed]).is_err());
+        let mut changed = row.clone();
+        changed.pass.origin.run_attempt += 1;
+        assert!(selection.revalidate(&[changed]).is_err());
+        let mut changed = row.clone();
+        changed.recorded_checkout.as_mut().unwrap().sha = "d".repeat(40);
+        assert!(selection.revalidate(&[changed]).is_err());
+        let mut changed = row.clone();
+        changed.pass.proof_hash = "6".repeat(64);
+        assert!(selection.revalidate(&[changed]).is_err());
+        let mut changed = row;
+        changed.pass.contested_by = Some(changed.pass.origin.clone());
+        assert!(selection.revalidate(&[changed]).is_err());
+    }
+
+    #[test]
+    fn replay_output_preserves_origin_order_and_does_not_record_use() {
+        let entries = inventory();
+        let mut pass = timed(
+            "https://github.com/example/project/actions/runs/11/job/20",
+            &entries[0].legs[0],
+        );
+        pass.reused = vec!["10/1".into(), "10/1".into()];
+        pass.managed.push(ManagedSelection {
+            key: "sh-test".into(),
+            run_id: "11".into(),
+            attempt: 1,
+            checkout: None,
+            signature: "s-signature".into(),
+            pathset: serde_json::from_value(json!({
+                "id":format!("ps-{}", "3".repeat(64)),
+                "blob_hash":"3".repeat(64)
+            }))
+            .unwrap(),
+            content: "c-content".into(),
+            hash: "winning".into(),
+            reuse: Some((
+                crate::pass::PrCheckout {
+                    sha: "a".repeat(40),
+                    job_id: "20".into(),
+                },
+                crate::pass::Origin {
+                    run_id: "10".into(),
+                    run_attempt: 1,
+                },
+                crate::pass::PrCheckout {
+                    sha: "b".repeat(40),
+                    job_id: "19".into(),
+                },
+            )),
+        });
+        let mut selected = Some(pass);
+        let plan = select(&entries, |_, _| {
+            selected.take().ok_or_else(|| "no pass".into())
+        });
+        assert_eq!(
+            plan.report["jobs"][0]["legs"][0]["reused"],
+            json!(["10/1", "10/1"])
+        );
+        assert_eq!(plan.log[0]["entry"]["reused"], json!(["10/1", "10/1"]));
+        assert_eq!(plan.report["jobs"][0]["legs"][0]["reason"], "proved");
+        assert!(plan.used.is_empty());
+        assert!(plan.summary.contains("[replay job log]"));
+        assert!(plan.summary.contains("/actions/runs/10/attempts/1"));
+    }
+
+    #[test]
+    fn replay_receipts_are_ordered_and_cannot_clear_unknown_or_failure() {
+        let job = PastJob {
+            run_id: 11,
+            attempt: 2,
+            job_id: 20,
+            pr_head: None,
+            sha: "a".repeat(40),
+            name: "Check".into(),
+            url: String::new(),
+            elapsed: None,
+            success: true,
+            inert: false,
+            steps: vec!["test".into()],
+        };
+        let keys = vec!["sh-one".to_owned(), "sh-two".to_owned()];
+        let digest = format!("p-{}", "b".repeat(32));
+        let recorded = format!(
+            "2026-01-01T00:00:00Z {PREFIX}test {} sh-one {digest}\n",
+            job.sha
+        );
+        let replay = format!(
+            "2026-01-01T00:00:01Z {REUSE_PREFIX}test {} sh-two {digest} -\n",
+            job.sha
+        );
+        let steps = receipts(&job, "test", &keys, &(recorded.clone() + &replay), None).unwrap();
+        assert_eq!(steps[0].how, StepHow::Ran);
+        assert_eq!(steps[1].how, StepHow::Skipped);
+        assert!(receipts(&job, "test", &keys, &(replay.clone() + &recorded), None).is_none());
+        assert!(receipts(
+            &job,
+            "test",
+            &keys,
+            &(recorded.clone() + &replay.replace(" -", " bad")),
+            None
+        )
+        .is_none());
+        let unknown = format!("2026-01-01T00:00:00Z stoop: run sh-two: started\n{replay}");
+        let outcomes = later_outcomes(&unknown, &job, "test", &keys, None).unwrap();
+        assert_eq!(outcomes["sh-two"], [LaterOutcome::Unknown]);
+        let valid_key = format!("sh-{}", "d".repeat(20));
+        let failure = format!(
+            "2026-01-01T00:00:00Z {FAIL_PREFIX}{}\n{}",
+            json!({"key":valid_key,"signature":format!("s-{}", "c".repeat(64))}),
+            replay.replace("sh-two", &valid_key)
+        );
+        let outcomes = later_outcomes(
+            &failure,
+            &job,
+            "test",
+            std::slice::from_ref(&valid_key),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(outcomes[&valid_key][0], LaterOutcome::Failed(_)));
     }
 
     #[test]

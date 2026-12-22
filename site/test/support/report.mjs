@@ -350,6 +350,36 @@ export function comparedReport() {
   return report;
 }
 
+// The compared runs, with legs left out because an earlier job replayed a saved result. Each such leg
+// links that job's log and cites the original recordings, one for each command that replayed, in order.
+// - PR run, three legs verified: leg-5, both commands replayed from one recording; leg-6, two of three
+//   replayed from two recordings; leg-d, whose log is the original job's. They add 52,000 + 15,000 +
+//   3,000 ms to the 6,434 ms saved inside jobs: Saved 76,434, over 12 paired commands. Two more rest on a
+//   replay and count for nothing, so stoop withholds their recordings: a job named build started
+//   (conflict), and a package job has no evidence, so leg-p could be it (unverified, with leg-r).
+//   Namespace 4x8 has 67,000 ms, GitHub Linux x64 9,434.
+// - Queue run: its shadow planner would have left e2e out on a replay. Its figures do not change.
+export const REPLAY = { log: jobUrl(9100000001, 9200000005), originals: ["9099999990/1", "9099999984/3"] };
+export function replayReport() {
+  const report = comparedReport();
+  const [a, b] = report.runs;
+  const [first, second] = REPLAY.originals;
+  const leg = (job, name, key_, log, commands, over) => ({ job, name, key: key_, decision: "skip", would_skip: true, reason: "proved", log, commands, declared_runner_class: null, ...over });
+  const cited = { "leg-5": { reused: [first, first] }, "leg-b": { reuse_withheld: true } };
+  a.plan.entries = [
+    ...a.plan.entries.filter((e) => e.key !== "leg-6").map((e) => ({ ...e, ...cited[e.key] })),
+    leg("test", "test (6/6)", "leg-6", jobUrl(9100000001, 9200000006), [{ key: key(23), ms: 9000 }, { key: key(25), ms: 4000 }, { key: key(26), ms: 2000 }], { reused: [first, second], declared_runner_class: "namespace-linux-amd64-4x8" }),
+    leg("lint", "lint (docs)", "leg-d", jobUrl(9100000001, 9200000007), [{ key: key(27), ms: 3000 }], { declared_runner_class: "github-linux-x64" }),
+    leg("package", "package (arm64)", "leg-p", jobUrl(9100000001, 9200000008), [{ key: key(28), ms: 7000 }], { reuse_withheld: true }),
+  ];
+  a.outcomes = { full: 4, stooped: 3, mixed: 1, not_launched: 3, other: 7 };
+  a.comparison = { without_ms: 120996, with_ms: 44562, matched: 12, unmatched: 11 };
+  Object.assign(a.savings, { realized_ms: 76434, planner_ms: 70000, unverified: 2 });
+  a.savings.cost = costOf([classRow("github-linux-arm64", 5000, 0), classRow("github-linux-x64", 6000, 9434), classRow("namespace-linux-amd64-4x8", 4000, 67000)], a.savings.realized_ms, a.savings.projected_ms);
+  b.plan.entries = b.plan.entries.map((e) => (e.key === "leg-e" ? { ...e, reused: [first] } : e));
+  return report;
+}
+
 // One run of a public repository: GitHub-hosted standard runners are free there.
 export function publicReport() {
   const report = pricedReport();
