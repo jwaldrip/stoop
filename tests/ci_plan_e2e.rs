@@ -1180,7 +1180,11 @@ exec cat "$HOME/$name"
 
         // This pass was actually recorded by the planning run, not merely
         // relabeled as one. The replay witness must not launder it.
-        managed_state.lock().unwrap().begin_plan("force-miss");
+        let previous_producer = {
+            let mut state = managed_state.lock().unwrap();
+            state.begin_plan("force-miss");
+            state.second_envelope.take().expect("run 11 recording")
+        };
         let current_record = stoop()
             .env("STOOP_STORE", dir.0.join("current-origin-store"))
             .env("STOOP_PASS_SEALED", "1")
@@ -1205,7 +1209,10 @@ exec cat "$HOME/$name"
         let current_digest = current_receipt.split_ascii_whitespace().nth(5).unwrap();
         {
             let mut state = managed_state.lock().unwrap();
-            let current = state.second_envelope.take().unwrap();
+            let current = state
+                .second_envelope
+                .replace(previous_producer)
+                .expect("current-run recording");
             state.reuses.insert(
                 key.to_owned(),
                 vec![json!({
