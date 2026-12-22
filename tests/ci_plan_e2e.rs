@@ -777,9 +777,10 @@ case "$6" in
   /rate_limit) if [ -f "$HOME/zero-rate-limit" ]; then printf '{"resources":{"core":{"limit":5000,"remaining":0}}}\n'; else printf '{"resources":{"core":{"limit":5000,"remaining":5000}}}\n'; fi; exit 0;;
   */actions/jobs/20/logs) if [ -f "$HOME/old-gh" ]; then [ -z "$7" ] || exit 2; else [ "$7" = --allow-escape-sequences ] || exit 2; fi; name=log;;
   */actions/jobs/21/logs) if [ -f "$HOME/old-gh" ]; then [ -z "$7" ] || exit 2; else [ "$7" = --allow-escape-sequences ] || exit 2; fi; name=log11;;
-  */actions/jobs/130/logs) if [ -f "$HOME/old-gh" ]; then [ -z "$7" ] || exit 2; else [ "$7" = --allow-escape-sequences ] || exit 2; fi; name=log130;;
-  */actions/runs/3[0-8]/attempts/1/jobs\?*) id=${6##*/runs/}; name=jobs${id%%/*};;
-  */actions/runs/3[0-8]) name=run${6##*/};;
+  */actions/jobs/13[0-9]/logs) if [ -f "$HOME/old-gh" ]; then [ -z "$7" ] || exit 2; else [ "$7" = --allow-escape-sequences ] || exit 2; fi; id=${6##*/jobs/}; name=log${id%/*};;
+  */actions/runs/3[0-9]/attempts/1/jobs\?*) id=${6##*/runs/}; name=jobs${id%%/*};;
+  */actions/runs/3[0-9]) name=run${6##*/};;
+  */git/commits/*) name=merge-commit;;
   */actions/runs/11/attempts/[12]/jobs\?*) name=jobs11;;
   */actions/runs/10/attempts/[12]/jobs\?*) name=jobs;;
   */actions/workflows/5/runs\?*) name=runs;;
@@ -1537,7 +1538,7 @@ exec cat "$HOME/$name"
         .unwrap()
         .contains("/actions/jobs/21/logs"));
     git(&["checkout", "-q", &branch]);
-    fs::write(dir.0.join("current"), original_current).unwrap();
+    fs::write(dir.0.join("current"), &original_current).unwrap();
 
     let mut pr_run: Value = serde_json::from_slice(&original_run).unwrap();
     let head = "b".repeat(40);
@@ -1569,6 +1570,77 @@ exec cat "$HOME/$name"
     assert!(calls.matches("/actions/runs/10").count() >= 2, "{calls}");
     assert!(calls.contains("/actions/jobs/20/logs"), "{calls}");
     assert!(managed_state.lock().unwrap().candidate_reads >= 2);
+
+    // The queue did not launch test. Its PR is outside the eight active
+    // sources, with another attempt between the cutoff and the receipt.
+    {
+        fs::remove_file(dir.0.join("merge-group")).unwrap();
+        current_run["head_sha"] = json!(next);
+        fs::write(dir.0.join("current"), current_run.to_string()).unwrap();
+        let merge = dir.0.join("merge-commit");
+        fs::write(
+            &merge,
+            json!({"sha":next,"parents":[{"sha":old},{"sha":head}]}).to_string(),
+        )
+        .unwrap();
+        let mut runs = Vec::new();
+        for id in 30..=39 {
+            let mut run = pr_run.clone();
+            let queue = id == 31;
+            run["id"] = json!(id);
+            run["event"] = json!("merge_group");
+            run["head_sha"] = if queue { json!(next) } else { json!(old) };
+            run["conclusion"] = if queue {
+                json!("success")
+            } else {
+                json!("failure")
+            };
+            let job = json!({"id":id+100,"run_id":id,"run_attempt":1,"name":"test",
+                "status":"completed","conclusion":if queue { "skipped" } else { "failure" },
+                "steps":[]});
+            fs::write(dir.0.join(format!("run{id}")), run.to_string()).unwrap();
+            fs::write(
+                dir.0.join(format!("jobs{id}")),
+                json!({"total_count":1,"jobs":[job]}).to_string(),
+            )
+            .unwrap();
+            fs::write(
+                dir.0.join(format!("log{}", id + 100)),
+                "2026-01-01T00:00:00.001Z stopped before the check\n",
+            )
+            .unwrap();
+            runs.push(run);
+        }
+        runs.push(pr_run.clone());
+        fs::write(
+            dir.0.join("runs"),
+            json!({"total_count":runs.len(),"workflow_runs":runs}).to_string(),
+        )
+        .unwrap();
+        let recovered = managed_plan("pr-merged", &next);
+        assert_eq!(recovered["skip"], ",test,", "{recovered}");
+        assert_eq!(recovered["jobs"][0]["legs"][0]["log"], url);
+        fs::remove_file(dir.0.join("log139")).unwrap();
+        fs::write(dir.0.join("gh-calls"), "").unwrap();
+        let missing = managed_plan("pr-merged", &next);
+        assert_eq!(missing["skip"], ",", "{missing}");
+        assert!(fs::read_to_string(dir.0.join("gh-calls"))
+            .unwrap()
+            .contains("/actions/jobs/139/logs"));
+        fs::write(
+            &merge,
+            json!({"sha":next,"parents":[{"sha":old}]}).to_string(),
+        )
+        .unwrap();
+        fs::write(dir.0.join("gh-calls"), "").unwrap();
+        let unrelated = managed_plan("pr-merged", &next);
+        assert_eq!(unrelated["skip"], ",", "{unrelated}");
+        assert!(!fs::read_to_string(dir.0.join("gh-calls"))
+            .unwrap()
+            .contains("/actions/runs/10/"));
+        fs::write(dir.0.join("current"), &original_current).unwrap();
+        fs::write(dir.0.join("merge-group"), "").unwrap();
+    }
 
     // GitHub reports zero IDs and empty names for a canceled job that never
     // acquired a runner. Its nonexistent log cannot veto a verified PR pass.
