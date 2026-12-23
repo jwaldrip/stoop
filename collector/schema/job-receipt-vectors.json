@@ -1,0 +1,25 @@
+{
+  "put": {
+    "sealed": true,
+    "receipt": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4v"
+  },
+  "get": {
+    "sealed": true,
+    "jobs": [
+      { "run_id": "10", "run_attempt": 1, "job_id": "20" },
+      { "run_id": "10", "run_attempt": 2, "job_id": "21" }
+    ]
+  },
+  "reply": {
+    "results": [
+      {
+        "run_id": "10",
+        "run_attempt": 1,
+        "job_id": "20",
+        "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "receipt": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4v"
+      },
+      { "run_id": "10", "run_attempt": 2, "job_id": "21" }
+    ]
+  }
+}

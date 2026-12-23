@@ -93,7 +93,11 @@ The managed service stops serving a pass after five days without a skip, even wh
 
 Passes published before the upgrade keep their existing deadline. Starting with 0.21.5, the relay sends up to 8,192 object references per publication. Larger sets still publish without a reference list. If any retained producer lacks a complete list, or a referenced file is missing, the service keeps the previous deadline rather than extending a pass beyond its files.
 
-On a successful GitHub replay, the sealed relay can send `replay: true` with a use notice. The service keeps up to 16 recent job receipts on the winning pass. A receipt identifies the job that reused the pass, without replacing the original producer or resetting its lifetime. The planner must also verify the successful job's `ci-reuse-v1` log line. A missing receipt cannot authorize an omission. An omission based on a replay creates no new receipt.
+On a successful GitHub replay, the sealed relay can send `replay: true` with a use notice. The service keeps up to 16 recent reuse records on the winning pass. Each identifies the job that reused the pass, without replacing the original producer or resetting its lifetime. The planner matches a replay to the command in that job's encrypted receipt. Neither record alone authorizes an omission.
+
+The sealed service accepts a job receipt at `POST /v1/receipts`. GitHub's verified identity supplies the repository, run, attempt, check and checkout. The first write fixes the encrypted record for that job. A different payload cannot replace it. The `passes` collection group's `expire_at` policy removes receipts after seven days. Reads enforce expiry even if deletion lags.
+
+`POST /v1/receipts:batchGet` reads up to 256 jobs from the caller's repository. The managed planner checks GitHub's final job and step results separately. It does not fetch historical job logs, even if the service is unavailable. Deploy the service before upgrading clients. An older service or a missing record means affected checks run until a qualifying receipt exists. The optional reporting workflows still read GitHub logs.
 
 Keep both bucket rules in place. Staging objects age out after one day. Cloud Storage removes verified objects asynchronously based on their custom time. The service sets this timestamp to cover the idle period and advances it when a live reference needs the file longer. Shared files can outlive an individual pass. Neither Firestore nor Cloud Storage guarantees immediate physical deletion.
 
