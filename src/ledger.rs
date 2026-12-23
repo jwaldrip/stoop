@@ -11,6 +11,11 @@ use std::path::Path;
 use std::path::PathBuf;
 
 #[cfg(unix)]
+mod receipt;
+#[cfg(unix)]
+pub(crate) use receipt::{append_sources, begin_command, capture_outcome, job_receipt};
+
+#[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Row {
     pub v: u8,
@@ -65,7 +70,7 @@ pub(crate) fn append_relay_flush(snapshot: &crate::pass::FlushSnapshot) {
         kind: "pass-flush".into(),
         snapshot: snapshot.clone(),
     };
-    if let Err(error) = unix::append_row(&dir, &row) {
+    if let Err(error) = unix::append_flush(&dir, &row) {
         eprintln!(
             "stoop: ledger: {}; continuing",
             crate::safe_workflow(&error.to_string())
@@ -164,6 +169,7 @@ pub(crate) fn append(
     cwd: &Path,
     contribution: Option<&Counters>,
 ) {
+    capture_outcome(outcome);
     let Some(dir) = directory() else {
         return;
     };
@@ -433,13 +439,58 @@ mod unix {
         Ok((directory, lock))
     }
 
+    fn try_locked(dir: &Path, create_dir: bool) -> io::Result<(File, File)> {
+        let directory = private_directory(dir, create_dir)?;
+        let lock = private_file(&directory, LOCK, libc::O_RDWR, true)?;
+        lock.try_lock().map_err(io::Error::from)?;
+        ensure_link(&directory, LOCK, &lock)?;
+        Ok((directory, lock))
+    }
+
     pub(super) fn append_row<T: Serialize>(dir: &Path, row: &T) -> io::Result<()> {
-        let (directory, lock) = locked(dir, true)?;
-        let mut file = private_file(&directory, LEDGER, libc::O_WRONLY | libc::O_APPEND, true)?;
+        append_locked(locked(dir, true)?, LEDGER, row)
+    }
+
+    // A busy advisory ledger must not consume the post step's remaining deadline.
+    pub(super) fn append_flush<T: Serialize>(dir: &Path, row: &T) -> io::Result<()> {
+        append_locked(try_locked(dir, true)?, LEDGER, row)
+    }
+
+    pub(super) fn append_receipt<T: Serialize>(dir: &Path, name: &CStr, row: &T) -> io::Result<()> {
+        append_locked(locked(dir, true)?, name, row)
+    }
+
+    fn append_locked<T: Serialize>(
+        (directory, lock): (File, File),
+        name: &CStr,
+        row: &T,
+    ) -> io::Result<()> {
+        let mut file = private_file(&directory, name, libc::O_WRONLY | libc::O_APPEND, true)?;
         ensure_link(&directory, LOCK, &lock)?;
         let mut line = serde_json::to_vec(row).map_err(io::Error::other)?;
         line.push(b'\n');
         file.write_all(&line)
+    }
+
+    pub(super) fn read_receipts<T>(
+        dir: &Path,
+        name: &CStr,
+        read: impl FnOnce(File) -> T,
+    ) -> io::Result<Option<T>> {
+        let (directory, lock) = match try_locked(dir, false) {
+            Ok(pair) => pair,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let file = match private_file(&directory, name, libc::O_RDONLY, false) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        ensure_link(&directory, LOCK, &lock)?;
+        let result = read(file);
+        ensure_link(&directory, LOCK, &lock)?;
+        Ok(Some(result))
     }
 
     pub(super) fn with_reader<T>(
@@ -509,6 +560,15 @@ mod unix {
             fn drop(&mut self) {
                 let _ = fs::remove_dir_all(&self.0);
             }
+        }
+
+        #[test]
+        fn receipt_read_does_not_wait_for_ledger_lock() {
+            let fixture = Fixture::new();
+            let dir = fixture.0.join("stoop");
+            let (_directory, _lock) = super::locked(&dir, true).unwrap();
+            assert!(super::append_flush(&dir, &1).is_err());
+            assert!(super::read_receipts(&dir, c"receipt-test", |_| ()).is_err());
         }
 
         #[test]

@@ -254,7 +254,10 @@ export async function finish(options) {
     warn(coreApi, `stoop post failed: ${describe(error)}`);
   } finally {
     if (state?.managedStarted && state.file) {
-      await attempt(coreApi, 'managed relay flush', () => run(state.file, ['relay', 'flush', '--deadline-ms', '60000'], env, {timeout: 65000}));
+      // Only the post step can finalize the job. Older binaries still drain
+      // the queue with the same arguments and ignore the extra variable.
+      await attempt(coreApi, 'managed relay flush', () => run(state.file,
+        ['relay', 'flush', '--deadline-ms', '60000'], {...env, STOOP_FINALIZE_JOB: '1'}, {timeout: 65000}));
       await attempt(coreApi, 'managed relay stop', () => run(state.file, ['relay', 'stop'], env, {quiet: true}));
     }
     await stopRelay(state?.relay);

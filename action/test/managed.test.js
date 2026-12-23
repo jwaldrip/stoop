@@ -22,7 +22,7 @@ async function fixture(t, extra = {}) {
   await writeFile(binary, `#!${process.execPath}\n${String.raw`
 const fs = require('node:fs');
 const args = process.argv.slice(2);
-fs.appendFileSync(process.env.TRACE_FILE, JSON.stringify({args, key: !!process.env.STOOP_SECRET_KEY, token: !!process.env['INPUT_GITHUB-TOKEN'], store: process.env.STOOP_STORE, outputs: process.env.STOOP_OUTPUTS_STORE}) + String.fromCharCode(10));
+fs.appendFileSync(process.env.TRACE_FILE, JSON.stringify({args, finalize: process.env.STOOP_FINALIZE_JOB, key: !!process.env.STOOP_SECRET_KEY, token: !!process.env['INPUT_GITHUB-TOKEN'], store: process.env.STOOP_STORE, outputs: process.env.STOOP_OUTPUTS_STORE}) + String.fromCharCode(10));
 if (args[0] === '--version') console.log('stoop 1.2.3');
 if (args[0] === 'summary') console.log('stoop: totals ' + JSON.stringify({failed: 0}));
 if (args[0] === 'report') console.log('stoop: metrics-v1 {}');
@@ -91,7 +91,8 @@ test('managed action keeps credentials in the sealed relay and unsupported runne
   assert.deepEqual(calls.filter((call) => call.key).map((call) => call.args), [['relay', 'start', '--managed']]);
   assert.ok(calls.some((call) => call.args[0] === 'summary'));
   assert.ok(calls.some((call) => call.args[0] === 'report'));
-  assert.ok(calls.some((call) => call.args.join(' ') === 'relay flush --deadline-ms 60000'));
+  assert.deepEqual(calls.filter((call) => call.finalize === '1').map((call) => call.args),
+    [['relay', 'flush', '--deadline-ms', '60000']]);
   assert.ok(calls.some((call) => call.args.join(' ') === 'relay stop'));
 });
 

@@ -13,6 +13,8 @@ const HEADER: usize = MAGIC.len() + 12;
 pub(crate) const OVERHEAD: u64 = (HEADER + 16) as u64;
 const BAD_KEY: &str = "invalid STOOP_SECRET_KEY";
 const BAD_OBJECT: &str = "invalid sealed pass object";
+const RECEIPT_MAGIC: &[u8; 12] = b"stoopreceipt";
+const BAD_RECEIPT: &str = "invalid sealed job receipt";
 
 pub(crate) fn new_key() -> Result<String, String> {
     let mut bytes = [0; 32];
@@ -27,6 +29,7 @@ pub(crate) struct Key {
     index: [u8; 32],
     address: [u8; 32],
     encryption: [u8; 32],
+    receipt: [u8; 32],
 }
 
 impl Key {
@@ -41,6 +44,7 @@ impl Key {
             index: blake3::derive_key("stoop managed v1 command index", &bytes),
             address: blake3::derive_key("stoop managed v1 object address", &bytes),
             encryption: blake3::derive_key("stoop managed v1 object encryption", &bytes),
+            receipt: blake3::derive_key("stoop managed v1 job receipt encryption", &bytes),
         })
     }
 
@@ -103,6 +107,83 @@ impl Key {
         Ok(plaintext)
     }
 
+    fn receipt_cipher(
+        &self,
+        run_id: &str,
+        attempt: u64,
+        nonce: [u8; 12],
+    ) -> Result<(LessSafeKey, Aad<Vec<u8>>), String> {
+        if run_id.is_empty()
+            || run_id.starts_with('0')
+            || !run_id.bytes().all(|b| b.is_ascii_digit())
+            || run_id.parse::<u64>().is_err()
+            || attempt == 0
+        {
+            return Err(BAD_RECEIPT.into());
+        }
+        let mut aad = Vec::with_capacity(HEADER + 8 + run_id.len());
+        aad.extend_from_slice(RECEIPT_MAGIC);
+        aad.extend_from_slice(&nonce);
+        aad.extend_from_slice(&attempt.to_be_bytes());
+        aad.extend_from_slice(run_id.as_bytes());
+        let key = UnboundKey::new(&CHACHA20_POLY1305, &self.receipt).map_err(|_| BAD_RECEIPT)?;
+        Ok((LessSafeKey::new(key), Aad::from(aad)))
+    }
+
+    pub(crate) fn seal_receipt(
+        &self,
+        run_id: &str,
+        attempt: u64,
+        mut plaintext: Vec<u8>,
+    ) -> Result<Vec<u8>, String> {
+        if plaintext.is_empty() || plaintext.len() > pass::MAX_RECEIPT_BYTES - OVERHEAD as usize {
+            return Err(BAD_RECEIPT.into());
+        }
+        let mut nonce = [0; 12];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| BAD_RECEIPT)?;
+        let (cipher, aad) = self.receipt_cipher(run_id, attempt, nonce)?;
+        let tag = cipher
+            .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), aad, &mut plaintext)
+            .map_err(|_| BAD_RECEIPT)?;
+        let len = plaintext.len();
+        plaintext.reserve_exact(OVERHEAD as usize);
+        plaintext.resize(len + HEADER, 0);
+        plaintext.copy_within(..len, HEADER);
+        plaintext[..MAGIC.len()].copy_from_slice(RECEIPT_MAGIC);
+        plaintext[MAGIC.len()..HEADER].copy_from_slice(&nonce);
+        plaintext.extend_from_slice(tag.as_ref());
+        Ok(plaintext)
+    }
+
+    pub(crate) fn open_receipt(
+        &self,
+        run_id: &str,
+        attempt: u64,
+        mut sealed: Vec<u8>,
+    ) -> Result<Vec<u8>, String> {
+        if !(OVERHEAD as usize + 1..=pass::MAX_RECEIPT_BYTES).contains(&sealed.len())
+            || !sealed.starts_with(RECEIPT_MAGIC)
+        {
+            return Err(BAD_RECEIPT.into());
+        }
+        let nonce = sealed[MAGIC.len()..HEADER]
+            .try_into()
+            .map_err(|_| BAD_RECEIPT)?;
+        let (cipher, aad) = self.receipt_cipher(run_id, attempt, nonce)?;
+        let plaintext = cipher
+            .open_within(
+                Nonce::assume_unique_for_key(nonce),
+                aad,
+                &mut sealed,
+                HEADER..,
+            )
+            .map_err(|_| BAD_RECEIPT)?;
+        let len = plaintext.len();
+        sealed.truncate(len);
+        Ok(sealed)
+    }
     pub(crate) fn open(&self, hash: &str, mut sealed: Vec<u8>) -> Result<Vec<u8>, String> {
         if !(OVERHEAD..=pass::MAX_BLOB_SIZE).contains(&(sealed.len() as u64))
             || !sealed.starts_with(MAGIC)
@@ -169,6 +250,36 @@ mod tests {
             .open(&empty, writer.seal(&empty, vec![]).unwrap())
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn receipt_cipher_is_bound_to_run_attempt_and_repository() {
+        let secret = new_key().unwrap();
+        let writer = Key::parse(&secret).unwrap();
+        let reader = Key::parse(&secret).unwrap();
+        let stranger = Key::parse(&new_key().unwrap()).unwrap();
+        let raw = b"private receipt";
+        let blob = writer.seal_receipt("10", 2, raw.to_vec()).unwrap();
+        assert_eq!(reader.open_receipt("10", 2, blob.clone()).unwrap(), raw);
+        assert!(reader.open_receipt("11", 2, blob.clone()).is_err());
+        assert!(reader.open_receipt("10", 1, blob.clone()).is_err());
+        assert!(stranger.open_receipt("10", 2, blob.clone()).is_err());
+        assert!(reader.open_receipt("01", 2, blob.clone()).is_err());
+        assert!(reader.open_receipt("10", 0, blob.clone()).is_err());
+        let mut damaged = blob.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(reader.open_receipt("10", 2, damaged).is_err());
+        assert!(reader
+            .open_receipt("10", 2, vec![0; pass::MAX_RECEIPT_BYTES + 1])
+            .is_err());
+        assert!(writer
+            .seal_receipt("10", 2, vec![1; pass::MAX_RECEIPT_BYTES])
+            .is_err());
+        let hash = blake3::hash(raw).to_hex();
+        assert!(reader.open(&hash, blob).is_err());
+        assert!(reader
+            .open_receipt("10", 2, writer.seal(&hash, raw.to_vec()).unwrap())
+            .is_err());
     }
 
     #[test]

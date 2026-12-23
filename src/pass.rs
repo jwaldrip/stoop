@@ -10,6 +10,15 @@ use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
+// The integration runner also includes this module directly by path.
+#[cfg(unix)]
+#[path = "pass/receipt.rs"]
+mod receipt;
+#[cfg(unix)]
+pub(crate) use receipt::*;
+
+pub(crate) const MAX_RECEIPT_BYTES: usize = 16 * 1024;
+
 pub(crate) const MAX_FRAME: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_BLOB_CHUNK: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_BLOB_SIZE: u64 = 64 * 1024 * 1024;
@@ -477,6 +486,16 @@ pub(crate) fn valid_instance(id: &str) -> bool {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum Request {
+    #[cfg(unix)]
+    Receipt {
+        receipt: JobReceipt,
+        deadline_ms: u64,
+    },
+    #[cfg(unix)]
+    Receipts {
+        jobs: Vec<ReceiptId>,
+        deadline_ms: u64,
+    },
     Pathsets {
         key: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -544,6 +563,10 @@ pub(crate) enum Request {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Response {
+    #[cfg(unix)]
+    Receipts {
+        results: Vec<ReceiptRecord>,
+    },
     Pathsets {
         pathsets: Vec<PathsetRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1841,6 +1864,107 @@ pub(crate) mod tests {
             requests
         });
         (Client { socket: path }, server, root)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receipt_batch_binds_every_result_to_its_job_and_attempt() {
+        use serde_json::json;
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../collector/schema/job-receipt-vectors.json"))
+                .unwrap();
+        let ids = &vectors["get"]["jobs"];
+        let jobs: Vec<ReceiptId> = serde_json::from_value(ids.clone()).unwrap();
+        let found = json!({
+            "id":ids[0],
+            "state":{"status":"found", "receipt":{
+                "v":1, "sha":"a".repeat(40), "job":"test", "leg":null,
+                "outcomes":[{"how":"recorded", "key":format!("sh-{}", "2".repeat(20)),
+                              "proof":format!("p-{}", "c".repeat(32))}],
+                "sources":[]
+            }}
+        });
+        let absent = json!({"id":ids[1],"state":{"status":"absent"}});
+        let batch = |results| json!({"type":"receipts","results":results});
+        let valid = batch(json!([found, absent]));
+        let mut pages = vec![
+            valid.clone(),
+            batch(json!([found])),
+            batch(json!([absent, found])),
+            batch(json!([found, found])),
+        ];
+        for (ptr, replacement) in [
+            ("/id/run_attempt", json!(2)),
+            ("/state/receipt/v", json!(0)),
+            ("/state/receipt/leg", json!("not-a-digest")),
+            ("/state/receipt/outcomes/0/proof", json!("p-bad")),
+            (
+                "/state/receipt/outcomes/0/key",
+                json!("not-a-shell-command"),
+            ),
+            ("/state/receipt/sources", json!([[9, [11, 11]]])),
+            ("/state/receipt/outcomes", json!([])),
+        ] {
+            let mut bad = found.clone();
+            *bad.pointer_mut(ptr).unwrap() = replacement;
+            pages.push(batch(json!([bad, absent])));
+        }
+        let count = pages.len();
+        let (client, server, root) = candidate_page_server("receipt-batch", pages);
+        let read = || client.receipts(&jobs, Instant::now() + CALL_TIMEOUT);
+        let rows = read().unwrap();
+        assert_eq!(serde_json::to_value(rows).unwrap(), valid["results"]);
+        for i in 1..count {
+            assert!(read().is_err(), "returned a partial or misbound batch {i}");
+        }
+        let sent = server.join().unwrap();
+        assert_eq!(sent.len(), count);
+        for request in sent {
+            assert!(
+                matches!(request, Request::Receipts {jobs: ref j, deadline_ms: 1..=5000} if *j == jobs)
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receipt_lookup_rejects_ambiguous_ids_before_contacting_the_relay() {
+        let client = Client::for_test(std::path::PathBuf::new());
+        let id = ReceiptId {
+            run_id: "9".into(),
+            job_id: "11".into(),
+            run_attempt: 1,
+        };
+        let bad = |jobs: &[ReceiptId]| {
+            let error = client
+                .receipts(jobs, Instant::now() + CALL_TIMEOUT)
+                .unwrap_err();
+            assert_eq!(error.code, "invalid");
+        };
+        bad(&[]);
+        bad(&[id.clone(), id.clone()]);
+        for run_id in ["", "0", "09", "+9", "18446744073709551616"] {
+            bad(&[ReceiptId {
+                run_id: run_id.into(),
+                ..id.clone()
+            }]);
+        }
+        bad(&[ReceiptId {
+            run_attempt: 0,
+            ..id.clone()
+        }]);
+        let mut many = Vec::new();
+        for n in 1..=MAX_RECEIPT_JOBS + 1 {
+            many.push(ReceiptId {
+                job_id: n.to_string(),
+                ..id.clone()
+            });
+        }
+        assert!(valid_receipt_ids(&many[..MAX_RECEIPT_JOBS]));
+        bad(&many);
+        let err = client.receipts(&[id], Instant::now()).unwrap_err();
+        assert_eq!(err.code, "unavailable");
     }
 
     // Feed the same valid and mutated documents to both transport boundaries.

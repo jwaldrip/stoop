@@ -58,6 +58,7 @@ struct FakeService {
     sealed_uploads: Arc<AtomicU64>,
     collide: Arc<AtomicBool>,
     run_id: Arc<Mutex<String>>,
+    receipts: Arc<Mutex<Vec<Value>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -113,6 +114,8 @@ impl FakeService {
         let server_log_hash = Arc::clone(&log_hash);
         let run_id = Arc::new(Mutex::new("42".to_owned()));
         let server_run_id = Arc::clone(&run_id);
+        let receipts = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let server_receipts = Arc::clone(&receipts);
         let thread = thread::spawn(move || {
             let mut staged = HashMap::<String, Vec<u8>>::new();
             let mut blobs = HashMap::<String, Vec<u8>>::new();
@@ -150,7 +153,7 @@ impl FakeService {
                     ] {
                         assert!(!body.windows(private.len()).any(|b| b == private.as_bytes()));
                     }
-                    if path.starts_with("/v1/blobs:") {
+                    if path.starts_with("/v1/blobs:") || path.starts_with("/v1/receipts") {
                         assert_eq!(parsed()["sealed"], true);
                     } else if path.starts_with("/v1/") {
                         let request = parsed();
@@ -167,6 +170,36 @@ impl FakeService {
                     }
                 }
                 let (status, output) = match (method.as_str(), path.as_str()) {
+                    ("POST", "/v1/receipts") => {
+                        server_receipts.lock().unwrap().push(parsed());
+                        (204, Vec::new())
+                    }
+                    ("POST", "/v1/receipts:batchGet") => {
+                        let request = parsed();
+                        let receipt = server_receipts.lock().unwrap().last().cloned();
+                        let results: Vec<Value> = request["jobs"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|id| {
+                                let mut row = id.clone();
+                                if id["run_id"] == "10"
+                                    && id["run_attempt"] == 1
+                                    && id["job_id"] == "20"
+                                {
+                                    if let Some(receipt) = &receipt {
+                                        row["receipt"] = receipt["receipt"].clone();
+                                        row["sha"] = json!("a".repeat(40));
+                                    }
+                                }
+                                row
+                            })
+                            .collect();
+                        (
+                            200,
+                            serde_json::to_vec(&json!({"results":results})).unwrap(),
+                        )
+                    }
                     ("POST", "/v1/blobs:missing") => {
                         let status = server_reservation_status.load(Ordering::Acquire);
                         if status != 0 {
@@ -486,6 +519,7 @@ impl FakeService {
             sealed_uploads,
             collide,
             run_id,
+            receipts,
             thread: Some(thread),
         }
     }
@@ -581,7 +615,12 @@ impl Fixture {
             let mut cli = fixture.cli();
             cli.args(["relay", "start", "--url", origin]);
             if let Some(key) = key {
-                cli.arg("--sealed").env("STOOP_SECRET_KEY", key);
+                cli.arg("--sealed")
+                    .env("STOOP_SECRET_KEY", key)
+                    .env("GITHUB_RUN_ID", "10")
+                    .env("GITHUB_RUN_ATTEMPT", "1")
+                    .env("GITHUB_JOB", "test")
+                    .env("GITHUB_SHA", "a".repeat(40));
             }
             let output = cli
                 .env_remove("RUNNER_TEMP")
@@ -794,6 +833,84 @@ fn real_relay_roundtrips_verified_blobs_and_pass_index() {
     assert_eq!(blob["type"], "blob");
     assert_eq!(blob["data"], "cHJvb2Y");
     assert!(service.use_requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn final_flush_publishes_sealed_job_receipt_and_other_keys_cannot_read_it() {
+    let service = FakeService::with_sealing(true);
+    let key = format!("stoopsk1_{}", "A".repeat(43));
+    let fixture = Fixture::configured(&service.origin, true, Some(&key));
+    let command = || {
+        let mut cmd = fixture.cli();
+        cmd.current_dir(&fixture.root)
+            .env("GITHUB_ACTIONS", "true")
+            .env("GITHUB_REPOSITORY", "owner/repo")
+            .env("GITHUB_RUN_ID", "10")
+            .env("GITHUB_RUN_ATTEMPT", "1")
+            .env("GITHUB_JOB", "test")
+            .env("GITHUB_SHA", "a".repeat(40))
+            .env_remove("STOOP_MATRIX_CONTEXT")
+            .env("STOOP_PASS_SEALED", "1");
+        cmd
+    };
+    // Exercise the actual journal and post-job flush without requiring an
+    // overlay. Forced shell steps have no pass and must not be reusable.
+    let script = fixture.root.join("step.sh");
+    for status in [0, 17] {
+        fs::write(&script, format!("exit {status}\n")).unwrap();
+        let step = command()
+            .args(["sh", "--always"])
+            .arg(&script)
+            .output()
+            .unwrap();
+        assert_eq!(step.status.code(), Some(status), "{step:?}");
+        if status == 0 {
+            let drain = command()
+                .args(["relay", "flush", "--deadline-ms", "10000"])
+                .output()
+                .unwrap();
+            assert!(drain.status.success(), "{drain:?}");
+            assert!(service.receipts.lock().unwrap().is_empty());
+        }
+    }
+    assert!(service.receipts.lock().unwrap().is_empty());
+
+    let output = command()
+        .env("STOOP_FINALIZE_JOB", "1")
+        .args(["relay", "flush", "--deadline-ms", "10000"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("job receipt shared"),
+        "{output:?}"
+    );
+    let documents = service.receipts.lock().unwrap();
+    assert_eq!(documents.len(), 1);
+    assert_eq!(documents[0]["sealed"], true);
+    assert!(!documents[0].to_string().contains("owner/repo"));
+    assert!(!documents[0].to_string().contains("sources"));
+    drop(documents);
+
+    let request = json!({"op":"receipts", "deadline_ms": 3000,
+        "jobs":[{"run_id":"10","run_attempt":1,"job_id":"20"},
+                {"run_id":"10","run_attempt":1,"job_id":"21"}]});
+    let response = fixture.request(request.clone());
+    assert_eq!(response["type"], "receipts");
+    assert_eq!(response["results"][0]["state"]["status"], "found");
+    let receipt = &response["results"][0]["state"]["receipt"];
+    assert_eq!(receipt["job"], "test");
+    assert_eq!(receipt["sha"], "a".repeat(40));
+    let outcomes = receipt["outcomes"].as_array().unwrap();
+    assert_eq!(outcomes.len(), 2);
+    assert!(outcomes.iter().all(|o| o["how"] == "unknown"));
+    assert_ne!(outcomes[0]["key"], outcomes[1]["key"]);
+    assert_eq!(response["results"][1]["state"]["status"], "absent");
+
+    let other_key = format!("stoopsk1_{}A", "B".repeat(42));
+    let other = Fixture::configured(&service.origin, true, Some(&other_key));
+    let response = other.request(request);
+    assert_eq!(response["results"][0]["state"]["status"], "unreadable");
 }
 
 #[test]

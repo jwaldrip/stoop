@@ -2013,6 +2013,8 @@ fn parse(args: &[OsString]) -> Result<(Opts, Vec<OsString>), String> {
 /// The file's name changes every time, so the key comes from its contents, and
 /// the file itself is not an input.
 fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString], started: std::time::Instant) -> i32 {
+    #[cfg(unix)]
+    let _receipt = ledger::begin_command();
     let body = match std::fs::read(script) {
         Ok(b) => b,
         Err(e) => {

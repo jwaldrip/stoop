@@ -33,7 +33,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const HELP: &str = "stoop plan --ci [--workflow PATH] [--plan-job ID] [--matrix JOB=FILE]... [--runner LABEL=PLATFORM]... [--neutral-setup ID]... [--setup-input PATH]... [--budget SECS] [--max-age DUR] [--format text|json|github] [--output FILE]\nOnly a verified prior run with matching command proofs and an available job log can skip. Declare tracked setup files or directories with --setup-input for jobs using --neutral-setup.";
+const HELP: &str = "stoop plan --ci [--workflow PATH] [--plan-job ID] [--matrix JOB=FILE]... [--runner LABEL=PLATFORM]... [--neutral-setup ID]... [--setup-input PATH]... [--budget SECS] [--max-age DUR] [--format text|json|github] [--output FILE]\nOnly a verified prior run with matching command proofs and evidence can skip. Declare tracked setup files or directories with --setup-input for jobs using --neutral-setup.";
 const PREFIX: &str = "stoop: ci-pass-v1 ";
 const PREFIX_V2: &str = "stoop: ci-pass-v2 ";
 const REUSE_PREFIX: &str = "stoop: ci-reuse-v1 ";
@@ -87,7 +87,7 @@ pub(crate) fn receipt(outcome: &run::Outcome) {
 }
 
 /// Constructed only after native job success, an identical workflow blob,
-/// successful named steps, a verified log and matching proof fingerprints.
+/// successful named steps, verified receipts and matching proof fingerprints.
 pub(crate) struct VerifiedJob(JobRecord);
 impl VerifiedJob {
     pub(crate) fn record(&self) -> &JobRecord {
@@ -455,19 +455,16 @@ impl Tally {
     }
 }
 
-// Where one plan's window went, besides the candidate reads that `Lookup`
-// times itself. Count each logical log read, but only the wall time spent
-// waiting on them, excluding simultaneous blob downloads. The rest is local
-// work: tree comparisons, receipts and proof checks.
+// Lookup times candidate pages. Receipt batches have their own clock.
+// Overlapping proof downloads contribute their combined wall time once.
 struct Timing {
     started: Instant,
     // Proof blobs downloaded from the hosted service. A blob that is already in
     // memory is not downloaded again and does not count.
     blob: Tally,
-    // Calls into GitHub history: the rate limit, the run history, each job
-    // log and each remote source comparison. One call can be several requests.
+    // A history or source comparison can issue several GitHub requests.
     github: Tally,
-    wave: WaveTime,
+    downloads: Vec<(Instant, Instant)>,
 }
 
 impl Timing {
@@ -476,22 +473,13 @@ impl Timing {
             started,
             blob: Tally::default(),
             github: Tally::default(),
-            wave: WaveTime::default(),
+            downloads: Vec::new(),
         }
     }
 
-    fn log_window(&mut self, calls: u64, elapsed: Duration, verifying: Duration) {
-        self.github.calls += calls;
-        self.github.spent += elapsed.saturating_sub(verifying);
-    }
-
-    // A caller waiting on a shared download is still waiting on that
-    // transfer. Charge its elapsed time once, even inside verification.
-    fn finish_wave(&mut self, calls: u64, elapsed: Duration) {
-        self.blob.calls += self.wave.downloads.len() as u64;
-        self.blob.spent += occupied(&mut self.wave.downloads);
-        let preparing = occupied(&mut self.wave.work);
-        self.log_window(calls, elapsed, preparing);
+    fn finish_downloads(&mut self) {
+        self.blob.calls += self.downloads.len() as u64;
+        self.blob.spent += occupied(&mut self.downloads);
     }
 
     // `now` is when the last decision was made. The lookup timed its own
@@ -544,13 +532,6 @@ impl std::fmt::Display for TimingLine {
     }
 }
 
-#[derive(Default)]
-struct WaveTime {
-    // Every download is inside a worker's prepare or the caller's verify span.
-    downloads: Vec<(Instant, Instant)>,
-    work: Vec<(Instant, Instant)>,
-}
-
 fn occupied(spans: &mut Vec<(Instant, Instant)>) -> Duration {
     spans.sort_unstable();
     let Some(&(mut through, _)) = spans.first() else {
@@ -599,21 +580,7 @@ fn managed_lookup<'a>(order: impl IntoIterator<Item = &'a Leg>) -> Lookup<'a> {
     )
 }
 
-// Avoid speculative transfers when every potential log fits. This is a
-// scheduling hint only: older sources still need every intervening log.
-fn pressure_precheck(history: &[PastJob], order: &[Visit<'_>], remaining: u64) -> bool {
-    if history.len() as u64 <= remaining {
-        return false;
-    }
-    let eligible: BTreeSet<_> = order.iter().map(|visit| visit.leg.name.as_str()).collect();
-    history
-        .iter()
-        .filter(|job| !job.inert && eligible.contains(job.name.as_str()))
-        .nth(remaining as usize)
-        .is_some()
-}
-
-const LOG_WINDOW: usize = 8;
+const PROOF_WINDOW: usize = 8;
 type Decision = Result<Proven, String>;
 
 enum Gate {
@@ -627,7 +594,7 @@ enum Gate {
 // work, never a reason that could accidentally appear in a receipt.
 enum Stop<'a> {
     Index,
-    Logs(Vec<&'a PastJob>, Option<usize>),
+    Evidence(Vec<&'a PastJob>, Option<usize>),
     Refused(String),
 }
 
@@ -643,7 +610,7 @@ impl From<&str> for Stop<'_> {
     }
 }
 
-// Yield only after finishing a candidate and all its intervening logs. An
+// Yield only after finishing a candidate and all its intervening outcomes. An
 // older recording still has to answer every later outcome seen so far.
 #[derive(Default)]
 struct Walk<'s> {
@@ -726,7 +693,6 @@ struct Reach {
     local: Duration,
     admission: Duration,
     proof: Duration,
-    unused: usize,
     older: usize,
     older_unreached: usize,
 }
@@ -764,12 +730,14 @@ impl Reach {
         };
         let mut line = json!({
             "legs":counts(legs), "commands":counts(commands), "keys":Lookup::default().reach(),
+            "receipts":{"requests":0,"jobs":0,"found":0,"absent":0,"unreadable":0},
+            "ms":{"receipts":0},
             "first_pass":FirstPass::default(),
             "second_pass":{"legs":0,"unreached":0},
             "revalidation":{"legs":0,"kept":0,"stopped":0,"vetoed":0,"omitted_commands":0},
         });
         if let Some(budget) = github {
-            line["github"] = budget.usage(0);
+            line["github"] = budget.usage();
         }
         line
     }
@@ -806,6 +774,7 @@ struct Sources<'a> {
     history: &'a [PastJob],
     relay: Option<Client>,
     managed: Option<crate::pass::Client>,
+    receipts: Option<&'a history::ReceiptCache>,
     lookup: Lookup<'a>,
     managed_candidates: BTreeMap<String, Vec<crate::pass::Candidate>>,
     candidate_failures: CandidateFailures,
@@ -863,6 +832,8 @@ impl CandidateFailures {
 
 struct Proven {
     url: String,
+    source: Option<(u64, u64)>,
+    managed_source: bool,
     reused: Vec<String>,
     // In command order. Missing duration is different from a measured zero.
     durations: Vec<Option<u64>>,
@@ -1395,15 +1366,6 @@ fn fetch_blob(
         .and_then(|shared| shared.encoded_argv.is_none().then_some(shared.proof)))
 }
 
-struct FirstBlob {
-    hash: String,
-    slot: Arc<Blob>,
-    signature: String,
-    pathset_id: String,
-    content: String,
-    producer: String,
-}
-
 struct LogTarget<'s, 'v> {
     job: Cow<'s, PastJob>,
     id: &'v str,
@@ -1414,6 +1376,80 @@ struct LogTarget<'s, 'v> {
 struct ParsedLog {
     outcomes: BTreeMap<String, Vec<LaterOutcome>>,
     steps: Option<Vec<StepRecord>>,
+}
+
+// A receipt is only an ordered account of what ran. It is not a hosted pass:
+// the caller still binds every recorded proof to an independently verified
+// producer, and treats missing outcomes as unknown.
+fn managed_receipt(
+    receipt: &crate::pass::JobReceipt,
+    keys: &[String],
+    producer: bool,
+) -> Result<ParsedLog, String> {
+    use crate::pass::ReceiptOutcome;
+    let mut outcomes = BTreeMap::new();
+    let mut steps = Vec::new();
+    let mut complete = true;
+    for outcome in &receipt.outcomes {
+        let key = outcome.key();
+        if !keys.iter().any(|expected| expected == key) {
+            return Err("managed receipt unavailable".into());
+        }
+        match outcome {
+            ReceiptOutcome::Recorded { proof, .. } => {
+                outcomes
+                    .entry(key.to_owned())
+                    .or_insert_with(Vec::new)
+                    .push(LaterOutcome::Passed(proof.clone()));
+                steps.push(StepRecord {
+                    key: key.to_owned(),
+                    proof: proof.clone(),
+                    how: StepHow::Ran,
+                });
+            }
+            ReceiptOutcome::Replayed { proof, .. } => {
+                outcomes
+                    .entry(key.to_owned())
+                    .or_insert_with(Vec::new)
+                    .push(LaterOutcome::Skipped);
+                steps.push(StepRecord {
+                    key: key.to_owned(),
+                    proof: proof.clone(),
+                    how: StepHow::Skipped,
+                });
+            }
+            ReceiptOutcome::Failed { signature, .. } => {
+                outcomes
+                    .entry(key.to_owned())
+                    .or_insert_with(Vec::new)
+                    .push(LaterOutcome::Failed(signature.clone()));
+                complete = false;
+            }
+            ReceiptOutcome::Unknown { .. } => {
+                outcomes
+                    .entry(key.to_owned())
+                    .or_insert_with(Vec::new)
+                    .push(LaterOutcome::Unknown);
+                complete = false;
+            }
+        }
+    }
+    for key in keys {
+        if !outcomes.contains_key(key) {
+            outcomes.insert(key.clone(), vec![LaterOutcome::Unknown]);
+            complete = false;
+        }
+    }
+    let exact = complete
+        && steps.len() == keys.len()
+        && steps.iter().zip(keys).all(|(step, key)| &step.key == key);
+    if producer && !exact {
+        return Err("managed receipt unavailable".into());
+    }
+    Ok(ParsedLog {
+        outcomes,
+        steps: (producer && exact).then_some(steps),
+    })
 }
 
 impl LogTarget<'_, '_> {
@@ -1589,7 +1625,7 @@ impl<'s> Sources<'s> {
             let slot = blob_slot(&mut self.managed_blobs, hash);
             let value = slot.get_or_init(|| {
                 fetch_blob(client, hash, self.deadline, |start, end| {
-                    self.timing.wave.downloads.push((start, end));
+                    self.timing.downloads.push((start, end));
                 })
             });
             let Some(p) = value.as_ref().map_err(|e| *e)? else {
@@ -1773,7 +1809,7 @@ impl<'s> Sources<'s> {
                 continue;
             }
             // Even a source that needs disk can veto a different, older
-            // recording. Keep its log pending until we know there is none.
+            // recording. Keep its outcome pending until we know there is none.
             pending.push(job);
             if !job.success {
                 continue;
@@ -1819,7 +1855,7 @@ impl<'s> Sources<'s> {
                 return Err("later-outcome-unknown".into());
             }
             if !matches!(gate, Gate::Proof) {
-                return Err(Stop::Logs(pending, jobs.peek().map(|(next, _)| *next)));
+                return Err(Stop::Evidence(pending, jobs.peek().map(|(next, _)| *next)));
             }
             // The peer relay checks all sources inline, in the same order.
             for current in pending.drain(..) {
@@ -1844,8 +1880,8 @@ impl<'s> Sources<'s> {
         Err(walk.reason.ranked().1.into())
     }
 
-    // Process each log once, in outcome order. A source ruled out by a
-    // checkout precheck can still veto a different, older source.
+    // A source that needs the actual runner checkout can still disqualify
+    // an older recording. Keep its outcome even when it cannot be reused.
     fn observe(
         &mut self,
         target: &LogTarget<'s, '_>,
@@ -1889,7 +1925,7 @@ impl<'s> Sources<'s> {
                 Err(err) => walk.reason.note(Rejection::Recording(err)),
             }
         }
-        // Only older sources are subject to this log. If the source itself
+        // Only older sources are subject to this outcome. If the source itself
         // failed, preserve its reason until another is viable.
         if walk.veto == LaterVeto::Clear {
             walk.veto = later_veto(&leg.commands, &outcomes, |key| {
@@ -1921,90 +1957,81 @@ impl<'s> Sources<'s> {
             })
     }
 
-    // Only the first command's first still-viable candidate is checked before
-    // log receipts. Later commands and alternative hashes wait for load_managed_pass.
-    fn first_blob(
-        &mut self,
-        id: &str,
-        leg: &Leg,
-        bound: &PastJob,
-        checkout_only: &BTreeSet<String>,
-    ) -> Option<FirstBlob> {
-        let key = leg.commands.first()?;
-        if self.ctx.proofs.is_refused(key).unwrap_or(true) {
-            return None;
+    // Settle the newer jobs before fetching a single proof blob. Missing
+    // evidence for a later execution cannot clear an older recording.
+    fn prepare_recording(&mut self, work: &mut Admitted<'_, 's>) -> Result<ParsedLog, String> {
+        let leg = work.visit.leg;
+        let cache = self.receipts.expect("managed receipts");
+        let (source, newer) = work.pending.split_last().expect("admitted source");
+        for job in newer {
+            let target = LogTarget {
+                job: Self::bound_job(job, &leg.commands, &self.managed_candidates),
+                id: work.visit.job,
+                leg,
+                producer: false,
+            };
+            let receipt = cache
+                .get(&target.job, target.id, leg.digest.as_deref())
+                .map_err(|_| "later-outcome-unknown")?;
+            let parsed = managed_receipt(&receipt, &leg.commands, false)
+                .map_err(|_| "later-outcome-unknown".to_owned());
+            self.observe(&target, parsed, &mut work.walk)?;
         }
-        let run = bound.run_id.to_string();
-        let expected = expected_checkout(bound);
-        let replay_checkout = crate::pass::PrCheckout {
-            sha: bound.sha.clone(),
-            job_id: bound.job_id.to_string(),
-        };
-        let (candidate, hash, kind) = matching_evidence(
-            self.managed_candidates.get(key)?,
-            &run,
-            bound.attempt,
-            expected.as_ref(),
-            &replay_checkout,
-            true,
-        )
-        .find(|(candidate, _, _)| !checkout_only.contains(&candidate.pathset.id))?;
-        let signature = candidate.pass.signature.clone();
-        let pathset_id = candidate.pathset.id.clone();
-        let content = candidate.content.clone();
-        let producer = if kind == EvidenceKind::Reused {
-            let original = candidate.recorded_checkout.as_ref()?;
-            let run = candidate.pass.origin.run_id.parse::<u64>().ok()?;
-            if run == 0 || run.to_string() != candidate.pass.origin.run_id {
-                return None;
-            }
-            proof::actions_source(
-                self.repo,
-                run,
-                candidate.pass.origin.run_attempt,
-                id,
-                &original.sha,
-            )
-        } else {
-            proof::actions_source(self.repo, bound.run_id, bound.attempt, id, &bound.sha)
-        };
-        let hash = hash.to_owned();
-        let slot = blob_slot(&mut self.managed_blobs, &hash).clone();
-        Some(FirstBlob {
-            hash,
-            slot,
-            signature,
-            pathset_id,
-            content,
-            producer,
-        })
+        let bound = Self::bound_job(source, &leg.commands, &self.managed_candidates);
+        let receipt = cache.get(&bound, work.visit.job, leg.digest.as_deref())?;
+        managed_receipt(&receipt, &leg.commands, true)
     }
 
-    fn read_proofs(&mut self, window: &[Admitted<'_, '_>]) -> Vec<Option<FirstBlob>> {
-        let probes: Vec<_> = window
-            .iter()
-            .map(|work| {
-                let job = *work.pending.last()?;
-                let bound =
-                    Self::bound_job(job, &work.visit.leg.commands, &self.managed_candidates);
-                self.first_blob(
-                    work.visit.job,
-                    work.visit.leg,
-                    &bound,
-                    &work.walk.checkout_only,
-                )
-            })
-            .collect();
-        let client = self.managed.clone().expect("managed window");
+    // Fetch the first matching blob for each surviving leg concurrently.
+    // load_managed_pass still verifies the digest and original inputs and
+    // may need another candidate or additional commands.
+    fn read_proofs(&mut self, window: &[Admitted<'_, '_>], prepared: &[Result<ParsedLog, String>]) {
+        let client = self.managed.as_ref().expect("managed window");
         let deadline = self.deadline;
-        let mut seen = BTreeSet::new();
-        let missing: Vec<_> = probes
-            .iter()
-            .flatten()
-            .filter(|probe| probe.slot.get().is_none() && seen.insert(probe.hash.as_str()))
-            .map(|probe| (probe.hash.as_str(), &probe.slot))
-            .collect();
-        for chunk in missing.chunks(history::MAX_LOGS_IN_FLIGHT) {
+        let mut missing = BTreeMap::new();
+        for (work, parsed) in window.iter().zip(prepared) {
+            let Some(step) = parsed.as_ref().ok().and_then(|p| p.steps.as_ref()?.first()) else {
+                continue;
+            };
+            if self.ctx.proofs.is_refused(&step.key).unwrap_or(true) {
+                continue;
+            }
+            let leg = work.visit.leg;
+            let job = work.pending.last().expect("admitted source");
+            let bound = Self::bound_job(job, &leg.commands, &self.managed_candidates);
+            let expected = expected_checkout(&bound);
+            let checkout = crate::pass::PrCheckout {
+                sha: bound.sha.clone(),
+                job_id: bound.job_id.to_string(),
+            };
+            let replay = step.how == StepHow::Skipped;
+            let Some(rows) = self.managed_candidates.get(&step.key) else {
+                continue;
+            };
+            let run = bound.run_id.to_string();
+            let Some((_, hash, _)) = matching_evidence(
+                rows,
+                &run,
+                bound.attempt,
+                expected.as_ref(),
+                &checkout,
+                replay,
+            )
+            .find(|(row, _, kind)| {
+                (*kind == EvidenceKind::Reused) == replay
+                    && !work.walk.checkout_only.contains(&row.pathset.id)
+            }) else {
+                continue;
+            };
+            let slot = blob_slot(&mut self.managed_blobs, hash);
+            if slot.get().is_none() {
+                missing
+                    .entry(hash.to_owned())
+                    .or_insert_with(|| slot.clone());
+            }
+        }
+        let missing: Vec<_> = missing.into_iter().collect();
+        for chunk in missing.chunks(history::MAX_READS_IN_FLIGHT) {
             if Instant::now() >= deadline {
                 break;
             }
@@ -2012,7 +2039,6 @@ impl<'s> Sources<'s> {
                 let handles: Vec<_> = chunk
                     .iter()
                     .map(|(hash, slot)| {
-                        let client = &client;
                         scope.spawn(move || {
                             let mut span = None;
                             let _ = slot.get_or_init(|| {
@@ -2027,175 +2053,64 @@ impl<'s> Sources<'s> {
                     .filter_map(|handle| handle.join().expect("pass transfer worker"))
                     .collect::<Vec<_>>()
             });
-            self.timing.wave.downloads.extend(spans);
+            self.timing.downloads.extend(spans);
         }
-        self.timing.finish_wave(0, Duration::ZERO);
-        probes
     }
 
-    fn precheck_refusal(&self, leg: &Leg, probe: &FirstBlob) -> Option<(String, String)> {
-        let Some(Ok(Some(p))) = probe.slot.get() else {
-            return None;
-        };
-        // Ordinary recordings need their full checks after the log anyway.
-        // Only recompute the index here if it could rule out a path list.
-        let verdict = eval::needs_checkout(p, 1)?;
-        let key = leg.commands.first()?;
-        if self.ctx.proofs.is_refused(key).unwrap_or(true)
-            || verify_command(p, &probe.producer, &self.scope, leg, 0).is_err()
-            || p.signature(key) != probe.signature
-        {
-            return None;
-        }
-        let (list, content) = p.shared_index()?;
-        if list.id != probe.pathset_id || content != probe.content {
-            return None;
-        }
-        Some((
-            probe.pathset_id.clone(),
-            verdict.safe_reason(self.ctx.salt.as_deref()),
-        ))
-    }
-
-    // At most one log per leg is guaranteed useful. Wait for the newest
-    // intervening outcome before spending requests on any older recording.
     fn prove_window<'v>(
         &mut self,
         window: &mut Vec<Admitted<'v, 's>>,
         slots: &mut [Option<Decision>],
         reach: &mut Reach,
         deferred: &mut Queue<'v, 's>,
-        precheck: bool,
     ) {
         if window.is_empty() {
             return;
         }
         let started = Instant::now();
-        let mut active = Vec::with_capacity(window.len());
-        if precheck {
-            let proofs = self.read_proofs(window);
-            for (work, probe) in window.iter_mut().zip(proofs) {
-                let refused = probe
-                    .as_ref()
-                    .and_then(|probe| self.precheck_refusal(work.visit.leg, probe));
-                if let Some((id, reason)) = refused {
-                    if work.walk.checkout_only.insert(id) {
-                        // Reject only this list. No log has been read, so
-                        // a different list must start at the same cursor.
-                        work.walk.reason.note(Rejection::Recording(reason));
-                        work.resume = Some(work.walk.consumed);
+        // Only admitted sources require their intervening history. Settle
+        // this window before a slower, older batch can spend its budget.
+        self.receipts
+            .expect("managed window")
+            .prefetch(window.iter().flat_map(|work| work.pending.iter().copied()));
+        let prepared: Vec<_> = window
+            .iter_mut()
+            .map(|work| self.prepare_recording(work))
+            .collect();
+        self.read_proofs(window, &prepared);
+        for (mut work, parsed) in window.drain(..).zip(prepared) {
+            let visit = work.visit;
+            let target = LogTarget {
+                job: Self::bound_job(
+                    work.pending.last().expect("admitted source"),
+                    &visit.leg.commands,
+                    &self.managed_candidates,
+                ),
+                id: visit.job,
+                leg: visit.leg,
+                producer: true,
+            };
+            let decision = match self.observe(&target, parsed, &mut work.walk) {
+                Ok(Some(proven)) => Ok(proven),
+                Ok(None) => {
+                    if let Some(next) = work.resume {
+                        work.walk.consumed = next;
+                        deferred.push_back((visit, work.walk));
                         continue;
                     }
+                    Err(work.walk.reason.ranked().1.into())
                 }
-                active.push(work);
-            }
-        } else {
-            active.extend(window.iter_mut());
+                Err(reason) => Err(reason),
+            };
+            slots[visit.index] = reach.record(visit, Gate::Proof, decision, work.walk.older());
         }
-        let mut ids = [0; LOG_WINDOW];
-        let mut targets = Vec::with_capacity(active.len());
-        let client = self.managed.clone().expect("managed window");
-        let deadline = self.deadline;
-        let mut depth = 0;
-        while !active.is_empty() {
-            // Every survivor has settled exactly `depth` newer logs. Do not
-            // open another wave until all replies (including throttles) land.
-            targets.clear();
-            for (id, work) in ids.iter_mut().zip(&active) {
-                let job = work.pending[depth];
-                *id = job.job_id;
-                let leg = work.visit.leg;
-                let bound = Self::bound_job(job, &leg.commands, &self.managed_candidates);
-                let producer = depth + 1 == work.pending.len();
-                let transfer = if !precheck && producer {
-                    self.first_blob(work.visit.job, leg, &bound, &work.walk.checkout_only)
-                        .filter(|probe| probe.slot.get().is_none())
-                        .map(|probe| (probe.hash, probe.slot))
-                } else {
-                    None
-                };
-                let target = LogTarget {
-                    job: bound,
-                    id: work.visit.job,
-                    leg,
-                    producer,
-                };
-                targets.push((target, transfer));
-            }
-            let wave = Instant::now();
-            let before_calls = self.github.log_calls();
-            let logs = history::job_logs(
-                self.repo,
-                &ids[..active.len()],
-                deadline,
-                self.github,
-                |i, log| {
-                    let start = Instant::now();
-                    let (target, transfer) = &targets[i];
-                    let parsed = target.parse(log);
-                    let mut span = None;
-                    if parsed.as_ref().is_ok_and(|p| p.steps.is_some()) {
-                        if let Some((hash, slot)) = transfer {
-                            let _ = slot.get_or_init(|| {
-                                fetch_blob(&client, hash, deadline, |a, b| span = Some((a, b)))
-                            });
-                        }
-                    }
-                    (parsed, span, (start, Instant::now()))
-                },
-                |i, _, (parsed, span, preparing)| {
-                    self.timing.wave.work.push(preparing);
-                    if let Some(span) = span {
-                        self.timing.wave.downloads.push(span);
-                    }
-                    // Only this caller can import a pass or decide to omit a job.
-                    let start = Instant::now();
-                    let result = self.observe(&targets[i].0, parsed, &mut active[i].walk);
-                    self.timing.wave.work.push((start, Instant::now()));
-                    result
-                },
-            );
-            let calls = self.github.log_calls() - before_calls;
-            self.timing.finish_wave(calls, wave.elapsed());
-            let mut logs = logs.into_iter();
-            active.retain(|work| {
-                let visit = work.visit;
-                let log = logs.next().expect("one result per requested log");
-                let received = log.is_ok();
-                let decision = if Instant::now() >= self.final_deadline {
-                    Err("budget exhausted".into())
-                } else {
-                    match log.unwrap_or_else(|err| Err(err.to_owned())) {
-                        Ok(Some(proven)) => Ok(proven),
-                        Ok(None) if depth + 1 < work.pending.len() => return true,
-                        Ok(None) if work.resume.is_some() => return false,
-                        Ok(None) => Err(work.walk.reason.ranked().1.into()),
-                        Err(reason) => Err(reason),
-                    }
-                };
-                if received && matches!(&decision, Err(reason) if reason == "budget exhausted") {
-                    reach.unused += 1;
-                }
-                slots[visit.index] = reach.record(visit, Gate::Proof, decision, work.walk.older());
-                false
-            });
-            depth += 1;
-        }
-        // A short chain can finish before an earlier leg. Give older sources
-        // their next turn in admission order, never in completion order.
-        for mut work in window.drain(..) {
-            if slots[work.visit.index].is_none() {
-                work.walk.consumed = work.resume.expect("older source turn");
-                deferred.push_back((work.visit, work.walk));
-            }
-        }
+        self.timing.finish_downloads();
         reach.proof += started.elapsed();
     }
 
     fn discover(&mut self, order: &[Visit<'s>]) -> (Vec<Decision>, Reach) {
         // Classify the whole inventory before allocating scarce requests.
         // Only legs still in contention contribute keys to the index.
-        let precheck = pressure_precheck(self.history, order, self.github.remaining());
         let mut reach = Reach::default();
         let mut slots: Vec<_> = (0..order.len()).map(|_| None).collect();
         let mut deferred = Queue::with_capacity(order.len());
@@ -2211,11 +2126,21 @@ impl<'s> Sources<'s> {
             }
         }
         reach.local = local.elapsed();
+        // Share one read across the first wave of legs. Every viable source
+        // needs the newest non-idle outcome, but most need nothing older.
+        let mut names: BTreeSet<_> = deferred.iter().map(|(v, _)| v.leg.name.as_str()).collect();
+        if !names.is_empty() {
+            self.receipts.expect("managed discovery").prefetch(
+                self.history
+                    .iter()
+                    .filter(|job| !job.inert && names.remove(job.name.as_str()))
+                    .take(crate::pass::MAX_RECEIPT_JOBS),
+            );
+        }
         self.lookup = managed_lookup(deferred.iter().map(|(v, _)| v.leg));
-        let mut window = Vec::with_capacity(LOG_WINDOW);
+        let mut window = Vec::with_capacity(PROOF_WINDOW);
         let mut stopped = None;
         while !deferred.is_empty() {
-            let mut reserved = 0;
             // Freeze the round's length. A miss goes behind every other leg,
             // including the last partial window, before it can spend again.
             for _ in 0..deferred.len() {
@@ -2229,26 +2154,21 @@ impl<'s> Sources<'s> {
                 // Finish admitted work before a fresh batch or a long tail of
                 // continuations can spend the rest of the discovery window.
                 if !window.is_empty()
-                    && (window.len() == LOG_WINDOW
-                        || reserved >= self.github.remaining()
+                    && (window.len() == PROOF_WINDOW
                         || visit.leg.commands.iter().any(|key| {
                             !self.managed_candidates.contains_key(key)
                                 && self.candidate_failures.blocked(key).is_none()
                         }))
                 {
-                    self.prove_window(&mut window, &mut slots, &mut reach, &mut deferred, precheck);
-                    reserved = 0;
+                    self.prove_window(&mut window, &mut slots, &mut reach, &mut deferred);
                 }
                 let stop = if let Some(reason) = stopped {
                     Some(reason)
                 } else if older {
-                    // Admission already loaded every key for this leg. Let it
-                    // settle known vetoes even when no more logs can be read.
+                    // Admission already loaded every key for this leg.
                     None
                 } else if Instant::now() >= self.deadline {
                     Some("budget exhausted")
-                } else if self.github.exhausted() {
-                    Some("GitHub request budget exhausted")
                 } else if let Err(reason) = self.index(visit.leg) {
                     stopped = Some(if self.candidate_failures.throttled {
                         CandidateFailures::THROTTLED
@@ -2277,36 +2197,13 @@ impl<'s> Sources<'s> {
                     if !matches!(result, Err(Stop::Index)) {
                         break result;
                     }
-                    self.prove_window(&mut window, &mut slots, &mut reach, &mut deferred, precheck);
-                    reserved = 0;
+                    self.prove_window(&mut window, &mut slots, &mut reach, &mut deferred);
                 };
                 match admission {
                     Err(Stop::Refused(reason)) => {
                         slots[visit.index] = reach.record(visit, stage, Err(reason), older);
                     }
-                    Err(Stop::Logs(pending, resume)) => {
-                        let cost = pending.len() as u64;
-                        if !window.is_empty() && reserved + cost > self.github.remaining() {
-                            // A later outcome can release the older log's reservation.
-                            self.prove_window(
-                                &mut window,
-                                &mut slots,
-                                &mut reach,
-                                &mut deferred,
-                                precheck,
-                            );
-                            reserved = 0;
-                        }
-                        if cost > self.github.remaining() {
-                            slots[visit.index] = reach.record(
-                                visit,
-                                stage,
-                                Err("GitHub request budget exhausted".into()),
-                                older,
-                            );
-                            continue;
-                        }
-                        reserved += cost;
+                    Err(Stop::Evidence(pending, resume)) => {
                         window.push(Admitted {
                             visit,
                             pending,
@@ -2314,10 +2211,10 @@ impl<'s> Sources<'s> {
                             walk,
                         });
                     }
-                    _ => unreachable!("admission cannot read logs"),
+                    _ => unreachable!("admission cannot authorize a skip"),
                 }
             }
-            self.prove_window(&mut window, &mut slots, &mut reach, &mut deferred, precheck);
+            self.prove_window(&mut window, &mut slots, &mut reach, &mut deferred);
         }
         let decisions = slots
             .into_iter()
@@ -2464,7 +2361,7 @@ impl<'s> Sources<'s> {
             workflow_ref: None,
             job_workflow_ref: None,
         });
-        let verdict = eval::with_job_log(&spec, &mut self.ctx, &source);
+        let verdict = eval::with_verified_job(&spec, &mut self.ctx, &source);
         if !verdict.skip {
             if verdict.code == Code::Unplannable {
                 // load_managed_pass verified the path list against the actual
@@ -2527,17 +2424,20 @@ impl<'s> Sources<'s> {
                 .and_then(|value| value.parse::<u64>().ok())
                 .filter(|value| *value > 0)
                 .ok_or("later-outcome-unknown")?;
-            for (older, indices) in replay_interval(self.history, job, &managed_selected, current)?
-            {
+            let interval = replay_interval(self.history, job, &managed_selected, current)?;
+            let cache = self.receipts.ok_or("later-outcome-unknown")?;
+            cache.prefetch(interval.iter().map(|(older, _)| older));
+            for (older, indices) in interval {
                 if Instant::now() >= self.deadline {
                     return Err("budget exhausted".into());
                 }
                 let bound = Self::bound_job(&older, keys, &self.managed_candidates).into_owned();
-                let log = self.timing.github.measure(Instant::now, || {
-                    history::job_log(self.repo, older.job_id, self.deadline, self.github)
-                })?;
-                let outcomes = later_outcomes(&log, &bound, id, keys, leg.digest.as_deref())?;
-                let outcomes = replay_outcomes(outcomes, keys, &indices)?;
+                let receipt = cache
+                    .get(&bound, id, leg.digest.as_deref())
+                    .map_err(|_| "later-outcome-unknown")?;
+                let parsed =
+                    managed_receipt(&receipt, keys, false).map_err(|_| "later-outcome-unknown")?;
+                let outcomes = replay_outcomes(parsed.outcomes, keys, &indices)?;
                 replay_later.push((Cow::Owned(bound), outcomes));
             }
         }
@@ -2598,6 +2498,8 @@ impl<'s> Sources<'s> {
             .collect();
         Ok(Proven {
             url: job.url.clone(),
+            source: Some((job.run_id, job.job_id)),
+            managed_source: self.managed.is_some(),
             reused,
             durations,
             managed: managed_selected,
@@ -2741,6 +2643,7 @@ struct Plan {
     summary: String,
     log: Vec<Value>,
     used: BTreeSet<(String, String, String)>,
+    sources: Vec<(u64, Vec<u64>)>,
     // Only a plan that read candidates from the hosted service has one: the
     // same plans that report `pass_lookup`. A plan on the peer relay has no
     // candidate pages or blob downloads, and a line of zeros would read as
@@ -2755,6 +2658,7 @@ fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven,
     let mut jobs = Vec::new();
     let mut logs = Vec::new();
     let mut used = BTreeSet::new();
+    let mut sources: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
     let mut skip = String::from(",");
     let mut outputs = String::new();
     let mut summary = String::from("### Stoop job plan\n\n");
@@ -2771,6 +2675,9 @@ fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven,
             };
             let omit = match &mut result {
                 Ok(pass) if job.gated => {
+                    if let Some((run, check)) = pass.source {
+                        sources.entry(run).or_default().insert(check);
+                    }
                     for selected in pass.managed.drain(..) {
                         if selected.reuse.is_none() {
                             used.insert((selected.key, selected.signature, selected.hash));
@@ -2797,8 +2704,13 @@ fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven,
                     .map(|ms| format!(", recorded {}", crate::metrics::format::fmt_duration(ms)))
                     .unwrap_or_default();
                 if pass.reused.is_empty() {
+                    let label = if pass.managed_source {
+                        "original job"
+                    } else {
+                        "original job log"
+                    };
                     summary.push_str(&format!(
-                        "* `{}` `{}`: skip, [original job log]({}){recorded}\n",
+                        "* `{}` `{}`: skip, [{label}]({}){recorded}\n",
                         job.id, leg.key, pass.url
                     ));
                 } else {
@@ -2807,8 +2719,13 @@ fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven,
                         let original = pass.url.split("/actions/runs/").next().unwrap_or("");
                         format!("[run {run}, attempt {attempt}]({original}/actions/runs/{run}/attempts/{attempt})")
                     }).collect::<Vec<_>>().join(", ");
+                    let label = if pass.managed_source {
+                        "replay job"
+                    } else {
+                        "replay job log"
+                    };
                     summary.push_str(&format!(
-                        "* `{}` `{}`: skip, [replay job log]({}); recorded in {originals}{recorded}\n",
+                        "* `{}` `{}`: skip, [{label}]({}); recorded in {originals}{recorded}\n",
                         job.id, leg.key, pass.url
                     ));
                 }
@@ -2880,6 +2797,10 @@ fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven,
         summary,
         log: logs,
         used,
+        sources: sources
+            .into_iter()
+            .map(|(run, checks)| (run, checks.into_iter().collect()))
+            .collect(),
         timing: None,
         reach: None,
     }
@@ -2983,10 +2904,16 @@ fn execute(o: &Options) -> Result<Plan, String> {
         let (deadline, final_deadline) =
             plan_deadlines(started, Duration::from_secs(o.budget), managed.is_some());
         let mut timing = Timing::new(started);
+        let receipts = managed
+            .as_ref()
+            .map(|client| history::ReceiptCache::new(client.clone(), deadline, o.plan.clone()));
         let no_history = |reason: &str, github: Option<&history::Budget>| {
             let mut plan = run_all(reason);
-            if managed.is_some() {
-                plan.reach = Some(Reach::no_history(&entries, reason, deadline, github));
+            if let Some(cache) = &receipts {
+                let mut reach = Reach::no_history(&entries, reason, deadline, github);
+                reach["receipts"] = cache.telemetry();
+                reach["ms"]["receipts"] = json!(cache.millis());
+                plan.reach = Some(reach);
             }
             plan
         };
@@ -3015,6 +2942,7 @@ fn execute(o: &Options) -> Result<Plan, String> {
                 eligible.as_ref().map(|legs| history::Planned {
                     legs,
                     planner: planner.as_deref(),
+                    receipts: receipts.as_ref(),
                 }),
             )
         }) {
@@ -3057,6 +2985,7 @@ fn execute(o: &Options) -> Result<Plan, String> {
             workflow: &workflow,
             history: &history,
             relay,
+            receipts: receipts.as_ref(),
             lookup: Lookup::default(),
             managed,
             managed_candidates: BTreeMap::new(),
@@ -3133,9 +3062,10 @@ fn execute(o: &Options) -> Result<Plan, String> {
             "legs":reach.legs, "commands":reach.commands,
             "first_pass":reach.first_pass,
             "second_pass":{"legs":reach.older,"unreached":reach.older_unreached},
-            "keys":sources.lookup.reach(), "github":sources.github.usage(reach.unused),
+            "keys":sources.lookup.reach(), "github":sources.github.usage(),
+            "receipts":sources.receipts.as_ref().map(|cache| cache.telemetry()),
             "service":{"index_requests":counts["discovery_requests"],"index_pages":counts["discovery_pages"],"blobs":line.blob_gets},
-            "ms":{"history":history_ms,"local":millis(reach.local),"index":line.discovery_ms,
+            "ms":{"history":history_ms,"receipts":sources.receipts.as_ref().map_or(0, |cache| cache.millis()),"local":millis(reach.local),"index":line.discovery_ms,
                   "admission":millis(reach.admission),"proof":millis(reach.proof),
                   "revalidation":revalidation_ms},
             "revalidation":{"legs":reach.legs.proven,"kept":kept,"stopped":stopped,
@@ -3246,6 +3176,9 @@ pub(crate) fn cmd(args: &[OsString]) -> i32 {
     }
     // Only a committed GitHub omission used a pass. Spend at most the
     // remaining planning budget on best-effort local relay notifications.
+    if o.format == "github" && !plan.sources.is_empty() {
+        crate::ledger::append_sources(plan.sources);
+    }
     if o.format != "github" || plan.used.is_empty() {
         return 0;
     }
@@ -3266,6 +3199,107 @@ mod tests {
     use crate::pass::{BatchError, BatchPage, BatchResult, CallError, Candidate, CandidateQuery};
     use crate::stepkey;
     use std::collections::BTreeSet;
+
+    fn receipt_fixture(outcomes: Vec<crate::pass::ReceiptOutcome>) -> crate::pass::JobReceipt {
+        crate::pass::JobReceipt {
+            v: 1,
+            job: "test".into(),
+            sha: "a".repeat(40),
+            leg: None,
+            outcomes,
+            sources: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn managed_receipt_requires_ordered_complete_producer() {
+        use crate::pass::ReceiptOutcome::*;
+        let a = format!("sh-{}", "a".repeat(20));
+        let b = format!("sh-{}", "b".repeat(20));
+        let proof = format!("p-{}", "c".repeat(32));
+        let keys = vec![a.clone(), b.clone()];
+        let row = receipt_fixture(vec![
+            Recorded {
+                key: a.clone(),
+                proof: proof.clone(),
+            },
+            Replayed {
+                key: b.clone(),
+                proof: proof.clone(),
+            },
+        ]);
+        let parsed = managed_receipt(&row, &keys, true).unwrap();
+        let steps = parsed.steps.unwrap();
+        assert_eq!(steps[0].how, StepHow::Ran);
+        assert_eq!(steps[1].how, StepHow::Skipped);
+        assert!(managed_receipt(&row, &[b.clone(), a.clone()], true).is_err());
+        let partial = receipt_fixture(vec![Recorded {
+            key: a.clone(),
+            proof: proof.clone(),
+        }]);
+        assert!(managed_receipt(&partial, &keys, true).is_err());
+        let parsed = managed_receipt(&partial, &keys, false).unwrap();
+        assert_eq!(parsed.outcomes[&b], vec![LaterOutcome::Unknown]);
+        assert_eq!(
+            later_veto(&keys, &parsed.outcomes, |_| false),
+            LaterVeto::Unknown
+        );
+        let foreign = receipt_fixture(vec![Recorded {
+            key: format!("sh-{}", "f".repeat(20)),
+            proof,
+        }]);
+        assert!(managed_receipt(&foreign, &keys, false).is_err());
+    }
+
+    #[test]
+    fn managed_replay_never_clears_failure_or_unknown() {
+        use crate::pass::ReceiptOutcome::*;
+        let key = format!("sh-{}", "a".repeat(20));
+        let proof = format!("p-{}", "b".repeat(32));
+        let signature = format!("s-{}", "c".repeat(64));
+        for first in [
+            Unknown { key: key.clone() },
+            Failed {
+                key: key.clone(),
+                signature: signature.clone(),
+            },
+        ] {
+            let row = receipt_fixture(vec![
+                first,
+                Replayed {
+                    key: key.clone(),
+                    proof: proof.clone(),
+                },
+            ]);
+            assert!(managed_receipt(&row, std::slice::from_ref(&key), true).is_err());
+            let parsed = managed_receipt(&row, std::slice::from_ref(&key), false).unwrap();
+            assert_ne!(
+                later_veto(std::slice::from_ref(&key), &parsed.outcomes, |_| false),
+                LaterVeto::Clear
+            );
+        }
+        let row = receipt_fixture(vec![Recorded {
+            key: key.clone(),
+            proof: proof.clone(),
+        }]);
+        let parsed = managed_receipt(&row, std::slice::from_ref(&key), false).unwrap();
+        assert_eq!(
+            later_veto(std::slice::from_ref(&key), &parsed.outcomes, |_| true),
+            LaterVeto::Unknown
+        );
+        let row = receipt_fixture(vec![
+            Unknown { key: key.clone() },
+            Recorded {
+                key: key.clone(),
+                proof,
+            },
+        ]);
+        let parsed = managed_receipt(&row, std::slice::from_ref(&key), false).unwrap();
+        assert_eq!(
+            later_veto(std::slice::from_ref(&key), &parsed.outcomes, |_| false),
+            LaterVeto::Unknown
+        );
+    }
 
     #[test]
     fn removed_what_if_option_is_rejected() {
@@ -3361,6 +3395,8 @@ jobs:
     fn timed(url: &str, leg: &Leg) -> Proven {
         Proven {
             url: url.to_owned(),
+            source: None,
+            managed_source: false,
             reused: Vec::new(),
             durations: vec![Some(1_200); leg.commands.len()],
             managed: Vec::new(),
@@ -3377,6 +3413,8 @@ jobs:
             if leg.value["n"] == 1 {
                 Ok(Proven {
                     url: url.into(),
+                    source: None,
+                    managed_source: false,
                     reused: Vec::new(),
                     durations: vec![Some(0), None],
                     managed: Vec::new(),
@@ -3689,44 +3727,15 @@ jobs:
     }
 
     #[test]
-    fn log_overlap_counts_each_log_but_only_charges_the_wall_once() {
-        let clock = Stopwatch::new();
-        let mut timing = Timing::new(clock.now());
-        let ms = Duration::from_millis;
-        timing.github.measure(|| clock.now(), || clock.pass(ms(10)));
-        timing.blob.measure(|| clock.now(), || clock.pass(ms(5)));
-        let start = clock.now();
-        let before = clock.now();
-        timing.blob.measure(|| clock.now(), || clock.pass(ms(30)));
-        let verifying = clock.now() - before;
-        clock.pass(ms(20));
-        timing.log_window(4, clock.now() - start, verifying);
-        let line = timing.line(clock.now(), &Lookup::default());
-        assert_eq!(line.github_calls, 5);
-        assert_eq!(line.github_ms, 30);
-        assert_eq!(line.blob_gets, 2);
-        assert_eq!(line.blob_ms, 35);
-        assert_eq!(line.window_ms, line.github_ms + line.blob_ms);
-    }
-
-    #[test]
-    fn concurrent_transfers_charge_elapsed_time_once_even_with_a_serial_fallback() {
+    fn concurrent_blobs_and_serial_fallback_charge_only_download_time() {
         let t = Instant::now();
         let at = |ms| t + Duration::from_millis(ms);
         let mut timing = Timing::new(t);
-        // A worker parses from 2 to 4. The caller waits on a sibling's
-        // download until 20, then fetches a fallback from 20 to 23.
-        timing.wave.downloads = vec![(at(8), at(20)), (at(4), at(14)), (at(20), at(23))];
-        timing.wave.work = vec![(at(8), at(20)), (at(2), at(14)), (at(14), at(24))];
-        timing.finish_wave(4, Duration::from_millis(25));
+        timing.downloads = vec![(at(8), at(20)), (at(4), at(14)), (at(20), at(23))];
+        timing.finish_downloads();
+        timing.finish_downloads();
         let line = timing.line(at(25), &Lookup::default());
-        assert_eq!((line.blob_gets, line.blob_ms, line.github_ms), (3, 19, 3));
-        assert_eq!(line.window_ms, line.blob_ms + line.github_ms + 3);
-
-        timing.wave.work.push((at(26), at(28)));
-        timing.finish_wave(1, Duration::from_millis(4));
-        let line = timing.line(at(29), &Lookup::default());
-        assert_eq!((line.blob_gets, line.blob_ms, line.github_ms), (3, 19, 5));
+        assert_eq!((line.blob_gets, line.blob_ms, line.github_ms), (3, 19, 0));
     }
 
     #[test]
@@ -3925,6 +3934,8 @@ jobs:
                 .map(|key| {
                     Ok(Proven {
                         url: String::new(),
+                        source: None,
+                        managed_source: false,
                         reused: Vec::new(),
                         durations: vec![None],
                         managed: vec![ManagedSelection {
@@ -4763,34 +4774,5 @@ jobs:
         let all = select(&entries, |_, leg| Ok(timed(url, leg)));
         assert_eq!(all.report["skip"], ",test,");
         assert!(!all.outputs.contains("matrix-test="));
-    }
-
-    #[test]
-    fn pressure_precheck_counts_only_non_inert_eligible_jobs_and_requires_strict_excess() {
-        let entries = inventory();
-        let row = |name: &str, inert: bool| PastJob {
-            run_id: 10,
-            attempt: 1,
-            job_id: 20,
-            sha: "a".repeat(40),
-            pr_head: None,
-            name: name.to_owned(),
-            url: String::new(),
-            elapsed: None,
-            success: !inert,
-            inert,
-            steps: Vec::new(),
-        };
-        let history = [
-            row(&entries[0].legs[0].name, false),
-            row(&entries[0].legs[1].name, false),
-            row(&entries[0].legs[2].name, true),
-            row("unrelated-job", false),
-        ];
-        let order = managed_order(&entries, &history);
-        assert!(!pressure_precheck(&history, &order, 3));
-        assert!(!pressure_precheck(&history, &order, 2));
-        assert!(pressure_precheck(&history, &order, 1));
-        assert!(pressure_precheck(&history, &order, 0));
     }
 }

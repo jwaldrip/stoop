@@ -16,7 +16,10 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.21.31</h2>
+<h2 id="shipped">Released in 0.22.0</h2>
+<p>The <a href="ci.html#dynamic-planning">managed planner</a> reads encrypted job receipts in batches instead of downloading historical GitHub job logs. It checks the current workflow and tracked inputs locally. Jobs without enough evidence still run.</p>
+
+<h2 id="release-0-21-31">Released in 0.21.31</h2>
 <p>Badges and reports break long durations into years, weeks, days, hours and minutes. The <a href="../#totals">global total</a> now includes work the planner kept from starting in public and private projects.</p>
 <p>Open any GitHub repository on <a href="https://reports.stoop.build/">Stoop Reports</a>. If there’s no report you can read, you’ll see setup instructions and any recent public Actions runs GitHub returns. Reports list interrupted runs separately from missing logs and conflicting evidence.</p>
 
