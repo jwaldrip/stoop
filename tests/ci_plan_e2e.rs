@@ -1053,8 +1053,6 @@ exec cat "$HOME/$name"
         }
         report
     };
-    let managed_hit = managed_plan("good", &next);
-    assert_eq!(managed_hit["skip"], ",test,", "{managed_hit}");
     assert!(proved.get("pass_lookup").is_none());
     // These mutations apply only to the separately authenticated job receipt;
     // the real recorded pass, producer index, and GitHub metadata stay intact.
@@ -1125,6 +1123,7 @@ exec cat "$HOME/$name"
         assert_eq!(state.batches.len(), 1);
         assert_eq!(state.candidate_reads, 2);
     };
+    let managed_hit = managed_plan("good", &next);
     expect_fallback(&managed_hit, "relay");
     expect_fallback(&managed_plan("service-unsupported", &next), "service");
     assert_eq!(managed_plan("use-unavailable", &next), managed_hit);
@@ -2602,10 +2601,10 @@ fn dynamic_fixture(mode: &str) {
     } else {
         "ubuntu-24.04"
     };
-    let check = if mode == "checkout" {
-        "if grep -q optional input; then cat .env.zzprivate >/dev/null 2>&1 || :; fi"
-    } else {
-        "test -s input"
+    let check = match mode {
+        "checkout" => "if grep -q optional input; then cat .env.zzprivate >/dev/null 2>&1 || :; fi",
+        "turns" => "cat input >/dev/null",
+        _ => "test -s input",
     };
     let text = format!(
         r#"name: CI
@@ -2699,26 +2698,33 @@ jobs:
     let mut expected_uses = Vec::new();
     let mut checkout_sha = String::new();
     let mut checkout_hashes = Vec::new();
+    let recording = |leg: &Value, sha: &str| {
+        let mut cmd = stoop();
+        cmd.env("GITHUB_JOB", "test")
+            .env("GITHUB_RUN_ATTEMPT", "1")
+            .env("GITHUB_EVENT_NAME", "merge_group")
+            .env("GITHUB_SHA", sha)
+            .env("GITHUB_WORKFLOW_SHA", sha)
+            .env("STOOP_MATRIX", leg["leg"]["id"].to_string())
+            .env("STOOP_MATRIX_CONTEXT", leg.to_string())
+            .arg("sh")
+            .arg(dir.0.join("script"));
+        cmd
+    };
+    let hosted = |leg: &Value, sha: &str, run_id: &str| {
+        let mut cmd = recording(leg, sha);
+        cmd.env("STOOP_PASS_SEALED", "1")
+            .env("STOOP_PASS_MODE", "on")
+            .env("STOOP_PASS", &managed_socket)
+            .env("GITHUB_RUN_ID", run_id);
+        cmd
+    };
     for (index, leg) in legs.iter().enumerate() {
         if mode == "refused" {
             break;
         }
-        let id = leg["leg"]["id"].as_str().unwrap();
-        let recording = || {
-            let mut cmd = stoop();
-            cmd.env("GITHUB_JOB", "test")
-                .env("GITHUB_RUN_ATTEMPT", "1")
-                .env("GITHUB_EVENT_NAME", "merge_group")
-                .env("GITHUB_SHA", &old)
-                .env("GITHUB_WORKFLOW_SHA", &old)
-                .env("STOOP_MATRIX", json!(id).to_string())
-                .env("STOOP_MATRIX_CONTEXT", leg.to_string())
-                .arg("sh")
-                .arg(dir.0.join("script"));
-            cmd
-        };
         if mode == "recorded" {
-            let local = recording()
+            let local = recording(leg, &old)
                 .env("GITHUB_RUN_ID", "11")
                 .env("STOOP_STORE", dir.0.join("unshared"))
                 .output()
@@ -2735,15 +2741,7 @@ jobs:
             )
             .unwrap();
         }
-        let hosted = |run_id: &str| {
-            let mut cmd = recording();
-            cmd.env("STOOP_PASS_SEALED", "1")
-                .env("STOOP_PASS_MODE", "on")
-                .env("STOOP_PASS", &managed_socket)
-                .env("GITHUB_RUN_ID", run_id);
-            cmd
-        };
-        let recorded = hosted("10").output().unwrap();
+        let recorded = hosted(leg, &old, "10").output().unwrap();
         assert!(
             recorded.status.success(),
             "{}",
@@ -2761,38 +2759,6 @@ jobs:
             format!("2026-01-01T00:00:00.001Z {receipt}\n"),
         )
         .unwrap();
-        if mode == "turns" {
-            // Each newer candidate must really belong to that run and leg.
-            // Only its GitHub log will be changed or withheld below.
-            for (run_id, count) in [("11", 8), ("12", 1)] {
-                if index >= count {
-                    continue;
-                }
-                managed_state.lock().unwrap().scenario = "force-miss".into();
-                let other = hosted(run_id)
-                    .env("STOOP_STORE", dir.0.join(format!("producer-{run_id}")))
-                    .output()
-                    .unwrap();
-                assert!(
-                    other.status.success(),
-                    "{}",
-                    String::from_utf8_lossy(&other.stderr)
-                );
-                let mut state = managed_state.lock().unwrap();
-                state.scenario.clear();
-                let extra = state.second_envelope.take().expect("new producer");
-                assert_eq!(extra["key"], key);
-                assert_eq!(extra["signature"], state.envelopes[key]["signature"]);
-                state
-                    .extra_producers
-                    .entry(key.into())
-                    .or_default()
-                    .push(json!({
-                        "origin":{"run_id":run_id,"run_attempt":1},
-                        "proof_hash":extra["proof_hash"]
-                    }));
-            }
-        }
     }
     if mode == "checkout" {
         // Only runs 11 and 12 on leg a look for the protected file. Run 10
@@ -3539,9 +3505,7 @@ exec cat "$HOME/$name"
         fs::write(dir.0.join("log30"), &saved_log30).unwrap();
 
         // Leg a has only protected runs 12 and 11; leg b is clean on run 10 (job 21).
-        // Cost is 3 non-inert eligible rows. Below/at threshold (3 <= remaining),
-        // log 40 is still read first; under pressure (3 > remaining), precheck
-        // drops the disk-only list before reading log 40 so b keeps the last read.
+        // Changing the GitHub allowance must not change either local decision.
         let run10_only_b = json!({"total_count":1,"jobs":[{
             "id":21,"run_id":10,"run_attempt":1,"name":"Part b",
             "status":"completed","conclusion":"success",
@@ -3575,7 +3539,7 @@ exec cat "$HOME/$name"
             .unwrap();
         };
 
-        // At cost == remaining (3 == 3), keep the ordinary log-first path.
+        // Leave exactly three GitHub requests after metadata.
         set_allowance(3);
         let (boundary, remaining) = inspect(&legs, &runs, &[&[21, 40]]);
         assert_eq!(remaining.unwrap()["include"], json!([legs[0]]));
@@ -3595,8 +3559,7 @@ exec cat "$HOME/$name"
             );
         }
 
-        // With 1 or 2 reads left (cost 3 > remaining), precheck rejects a's
-        // protected list without spending a log read, and b skips on job 21.
+        // With even less headroom the service can still verify both receipts.
         for extra in [1_u64, 2] {
             set_allowance(extra);
             let (pressured, remaining) = inspect(&legs, &runs, &[&[21]]);
@@ -3626,13 +3589,8 @@ exec cat "$HOME/$name"
             assert_eq!(reach["service"]["blobs"], 2);
         }
 
-        // Pressured precheck negatives with 1 log read remaining: transport
-        // failure and metadata/source mismatches decide nothing, fall back to
-        // log 40 with no duplicate blob transfer, and receipt absence on b
-        // still forces b to run.
-        // Keep the number of history reads fixed but remove run 11 as
-        // a fallback. Otherwise it consumes the remaining search turn and
-        // the budget diagnostic masks the failed transfer from run 12.
+        // Keep the number of history reads fixed but remove run 11 as a
+        // fallback to isolate the failed transfer from run 12.
         let jobs11 = dir.0.join("jobs11");
         let saved_jobs11 = fs::read(&jobs11).unwrap();
         let mut unavailable: Value = serde_json::from_slice(&saved_jobs11).unwrap();
@@ -3707,12 +3665,12 @@ exec cat "$HOME/$name"
             no_receipt["jobs"][0]["legs"][1]["reason"],
             "managed receipt unavailable"
         );
-        assert_eq!(last_reach.borrow().as_ref().unwrap()["service"]["blobs"], 2);
+        // Only a needs a blob. The missing receipt rejects b first.
+        assert_eq!(last_reach.borrow().as_ref().unwrap()["service"]["blobs"], 1);
         assert!(managed_state.lock().unwrap().uses.is_empty());
         fs::write(dir.0.join("log21"), &saved_log21).unwrap();
 
-        // Pressured older viable source with enough non-inert history (4 > 3)
-        // for pressure while still allowing a's full 3-log chain [40, 30, 20].
+        // Leg a needs all three receipts. Leg b has no successful source.
         let run10_a_and_failed_b = json!({"total_count":2,"jobs":[
             {
                 "id":20,"run_id":10,"run_attempt":1,"name":"Part a",
@@ -3745,9 +3703,14 @@ exec cat "$HOME/$name"
         assert_eq!(last_reach.borrow().as_ref().unwrap()["github"]["logs"], 0);
         assert_eq!(managed_state.lock().unwrap().uses, expected_uses[..1]);
 
-        // Even though run 12 was preflight-rejected, its log 40 must still be
-        // read as an intervening result: a matching failure contradicts run 10,
-        // and an unknown marker stops before reading 30 or 20.
+        // Job 40 failed. Its receipt can contradict run 10, but never
+        // authorize a skip. An unknown outcome stops before any blob read.
+        let jobs12 = dir.0.join("jobs12");
+        let original12 = fs::read(&jobs12).unwrap();
+        let mut failed12: Value = serde_json::from_slice(&original12).unwrap();
+        failed12["jobs"][0]["conclusion"] = json!("failure");
+        failed12["jobs"][0]["steps"][0]["conclusion"] = json!("failure");
+        fs::write(&jobs12, failed12.to_string()).unwrap();
         let fail_line = json!({"key": key_a, "signature": expected_uses[0]["signature"]});
         fs::write(
             dir.0.join("log40"),
@@ -3774,9 +3737,10 @@ exec cat "$HOME/$name"
             unknown["jobs"][0]["legs"][0]["reason"],
             "later-outcome-unknown"
         );
-        assert_eq!(last_reach.borrow().as_ref().unwrap()["service"]["blobs"], 2);
+        assert_eq!(last_reach.borrow().as_ref().unwrap()["service"]["blobs"], 0);
         assert!(managed_state.lock().unwrap().uses.is_empty());
 
+        fs::write(&jobs12, original12).unwrap();
         fs::write(dir.0.join("log40"), &saved_log40).unwrap();
         fs::write(
             dir.0.join("log30"),
@@ -3789,7 +3753,7 @@ exec cat "$HOME/$name"
             later_unknown["jobs"][0]["legs"][0]["reason"],
             "later-outcome-unknown"
         );
-        assert_eq!(last_reach.borrow().as_ref().unwrap()["service"]["blobs"], 2);
+        assert_eq!(last_reach.borrow().as_ref().unwrap()["service"]["blobs"], 1);
         assert!(managed_state.lock().unwrap().uses.is_empty());
         fs::write(dir.0.join("log30"), &saved_log30).unwrap();
         let _ = fs::remove_file(&rate);
@@ -3959,7 +3923,7 @@ exec cat "$HOME/$name"
             &[&direct],
         );
         assert_eq!(reach["github"]["logs"], 0);
-        let link = "[original job log](https://github.com/example/project/actions/runs/10/job/20)";
+        let link = "[original job](https://github.com/example/project/actions/runs/10/job/20)";
         assert!(fs::read_to_string(&summary).unwrap().contains(link));
 
         // Even an unrelated cancelled rerun stops the search. A started
@@ -4055,24 +4019,58 @@ exec cat "$HOME/$name"
         assert_eq!(reach["second_pass"], json!({"legs":0,"unreached":0}));
         assert_eq!(managed_state.lock().unwrap().blob_reads, legs.len() - 2);
 
-        // Jobs 20..43 all have exact receipts. Eight have newer producers;
-        // job 20 has two. The newest failure for 20 must survive both yields.
+        // Real newer passes on a different tracked input force a second
+        // turn. An absent receipt would instead veto the leg immediately.
+        fs::write(root.join("input"), "changed").unwrap();
+        git(&["commit", "-qam", "change the input for newer producers"]);
+        let changed = git(&["rev-parse", "HEAD"]);
+        for (i, leg) in legs[..8].iter().enumerate() {
+            let mut candidates = Vec::new();
+            for id in 11..=if i == 0 { 12 } else { 11 } {
+                managed_state.lock().unwrap().begin_plan("force-miss");
+                let other = hosted(leg, &changed, &id.to_string())
+                    .env("STOOP_STORE", dir.0.join(format!("producer-{id}")))
+                    .output()
+                    .unwrap();
+                let stderr = String::from_utf8(other.stderr).unwrap();
+                assert!(other.status.success(), "{stderr}");
+                let receipt = stderr
+                    .lines()
+                    .find(|line| line.starts_with("stoop: ci-pass-v2 "))
+                    .unwrap();
+                fs::write(
+                    dir.0.join(format!("log{}", id * 10 + i)),
+                    format!("2026-01-01T00:00:00.001Z {receipt}\n"),
+                )
+                .unwrap();
+                let mut state = managed_state.lock().unwrap();
+                let extra = state.second_envelope.take().expect("new producer");
+                assert_eq!(extra["key"], keys[i]);
+                assert_ne!(extra["signature"], state.envelopes[keys[i]]["signature"]);
+                candidates.push(extra);
+            }
+            let first = &candidates[0];
+            let producers: Vec<_> = candidates[1..].iter().map(|other| {
+                assert_eq!(other["signature"], first["signature"]);
+                json!({"origin":{"run_id":"12","run_attempt":1},"proof_hash":other["proof_hash"]})
+            }).collect();
+            managed_state.lock().unwrap().extra_candidates.insert(keys[i].to_owned(),vec![json!({
+                "signature":first["signature"], "pathset":first["pathset"],
+                "content":first["content"], "proof_hash":first["proof_hash"],
+                "origin":{"run_id":"11","run_attempt":1}, "contested_by":null, "producers":producers
+            })]);
+        }
+        fs::write(root.join("input"), "first").unwrap();
+        git(&["commit", "-qam", "restore the original input"]);
         let mut newer = run.clone();
         newer["id"] = json!(11);
-        let mut newest = run.clone();
+        newer["head_sha"] = json!(changed);
+        let mut newest = newer.clone();
         newest["id"] = json!(12);
         fs::write(dir.0.join("run11"), newer.to_string()).unwrap();
         fs::write(dir.0.join("run12"), newest.to_string()).unwrap();
         write_history("jobs11", 11, 110, 8);
         write_history("jobs12", 12, 120, 1);
-        for (i, id) in [(0, 120), (1, 111)] {
-            let fail = json!({"key":keys[i],"signature":expected_uses[i]["signature"]});
-            fs::write(
-                dir.0.join(format!("log{id}")),
-                format!("2026-01-01T00:00:00.001Z stoop: ci-fail-v1 {fail}\n"),
-            )
-            .unwrap();
-        }
 
         // A queued comparison is still discovery work. The throttle stops
         // it, but the fifteen proven siblings must get their final read.
@@ -4092,11 +4090,24 @@ exec cat "$HOME/$name"
         assert_eq!(reach["first_pass"], json!({"legs":16,"commands":16}));
         assert_eq!(reach["legs"]["unreached"]["service"], legs.len() - 15);
 
+        // A matching failure must survive both yields for leg 0. Unknown
+        // and missing outcomes on 2 and 3 must block only those legs.
+        cancelled_prefix(13..=13, 1, &rendered[..4]);
+        let failed: Value =
+            serde_json::from_slice(&fs::read(dir.0.join("run13")).unwrap()).unwrap();
         fs::write(
             dir.0.join("runs"),
-            json!({"total_count":3,"workflow_runs":[newest,newer,run]}).to_string(),
+            json!({"total_count":4,"workflow_runs":[failed,newest,newer,run]}).to_string(),
         )
         .unwrap();
+        for i in 0..2 {
+            let fail = json!({"key":keys[i],"signature":expected_uses[i]["signature"]});
+            fs::write(
+                dir.0.join(format!("log{}", 130 + i)),
+                format!("2026-01-01T00:00:00.001Z stoop: ci-fail-v1 {fail}\n"),
+            )
+            .unwrap();
+        }
         let jobs = dir.0.join("jobs");
         let mut old_jobs: Value = serde_json::from_slice(&fs::read(&jobs).unwrap()).unwrap();
         let mut collision = old_jobs["jobs"][4].clone();
@@ -4105,29 +4116,27 @@ exec cat "$HOME/$name"
         old_jobs["total_count"] = json!(legs.len() + 1);
         fs::write(jobs, old_jobs.to_string()).unwrap();
         fs::write(
-            dir.0.join("log112"),
+            dir.0.join("log132"),
             format!("2026-01-01T00:00:00.001Z stoop: run {}: no pass\n", keys[2]),
         )
         .unwrap();
-        // Leave log 113 unavailable. The other newer jobs have no receipt.
-        for id in [110, 114, 115, 116, 117] {
-            fs::write(
-                dir.0.join(format!("log{id}")),
-                "2026-01-01T00:00:00.001Z unrelated step\n",
-            )
-            .unwrap();
-        }
+        fs::remove_file(dir.0.join("log133")).unwrap();
         managed_state.lock().unwrap().withheld_blob =
             Some(expected_uses[5]["proof_hash"].as_str().unwrap().into());
-        let first: Vec<_> = (28..44).chain(111..118).chain([120]).collect();
+        let first: Vec<_> = (28..44)
+            .chain(111..118)
+            .chain([120])
+            .chain(130..134)
+            .collect();
         let (broad, reach) = check(
             "batch",
             6..legs.len(),
             &[&keys[6..22], &keys[22..]],
             &[&first, &[21, 25, 26, 27, 110], &[20]],
         );
-        assert_eq!(reach["second_pass"], json!({"legs":7,"unreached":0}));
-        assert_eq!(managed_state.lock().unwrap().blob_reads, 21);
+        assert_eq!(reach["second_pass"], json!({"legs":6,"unreached":0}));
+        // 16 direct hits, seven changed recordings, five older attempts.
+        assert_eq!(managed_state.lock().unwrap().blob_reads, 28);
         for (i, reason) in [
             "pass-contradicted",
             "pass-contradicted",
@@ -4135,7 +4144,7 @@ exec cat "$HOME/$name"
             "later-outcome-unknown",
             "Ambiguous GitHub job names",
             // The earlier equal-rank refusal survives a missing older blob.
-            "leg value changed",
+            "input-changed: input-content, step 1",
         ]
         .iter()
         .enumerate()
@@ -4163,7 +4172,7 @@ exec cat "$HOME/$name"
             assert_eq!(reach["github"]["logs"], 0);
             assert_eq!(reach["github"]["cap"], cap);
             assert!(reach["github"]["used"].as_u64().unwrap() <= cap);
-            assert_eq!(reach["second_pass"], json!({"legs":7,"unreached":0}));
+            assert_eq!(reach["second_pass"], json!({"legs":6,"unreached":0}));
         }
     }
     if mode == "overlap" {

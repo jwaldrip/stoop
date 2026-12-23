@@ -1972,15 +1972,13 @@ impl<'s> Sources<'s> {
             };
             let receipt = cache
                 .get(&target.job, target.id, leg.digest.as_deref())
-                .ok_or("later-outcome-unknown")?;
+                .map_err(|_| "later-outcome-unknown")?;
             let parsed = managed_receipt(&receipt, &leg.commands, false)
                 .map_err(|_| "later-outcome-unknown".to_owned());
             self.observe(&target, parsed, &mut work.walk)?;
         }
         let bound = Self::bound_job(source, &leg.commands, &self.managed_candidates);
-        let receipt = cache
-            .get(&bound, work.visit.job, leg.digest.as_deref())
-            .ok_or("managed receipt unavailable")?;
+        let receipt = cache.get(&bound, work.visit.job, leg.digest.as_deref())?;
         managed_receipt(&receipt, &leg.commands, true)
     }
 
@@ -2436,7 +2434,7 @@ impl<'s> Sources<'s> {
                 let bound = Self::bound_job(&older, keys, &self.managed_candidates).into_owned();
                 let receipt = cache
                     .get(&bound, id, leg.digest.as_deref())
-                    .ok_or("later-outcome-unknown")?;
+                    .map_err(|_| "later-outcome-unknown")?;
                 let parsed =
                     managed_receipt(&receipt, keys, false).map_err(|_| "later-outcome-unknown")?;
                 let outcomes = replay_outcomes(parsed.outcomes, keys, &indices)?;

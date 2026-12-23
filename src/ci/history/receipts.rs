@@ -106,31 +106,32 @@ impl ReceiptCache {
         job: &PastJob,
         logical: &str,
         digest: Option<&str>,
-    ) -> Option<JobReceipt> {
-        let id = Self::id(job);
-        let state = self.rows.borrow().get(&id)?.clone();
-        match state {
-            ReceiptState::Found { receipt }
-                if receipt.valid()
-                    && receipt.job == logical
-                    && receipt.sha == job.sha
-                    && receipt.leg.as_deref() == digest =>
-            {
-                Some(receipt)
+    ) -> Result<JobReceipt, &'static str> {
+        const UNAVAILABLE: &str = "managed receipt unavailable";
+        let mut rows = self.rows.borrow_mut();
+        let state = rows.get_mut(&Self::id(job)).ok_or(UNAVAILABLE)?;
+        let ReceiptState::Found { receipt } = state else {
+            return Err(UNAVAILABLE);
+        };
+        // A verified recording for a different matrix value is readable,
+        // but cannot certify this leg or clear its intervening outcomes.
+        if receipt.job == logical && receipt.sha == job.sha {
+            if receipt.leg.as_deref() == digest {
+                return Ok(receipt.clone());
             }
-            ReceiptState::Found { .. } => {
-                self.rows.borrow_mut().insert(id, ReceiptState::Unreadable);
-                self.found.set(self.found.get().saturating_sub(1));
-                self.unreadable.set(self.unreadable.get() + 1);
-                None
+            if receipt.leg.is_some() && digest.is_some() {
+                return Err("leg value changed");
             }
-            _ => None,
         }
+        *state = ReceiptState::Unreadable;
+        self.found.set(self.found.get().saturating_sub(1));
+        self.unreadable.set(self.unreadable.get() + 1);
+        Err(UNAVAILABLE)
     }
 
     pub(crate) fn planner(&self, job: &PastJob) -> Option<JobReceipt> {
         self.prefetch([job]);
-        self.get(job, &self.planner, None)
+        self.get(job, &self.planner, None).ok()
     }
 
     pub(crate) fn telemetry(&self) -> Value {
