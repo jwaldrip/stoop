@@ -2030,6 +2030,8 @@ pub(crate) struct Report {
     pub(crate) origin: Option<crate::pass::Origin>,
     pub(crate) queued_instance: Option<String>,
     pub(crate) replayed: Option<String>,
+    #[cfg(unix)]
+    pub(crate) receipt_failure: Option<String>,
     pub(crate) queue_failed: bool,
     pub(crate) contested: bool,
 }
@@ -2620,6 +2622,7 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
                     "stoop: ci-fail-v1 {}",
                     serde_json::json!({"key": outcome.key, "signature": signature})
                 );
+                runtime.report.receipt_failure = Some(signature.to_owned());
             }
             if let Some(client) = crate::pass::Client::configured() {
                 if let Err(error) = client.contradict(&outcome.key, signature) {

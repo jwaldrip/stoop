@@ -96,6 +96,28 @@ pub(crate) fn command(args: &[OsString]) -> i32 {
     }
 }
 
+fn publish_job_receipt(deadline: Instant) {
+    match crate::ledger::job_receipt() {
+        Ok(Some(receipt)) => {
+            let expected = socket_path().ok();
+            let configured = std::env::var_os("STOOP_PASS").map(PathBuf::from);
+            let result = if expected.is_some() && expected == configured {
+                pass::Client::configured()
+                    .ok_or(())
+                    .and_then(|client| client.send_receipt(receipt, deadline).map_err(|_| ()))
+            } else {
+                Err(())
+            };
+            match result {
+                Ok(()) => eprintln!("stoop: job receipt shared"),
+                Err(()) => eprintln!("stoop: job receipt was not shared"),
+            }
+        }
+        Ok(None) => {}
+        Err(reason) => eprintln!("stoop: job receipt was not shared: {reason}"),
+    }
+}
+
 fn socket_path() -> Result<PathBuf, String> {
     let root = std::env::var_os("RUNNER_TEMP")
         .or_else(|| std::env::var_os("STOOP_JOB_TEMP"))
@@ -289,7 +311,16 @@ fn control(request: Request, timeout: Duration) -> Result<(), String> {
     if !is_owned_socket(&stat) || stat.st_mode & 0o7777 != 0o600 {
         return Err("relay unavailable".into());
     }
-    let deadline = Instant::now() + timeout;
+    let now = Instant::now();
+    let deadline = now + timeout;
+    let receipt_deadline = match &request {
+        Request::Flush { deadline_ms }
+            if std::env::var("STOOP_FINALIZE_JOB").as_deref() == Ok("1") =>
+        {
+            Some(now + Duration::from_millis(*deadline_ms))
+        }
+        _ => None,
+    };
     let mut stream =
         pass::connect_until(&socket_path()?, deadline).map_err(|_| "relay unavailable")?;
     pass::write_frame_until(&mut stream, &request, deadline).map_err(|_| "relay unavailable")?;
@@ -324,6 +355,9 @@ fn control(request: Request, timeout: Duration) -> Result<(), String> {
             } else if snapshot.failed > 0 {
                 Err(format!("{} deliveries failed", snapshot.failed))
             } else {
+                if let Some(deadline) = receipt_deadline {
+                    publish_job_receipt(deadline);
+                }
                 Ok(())
             }
         }
@@ -1867,6 +1901,24 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
             Some(deadline) => batch_candidates(server, queries, deadline),
             None => failure("invalid", "invalid candidate deadline"),
         },
+        Request::Receipts { jobs, deadline_ms } => match batch_deadline(started, deadline_ms) {
+            Some(deadline) => receipts(&server.service, jobs, deadline),
+            None => failure("invalid", "invalid receipt deadline"),
+        },
+        Request::Receipt {
+            receipt,
+            deadline_ms,
+        } => {
+            if deadline_ms == 0 || deadline_ms > MAX_FLUSH_MS {
+                failure("invalid", "invalid receipt deadline")
+            } else {
+                submit_receipt(
+                    &server.service,
+                    receipt,
+                    started + Duration::from_millis(deadline_ms),
+                )
+            }
+        }
         Request::Find { key, probes } => find(server, key, probes),
         Request::Watch { .. } | Request::Unwatch { .. } => {
             failure("unsupported", "watch is not available")
@@ -1880,6 +1932,177 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
 
 fn batch_deadline(started: Instant, ms: u64) -> Option<Instant> {
     (ms > 0).then(|| started + Duration::from_millis(ms).min(CALL_TIMEOUT))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiptBatchReply {
+    results: Vec<ObjectReceipt>,
+}
+
+struct ObjectReceipt(WireReceipt);
+
+impl<'de> Deserialize<'de> for ObjectReceipt {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ObjectReceipt;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a receipt result object")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> Result<Self::Value, M::Error> {
+                WireReceipt::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(ObjectReceipt)
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireReceipt {
+    Found(WireFound),
+    Unavailable(WireUnavailable),
+    Absent(WireAbsent),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireFound {
+    run_id: String,
+    run_attempt: u64,
+    job_id: String,
+    sha: String,
+    receipt: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireUnavailable {
+    run_id: String,
+    run_attempt: u64,
+    job_id: String,
+    refusal: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireAbsent {
+    run_id: String,
+    run_attempt: u64,
+    job_id: String,
+}
+
+fn receipts(service: &Service, jobs: Vec<pass::ReceiptId>, deadline: Instant) -> Response {
+    if service.sealed.is_none() || !pass::valid_receipt_ids(&jobs) {
+        return failure("invalid", "invalid receipt request");
+    }
+    let body = json!({"sealed": true, "jobs": jobs}).to_string();
+    let (status, bytes, _) = match service.request("POST", "/v1/receipts:batchGet", &body, deadline)
+    {
+        Ok(response) => response,
+        Err(_) => return failure("unavailable", "receipt service unavailable"),
+    };
+    if status == 429 {
+        return failure("rate_limited", "pass service rate limit exceeded");
+    }
+    if status != 200 || !bytes.trim_ascii_start().starts_with(b"{") {
+        return failure("unavailable", "receipt service unavailable");
+    }
+    let Ok(reply) = serde_json::from_slice::<ReceiptBatchReply>(&bytes) else {
+        return failure("unavailable", "invalid receipt response");
+    };
+    if reply.results.len() != jobs.len() {
+        return failure("unavailable", "invalid receipt response");
+    }
+    let key = service.sealed.as_ref().expect("checked sealed service");
+    let mut results = Vec::with_capacity(jobs.len());
+    for (id, ObjectReceipt(entry)) in jobs.into_iter().zip(reply.results) {
+        let (run_id, run_attempt, job_id, state) = match entry {
+            WireReceipt::Absent(row) => (
+                row.run_id,
+                row.run_attempt,
+                row.job_id,
+                pass::ReceiptState::Absent,
+            ),
+            WireReceipt::Unavailable(row) if row.refusal == "unavailable" => (
+                row.run_id,
+                row.run_attempt,
+                row.job_id,
+                pass::ReceiptState::Unreadable,
+            ),
+            WireReceipt::Unavailable(_) => {
+                return failure("unavailable", "invalid receipt response")
+            }
+            WireReceipt::Found(row) => {
+                let state = (|| {
+                    if row.receipt.len() > (pass::MAX_RECEIPT_BYTES * 4).div_ceil(3)
+                        || row.sha.len() != 40
+                        || !row
+                            .sha
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    {
+                        return None;
+                    }
+                    let ciphertext = pass::decode_chunk(&row.receipt).ok()?;
+                    let plaintext = key
+                        .open_receipt(&row.run_id, row.run_attempt, ciphertext)
+                        .ok()?;
+                    if !plaintext.trim_ascii_start().starts_with(b"{") {
+                        return None;
+                    }
+                    let receipt: pass::JobReceipt = serde_json::from_slice(&plaintext).ok()?;
+                    (receipt.valid() && receipt.sha == row.sha)
+                        .then_some(pass::ReceiptState::Found { receipt })
+                })()
+                .unwrap_or(pass::ReceiptState::Unreadable);
+                (row.run_id, row.run_attempt, row.job_id, state)
+            }
+        };
+        if id.run_id != run_id || id.run_attempt != run_attempt || id.job_id != job_id {
+            return failure("unavailable", "invalid receipt response");
+        }
+        results.push(pass::ReceiptRecord { id, state });
+    }
+    Response::Receipts { results }
+}
+
+fn submit_receipt(service: &Service, receipt: pass::JobReceipt, deadline: Instant) -> Response {
+    let Some(key) = &service.sealed else {
+        return failure("unsupported", "sealed receipts unavailable");
+    };
+    let (Some(run_id), Some(attempt), Some(job), Some(sha)) = (
+        std::env::var("GITHUB_RUN_ID").ok(),
+        std::env::var("GITHUB_RUN_ATTEMPT").ok().and_then(|v| {
+            let attempt = v.parse::<u64>().ok()?;
+            (attempt > 0 && v == attempt.to_string()).then_some(attempt)
+        }),
+        std::env::var("GITHUB_JOB").ok(),
+        std::env::var("GITHUB_SHA").ok(),
+    ) else {
+        return failure("unavailable", "job identity unavailable");
+    };
+    if !receipt.valid() || receipt.job != job || receipt.sha != sha {
+        return failure("invalid", "job identity mismatch");
+    }
+    let Ok(plaintext) = serde_json::to_vec(&receipt) else {
+        return failure("invalid", "invalid receipt");
+    };
+    let Ok(sealed) = key.seal_receipt(&run_id, attempt, plaintext) else {
+        return failure("invalid", "invalid receipt");
+    };
+    let body = json!({"sealed": true, "receipt": pass::encode_chunk(&sealed)}).to_string();
+    match service.request("POST", "/v1/receipts", &body, deadline) {
+        Ok((204, bytes, _)) if bytes.is_empty() => Response::Ok,
+        _ => failure("unavailable", "receipt service unavailable"),
+    }
 }
 
 fn batch_candidates(
@@ -2428,6 +2651,94 @@ mod tests {
             }
             requests
         })
+    }
+
+    #[test]
+    fn receipt_batch_checks_echo_and_decrypts_only_valid_matching_records() {
+        let vectors: Value =
+            serde_json::from_str(include_str!("../collector/schema/job-receipt-vectors.json"))
+                .unwrap();
+        let jobs: Vec<pass::ReceiptId> =
+            serde_json::from_value(vectors["get"]["jobs"].clone()).unwrap();
+        let opaque = vectors["put"]["receipt"].as_str().unwrap();
+        assert_eq!(pass::decode_chunk(opaque).unwrap().len(), 48);
+        let secret = crate::seal::new_key().unwrap();
+        let key = crate::seal::Key::parse(&secret).unwrap();
+        let record = pass::JobReceipt {
+            v: 1,
+            job: "test".into(),
+            sha: "a".repeat(40),
+            leg: None,
+            outcomes: vec![pass::ReceiptOutcome::Unknown {
+                key: format!("sh-{}", "b".repeat(20)),
+            }],
+            sources: vec![],
+        };
+        let ciphertext = key
+            .seal_receipt("10", 1, serde_json::to_vec(&record).unwrap())
+            .unwrap();
+        let mut good = vectors["reply"].clone();
+        good["results"][0]["receipt"] = json!(pass::encode_chunk(&ciphertext));
+        let mut changed_sha = good.clone();
+        changed_sha["results"][0]["sha"] = json!("c".repeat(40));
+        let mut wrong_echo = good.clone();
+        wrong_echo["results"][0]["job_id"] = json!("22");
+        let mut truncated = good.clone();
+        truncated["results"].as_array_mut().unwrap().pop();
+        let mut invalid_padding = good.clone();
+        invalid_padding["results"][0]["receipt"] =
+            json!(format!("{}=", pass::encode_chunk(&ciphertext)));
+        let mut unavailable = good.clone();
+        unavailable["results"][0] =
+            json!({"run_id":"10","run_attempt":1,"job_id":"20","refusal":"unavailable"});
+        let responses = vec![
+            (200, good.to_string()),
+            (200, changed_sha.to_string()),
+            (200, wrong_echo.to_string()),
+            (200, truncated.to_string()),
+            (200, invalid_padding.to_string()),
+            (200, unavailable.to_string()),
+            (404, String::new()),
+            (200, r#"{"results":[{"run_id":"10","run_id":"10","run_attempt":1,"job_id":"20"},{"run_id":"10","run_attempt":2,"job_id":"21"}]}"#.into()),
+            (200, r#"{"results":[["10",1,"20"],{"run_id":"10","run_attempt":2,"job_id":"21"}]}"#.into()),
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = scripted_service(listener, responses);
+        let service = Service {
+            origin,
+            curl: resolve_curl().unwrap(),
+            credentials: Some(Auth::Fixed("header.payload.signature".into())),
+            sealed: Some(key),
+            token: Mutex::new(None),
+        };
+        let call = || {
+            receipts(
+                &service,
+                jobs.clone(),
+                Instant::now() + Duration::from_secs(3),
+            )
+        };
+        assert!(matches!(call(), Response::Receipts { results } if
+            matches!(&results[0].state, pass::ReceiptState::Found { receipt } if receipt == &record)
+            && matches!(&results[1].state, pass::ReceiptState::Absent)));
+        assert!(
+            matches!(call(), Response::Receipts { results } if matches!(&results[0].state, pass::ReceiptState::Unreadable))
+        );
+        assert!(matches!(call(), Response::Error { .. }));
+        assert!(matches!(call(), Response::Error { .. }));
+        assert!(
+            matches!(call(), Response::Receipts { results } if matches!(&results[0].state, pass::ReceiptState::Unreadable))
+        );
+        assert!(
+            matches!(call(), Response::Receipts { results } if matches!(&results[0].state, pass::ReceiptState::Unreadable))
+        );
+        assert!(matches!(call(), Response::Error { .. }));
+        assert!(matches!(call(), Response::Error { .. }));
+        assert!(matches!(call(), Response::Error { .. }));
+        for request in server.join().unwrap() {
+            assert_eq!(request_body(&request), vectors["get"]);
+        }
     }
 
     #[test]

@@ -10,6 +10,33 @@ pub(crate) mod plan;
 mod setup;
 mod verify;
 
+#[cfg(unix)]
+pub(crate) fn job_identity() -> Option<(String, String, Option<String>)> {
+    let job = crate::run::env_str("GITHUB_JOB")?;
+    let sha = crate::run::env_str("GITHUB_SHA")?;
+    if job.len() > 256
+        || !model::valid_id(&job)
+        || sha.len() != 40
+        || !sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let leg = match std::env::var("STOOP_MATRIX_CONTEXT") {
+        Err(std::env::VarError::NotPresent) => None,
+        Ok(matrix) if matrix.len() <= 64 * 1024 => {
+            let value: serde_json::Value = serde_json::from_str(&matrix).ok()?;
+            if !value.is_object() {
+                return None;
+            }
+            Some(model::leg_digest(&value))
+        }
+        _ => return None,
+    };
+    Some((job, sha, leg))
+}
+
 // GitHub supplies start and finish timestamps even when a job never
 // acquired a runner. A missing steps list or missing runner id is inconclusive.
 pub(crate) fn cancelled_before_assignment(job: &serde_json::Value) -> bool {

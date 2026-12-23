@@ -4,6 +4,9 @@
 //! Older runs end the search only after that order has been checked. API bodies and diagnostic
 //! output are never displayed.
 
+mod receipts;
+pub(super) use receipts::ReceiptCache;
+
 use crate::gh::jobs_per_page;
 use serde_json::Value;
 use std::cell::Cell;
@@ -35,7 +38,7 @@ const MAX_RUN_PAGES: usize = 5;
 const MAX_JOBS: usize = 500;
 const MAX_SOURCE_RUNS: usize = 8;
 const MAX_JOB_RETRIES: u8 = 3;
-pub(super) const MAX_LOGS_IN_FLIGHT: usize = 4;
+pub(super) const MAX_READS_IN_FLIGHT: usize = 4;
 const BUDGET_EXHAUSTED: &str = "GitHub request budget exhausted";
 const PAGE_UNAVAILABLE: &str = "GitHub job listing: service unavailable";
 const LOG_UNAVAILABLE: &str = "GitHub job log: service unavailable";
@@ -114,17 +117,13 @@ impl Budget {
         self.remaining.get()
     }
 
-    pub(super) fn log_calls(&self) -> u64 {
-        self.logs.get()
-    }
-
-    pub(super) fn usage(&self, unused: usize) -> Value {
+    pub(super) fn usage(&self) -> Value {
         let used =
             self.history.get() + self.sources.get() + self.logs.get() + self.log_retries.get();
         serde_json::json!({
             "cap": self.cap, "used": used, "history": self.history.get(),
             "sources": self.sources.get(), "logs": self.logs.get(),
-            "log_retries": self.log_retries.get(), "logs_unused": unused,
+            "log_retries": self.log_retries.get(), "logs_unused": 0,
         })
     }
 
@@ -762,11 +761,8 @@ fn job_seconds(job: &Value) -> Option<u64> {
 trait Pages {
     fn one(&mut self, endpoint: &str) -> Result<Value, String>;
 
-    fn planner_log(&mut self, repo: &str, id: u64) -> Option<String> {
-        self.one(&format!("/repos/{repo}/actions/jobs/{id}/logs"))
-            .ok()?
-            .as_str()
-            .map(str::to_owned)
+    fn planner_receipt(&mut self, _job: &PastJob) -> Option<crate::pass::JobReceipt> {
+        None
     }
 
     fn many(&mut self, endpoints: &[String]) -> Vec<Result<Value, String>> {
@@ -784,6 +780,7 @@ impl<F: FnMut(&str) -> Result<Value, String>> Pages for F {
 pub(super) struct Planned<'a> {
     pub legs: &'a BTreeSet<&'a str>,
     pub planner: Option<&'a str>,
+    pub receipts: Option<&'a ReceiptCache>,
 }
 
 struct HistoryScope<'a> {
@@ -803,26 +800,12 @@ impl Budget {
 struct GitHubPages<'a> {
     budget: &'a Budget,
     deadline: Instant,
-}
-
-// A queue hint is optional. Spend one request at most and leave the rest
-// of the discovery window for verifying ordinary sources.
-fn hint_deadline(now: Instant, end: Instant) -> Instant {
-    now + (end.saturating_duration_since(now) / 4).min(Duration::from_secs(5))
+    receipts: Option<&'a ReceiptCache>,
 }
 
 impl Pages for GitHubPages<'_> {
-    fn planner_log(&mut self, repo: &str, id: u64) -> Option<String> {
-        let now = Instant::now();
-        let deadline = hint_deadline(now, self.deadline);
-        if deadline <= now {
-            return None;
-        }
-        job_log_with(repo, id, |endpoint| {
-            self.budget
-                .request_as(&self.budget.logs, || get(endpoint, deadline, true))
-        })
-        .ok()
+    fn planner_receipt(&mut self, job: &PastJob) -> Option<crate::pass::JobReceipt> {
+        self.receipts?.planner(job)
     }
 
     fn one(&mut self, endpoint: &str) -> Result<Value, String> {
@@ -852,87 +835,57 @@ pub(super) fn recent(
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "Invalid system clock")?
         .as_secs();
+    let scope = budget.history_scope(planned);
     recent_with(
         repo,
         workflow,
         current_run,
         max_age,
         now,
-        budget.history_scope(planned),
-        GitHubPages { budget, deadline },
+        scope,
+        GitHubPages {
+            budget,
+            deadline,
+            receipts: planned.and_then(|p| p.receipts),
+        },
     )
 }
 
-// A queue that omitted a leg names the recording it used. A citation can
-// only select a job in the verified history, never provide a URL to fetch
-// or stand in for the job's own receipts and intervening outcomes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Citation {
-    run: u64,
-    job: u64,
-}
-
-fn queue_sources<'a>(
+// Citations only identify potential GitHub metadata rows. They cannot certify
+// the cited job, its checkout, its evidence, or any intervening outcome.
+fn queue_receipt_sources(
     fetch: &mut impl Pages,
-    repo: &str,
     queue: u64,
-    scope: &HistoryScope<'a>,
+    scope: &HistoryScope<'_>,
     jobs: &[PastJob],
-) -> Option<BTreeMap<&'a str, Citation>> {
+) -> Option<BTreeSet<(u64, u64)>> {
     let Planned {
         legs,
-        planner: Some(planner),
+        planner: Some(name),
+        ..
     } = scope.planned?
     else {
         return None;
     };
     let mut missing = legs.clone();
-    let mut plan = None;
+    let mut planner = None;
     for job in jobs.iter().filter(|job| job.run_id == queue) {
         missing.remove(job.name.as_str());
-        if job.name == planner && (!job.success || plan.replace(job.job_id).is_some()) {
+        if job.name == name && (!job.success || planner.replace(job).is_some()) {
             return None;
         }
     }
-    if missing.is_empty() || scope.budget.remaining() <= scope.budget.cap.div_ceil(2) {
+    if missing.is_empty() {
         return None;
     }
-    let log = fetch.planner_log(repo, plan?)?;
-    let prefix = format!("https://github.com/{repo}/actions/runs/");
-    let mut hints = BTreeMap::new();
-    for line in log.lines() {
-        let Some((stamp, row)) = line.split_once(" stoop: ci-plan-v1 ") else {
-            continue;
-        };
-        if !stamp.ends_with('Z') || !stamp.contains('T') || stamp.contains(' ') {
-            continue;
-        }
-        let row: Value = serde_json::from_str(row).ok()?;
-        let entry = &row["entry"];
-        if row["what_if"] != false || entry["decision"] != "skip" || entry["would_skip"] != true {
-            continue;
-        }
-        let Some(&name) = missing.get(entry["name"].as_str()?) else {
-            continue;
-        };
-        let (run, job) = entry["log"]
-            .as_str()?
-            .strip_prefix(&prefix)?
-            .split_once("/job/")?;
-        let id = |s: &str| {
-            (!s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
-                .then(|| s.parse::<u64>().ok())
-                .flatten()
-        };
-        let source = Citation {
-            run: id(run)?,
-            job: id(job)?,
-        };
-        if hints.insert(name, source).is_some() {
-            return None;
-        }
-    }
-    Some(hints)
+    let receipt = fetch.planner_receipt(planner?)?;
+    Some(
+        receipt
+            .sources
+            .into_iter()
+            .flat_map(|(run, jobs)| jobs.into_iter().map(move |job| (run, job)))
+            .collect(),
+    )
 }
 
 fn recent_with(
@@ -978,7 +931,7 @@ fn recent_with(
     };
     let mut queue_sha = pushed.as_deref();
     let mut queue_run = None;
-    let mut citations = BTreeMap::new();
+    let mut citations = BTreeSet::new();
     let cutoff = now.saturating_sub(max_age);
     let mut out = Vec::new();
     let mut seen_runs = HashSet::new();
@@ -1060,7 +1013,7 @@ fn recent_with(
                 queue_sha = None;
             }
             // An optional older run must fit through its final identity read.
-            // Keep at least half the cap for checking sources and their logs.
+            // Keep at least half the cap for checking source revisions.
             if extended_to.is_some()
                 || (control_runs > 0 && source_runs + control_runs >= MAX_SOURCE_RUNS)
             {
@@ -1096,7 +1049,7 @@ fn recent_with(
                 if managed && pages.as_slice().is_empty() {
                     let last = expected.unwrap_or(0).div_ceil(width);
                     if job_page < last {
-                        let end = last.min(job_page + MAX_LOGS_IN_FLIGHT - 1);
+                        let end = last.min(job_page + MAX_READS_IN_FLIGHT - 1);
                         let paths: Vec<_> = (job_page..=end).map(job_path).collect();
                         pages = fetch.many(&paths).into_iter();
                         if pages.len() != paths.len() {
@@ -1176,11 +1129,8 @@ fn recent_with(
                     // for vetoes, including those between a newer replay
                     // and the command that originally produced its pass.
                     let source = if cited_only {
-                        citations.get(name)
-                            == Some(&Citation {
-                                run: id,
-                                job: job_id,
-                            })
+                        scope.planned.is_some_and(|p| p.legs.contains(name))
+                            && citations.contains(&(id, job_id))
                     } else {
                         extended_to.is_none_or(|target| target == id)
                     };
@@ -1277,19 +1227,15 @@ fn recent_with(
                             && same_workflow(r)
                             && sha(r).as_deref() == Ok(wanted)
                     })
-                } else if let (Some(queue), Some(planned)) = (queue_run, scope.planned) {
-                    // Each extra run can add a veto log for every eligible
-                    // leg, including replays with much older origins. Don't
-                    // pursue a hint whose fan-out alone could exceed the cap.
-                    let depth =
-                        scope.budget.remaining().saturating_sub(1) as usize / planned.legs.len();
-                    let tail = &tail[..tail.len().min(depth)];
-                    if tail.is_empty() {
+                } else if let Some(queue) = queue_run {
+                    // A wide matrix does not spend a GitHub request per leg.
+                    // Only the run metadata and job pages use this budget.
+                    if tail.is_empty() || scope.budget.remaining() <= scope.budget.cap.div_ceil(2) {
                         finished = true;
                         break 'pages;
                     }
                     citations =
-                        queue_sources(&mut fetch, repo, queue, &scope, &out).unwrap_or_default();
+                        queue_receipt_sources(&mut fetch, queue, &scope, &out).unwrap_or_default();
                     let usable = |r: &Value| {
                         same_workflow(r)
                             && (matches!(r["event"].as_str(), Some("push" | "merge_group"))
@@ -1299,12 +1245,10 @@ fn recent_with(
                                 .and_then(timestamp)
                                 .is_some_and(|t| t >= cutoff)
                     };
-                    citations.retain(|_, source| {
-                        tail.iter().any(|r| r["id"] == source.run && usable(r))
-                    });
+                    citations.retain(|(run, _)| tail.iter().any(|r| r["id"] == *run && usable(r)));
                     cited_only = true;
                     tail.iter()
-                        .rposition(|r| citations.values().any(|c| r["id"] == c.run))
+                        .rposition(|r| citations.iter().any(|(run, _)| r["id"] == *run))
                 } else {
                     None
                 };
@@ -1363,51 +1307,8 @@ fn is_log(bytes: &[u8]) -> bool {
     })
 }
 
-// Prepare each timely, validated log on its fetch worker. The caller handles
-// ready results in arrival order and gets the final decisions in request order.
-pub(super) fn job_logs<T, P: Send>(
-    repo: &str,
-    ids: &[u64],
-    deadline: Instant,
-    budget: &Budget,
-    prepare: impl Fn(usize, &str) -> P + Sync,
-    ready: impl FnMut(usize, String, P) -> T,
-) -> Vec<Result<T, &'static str>> {
-    job_logs_with(
-        repo,
-        ids,
-        (deadline, budget),
-        Instant::now,
-        |endpoint| get(endpoint, deadline, true),
-        prepare,
-        ready,
-    )
-}
-
-fn job_logs_with<T, P: Send>(
-    repo: &str,
-    ids: &[u64],
-    limits: (Instant, &Budget),
-    now: impl Fn() -> Instant + Sync,
-    fetch: impl Fn(&str) -> Result<Vec<u8>, String> + Sync,
-    prepare: impl Fn(usize, &str) -> P + Sync,
-    ready: impl FnMut(usize, String, P) -> T,
-) -> Vec<Result<T, &'static str>> {
-    job_reads_with(
-        JobRead::Log,
-        ids.len(),
-        limits,
-        now,
-        |i| {
-            job_log_with(repo, ids[i], |endpoint| {
-                fetch(endpoint).map_err(managed_failure)
-            })
-        },
-        |i, log| prepare(i, log.as_str()),
-        ready,
-    )
-}
-
+// Charge whole waves on the caller. A throttle anywhere in a wave stops
+// retries and new work, including when the response arrives after deadline.
 fn history_pages_with(
     endpoints: &[String],
     deadline: Instant,
@@ -1415,105 +1316,55 @@ fn history_pages_with(
     now: impl Fn() -> Instant + Sync,
     fetch: impl Fn(&str) -> Result<Value, String> + Sync,
 ) -> Vec<Result<Value, String>> {
-    job_reads_with(
-        JobRead::Page,
-        endpoints.len(),
-        (deadline, budget),
-        now,
-        |i| fetch(&endpoints[i]).map_err(managed_failure),
-        |_, _| (),
-        |_, page, ()| page,
-    )
-}
-
-enum JobRead {
-    Page,
-    Log,
-}
-
-// Charge and settle whole waves on the caller. No worker owns a budget,
-// and a throttle anywhere in a wave precludes both retries and new work.
-fn job_reads_with<T: Send, E: Send + AsRef<str> + From<&'static str>, P: Send, R>(
-    kind: JobRead,
-    count: usize,
-    (deadline, budget): (Instant, &Budget),
-    now: impl Fn() -> Instant + Sync,
-    fetch: impl Fn(usize) -> Result<T, E> + Sync,
-    prepare: impl Fn(usize, &T) -> P + Sync,
-    mut ready: impl FnMut(usize, T, P) -> R,
-) -> Vec<Result<R, E>> {
-    let (calls, retry_calls, timeout, unavailable) = match kind {
-        JobRead::Page => (
-            &budget.history,
-            &budget.history,
-            "GitHub request timed out",
-            PAGE_UNAVAILABLE,
-        ),
-        JobRead::Log => (
-            &budget.logs,
-            &budget.log_retries,
-            "budget exhausted",
-            LOG_UNAVAILABLE,
-        ),
-    };
-    let mut results: Vec<_> = (0..count).map(|_| None).collect();
+    let count = endpoints.len();
+    let mut results: Vec<Option<Result<Value, String>>> = vec![None; count];
     let mut pending: std::collections::VecDeque<_> = (0..count).map(|i| (i, false)).collect();
     while !pending.is_empty() && !budget.exhausted() {
         if now() >= deadline {
             for (i, _) in pending {
-                results[i] = Some(Err(E::from(timeout)));
+                results[i] = Some(Err("GitHub request timed out".into()));
             }
             break;
         }
         std::thread::scope(|scope| {
-            let (tx, rx) = mpsc::channel();
-            let mut wave = Vec::with_capacity(MAX_LOGS_IN_FLIGHT);
-            while wave.len() < MAX_LOGS_IN_FLIGHT && now() < deadline && !budget.exhausted() {
+            let mut wave = Vec::with_capacity(MAX_READS_IN_FLIGHT);
+            let mut workers = Vec::with_capacity(MAX_READS_IN_FLIGHT);
+            while wave.len() < MAX_READS_IN_FLIGHT && now() < deadline && !budget.exhausted() {
                 let Some((i, retry)) = pending.pop_front() else {
                     break;
                 };
                 if retry {
                     budget.retries_left.set(budget.retries_left.get() - 1);
                 }
-                let counter = if retry { retry_calls } else { calls };
-                budget.charge(counter).expect("checked request budget");
-                let (now, fetch, prepare) = (&now, &fetch, &prepare);
-                let tx = tx.clone();
-                scope.spawn(move || {
-                    let result = if now() >= deadline {
-                        Err(E::from(timeout))
+                budget
+                    .charge(&budget.history)
+                    .expect("checked request budget");
+                let (now, fetch) = (&now, &fetch);
+                workers.push(scope.spawn(move || {
+                    if now() >= deadline {
+                        return (Err("GitHub request timed out".to_owned()), false);
+                    }
+                    let page = fetch(&endpoints[i]).map_err(managed_failure);
+                    let throttled = page.as_ref().is_err_and(|e| e == BUDGET_EXHAUSTED);
+                    if now() >= deadline {
+                        (Err("GitHub request timed out".to_owned()), throttled)
                     } else {
-                        fetch(i)
-                    };
-                    // Stamp the fetch before preparation. Even a late throttle
-                    // must stop subsequent work on the caller.
-                    let timely = now() < deadline;
-                    let throttled = result
-                        .as_ref()
-                        .is_err_and(|e| e.as_ref() == BUDGET_EXHAUSTED);
-                    let result = if timely {
-                        result.map(|data| {
-                            let prepared = prepare(i, &data);
-                            (data, prepared)
-                        })
-                    } else {
-                        Err(E::from(timeout))
-                    };
-                    let _ = tx.send((i, result, throttled));
-                });
+                        (page, throttled)
+                    }
+                }));
                 wave.push((i, retry));
             }
-            drop(tx);
-            for (i, result, throttled) in rx {
+            for (&(i, _), worker) in wave.iter().zip(workers) {
+                let (result, throttled) = worker.join().expect("history page worker");
                 if throttled {
                     budget.remaining.set(0);
                 }
-                results[i] = Some(result.map(|(data, prepared)| ready(i, data, prepared)));
+                results[i] = Some(result);
             }
             // Retry in request order, after every possible rate-limit reply.
             let mut retries = 0;
             for (i, retry) in wave {
-                if matches!(&results[i], Some(Err(e)) if e.as_ref() == unavailable)
+                if matches!(&results[i], Some(Err(e)) if e == PAGE_UNAVAILABLE)
                     && !retry
                     && retries < budget.retries_left.get()
                 {
@@ -1525,7 +1376,7 @@ fn job_reads_with<T: Send, E: Send + AsRef<str> + From<&'static str>, P: Send, R
     }
     results
         .into_iter()
-        .map(|result| result.unwrap_or_else(|| Err(E::from(BUDGET_EXHAUSTED))))
+        .map(|result| result.unwrap_or_else(|| Err(BUDGET_EXHAUSTED.into())))
         .collect()
 }
 
@@ -1536,16 +1387,7 @@ pub(crate) fn job_log(
     budget: &Budget,
 ) -> Result<String, &'static str> {
     if budget.managed {
-        return job_logs(
-            repo,
-            &[job_id],
-            deadline,
-            budget,
-            |_, _| (),
-            |_, log, ()| log,
-        )
-        .pop()
-        .unwrap();
+        return Err("managed receipt unavailable");
     }
     job_log_with(repo, job_id, |endpoint| {
         budget.history_request(deadline, || get(endpoint, deadline, false))
@@ -1893,6 +1735,36 @@ mod tests {
         run_scoped(f, age, &Budget::with_cap(managed, 400), None)
     }
 
+    struct FixturePages<'a> {
+        rows: &'a HashMap<String, Value>,
+        budget: &'a Budget,
+    }
+
+    impl Pages for FixturePages<'_> {
+        fn one(&mut self, path: &str) -> Result<Value, String> {
+            assert!(
+                !path.ends_with("/logs"),
+                "managed history must not read logs"
+            );
+            self.budget.request(|| {
+                self.rows
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| "fixture missing".to_owned())
+            })
+        }
+
+        fn planner_receipt(&mut self, job: &PastJob) -> Option<crate::pass::JobReceipt> {
+            let value = self.rows.get(&format!("/receipt/{}", job.job_id))?;
+            let receipt: crate::pass::JobReceipt = serde_json::from_value(value.clone()).ok()?;
+            (receipt.valid()
+                && receipt.job == "stoop-plan"
+                && receipt.sha == job.sha
+                && receipt.leg.is_none())
+            .then_some(receipt)
+        }
+    }
+
     fn run_scoped(
         f: &HashMap<String, Value>,
         age: u64,
@@ -1902,14 +1774,17 @@ mod tests {
         let scope = budget.history_scope(eligible.map(|legs| Planned {
             legs,
             planner: Some("stoop plan"),
+            receipts: None,
         }));
-        recent_with(REPO, WORKFLOW, 99, age, NOW, scope, |path: &str| {
-            budget.request(|| {
-                f.get(path)
-                    .cloned()
-                    .ok_or_else(|| "fixture missing".to_owned())
-            })
-        })
+        recent_with(
+            REPO,
+            WORKFLOW,
+            99,
+            age,
+            NOW,
+            scope,
+            FixturePages { rows: f, budget },
+        )
     }
 
     fn pr_fixture() -> HashMap<String, Value> {
@@ -2045,318 +1920,17 @@ mod tests {
     }
 
     #[test]
-    fn log_waves_are_bounded_ordered_and_share_the_history_ceiling() {
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Barrier,
-        };
-
-        let budget = Budget::with_cap(true, 8);
-        budget.request(|| Ok(())).unwrap();
-        budget.request_as(&budget.sources, || Ok(())).unwrap();
-        let active = AtomicUsize::new(0);
-        let peak = AtomicUsize::new(0);
-        let barrier = Barrier::new(4);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let logs = job_logs_with(
-            REPO,
-            &[1, 2, 3, 4, 5, 6, 7],
-            (deadline, &budget),
-            Instant::now,
-            |endpoint| {
-                let id = endpoint
-                    .split('/')
-                    .nth_back(1)
-                    .unwrap()
-                    .parse::<usize>()
-                    .unwrap();
-                peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                if id <= 4 {
-                    barrier.wait();
-                }
-                active.fetch_sub(1, Ordering::SeqCst);
-                Ok(format!("2026-01-01T00:00:00.001Z log {id}\n").into_bytes())
-            },
-            |_, _| (),
-            |_, log, ()| log,
-        );
-        assert_eq!(peak.load(Ordering::SeqCst), 4);
-        for (i, row) in logs[..6].iter().enumerate() {
-            assert_eq!(
-                row.as_ref().unwrap(),
-                &format!("2026-01-01T00:00:00.001Z log {}\n", i + 1)
-            );
-        }
-        assert_eq!(logs[6], Err(BUDGET_EXHAUSTED));
+    fn managed_planning_refuses_log_access_even_with_budget_to_spare() {
+        let budget = Budget::with_cap(true, 400);
         assert_eq!(
-            budget.usage(0),
-            json!({"cap":8,"used":8,"history":1,"sources":1,"logs":6,"log_retries":0,"logs_unused":0})
+            job_log(REPO, 20, Instant::now() + Duration::from_secs(1), &budget),
+            Err("managed receipt unavailable")
         );
-
-        let budget = Budget::with_cap(true, 3);
-        let logs = job_logs_with(
-            REPO,
-            &[1, 2, 3, 4, 5],
-            (deadline, &budget),
-            Instant::now,
-            |_| Ok(b"truncated".to_vec()),
-            |_, _| panic!("invalid log offered for preparation"),
-            |_, _, ()| panic!("invalid log offered for verification"),
-        );
-        assert!(logs[..3]
-            .iter()
-            .all(|r| matches!(r, Err("GitHub job log: invalid content"))));
-        assert!(logs[3..].iter().all(|r| matches!(r, Err(BUDGET_EXHAUSTED))));
-        assert_eq!(budget.log_calls(), 3);
+        assert_eq!(budget.remaining(), 400);
     }
 
     #[test]
-    fn timely_logs_prepare_together_and_stream_back_in_completion_order() {
-        use std::sync::{Condvar, Mutex};
-
-        let ids = [31, 9, 20, 4];
-        let caller = std::thread::current().id();
-        let budget = Budget::with_cap(true, 4);
-        let start = Instant::now();
-        let deadline = start + Duration::from_secs(1);
-        // Expire the clock when all four workers are inside prepare. Only the
-        // caller receiving a result can release the next worker in reverse order.
-        let gate = Mutex::new((0, 3));
-        let changed = Condvar::new();
-        let mut received = Vec::new();
-        let logs = job_logs_with(
-            REPO,
-            &ids,
-            (deadline, &budget),
-            || {
-                if gate.lock().unwrap().0 == 4 {
-                    deadline
-                } else {
-                    start
-                }
-            },
-            |endpoint| {
-                let worker = std::thread::current().id();
-                Ok(format!("2026-01-01T00:00:00.001Z {endpoint} {worker:?}\n").into_bytes())
-            },
-            |i, log| {
-                let worker = std::thread::current().id();
-                assert_ne!(worker, caller);
-                assert!(log.ends_with(&format!("/{}/logs {worker:?}\n", ids[i])));
-                let mut state = gate.lock().unwrap();
-                state.0 += 1;
-                changed.notify_all();
-                let (state, _) = changed
-                    .wait_timeout_while(state, Duration::from_secs(2), |s| *s != (4, i))
-                    .unwrap();
-                assert_eq!(*state, (4, i));
-                ids[i]
-            },
-            |i, log, id| {
-                assert_eq!(std::thread::current().id(), caller);
-                assert!(log.contains(&format!("/{id}/logs ")));
-                received.push(i);
-                if i > 0 {
-                    gate.lock().unwrap().1 = i - 1;
-                    changed.notify_all();
-                }
-                id
-            },
-        );
-        assert_eq!(received, [3, 2, 1, 0]);
-        assert_eq!(logs, ids.map(Ok));
-    }
-
-    #[test]
-    fn only_a_successfully_retried_valid_log_prepares_once() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let now = Instant::now();
-        let budget = Budget::with_cap(true, 6);
-        let calls = AtomicUsize::new(0);
-        let preparations = AtomicUsize::new(0);
-        let logs = job_logs_with(
-            REPO,
-            &[1, 2, 3],
-            (now + Duration::from_secs(1), &budget),
-            || now,
-            |endpoint| {
-                if calls.fetch_add(1, Ordering::SeqCst) < 3 {
-                    return Err(LOG_UNAVAILABLE.into());
-                }
-                if endpoint.ends_with("/1/logs") {
-                    Ok(b"2026-01-01T00:00:00.001Z retry\n".to_vec())
-                } else if endpoint.ends_with("/2/logs") {
-                    Ok(b"truncated".to_vec())
-                } else {
-                    Err(LOG_UNAVAILABLE.into())
-                }
-            },
-            |i, log| {
-                assert_eq!(i, 0);
-                assert!(log.ends_with("retry\n"));
-                preparations.fetch_add(1, Ordering::SeqCst)
-            },
-            |i, _, sequence| {
-                assert_eq!(i, 0);
-                sequence
-            },
-        );
-        assert_eq!(
-            logs,
-            [
-                Ok(0),
-                Err("GitHub job log: invalid content"),
-                Err(LOG_UNAVAILABLE)
-            ]
-        );
-        assert_eq!(preparations.into_inner(), 1);
-        assert_eq!(calls.into_inner(), 6);
-        assert_eq!(budget.usage(0)["log_retries"], 3);
-    }
-
-    #[test]
-    fn log_throttle_stops_unstarted_work_and_retries_spend_the_same_cap() {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let budget = Budget::with_cap(true, 10);
-        let logs = job_logs_with(
-            REPO,
-            &[1, 2, 3, 4, 5],
-            (deadline, &budget),
-            Instant::now,
-            |endpoint| {
-                if endpoint.ends_with("/4/logs") {
-                    Err("GitHub request: rate limited".into())
-                } else {
-                    Err("GitHub job log: service unavailable".into())
-                }
-            },
-            |_, _| panic!("refused log offered for preparation"),
-            |_, _, ()| panic!("refused log offered for verification"),
-        );
-        assert_eq!(logs[0], Err("GitHub job log: service unavailable"));
-        assert!(logs[3..].iter().all(|r| matches!(r, Err(BUDGET_EXHAUSTED))));
-        assert!(budget.exhausted());
-        assert_eq!(budget.usage(0)["used"], 4);
-
-        let budget = Budget::with_cap(true, 8);
-        budget
-            .history_request(deadline, || {
-                Err::<(), _>("GitHub job listing: service unavailable".into())
-            })
-            .unwrap_err();
-        let logs = job_logs_with(
-            REPO,
-            &[1, 2, 3, 4],
-            (deadline, &budget),
-            Instant::now,
-            |_| Err("GitHub job log: service unavailable".into()),
-            |_, _| panic!("refused log offered for preparation"),
-            |_, _, ()| panic!("refused log offered for verification"),
-        );
-        assert!(logs
-            .iter()
-            .all(|l| matches!(l, Err("GitHub job log: service unavailable"))));
-        assert_eq!(budget.usage(0)["log_retries"], 2);
-        assert_eq!(budget.usage(0)["used"], 8);
-        assert_eq!(budget.retries_left.get(), 0);
-    }
-
-    #[test]
-    fn a_stalled_first_log_cannot_make_a_timely_sibling_late() {
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            Mutex,
-        };
-        let start = Instant::now();
-        let deadline = start + Duration::from_secs(1);
-        let expired = AtomicBool::new(false);
-        let (checked, release) = mpsc::channel();
-        let release = Mutex::new(release);
-        let budget = Budget::with_cap(true, 3);
-        let logs = job_logs_with(
-            REPO,
-            &[1, 2, 3],
-            (deadline, &budget),
-            || {
-                if expired.load(Ordering::SeqCst) {
-                    deadline
-                } else {
-                    start
-                }
-            },
-            |endpoint| {
-                assert!(!expired.load(Ordering::SeqCst));
-                if endpoint.ends_with("/1/logs") {
-                    let rx = release.lock().unwrap();
-                    let mut siblings = [0; 2];
-                    for id in &mut siblings {
-                        *id = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                    }
-                    siblings.sort_unstable();
-                    assert_eq!(siblings, [1, 2]);
-                    expired.store(true, Ordering::SeqCst);
-                }
-                Ok(b"2026-01-01T00:00:00.001Z real log\n".to_vec())
-            },
-            |i, _| {
-                assert_ne!(i, 0, "late log offered for preparation");
-                i
-            },
-            |i, log, prepared| {
-                assert_eq!(prepared, i);
-                assert!(i == 1 || i == 2);
-                assert!(log.ends_with("real log\n"));
-                checked.send(i).unwrap();
-                log
-            },
-        );
-        assert_eq!(logs[0], Err("budget exhausted"));
-        assert!(logs[1].is_ok());
-        assert!(logs[2].is_ok());
-    }
-
-    #[test]
-    fn no_late_log_can_resolve_a_leg_or_launch_another_wave() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let start = Instant::now();
-        let deadline = start + Duration::from_secs(1);
-        let expired = AtomicBool::new(false);
-        let budget = Budget::with_cap(true, 10);
-        let logs = job_logs_with(
-            REPO,
-            &[1, 2, 3, 4, 5],
-            (deadline, &budget),
-            || {
-                if expired.load(Ordering::SeqCst) {
-                    deadline
-                } else {
-                    start
-                }
-            },
-            |_| {
-                expired.store(true, Ordering::SeqCst);
-                Ok(b"2026-01-01T00:00:00.001Z real log\n".to_vec())
-            },
-            |_, _| panic!("late log offered for preparation"),
-            |_, _, ()| panic!("late log offered for verification"),
-        );
-        assert!(logs.iter().all(|l| matches!(l, Err("budget exhausted"))));
-        assert!((1..=4).contains(&budget.log_calls()));
-        let logs = job_logs_with(
-            REPO,
-            &[6],
-            (deadline, &budget),
-            || deadline,
-            |_| panic!("late read"),
-            |_, _| panic!("late log offered for preparation"),
-            |_, _, ()| panic!("late log offered for verification"),
-        );
-        assert_eq!(logs, [Err("budget exhausted")]);
-    }
-
-    #[test]
-    fn budget_is_shared_by_history_and_log_requests() {
+    fn budget_is_shared_by_history_and_source_requests() {
         let budget = Budget::new_with(true, || {
             Ok(json!({"resources":{"core":{"limit": 8,"remaining": 7}}}))
         })
@@ -2375,11 +1949,11 @@ mod tests {
         assert_eq!(result.unwrap_err(), BUDGET_EXHAUSTED);
         assert_eq!(calls.get(), 3);
         assert_eq!(
-            job_log_with(REPO, 20, |_| budget.request(|| {
+            budget.request_as(&budget.sources, || {
                 calls.set(calls.get() + 1);
-                Ok(Vec::new())
-            })),
-            Err(BUDGET_EXHAUSTED)
+                Ok(())
+            }),
+            Err(BUDGET_EXHAUSTED.to_owned())
         );
         assert_eq!(calls.get(), 3);
     }
@@ -2743,7 +2317,7 @@ mod tests {
             assert_eq!(result, &Ok(json!(endpoints[i])));
         }
         assert_eq!(pages[5], Err(BUDGET_EXHAUSTED.into()));
-        assert_eq!(budget.usage(0)["history"], 5);
+        assert_eq!(budget.usage()["history"], 5);
         assert!(budget.exhausted());
     }
 
@@ -2769,7 +2343,7 @@ mod tests {
         assert_eq!(pages[1], Err(BUDGET_EXHAUSTED.into()));
         assert_eq!(pages[2], Ok(json!("4")));
         assert_eq!(pages[4], Err(BUDGET_EXHAUSTED.into()));
-        assert_eq!(budget.usage(0)["history"], 4);
+        assert_eq!(budget.usage()["history"], 4);
         assert_eq!(budget.retries_left.get(), MAX_JOB_RETRIES);
         assert!(budget.exhausted());
 
@@ -2786,21 +2360,13 @@ mod tests {
     }
 
     #[test]
-    fn page_retries_use_the_shared_log_allowance_in_request_order() {
+    fn page_retries_use_the_shared_history_allowance_in_request_order() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let now = Instant::now();
         let deadline = now + Duration::from_secs(1);
         let budget = Budget::with_cap(true, 10);
-        let logs = job_logs_with(
-            REPO,
-            &[1],
-            (deadline, &budget),
-            || now,
-            |_| Err(LOG_UNAVAILABLE.into()),
-            |_, _| panic!("refused log offered for preparation"),
-            |_, _, ()| panic!("refused log"),
-        );
-        assert_eq!(logs, [Err(LOG_UNAVAILABLE)]);
+        let first = budget.history_request(deadline, || Err::<(), _>(PAGE_UNAVAILABLE.into()));
+        assert_eq!(first, Err(PAGE_UNAVAILABLE.into()));
         let endpoints = ["2", "3", "4"].map(str::to_owned);
         let calls = [0; 3].map(AtomicUsize::new);
         let pages = history_pages_with(
@@ -2827,8 +2393,8 @@ mod tests {
             ]
         );
         assert_eq!(budget.retries_left.get(), 0);
-        assert_eq!(budget.usage(0)["history"], 5);
-        assert_eq!(budget.usage(0)["used"], 7);
+        assert_eq!(budget.usage()["history"], 7);
+        assert_eq!(budget.usage()["used"], 7);
     }
 
     #[test]
@@ -3302,7 +2868,7 @@ mod tests {
     }
 
     #[test]
-    fn control_runs_cannot_spend_the_last_usable_log_request() {
+    fn control_runs_cannot_spend_the_last_usable_source_request() {
         let mut f = setup_prefix(8);
         run_list(&mut f)["workflow_runs"]
             .as_array_mut()
@@ -3313,7 +2879,7 @@ mod tests {
         let rows = run_scoped(&f, 100_000, &budget, Some(&eligible)).unwrap();
         assert!(rows[0].success && rows[0].run_id == 10);
         assert_eq!(budget.remaining(), 1);
-        assert!(budget.charge(&budget.logs).is_ok());
+        assert!(budget.charge(&budget.sources).is_ok());
     }
 
     #[test]
@@ -3528,10 +3094,9 @@ mod tests {
         assert_eq!(run_managed(&f, 100_000, true).unwrap().len(), 8);
     }
 
-    fn queue_hint(name: &str, run: u64, job: u64) -> String {
-        let url = format!("https://github.com/{REPO}/actions/runs/{run}/job/{job}");
-        let line = json!({"what_if":false,"entry":{"name":name,"would_skip":true,"decision":"skip","log":url}});
-        format!("2024-01-01T00:00:00.000Z stoop: ci-plan-v1 {line}\n")
+    fn queue_receipt(sources: &[(u64, Vec<u64>)]) -> Value {
+        json!({"v":1,"job":"stoop-plan","sha":"b".repeat(40),
+            "leg":null,"outcomes":[],"sources":sources})
     }
 
     fn merged_pr_history(ahead: u64) -> HashMap<String, Value> {
@@ -3547,10 +3112,7 @@ mod tests {
         current["event"] = json!("push");
         current["head_repository"] = json!({"id":1});
         current["head_sha"] = json!(pushed);
-        f.insert(
-            format!("/repos/{REPO}/actions/jobs/200/logs"),
-            json!(queue_hint("test (linux)", 10, 20)),
-        );
+        f.insert("/receipt/200".to_owned(), queue_receipt(&[(10, vec![20])]));
         let mut runs = Vec::new();
         for id in 11..11 + ahead {
             let mut run = producer.clone();
@@ -3592,7 +3154,7 @@ mod tests {
         let eligible = BTreeSet::from(["lint", "test (linux)"]);
         let budget = Budget::with_cap(true, 400);
         let rows = run_scoped(&f, 100_000, &budget, Some(&eligible)).unwrap();
-        assert_eq!(budget.remaining(), 375);
+        assert_eq!(budget.remaining(), 376);
         let tests: Vec<_> = rows.iter().filter(|j| j.name == "test (linux)").collect();
         assert_eq!(tests.len(), 9);
         let pr = tests.last().unwrap();
@@ -3608,7 +3170,7 @@ mod tests {
         assert!(lint[..8].iter().all(|j| j.success));
         assert!(!lint[8].success && !lint[8].inert);
 
-        // No log read if the queue supplied every eligible leg.
+        // No extension if the queue supplied every eligible leg.
         let budget = Budget::with_cap(true, 400);
         let all = BTreeSet::from(["lint"]);
         let rows = run_scoped(&f, 100_000, &budget, Some(&all)).unwrap();
@@ -3623,19 +3185,29 @@ mod tests {
         assert!(finds_pr(&read(&merged_pr_history(15), 400).unwrap()));
         assert!(!finds_pr(&read(&merged_pr_history(16), 400).unwrap()));
 
-        let endpoint = format!("/repos/{REPO}/actions/jobs/200/logs");
-        let hint = queue_hint("test (linux)", 10, 20);
+        let endpoint = "/receipt/200".to_owned();
+        let valid = queue_receipt(&[(10, vec![20])]);
+        let mut bad_version = valid.clone();
+        bad_version["v"] = json!(2);
+        let mut bad_job = valid.clone();
+        bad_job["job"] = json!("other");
+        let mut bad_sha = valid.clone();
+        bad_sha["sha"] = json!("c".repeat(40));
+        let mut bad_leg = valid.clone();
+        bad_leg["leg"] = json!(format!("l-{}", "a".repeat(32)));
+        let unknown_job = queue_receipt(&[(10, vec![21])]);
+        let duplicate = queue_receipt(&[(10, vec![20, 20])]);
         for invalid in [
-            hint.replace(REPO, "other/project"),
-            hint.replace("\"skip\"", "\"run\""),
-            hint.replace("\"what_if\":false", "\"what_if\":true"),
-            hint.replace("test (linux)", "unplanned"),
-            hint.replace("/job/20", "/job/21"),
-            hint.clone() + &hint,
-            "2024-01-01T00:00:00Z stoop: ci-plan-v1 {".to_owned(),
+            bad_version,
+            bad_job,
+            bad_sha,
+            bad_leg,
+            unknown_job,
+            duplicate,
+            json!({}),
         ] {
             let mut other = f.clone();
-            other.insert(endpoint.clone(), json!(invalid));
+            other.insert(endpoint.clone(), invalid);
             let rows = read(&other, 400).unwrap();
             assert!(!finds_pr(&rows));
             assert!(rows.iter().any(|j| j.name == "test (linux)" && j.success));
@@ -3673,15 +3245,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_hint_is_optional_and_cannot_take_the_entire_window() {
-        let now = Instant::now();
-        for remaining in [0, 1, 4, 30, 225] {
-            let end = now + Duration::from_secs(remaining);
-            let hint = hint_deadline(now, end);
-            assert!(hint <= end);
-            assert!(hint - now <= Duration::from_secs(5));
-            assert_eq!(hint == end, remaining == 0);
-        }
+    fn queue_citation_cannot_take_the_entire_window() {
         let f = merged_pr_history(9);
         let eligible = BTreeSet::from(["lint", "test (linux)"]);
         // 20 reads for the ordinary eight sources leave the exact half-cap
@@ -3694,16 +3258,15 @@ mod tests {
     #[test]
     fn queue_citations_keep_the_ordinary_sources_and_every_intervening_veto() {
         let mut f = merged_pr_history(14);
-        let endpoint = format!("/repos/{REPO}/actions/jobs/200/logs");
+        let endpoint = "/receipt/200".to_owned();
         let eligible = BTreeSet::from(["lint", "test (linux)", "test (mac)"]);
         let read = |f: &HashMap<String, Value>, budget: &Budget| {
             run_scoped(f, 100_000, budget, Some(&eligible)).unwrap()
         };
-        let mut hints = queue_hint("test (linux)", 17, 317);
-        f.insert(endpoint.clone(), json!(hints));
+        f.insert(endpoint.clone(), queue_receipt(&[(17, vec![317])]));
         let budget = Budget::with_cap(true, 400);
         let rows = read(&f, &budget);
-        assert_eq!(budget.remaining(), 379);
+        assert_eq!(budget.remaining(), 380);
         assert_eq!(rows.len(), 16);
         assert!(rows.iter().any(|r| r.job_id == 317 && r.success));
 
@@ -3722,14 +3285,13 @@ mod tests {
             listing["jobs"].as_array_mut().unwrap().push(job);
             listing["total_count"] = json!(3);
         }
-        hints.push_str(&queue_hint("test (mac)", 24, 524));
-        f.insert(endpoint, json!(hints));
+        f.insert(endpoint, queue_receipt(&[(17, vec![317]), (24, vec![524])]));
         let after_replay =
             format!("/repos/{REPO}/actions/runs/20/attempts/1/jobs?per_page=50&page=1");
         f.get_mut(&after_replay).unwrap()["jobs"][1]["conclusion"] = json!("failure");
         let budget = Budget::with_cap(true, 400);
         let rows = read(&f, &budget);
-        assert_eq!(budget.remaining(), 367);
+        assert_eq!(budget.remaining(), 368);
         let by_name = |name: &str| {
             rows.iter()
                 .filter(|r| r.name == name)
@@ -3753,15 +3315,16 @@ mod tests {
         assert!(mac[..7].iter().all(|(_, success)| *success));
         assert!(mac[7..12].iter().all(|(_, success)| !*success));
 
-        // A wide inventory can't afford a six-run extension. Keep the
-        // ordinary candidates; don't fetch a partial chain to the target.
+        // Matrix width no longer limits the citation window. Keep every
+        // intervening veto even when the eligible inventory is wide.
         let names: Vec<_> = (0..162).map(|n| format!("other-{n}")).collect();
         let mut wide = eligible.clone();
         wide.extend(names.iter().map(String::as_str));
         let budget = Budget::with_cap(true, 400);
         let rows = run_scoped(&f, 100_000, &budget, Some(&wide)).unwrap();
-        assert_eq!(budget.remaining(), 379);
-        assert!(rows.iter().all(|j| j.run_id <= 18));
+        assert_eq!(budget.remaining(), 368);
+        assert!(rows.iter().any(|j| j.job_id == 524 && j.success));
+        assert!(rows.iter().any(|j| j.job_id == 320 && !j.success));
         assert!(rows.iter().any(|j| j.job_id == 317 && j.success));
     }
 

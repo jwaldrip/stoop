@@ -788,16 +788,16 @@ fn explain_counts(record: &JobRecord, outcome: &Outcome) {
     }
 }
 
-/// The Actions path has already fetched the successful job log and matched
-/// its receipts. Keep the normal proof, input and output checks. Historical
-/// journal planning still refuses commands that would need log replay.
+/// The Actions path matched each step to its job evidence. Keep the normal
+/// proof, input and output checks. Journal planning still refuses commands
+/// that would need log replay.
 #[cfg(unix)]
-pub(crate) fn with_job_log(
+pub(crate) fn with_verified_job(
     spec: &JobSpec,
     ctx: &mut PlanCtx<'_>,
-    log: &crate::ci::plan::VerifiedJob,
+    job: &crate::ci::plan::VerifiedJob,
 ) -> Decision {
-    let record = log.record();
+    let record = job.record();
     let mut evidence = Evidence::new(record);
     evaluate(
         spec,
@@ -849,7 +849,7 @@ fn evaluate(
     shortcut: bool,
     evidence: &mut Evidence,
     notes: &mut Vec<String>,
-    verified_job_log: bool,
+    verified_job: bool,
 ) -> Decision {
     if record
         .event_path
@@ -1220,7 +1220,7 @@ fn evaluate(
         }
         // A skipped step replays its log; a planned job skip starts no step, so it cannot. A command
         // that printed nothing has no log object and replays nothing.
-        if !verified_job_log && proof.log.as_ref().is_some_and(|log| log.object.is_some()) {
+        if !verified_job && proof.log.as_ref().is_some_and(|log| log.object.is_some()) {
             stop!(decision(
                 Code::Unplannable,
                 format!("step {index}: {}", crate::log::LOG_UNPLANNABLE)
@@ -1229,7 +1229,7 @@ fn evaluate(
         if let Some(reason) = proof
             .unplannable
             .iter()
-            .find(|reason| !verified_job_log || reason.as_str() != crate::log::LOG_UNPLANNABLE)
+            .find(|reason| !verified_job || reason.as_str() != crate::log::LOG_UNPLANNABLE)
         {
             stop!(decision(
                 Code::Unplannable,
