@@ -103,9 +103,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Signature string `json:"signature"`
 	}
 	var entries []candidateQuery
+	var receiptJobs []receiptID
 	var status int
 	isVeto := r.Method == http.MethodPost && r.URL.Path == "/v1/contradictions"
 	isBatch := r.Method == http.MethodPost && r.URL.Path == batchCandidatesPath
+	isReceiptBatch := r.Method == http.MethodPost && r.URL.Path == receiptBatchPath
 	if isVeto {
 		status = decodeStatus(w, r, &veto)
 		if status == 0 && (!h.validKey(veto.Key) || !sigPattern.MatchString(veto.Signature)) {
@@ -113,8 +115,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	} else if isBatch {
 		entries, status = h.decodeBatch(w, r)
+	} else if isReceiptBatch {
+		receiptJobs, status = h.decodeReceiptBatch(w, r)
 	}
-	if isVeto || isBatch {
+	if isVeto || isBatch || isReceiptBatch {
 		now = h.now()
 		if id.ExpiresAt <= now.Unix() {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -129,8 +133,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(status)
 		return
 	}
-	now, code := h.admit(ctx, r, id, now, max(1, len(entries)))
-	if isBatch && ctx.Err() != nil {
+	units := max(1, len(entries))
+	if isReceiptBatch {
+		units = max(1, (len(receiptJobs)+15)/16)
+	}
+	now, code := h.admit(ctx, r, id, now, units)
+	if (isBatch || isReceiptBatch) && ctx.Err() != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
@@ -151,6 +159,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	origin := Origin{RepositoryID: id.Tenant, Repository: id.Repository, RunID: id.RunID, RunAttempt: id.RunAttempt, Provider: id.Provider, Issuer: id.Issuer, JobID: id.JobID, ConfigRef: id.Config, JobWorkflowRef: id.JobWorkflowRef, WorkflowSHA: id.WorkflowSHA, Event: id.Event, Ref: id.Ref, SHA: id.SHA, Actor: id.Actor}
+	if isReceiptBatch {
+		h.readReceipts(ctx, w, origin, receiptJobs, now)
+		return
+	}
 	if isVeto {
 		if err := h.Index.Contradict(ctx, id.Tenant, veto.Key, veto.Signature, origin, now); err != nil {
 			replyError(w, err)
@@ -186,7 +198,7 @@ func queueLimit(r *http.Request) time.Duration {
 		case "/v1/contradictions":
 			return vetoWait
 		case "/v1/pathsets", "/v1/passes:candidates", batchCandidatesPath, "/v1/passes:find",
-			"/v1/blobs:missing", "/v1/blobs:finalize", "/v1/blobs:get":
+			receiptPath, receiptBatchPath, "/v1/blobs:missing", "/v1/blobs:finalize", "/v1/blobs:get":
 			return ordinaryWait
 		}
 	}
@@ -679,6 +691,8 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		return
 	}
 	switch r.URL.Path {
+	case receiptPath:
+		h.writeReceipt(ctx, w, r, origin, now)
 	case "/v1/pathsets":
 		var req struct {
 			Key    string `json:"key"`
