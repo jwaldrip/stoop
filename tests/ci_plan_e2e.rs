@@ -1721,8 +1721,8 @@ exec cat "$HOME/$name"
     assert!(!calls.contains("/logs"), "{calls}");
     assert!(managed_state.lock().unwrap().candidate_reads >= 2);
 
-    // The queue did not launch test. Its PR is outside the eight active
-    // sources, with another attempt between the cutoff and the receipt.
+    // The queue did not launch test. Eight intervening test jobs exhaust
+    // the ordinary source window. Setup-only jobs do not count toward it.
     {
         fs::remove_file(dir.0.join("merge-group")).unwrap();
         current_run["head_sha"] = json!(next);
@@ -1744,9 +1744,9 @@ exec cat "$HOME/$name"
                 json!("failure")
             };
             let job = json!({"id":id+100,"run_id":id,"run_attempt":1,
-                "name":if queue || id == 39 { "test" } else { "setup" },
+                "name":if id >= 31 { "test" } else { "setup" },
                 "status":"completed","conclusion":if queue { "skipped" } else { "failure" },
-                "steps":if id == 39 {
+                "steps":if id >= 32 {
                     json!([{"number":3,"name":"Check input","status":"completed","conclusion":"success"}])
                 } else { json!([]) }});
             let mut jobs = vec![job];
@@ -1761,43 +1761,39 @@ exec cat "$HOME/$name"
                 json!({"total_count":jobs.len(),"jobs":jobs}).to_string(),
             )
             .unwrap();
+            runs.push(run);
+            if id < 32 {
+                continue;
+            }
+            managed_state.lock().unwrap().begin_plan("runtime-replay");
+            let intervening = stoop()
+                .env("STOOP_STORE", dir.0.join(format!("queue-intervening-{id}")))
+                .env("STOOP_PASS_SEALED", "1")
+                .env("STOOP_PASS_MODE", "on")
+                .env("STOOP_PASS", &managed_socket)
+                .env("GITHUB_JOB", "test")
+                .env("GITHUB_RUN_ID", id.to_string())
+                .env("GITHUB_RUN_ATTEMPT", "1")
+                .env("GITHUB_CHECK_RUN_ID", (id + 100).to_string())
+                .env("GITHUB_EVENT_NAME", "merge_group")
+                .env("GITHUB_SHA", &old)
+                .env("GITHUB_WORKFLOW_SHA", &old)
+                .arg("sh")
+                .arg(dir.0.join("script"))
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8(intervening.stderr).unwrap();
+            assert!(intervening.status.success(), "{stderr}");
+            let replay = stderr
+                .lines()
+                .find(|line| line.starts_with("stoop: ci-reuse-v1 "))
+                .unwrap_or_else(|| panic!("{stderr}"));
             fs::write(
                 dir.0.join(format!("log{}", id + 100)),
-                "2026-01-01T00:00:00.001Z stopped before the check\n",
+                format!("2026-01-01T00:00:00.001Z {replay}\n"),
             )
             .unwrap();
-            runs.push(run);
         }
-        // Capture a genuine managed replay for the only intervening test job.
-        // Removing this receipt below must turn the older source into a veto.
-        managed_state.lock().unwrap().begin_plan("runtime-replay");
-        let intervening = stoop()
-            .env("STOOP_STORE", dir.0.join("queue-intervening-store"))
-            .env("STOOP_PASS_SEALED", "1")
-            .env("STOOP_PASS_MODE", "on")
-            .env("STOOP_PASS", &managed_socket)
-            .env("GITHUB_JOB", "test")
-            .env("GITHUB_RUN_ID", "39")
-            .env("GITHUB_RUN_ATTEMPT", "1")
-            .env("GITHUB_CHECK_RUN_ID", "139")
-            .env("GITHUB_EVENT_NAME", "merge_group")
-            .env("GITHUB_SHA", &old)
-            .env("GITHUB_WORKFLOW_SHA", &old)
-            .arg("sh")
-            .arg(dir.0.join("script"))
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8(intervening.stderr).unwrap();
-        assert!(intervening.status.success(), "{stderr}");
-        let replay = stderr
-            .lines()
-            .find(|line| line.starts_with("stoop: ci-reuse-v1 "))
-            .unwrap_or_else(|| panic!("{stderr}"));
-        fs::write(
-            dir.0.join("log139"),
-            format!("2026-01-01T00:00:00.001Z {replay}\n"),
-        )
-        .unwrap();
         runs.push(pr_run.clone());
         fs::write(
             dir.0.join("runs"),
@@ -1810,13 +1806,18 @@ exec cat "$HOME/$name"
         assert_eq!(recovered["jobs"][0]["legs"][0]["log"], url);
         let calls = fs::read_to_string(dir.0.join("gh-calls")).unwrap();
         assert!(!calls.contains("/logs"), "{calls}");
-        assert!(managed_state
-            .lock()
-            .unwrap()
-            .receipt_reads
-            .iter()
-            .flatten()
-            .any(|id| id["job_id"] == "140"));
+        {
+            let state = managed_state.lock().unwrap();
+            let mut fetched: Vec<_> = state
+                .receipt_reads
+                .iter()
+                .flatten()
+                .map(|id| id["job_id"].as_str().unwrap().parse::<u64>().unwrap())
+                .collect();
+            fetched.sort_unstable();
+            assert_eq!(fetched, [20, 132, 133, 134, 135, 136, 137, 138, 139, 140]);
+        }
+        let intervening = fs::read(dir.0.join("log139")).unwrap();
         fs::remove_file(dir.0.join("log139")).unwrap();
         fs::write(dir.0.join("gh-calls"), "").unwrap();
         let missing = managed_plan("pr-merged", &next);
@@ -1828,6 +1829,7 @@ exec cat "$HOME/$name"
             .iter()
             .flatten()
             .any(|id| id["job_id"] == "139"));
+        fs::write(dir.0.join("log139"), intervening).unwrap();
         fs::write(&plan_log, line.replace("example/project", "other/project")).unwrap();
         for missing in [false, true] {
             if missing {
@@ -1840,12 +1842,14 @@ exec cat "$HOME/$name"
                 .unwrap()
                 .contains("/actions/runs/10/"));
         }
+        fs::write(&plan_log, &line).unwrap();
         fs::write(dir.0.join("hint-503"), "").unwrap();
         fs::write(dir.0.join("gh-calls"), "").unwrap();
         let unavailable = managed_plan("pr-merged", &next);
         assert_eq!(unavailable["skip"], ",");
         let calls = fs::read_to_string(dir.0.join("gh-calls")).unwrap();
         assert!(!calls.contains("/logs"), "{calls}");
+        assert!(!calls.contains("/actions/runs/10/"), "{calls}");
         assert!(managed_state
             .lock()
             .unwrap()
