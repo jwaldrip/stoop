@@ -6,19 +6,23 @@ use serde_json::Value;
 
 pub(crate) const RATES: &str = "stoop-rates/2";
 
-fn namespace_class(label: &str) -> Option<&'static str> {
-    let shape = label
-        .strip_prefix("nscloud-ubuntu-24.04-amd64-")
-        .or_else(|| label.strip_prefix("nscloud-ubuntu-26.04-amd64-"))?;
-    let shape = match shape.split_once(";job.priority=") {
+/// A runner label without Namespace's `;job.priority=<n>` suffix. Priority only
+/// orders queued jobs; the machine is the same, so it stays out of job identity.
+pub(crate) fn unprioritized(label: &str) -> &str {
+    match label.split_once(";job.priority=") {
         Some((base, digits))
             if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) =>
         {
             base
         }
-        Some(_) => return None,
-        None => shape,
-    };
+        _ => label,
+    }
+}
+
+fn namespace_class(label: &str) -> Option<&'static str> {
+    let shape = unprioritized(label)
+        .strip_prefix("nscloud-ubuntu-24.04-amd64-")
+        .or_else(|| unprioritized(label).strip_prefix("nscloud-ubuntu-26.04-amd64-"))?;
     match shape.strip_suffix("-with-features").unwrap_or(shape) {
         "2x4" => Some("namespace-linux-amd64-2x4"),
         "4x8" => Some("namespace-linux-amd64-4x8"),
