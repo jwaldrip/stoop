@@ -3748,6 +3748,34 @@ exec cat "$HOME/$name"
                 "{job_conclusion}/{conclusion}"
             );
         }
+        // Only an absent receipt may fall back to step results. A receipt for
+        // another matrix value, or one that can't be read, still vetoes.
+        let mut clean: Value = serde_json::from_slice(&original12).unwrap();
+        clean["jobs"][0]["steps"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(
+                {"number":4,"name":"Upload","status":"completed","conclusion":"failure"}
+            ));
+        fs::write(&jobs12, clean.to_string()).unwrap();
+        for receipt in [
+            json!({"status":"unreadable"}),
+            json!({"status":"found","receipt":{
+                "v":1,"job":"test","sha":checkout_sha,"leg":"l-other","outcomes":[],"sources":[]
+            }}),
+        ] {
+            managed_state
+                .lock()
+                .unwrap()
+                .receipt_overrides
+                .insert("40".into(), receipt.clone());
+            let (report, _) = inspect(&legs, &runs, &[&[40]]);
+            assert_eq!(
+                report["jobs"][0]["legs"][0]["reason"], "later-outcome-unknown",
+                "{receipt}"
+            );
+        }
+        managed_state.lock().unwrap().receipt_overrides.remove("40");
         fs::write(&jobs12, &original12).unwrap();
         fs::write(dir.0.join("log40"), &saved_log40).unwrap();
 
