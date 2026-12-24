@@ -194,6 +194,7 @@ const queueGroup = {
 const token = 'setup-only-token';
 const policyPath = '.github/stoop-merge-group-senders';
 const batchPath = '.github/stoop-batch-senders';
+const pullRequestPath = '.github/stoop-pull-request-senders';
 const pin = String(queueSender.id);
 const unix = {skip: process.platform === 'win32'};
 
@@ -242,6 +243,14 @@ async function batchFixture(t, action = 'opened') {
     pull_request: {number: 17, state: 'open', draft: false, user: queueSender, head, base}};
   f.current.merge = merge(f.env.GITHUB_SHA, base.sha, head.sha);
   f.current.defaultBranchRef.target.policy.path = batchPath;
+  return f;
+}
+
+async function pullRequestFixture(t, action = 'opened') {
+  const f = await batchFixture(t, action);
+  f.options.payload.pull_request.user = {login: 'developer', type: 'User', id: 1234};
+  f.options.payload.pull_request.head.ref = f.env.GITHUB_HEAD_REF = 'feature/fix';
+  f.current.defaultBranchRef.target.policy.path = pullRequestPath;
   return f;
 }
 
@@ -304,6 +313,49 @@ test('a pinned batch author can create and repair a verified synthetic pull chec
   }
 });
 
+test('listed bots may share on same-repository pull requests authored by a person', unix, async (t) => {
+  for (const action of ['opened', 'reopened', 'synchronize']) {
+    const f = await pullRequestFixture(t, action);
+    f.options.payload.pull_request.draft = true;
+    assert.equal((await setup(f.options)).managedStarted, true, action);
+    checkQuery(f, pullRequestPath);
+    const {query} = JSON.parse(f.requests[0].init.body);
+    assert.match(query, /defaultBranchRef\s*\{[\s\S]*policy:\s*file\(path:\$path\)/);
+    assert.deepEqual((await records(f.trace)).filter((call) => call.key).map((call) => call.args),
+      [['relay', 'start', '--managed']]);
+  }
+});
+
+test('ordinary PR policy also admits a batch-shaped pull request', unix, async (t) => {
+  const f = await batchFixture(t);
+  f.current.defaultBranchRef.target.policy = null;
+  f.current.defaultBranchRef.target.ordinary = {path: pullRequestPath, mode: 0o100644, object: policy()};
+  assert.equal((await setup(f.options)).managedStarted, true);
+  checkQuery(f, batchPath);
+});
+
+test('ordinary PR sender approval is independent and cannot be granted by the PR', unix, async (t) => {
+  for (const [reason, patch, requests] of [
+    ['unlisted sender', (f) => { f.current.defaultBranchRef.target.policy.object = policy('123'); }, 1],
+    ['policy only on PR', async (f) => {
+      f.current.defaultBranchRef.target.policy = null;
+      await mkdir(path.join(f.env.GITHUB_WORKSPACE, '.github'), {recursive: true});
+      await writeFile(path.join(f.env.GITHUB_WORKSPACE, pullRequestPath), pin);
+      f.current.merge.policy = {path: pullRequestPath, mode: 0o100644, object: policy()};
+    }, 1],
+    ['fork', (f) => { f.options.payload.pull_request.head.repo = {...queueRepo, fork: true}; }, 0],
+    ['different repository', (f) => { f.options.payload.pull_request.head.repo = {...queueRepo, id: 999}; }, 0],
+    ['non-default base', (f) => { f.options.payload.pull_request.base.ref = f.env.GITHUB_BASE_REF = 'other'; }, 0],
+    ['bad merge parent', (f) => { f.current.merge.parents.nodes[1].oid = '6'.repeat(40); }, 1],
+    ['unsupported action', (f) => { f.options.payload.action = 'edited'; }, 0],
+  ]) {
+    const f = await pullRequestFixture(t);
+    await patch(f);
+    await expectLocal(f, requests, reason);
+    if (requests) checkQuery(f, pullRequestPath);
+  }
+});
+
 test('merge groups and batch PRs require separate sender policies', unix, async (t) => {
   for (const [make, wrongPath] of [[queueFixture, batchPath], [batchFixture, policyPath]]) {
     const f = await make(t);
@@ -319,7 +371,7 @@ test('merge groups and batch PRs require separate sender policies', unix, async 
 
 test('a bot cannot turn an ordinary PR or an unverified repair into a batch', unix, async (t) => {
   for (const [reason, patch] of [
-    ['reopened', (e, p) => { p.action = 'reopened'; }],
+    ['reopened with invalid merge', (e, p, pr) => { p.action = 'reopened'; pr.head.sha = 'bad'; }],
     ['pull_request_target', (e) => { e.GITHUB_EVENT_NAME = 'pull_request_target'; }],
     ['human rerun', (e) => { e.GITHUB_TRIGGERING_ACTOR = 'developer'; }],
     ['wrong actor id', (e) => { e.GITHUB_ACTOR_ID = '111'; }],
@@ -339,7 +391,7 @@ test('a bot cannot turn an ordinary PR or an unverified repair into a batch', un
     ['base mismatch', (e) => { e.GITHUB_BASE_REF = 'dev'; }],
     ['other base', (e, p, pr) => { pr.base.ref = e.GITHUB_BASE_REF = 'dev'; }],
     ['head mismatch', (e) => { e.GITHUB_HEAD_REF = `merge-batch/v1/${'1'.repeat(64)}`; }],
-    ['non-batch', (e, p, pr) => { pr.head.ref = e.GITHUB_HEAD_REF = 'feature'; }],
+    ['empty head ref', (e, p, pr) => { pr.head.ref = e.GITHUB_HEAD_REF = ''; }],
     ['uppercase hash', (e, p, pr) => { pr.head.ref = e.GITHUB_HEAD_REF = `merge-batch/v1/${'F'.repeat(64)}`; }],
     ['truncated hash', (e, p, pr) => { pr.head.ref = e.GITHUB_HEAD_REF = pr.head.ref.slice(0, -1); }],
     ['alternate version', (e, p, pr) => { pr.head.ref = e.GITHUB_HEAD_REF = pr.head.ref.replace('/v1/', '/v2/'); }],
@@ -352,7 +404,10 @@ test('a bot cannot turn an ordinary PR or an unverified repair into a batch', un
   ]) {
     const f = await batchFixture(t, 'synchronize');
     patch(f.env, f.options.payload, f.options.payload.pull_request);
-    await expectLocal(f, 0, reason);
+    const ordinaryPolicyCheck = ['wrong author', 'wrong author login', 'wrong author type', 'draft',
+      'uppercase hash', 'truncated hash', 'alternate version'].includes(reason);
+    await expectLocal(f, ordinaryPolicyCheck ? 1 : 0, reason);
+    if (ordinaryPolicyCheck) checkQuery(f, pullRequestPath);
   }
 });
 

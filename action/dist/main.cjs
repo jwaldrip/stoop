@@ -106346,6 +106346,10 @@ var QUERY = `query($owner:String!, $name:String!, $at:GitObjectID!, $path:String
             path mode
             object { __typename ... on Blob { byteSize isBinary isTruncated text } }
           }
+          ordinary: file(path:".github/stoop-pull-request-senders") {
+            path mode
+            object { __typename ... on Blob { byteSize isBinary isTruncated text } }
+          }
         }
       }
     }
@@ -106372,8 +106376,12 @@ function queueParent(group2, branch, env) {
   const match3 = /^pr-([1-9]\d{0,15})-([0-9a-f]{40})$/.exec(group2.head_ref.slice(prefix2.length));
   if (match3 && Number.isSafeInteger(Number(match3[1])) && validSha(match3[2]) && match3[2] !== group2.head_sha) return match3[2];
 }
-function matchesBatch({ number, pull_request: pr, sender }, branch, env) {
-  return Number.isSafeInteger(number) && number > 0 && pr?.number === number && env.GITHUB_REF === `refs/pull/${number}/merge` && pr.state === "open" && pr.draft === false && pr.user?.type === "Bot" && pr.user.login === sender.login && pr.user.id === sender.id && sameRepository(pr.base?.repo, env) && sameRepository(pr.head?.repo, env) && pr.base.ref === branch && env.GITHUB_BASE_REF === branch && pr.head.ref === env.GITHUB_HEAD_REF && typeof pr.head.ref === "string" && /^merge-batch\/v1\/[0-9a-f]{64}$/.test(pr.head.ref) && validSha(pr.base.sha) && validSha(pr.head.sha) && validSha(env.GITHUB_SHA) && pr.base.sha !== pr.head.sha && pr.base.sha !== env.GITHUB_SHA && pr.head.sha !== env.GITHUB_SHA;
+function matchesPullRequest({ number, pull_request: pr }, branch, env) {
+  return Number.isSafeInteger(number) && number > 0 && pr?.number === number && env.GITHUB_REF === `refs/pull/${number}/merge` && pr.state === "open" && sameRepository(pr.base?.repo, env) && sameRepository(pr.head?.repo, env) && pr.base.ref === branch && env.GITHUB_BASE_REF === branch && pr.head.ref === env.GITHUB_HEAD_REF && typeof pr.head.ref === "string" && pr.head.ref.length > 0 && validSha(pr.base.sha) && validSha(pr.head.sha) && validSha(env.GITHUB_SHA) && pr.base.sha !== pr.head.sha && pr.base.sha !== env.GITHUB_SHA && pr.head.sha !== env.GITHUB_SHA;
+}
+function matchesBatch(payload, branch, env) {
+  const { pull_request: pr, sender } = payload;
+  return matchesPullRequest(payload, branch, env) && pr.draft === false && pr.user?.type === "Bot" && pr.user.login === sender.login && pr.user.id === sender.id && /^merge-batch\/v1\/[0-9a-f]{64}$/.test(pr.head.ref);
 }
 async function readRepository(fetcher, variables, token, signal) {
   const response = await fetcher("https://api.github.com/graphql", {
@@ -106411,11 +106419,11 @@ async function pinnedManagedSender(env, payload, token, signal, fetcher = fetch)
     first = queueParent(payload.merge_group, branch, env);
     if (!first) return false;
     policy = "stoop-merge-group-senders";
-  } else if (env.GITHUB_EVENT_NAME === "pull_request" && ["opened", "synchronize"].includes(action5)) {
-    if (!matchesBatch(payload, branch, env)) return false;
+  } else if (env.GITHUB_EVENT_NAME === "pull_request" && ["opened", "reopened", "synchronize"].includes(action5)) {
+    if (!matchesPullRequest(payload, branch, env)) return false;
     first = payload.pull_request.base.sha;
     second = payload.pull_request.head.sha;
-    policy = "stoop-batch-senders";
+    policy = action5 !== "reopened" && matchesBatch(payload, branch, env) ? "stoop-batch-senders" : "stoop-pull-request-senders";
   } else return false;
   const path23 = `.github/${policy}`;
   const current = await readRepository(fetcher, {
@@ -106428,7 +106436,11 @@ async function pinnedManagedSender(env, payload, token, signal, fetcher = fetch)
   const parents = current.merge.parents;
   if (parents?.totalCount !== 2 || !Array.isArray(parents.nodes) || parents.nodes.length !== 2) return false;
   const parent = parents.nodes[1]?.oid;
-  return parents.nodes[0]?.oid === first && validSha(parent) && parent !== first && parent !== env.GITHUB_SHA && (second === void 0 || parent === second) && listsSender(current.defaultBranchRef.target.policy, path23, sender.id);
+  return parents.nodes[0]?.oid === first && validSha(parent) && parent !== first && parent !== env.GITHUB_SHA && (second === void 0 || parent === second) && (listsSender(current.defaultBranchRef.target.policy, path23, sender.id) || policy === "stoop-batch-senders" && listsSender(
+    current.defaultBranchRef.target.ordinary,
+    ".github/stoop-pull-request-senders",
+    sender.id
+  ));
 }
 
 // src/lib/mode.js

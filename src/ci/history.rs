@@ -30,6 +30,7 @@ pub(crate) struct PastJob {
     pub success: bool,
     pub inert: bool,
     pub steps: Vec<String>,
+    pub step_conclusions: Vec<(String, String)>,
 }
 
 const MAX_BODY: usize = 4 * 1024 * 1024;
@@ -1026,6 +1027,7 @@ fn recent_with(
             }
             let mut cancelled = conclusion == "cancelled";
             let mut ids = HashSet::new();
+            let first_row = out.len();
             let mut fetched = 0usize;
             let mut expected: Option<usize> = None;
             let mut all_idle = true;
@@ -1104,6 +1106,7 @@ fn recent_with(
                         .and_then(Value::as_array)
                         .ok_or("Incomplete GitHub steps")?;
                     let mut step_names = Vec::new();
+                    let mut step_conclusions = Vec::new();
                     let mut step_numbers = HashSet::new();
                     let mut steps_success = true;
                     for step in steps {
@@ -1114,6 +1117,15 @@ fn recent_with(
                         let step_status = text(step, "status")?;
                         let step_conclusion =
                             step.get("conclusion").and_then(Value::as_str).unwrap_or("");
+                        step_conclusions.push((
+                            step_name.to_owned(),
+                            if step_status == "completed" {
+                                step_conclusion
+                            } else {
+                                ""
+                            }
+                            .to_owned(),
+                        ));
                         if step_status != "completed"
                             || !matches!(step_conclusion, "success" | "skipped")
                         {
@@ -1155,6 +1167,7 @@ fn recent_with(
                         success,
                         inert,
                         steps: step_names,
+                        step_conclusions,
                     });
                 }
                 fetched += jobs.len();
@@ -1189,11 +1202,37 @@ fn recent_with(
                 queue_run = Some(id);
             }
             // The latest attempt can omit a job that failed on an earlier attempt.
-            // Keep this attempt's verified rows, but never look past a cancelled
-            // rerun for an older pass. Still validate the rest of this run page.
-            if attempt > 1 && cancelled {
-                cancelled_rerun = true;
-                continue;
+            // Keep this attempt's verified rows, but never look past a rerun
+            // for an older pass: an earlier attempt can contain a failure.
+            // Still validate the rest of this run page.
+            if attempt > 1 {
+                // A rerun of failed jobs omits unaffected names entirely.
+                // Keep a barrier for those names as well, so a replay cannot
+                // jump past an unobserved earlier attempt.
+                if let Some(planned) = &scope.planned {
+                    for name in planned.legs {
+                        if !out[first_row..].iter().any(|job| job.name == *name) {
+                            out.push(PastJob {
+                                run_id: id,
+                                attempt,
+                                job_id: 0,
+                                sha: String::new(),
+                                pr_head: None,
+                                name: (*name).to_owned(),
+                                url: String::new(),
+                                elapsed: None,
+                                success: false,
+                                inert: false,
+                                steps: Vec::new(),
+                                step_conclusions: Vec::new(),
+                            });
+                        }
+                    }
+                }
+                if cancelled || scope.planned.is_none() {
+                    cancelled_rerun = true;
+                    continue;
+                }
             }
             // Charge every page and the final identity before deciding. Only
             // discount unrelated work while history has used less than half
@@ -1901,12 +1940,14 @@ mod tests {
         for id in 100..109 {
             let mut row = template.clone();
             row["id"] = json!(id);
+            row["run_attempt"] = json!(1);
             let mut entry = job.clone();
             entry["run_id"] = json!(id);
+            entry["run_attempt"] = json!(1);
             entry["id"] = json!(id + 1000);
             f.insert(format!("/repos/{REPO}/actions/runs/{id}"), row.clone());
             f.insert(
-                format!("/repos/{REPO}/actions/runs/{id}/attempts/2/jobs?per_page=25&page=1"),
+                format!("/repos/{REPO}/actions/runs/{id}/attempts/1/jobs?per_page=50&page=1"),
                 json!({"total_count": 1, "jobs": [entry]}),
             );
             runs.push(row);
@@ -2700,9 +2741,23 @@ mod tests {
             let eligible = BTreeSet::from(["test (linux)"]);
             let budget = Budget::with_cap(true, 400);
             let scoped = run_scoped(&omitted, 100_000, &budget, Some(&eligible)).unwrap();
-            assert_eq!(scoped.len(), 1);
-            assert_eq!((scoped[0].run_id, scoped[0].attempt), (11, attempt));
-            assert!(scoped[0].success);
+            assert_eq!(scoped.len(), 2);
+            assert!(scoped.iter().any(|row| row.name == "other" && row.success));
+            assert!(scoped.iter().any(|row| row.name == "test (linux)"
+                && row.run_id == 11
+                && row.attempt == attempt
+                && !row.success));
+            let mut successful_retry = omitted.clone();
+            run_list(&mut successful_retry)["workflow_runs"][0]["conclusion"] = json!("success");
+            successful_retry
+                .get_mut(&format!("/repos/{REPO}/actions/runs/11"))
+                .unwrap()["conclusion"] = json!("success");
+            let budget = Budget::with_cap(true, 400);
+            let rows = run_scoped(&successful_retry, 100_000, &budget, Some(&eligible)).unwrap();
+            assert!(rows.iter().any(|row| row.name == "test (linux)"
+                && row.run_id == 11
+                && row.attempt == attempt
+                && !row.success));
 
             let mut missing_steps = f.clone();
             missing_steps.get_mut(&path).unwrap()["jobs"][0]
@@ -3241,7 +3296,14 @@ mod tests {
             format!("{retry}/attempts/2/jobs?per_page=25&page=1"),
             json!({"total_count":0,"jobs":[]}),
         );
-        assert_eq!(read(&canceled, 400).unwrap().len(), 16);
+        let rows = read(&canceled, 400).unwrap();
+        assert_eq!(rows.len(), 18);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.run_id == 19 && row.attempt == 2)
+                .count(),
+            2
+        );
     }
 
     #[test]
@@ -3335,6 +3397,7 @@ mod tests {
         for id in 10..110 {
             let mut item = f[&format!("/repos/{REPO}/actions/runs/10")].clone();
             item["id"] = json!(id);
+            item["run_attempt"] = json!(1);
             if matches!(id, 11 | 12) {
                 item["conclusion"] = json!("failure");
             }
@@ -3345,12 +3408,13 @@ mod tests {
                     [&format!("/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=25&page=1")]
                     .clone();
                 job["jobs"][0]["run_id"] = json!(id);
+                job["jobs"][0]["run_attempt"] = json!(1);
                 job["jobs"][0]["id"] = json!(id + 100);
                 if id == 12 {
                     job["jobs"][0]["conclusion"] = json!("failure");
                 }
                 f.insert(
-                    format!("/repos/{REPO}/actions/runs/{id}/attempts/2/jobs?per_page=25&page=1"),
+                    format!("/repos/{REPO}/actions/runs/{id}/attempts/1/jobs?per_page=50&page=1"),
                     job,
                 );
             }
