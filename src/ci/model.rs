@@ -432,6 +432,9 @@ fn leg_model(context: &JobContext<'_>, value: Value) -> Result<Leg, String> {
     } else {
         scalar(&job["runs-on"], &value)?
     };
+    // Queue priority never changes the machine: a job keeps its key and platform
+    // mapping when one event runs it ahead of others.
+    let runner = without_priority(runner);
     // A platform mapping selects a compatible execution environment. Price
     // the declaration before replacing it with the platform's standard label.
     let labels = runner_labels(&runner).unwrap_or_default();
@@ -689,6 +692,17 @@ fn matrix_array<'a>(expression: &Value, leg: &'a Value) -> Option<&'a Value> {
         count += 1;
     }
     (count > 0 && result.is_array()).then_some(result)
+}
+
+fn without_priority(runner: String) -> String {
+    use crate::report::price::unprioritized;
+    match runner_labels(&runner) {
+        Some(labels) if runner.starts_with('[') => {
+            json!(labels.iter().map(|l| unprioritized(l)).collect::<Vec<_>>()).to_string()
+        }
+        Some(labels) => unprioritized(&labels[0]).to_owned(),
+        None => runner,
+    }
 }
 
 fn runner_labels(runner: &str) -> Option<Vec<String>> {
@@ -2041,6 +2055,39 @@ jobs:
         }
         assert_ne!(legs[0].key, legs[1].key);
         assert_ne!(legs[0].digest, legs[1].digest);
+        // A leg identified by its own id keeps one key whether or not it queues at a priority.
+        let by_id = crate::gha::workflow::parse(
+            ".github/workflows/test.yml",
+            &text.replace(
+                "matrix: ${{ toJSON(matrix) }}",
+                "matrix: ${{ toJSON(matrix.leg.id) }}",
+            ),
+        )
+        .unwrap();
+        let mut plain = values["include"][0].clone();
+        plain["leg"]["id"] = json!("known");
+        let keyed = |runner: Value, runners: &BTreeMap<String, String>| {
+            let mut leg = plain.clone();
+            leg["leg"]["runner"] = runner;
+            let pairs = BTreeMap::from([("unit".to_owned(), json!({"include":[leg]}))]);
+            let jobs =
+                planning_inventory(&by_id, "planner", &pairs, None, runners, &neutral).unwrap();
+            let leg = &jobs.iter().find(|job| job.id == "unit").unwrap().legs[0];
+            assert!(leg.unresolved.is_none(), "{:?}", leg.unresolved);
+            (
+                leg.key.clone(),
+                leg.platform.clone(),
+                leg.declared_runner_class,
+            )
+        };
+        assert_eq!(
+            keyed(json!([format!("{pool};job.priority=3"), feature]), &mapped),
+            keyed(json!([pool, feature]), &mapped)
+        );
+        assert_eq!(
+            keyed(json!("pool-x;job.priority=3"), &runners),
+            keyed(json!("pool-x"), &runners)
+        );
         let option_values = json!({"include":[
             {"leg":{"name":"options","runner":"pool-x","timeout":20,"shell":"ci-sandbox stoop sh --ignore .cache-file --max-age 2h {0}","setup":false,"run":"cargo test"}}
         ]});

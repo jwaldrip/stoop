@@ -27,6 +27,7 @@ impl EventReceiver for ScalarCheck {
 
 use super::{context::GhCtx, matrix};
 use crate::plan::spec::{Blocker, JobSpec, StepSpec};
+use crate::report::price;
 
 #[derive(Clone, Debug)]
 pub struct Workflow {
@@ -1095,6 +1096,18 @@ fn build(
         spec.leg = leg.clone();
         let runs = j.get("runs-on").ok_or("missing runs-on")?;
         spec.runs_on = static_value(runs)?;
+        // Queue priority never changes the machine, so it stays out of the key.
+        match &mut spec.runs_on {
+            Value::String(label) => *label = price::unprioritized(label).to_owned(),
+            Value::Array(labels) => {
+                for label in labels {
+                    if let Value::String(label) = label {
+                        *label = price::unprioritized(label).to_owned();
+                    }
+                }
+            }
+            _ => {}
+        }
         let mut all_env = env(w.root.get("env"))?;
         all_env.extend(env(j.get("env"))?);
         let mut defaults = run_defaults(w.root.get("defaults"))?;
