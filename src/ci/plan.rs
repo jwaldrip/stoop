@@ -2005,7 +2005,8 @@ impl<'s> Sources<'s> {
                 Ok(receipt) => managed_receipt(&receipt, &leg.commands, false)
                     .map_err(|_| "later-outcome-unknown".to_owned()),
                 Err(_)
-                    if !target.job.sha.is_empty()
+                    if cache.absent(&target.job)
+                        && !target.job.sha.is_empty()
                         && self
                             .source_matches(target.id, &target.job, &Gate::Proof)
                             .unwrap_or(false) =>
@@ -2476,7 +2477,8 @@ impl<'s> Sources<'s> {
                     Ok(receipt) => managed_receipt(&receipt, keys, false)
                         .map_err(|_| "later-outcome-unknown")?,
                     Err(_)
-                        if !bound.sha.is_empty()
+                        if cache.absent(&bound)
+                            && !bound.sha.is_empty()
                             && self
                                 .source_matches(id, &bound, &Gate::Proof)
                                 .unwrap_or(false) =>

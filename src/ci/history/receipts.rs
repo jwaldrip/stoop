@@ -129,6 +129,15 @@ impl ReceiptCache {
         Err(UNAVAILABLE)
     }
 
+    /// The service answered that the job left no receipt. Unreadable,
+    /// mismatched and unqueried receipts are not absent.
+    pub(crate) fn absent(&self, job: &PastJob) -> bool {
+        matches!(
+            self.rows.borrow().get(&Self::id(job)),
+            Some(ReceiptState::Absent)
+        )
+    }
+
     pub(crate) fn planner(&self, job: &PastJob) -> Option<JobReceipt> {
         self.prefetch([job]);
         self.get(job, &self.planner, None).ok()
