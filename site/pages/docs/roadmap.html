@@ -16,7 +16,10 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.22.1</h2>
+<h2 id="shipped">Released in 0.22.2</h2>
+<p>Namespace's <code>;job.priority=&lt;n&gt;</code> runner suffix only orders queued jobs, so the CI planner now maps it to the same platform and keys the job the same as without it. A workflow can give some runs a higher priority and still skip the work earlier runs proved.</p>
+
+<h2 id="release-0-22-1">Released in 0.22.1</h2>
 <p>A newer job that succeeded but left no receipt no longer stops the planner from leaving out work an older run proved. The planner needs GitHub to report the job and its command step as successful; failed, cancelled, ambiguous and rerun results still run the work.</p>
 <p>Bots listed in <code>.github/stoop-pull-request-senders</code> on the default branch can now use the managed service on pull requests from the same repository.</p>
 
