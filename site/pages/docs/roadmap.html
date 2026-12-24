@@ -16,7 +16,11 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.22.0</h2>
+<h2 id="shipped">Released in 0.22.1</h2>
+<p>A newer job that succeeded but left no receipt no longer stops the planner from leaving out work an older run proved. The planner needs GitHub to report the job and its command step as successful; failed, cancelled, ambiguous and rerun results still run the work.</p>
+<p>Bots listed in <code>.github/stoop-pull-request-senders</code> on the default branch can now use the managed service on pull requests from the same repository.</p>
+
+<h2 id="release-0-22-0">Released in 0.22.0</h2>
 <p>The <a href="ci.html#dynamic-planning">managed planner</a> reads encrypted job receipts in batches instead of downloading historical GitHub job logs. It checks the current workflow and tracked inputs locally. Jobs without enough evidence still run.</p>
 
 <h2 id="release-0-21-31">Released in 0.21.31</h2>
