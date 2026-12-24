@@ -924,10 +924,14 @@ enum LaterOutcome {
 
 type LaterJob<'a> = (Cow<'a, PastJob>, BTreeMap<String, Vec<LaterOutcome>>);
 
-// Only a uniquely matched, completed blocking command in the identical
-// workflow can clear a missing receipt. A rerun may conceal an older failure.
+// Only a uniquely matched, completed blocking command in a job that succeeded, in the
+// identical workflow, can clear a missing receipt. A rerun may conceal an older failure.
 fn successful_steps(job: &PastJob, leg: &Leg) -> Option<ParsedLog> {
-    if job.attempt != 1 || leg.steps.len() != leg.commands.len() || leg.steps.is_empty() {
+    if !job.job_success
+        || job.attempt != 1
+        || leg.steps.len() != leg.commands.len()
+        || leg.steps.is_empty()
+    {
         return None;
     }
     let mut outcomes = BTreeMap::new();
@@ -3858,6 +3862,7 @@ jobs:
             url: String::new(),
             elapsed,
             success,
+            job_success: success,
             inert: false,
             steps: Vec::new(),
             step_conclusions: Vec::new(),
@@ -4322,6 +4327,7 @@ jobs:
             url: String::new(),
             elapsed: None,
             success: true,
+            job_success: true,
             inert: false,
             steps: Vec::new(),
             step_conclusions: Vec::new(),
@@ -4383,6 +4389,7 @@ jobs:
             url: String::new(),
             elapsed: None,
             success: false,
+            job_success: false,
             inert: false,
             steps: Vec::new(),
             step_conclusions: Vec::new(),
@@ -4453,6 +4460,7 @@ jobs:
             url: String::new(),
             elapsed: None,
             success: true,
+            job_success: true,
             inert: false,
             steps: vec!["test".into()],
             step_conclusions: Vec::new(),
@@ -4522,11 +4530,16 @@ jobs:
             url: String::new(),
             elapsed: None,
             success: false,
+            job_success: true,
             inert: false,
             steps: Vec::new(),
             step_conclusions: vec![(leg.steps[0].clone(), "success".into())],
         };
         assert!(successful_steps(&job, leg).is_some());
+        // A failed job never clears a missing receipt, even when the command step passed.
+        job.job_success = false;
+        assert!(successful_steps(&job, leg).is_none());
+        job.job_success = true;
         job.step_conclusions[0].1 = "skipped".into();
         assert!(successful_steps(&job, leg).is_some());
         for conclusion in ["failure", "timed_out", "cancelled", "", "neutral"] {
@@ -4557,6 +4570,7 @@ jobs:
             url: String::new(),
             elapsed: None,
             success: true,
+            job_success: true,
             inert: false,
             steps: Vec::new(),
             step_conclusions: Vec::new(),
@@ -4772,6 +4786,7 @@ jobs:
             url: String::new(),
             elapsed: None,
             success: true,
+            job_success: true,
             inert: false,
             steps: vec!["test".into()],
             step_conclusions: Vec::new(),

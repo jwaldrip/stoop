@@ -28,6 +28,8 @@ pub(crate) struct PastJob {
     // Scheduling hint only. Never evidence of success or of time saved.
     pub elapsed: Option<u64>,
     pub success: bool,
+    // The job itself concluded success, whether or not this row can source a proof.
+    pub job_success: bool,
     pub inert: bool,
     pub steps: Vec<String>,
     pub step_conclusions: Vec<(String, String)>,
@@ -1165,6 +1167,7 @@ fn recent_with(
                             None
                         },
                         success,
+                        job_success: status == "completed" && job_conclusion == "success",
                         inert,
                         steps: step_names,
                         step_conclusions,
@@ -1222,6 +1225,7 @@ fn recent_with(
                                 url: String::new(),
                                 elapsed: None,
                                 success: false,
+                                job_success: false,
                                 inert: false,
                                 steps: Vec::new(),
                                 step_conclusions: Vec::new(),
