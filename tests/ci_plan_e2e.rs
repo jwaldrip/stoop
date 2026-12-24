@@ -3707,11 +3707,19 @@ exec cat "$HOME/$name"
         assert_eq!(last_reach.borrow().as_ref().unwrap()["github"]["logs"], 0);
         assert_eq!(managed_state.lock().unwrap().uses, expected_uses[..1]);
 
-        // A missing intervening receipt is safe only when the job succeeded and the
-        // matching blocking step completed successfully or was skipped.
+        // A missing receipt on the newest candidate source still runs the leg:
+        // there is nothing to verify that job against.
         let jobs12 = dir.0.join("jobs12");
         let original12 = fs::read(&jobs12).unwrap();
         fs::remove_file(dir.0.join("log40")).unwrap();
+        let (unproven, _) = inspect(&legs, &runs, &[&[40]]);
+        assert_eq!(
+            unproven["jobs"][0]["legs"][0]["reason"],
+            "managed receipt unavailable"
+        );
+        // A missing intervening receipt is safe only when the job succeeded and the
+        // matching blocking step completed successfully or was skipped. A failed
+        // non-blocking step keeps job 40 from being a source itself.
         for (job_conclusion, conclusion, skip) in [
             ("success", "success", true),
             ("success", "skipped", true),
@@ -3723,6 +3731,9 @@ exec cat "$HOME/$name"
             let mut job: Value = serde_json::from_slice(&original12).unwrap();
             job["jobs"][0]["conclusion"] = json!(job_conclusion);
             job["jobs"][0]["steps"][0]["conclusion"] = json!(conclusion);
+            job["jobs"][0]["steps"].as_array_mut().unwrap().push(json!(
+                {"number":4,"name":"Upload","status":"completed","conclusion":"failure"}
+            ));
             fs::write(&jobs12, job.to_string()).unwrap();
             // A veto stops after the unreadable receipt; a skip goes on to verify the older passes.
             let waves: &[&[usize]] = if skip {
