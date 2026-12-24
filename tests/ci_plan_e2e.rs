@@ -3707,26 +3707,34 @@ exec cat "$HOME/$name"
         assert_eq!(last_reach.borrow().as_ref().unwrap()["github"]["logs"], 0);
         assert_eq!(managed_state.lock().unwrap().uses, expected_uses[..1]);
 
-        // A missing intervening receipt is safe only when the matching
-        // blocking step itself completed successfully or was skipped.
+        // A missing intervening receipt is safe only when the job succeeded and the
+        // matching blocking step completed successfully or was skipped.
         let jobs12 = dir.0.join("jobs12");
         let original12 = fs::read(&jobs12).unwrap();
         fs::remove_file(dir.0.join("log40")).unwrap();
-        for (conclusion, skip) in [
-            ("success", true),
-            ("skipped", true),
-            ("failure", false),
-            ("timed_out", false),
-            ("cancelled", false),
+        for (job_conclusion, conclusion, skip) in [
+            ("success", "success", true),
+            ("success", "skipped", true),
+            ("failure", "success", false),
+            ("failure", "failure", false),
+            ("failure", "timed_out", false),
+            ("cancelled", "cancelled", false),
         ] {
             let mut job: Value = serde_json::from_slice(&original12).unwrap();
+            job["jobs"][0]["conclusion"] = json!(job_conclusion);
             job["jobs"][0]["steps"][0]["conclusion"] = json!(conclusion);
             fs::write(&jobs12, job.to_string()).unwrap();
-            let (report, _) = inspect(&legs, &runs, &[&[40], &[30], &[20]]);
+            // A veto stops after the unreadable receipt; a skip goes on to verify the older passes.
+            let waves: &[&[usize]] = if skip {
+                &[&[40], &[30], &[20]]
+            } else {
+                &[&[40]]
+            };
+            let (report, _) = inspect(&legs, &runs, waves);
             assert_eq!(
                 report["jobs"][0]["legs"][0]["decision"],
                 if skip { "skip" } else { "run" },
-                "{conclusion}"
+                "{job_conclusion}/{conclusion}"
             );
         }
         fs::write(&jobs12, &original12).unwrap();
