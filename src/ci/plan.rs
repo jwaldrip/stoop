@@ -924,6 +924,31 @@ enum LaterOutcome {
 
 type LaterJob<'a> = (Cow<'a, PastJob>, BTreeMap<String, Vec<LaterOutcome>>);
 
+// Only a uniquely matched, completed blocking command in a job that succeeded, in the
+// identical workflow, can clear a missing receipt. A rerun may conceal an older failure.
+fn successful_steps(job: &PastJob, leg: &Leg) -> Option<ParsedLog> {
+    if !job.job_success
+        || job.attempt != 1
+        || leg.steps.len() != leg.commands.len()
+        || leg.steps.is_empty()
+    {
+        return None;
+    }
+    let mut outcomes = BTreeMap::new();
+    for (name, key) in leg.steps.iter().zip(&leg.commands) {
+        let mut matching = job.step_conclusions.iter().filter(|(step, _)| step == name);
+        let (_, conclusion) = matching.next()?;
+        if matching.next().is_some() || !matches!(conclusion.as_str(), "success" | "skipped") {
+            return None;
+        }
+        outcomes.insert(key.clone(), vec![LaterOutcome::Skipped]);
+    }
+    Some(ParsedLog {
+        outcomes,
+        steps: None,
+    })
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 enum LaterVeto {
     #[default]
@@ -1026,6 +1051,9 @@ fn replay_interval(
             .collect();
         if active.is_empty() {
             break;
+        }
+        if job.attempt != 1 {
+            return Err("later-outcome-unknown");
         }
         if jobs
             .get(index + 1)
@@ -1805,6 +1833,9 @@ impl<'s> Sources<'s> {
                 return Err("Ambiguous GitHub job names".into());
             }
             walk.reason.note(Rejection::NoSuccess);
+            if job.attempt != 1 {
+                return Err("later-outcome-unknown".into());
+            }
             if job.inert {
                 continue;
             }
@@ -1970,11 +2001,20 @@ impl<'s> Sources<'s> {
                 leg,
                 producer: false,
             };
-            let receipt = cache
-                .get(&target.job, target.id, leg.digest.as_deref())
-                .map_err(|_| "later-outcome-unknown")?;
-            let parsed = managed_receipt(&receipt, &leg.commands, false)
-                .map_err(|_| "later-outcome-unknown".to_owned());
+            let parsed = match cache.get(&target.job, target.id, leg.digest.as_deref()) {
+                Ok(receipt) => managed_receipt(&receipt, &leg.commands, false)
+                    .map_err(|_| "later-outcome-unknown".to_owned()),
+                Err(_)
+                    if !target.job.sha.is_empty()
+                        && self
+                            .source_matches(target.id, &target.job, &Gate::Proof)
+                            .unwrap_or(false) =>
+                {
+                    successful_steps(&target.job, leg)
+                        .ok_or_else(|| "later-outcome-unknown".to_owned())
+                }
+                Err(_) => Err("later-outcome-unknown".to_owned()),
+            };
             self.observe(&target, parsed, &mut work.walk)?;
         }
         let bound = Self::bound_job(source, &leg.commands, &self.managed_candidates);
@@ -2432,11 +2472,19 @@ impl<'s> Sources<'s> {
                     return Err("budget exhausted".into());
                 }
                 let bound = Self::bound_job(&older, keys, &self.managed_candidates).into_owned();
-                let receipt = cache
-                    .get(&bound, id, leg.digest.as_deref())
-                    .map_err(|_| "later-outcome-unknown")?;
-                let parsed =
-                    managed_receipt(&receipt, keys, false).map_err(|_| "later-outcome-unknown")?;
+                let parsed = match cache.get(&bound, id, leg.digest.as_deref()) {
+                    Ok(receipt) => managed_receipt(&receipt, keys, false)
+                        .map_err(|_| "later-outcome-unknown")?,
+                    Err(_)
+                        if !bound.sha.is_empty()
+                            && self
+                                .source_matches(id, &bound, &Gate::Proof)
+                                .unwrap_or(false) =>
+                    {
+                        successful_steps(&bound, leg).ok_or("later-outcome-unknown")?
+                    }
+                    Err(_) => return Err("later-outcome-unknown".into()),
+                };
                 let outcomes = replay_outcomes(parsed.outcomes, keys, &indices)?;
                 replay_later.push((Cow::Owned(bound), outcomes));
             }
@@ -3814,8 +3862,10 @@ jobs:
             url: String::new(),
             elapsed,
             success,
+            job_success: success,
             inert: false,
             steps: Vec::new(),
+            step_conclusions: Vec::new(),
         };
         let history = [
             row(0, true, None),
@@ -4277,8 +4327,10 @@ jobs:
             url: String::new(),
             elapsed: None,
             success: true,
+            job_success: true,
             inert: false,
             steps: Vec::new(),
+            step_conclusions: Vec::new(),
         };
         let keys = ["sh-first".to_owned(), "sh-cached".to_owned()];
         let mut index = BTreeMap::from([(keys[0].clone(), rows.clone())]);
@@ -4337,8 +4389,10 @@ jobs:
             url: String::new(),
             elapsed: None,
             success: false,
+            job_success: false,
             inert: false,
             steps: Vec::new(),
+            step_conclusions: Vec::new(),
         };
         let key = format!("sh-{}", "1".repeat(20));
         let other = format!("sh-{}", "2".repeat(20));
@@ -4406,8 +4460,10 @@ jobs:
             url: String::new(),
             elapsed: None,
             success: true,
+            job_success: true,
             inert: false,
             steps: vec!["test".into()],
+            step_conclusions: Vec::new(),
         };
         let keys = vec!["sh-one".into(), "sh-two".into()];
         let receipt = |key: &str| {
@@ -4460,6 +4516,49 @@ jobs:
     }
 
     #[test]
+    fn missing_receipt_requires_unique_blocking_step_success() {
+        let entries = inventory();
+        let leg = &entries[0].legs[0];
+        assert_eq!(leg.steps.len(), 1);
+        let mut job = PastJob {
+            run_id: 1,
+            attempt: 1,
+            job_id: 2,
+            sha: "a".repeat(40),
+            pr_head: None,
+            name: leg.name.clone(),
+            url: String::new(),
+            elapsed: None,
+            success: false,
+            job_success: true,
+            inert: false,
+            steps: Vec::new(),
+            step_conclusions: vec![(leg.steps[0].clone(), "success".into())],
+        };
+        assert!(successful_steps(&job, leg).is_some());
+        // A failed job never clears a missing receipt, even when the command step passed.
+        job.job_success = false;
+        assert!(successful_steps(&job, leg).is_none());
+        job.job_success = true;
+        job.step_conclusions[0].1 = "skipped".into();
+        assert!(successful_steps(&job, leg).is_some());
+        for conclusion in ["failure", "timed_out", "cancelled", "", "neutral"] {
+            job.step_conclusions[0].1 = conclusion.into();
+            assert!(successful_steps(&job, leg).is_none(), "{conclusion}");
+        }
+        job.step_conclusions.clear();
+        assert!(successful_steps(&job, leg).is_none());
+        job.step_conclusions = vec![
+            (leg.steps[0].clone(), "success".into()),
+            (leg.steps[0].clone(), "failure".into()),
+        ];
+        assert!(successful_steps(&job, leg).is_none());
+        job.step_conclusions.pop();
+        job.attempt = 2;
+        assert!(successful_steps(&job, leg).is_none());
+    }
+
+    #[test]
     fn replay_intervals_follow_each_original_and_reject_ambiguous_runs() {
         let job = |run, attempt| PastJob {
             run_id: run,
@@ -4471,8 +4570,10 @@ jobs:
             url: String::new(),
             elapsed: None,
             success: true,
+            job_success: true,
             inert: false,
             steps: Vec::new(),
+            step_conclusions: Vec::new(),
         };
         let selection = |run: &str, attempt| ManagedSelection {
             key: "key".into(),
@@ -4527,6 +4628,9 @@ jobs:
         assert!(replay_interval(&history, &history[1], &[selection("30", 2)], 50).is_err());
         assert!(replay_interval(&history, &history[1], &[selection("40", 1)], 50).is_err());
         assert!(replay_interval(&history, &history[1], &[selection("20", 2)], 50).is_err());
+        let mut retried = history.clone();
+        retried[2].attempt = 2;
+        assert!(replay_interval(&retried, &retried[1], &selections, 50).is_err());
         let mut ambiguous = history.clone();
         ambiguous.insert(3, job(25, 1));
         assert!(replay_interval(&ambiguous, &ambiguous[1], &[selection("10", 1)], 50).is_err());
@@ -4682,8 +4786,10 @@ jobs:
             url: String::new(),
             elapsed: None,
             success: true,
+            job_success: true,
             inert: false,
             steps: vec!["test".into()],
+            step_conclusions: Vec::new(),
         };
         let keys = vec!["sh-one".to_owned(), "sh-two".to_owned()];
         let digest = format!("p-{}", "b".repeat(32));

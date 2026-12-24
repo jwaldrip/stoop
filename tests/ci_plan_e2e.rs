@@ -3282,8 +3282,8 @@ exec cat "$HOME/$name"
             assert!(managed_state.lock().unwrap().uses.is_empty());
         }
 
-        // A newer unknown execution must veto an older candidate even when
-        // other jobs have no receipt.
+        // A missing intervening receipt can be cleared by its matching
+        // successful blocking step, but the source still needs its receipt.
         let key = managed_state.lock().unwrap().batches[0][0].clone();
         let mut newer = run.clone();
         newer["id"] = json!(11);
@@ -3321,7 +3321,7 @@ exec cat "$HOME/$name"
         assert!(requests.contains(&30), "{requests:?}");
         assert_eq!(
             report["jobs"][0]["legs"][0]["reason"],
-            "later-outcome-unknown"
+            "managed receipt unavailable"
         );
         assert_eq!(
             report["jobs"][0]["legs"][1]["reason"],
@@ -3342,7 +3342,7 @@ exec cat "$HOME/$name"
         assert!(requests.contains(&30), "{requests:?}");
         assert_eq!(
             report["jobs"][0]["legs"][0]["reason"],
-            "later-outcome-unknown"
+            "managed receipt unavailable"
         );
         assert_eq!(
             report["jobs"][0]["legs"][1]["reason"],
@@ -3354,7 +3354,7 @@ exec cat "$HOME/$name"
             reach["github"]["used"].as_u64().unwrap() <= reach["github"]["cap"].as_u64().unwrap()
         );
 
-        // A second unknown intervening receipt cannot clear either veto.
+        // Each successful intervening step clears its own missing receipt.
         write_history("jobs11", 11, 30, 2);
         fs::write(
             dir.0.join("log31"),
@@ -3379,11 +3379,11 @@ exec cat "$HOME/$name"
         );
         assert_eq!(
             report["jobs"][0]["legs"][0]["reason"],
-            "later-outcome-unknown"
+            "managed receipt unavailable"
         );
         assert_eq!(
             report["jobs"][0]["legs"][1]["reason"],
-            "later-outcome-unknown"
+            "managed receipt unavailable"
         );
         assert_eq!(reach["github"]["logs"], 0);
 
@@ -3707,10 +3707,52 @@ exec cat "$HOME/$name"
         assert_eq!(last_reach.borrow().as_ref().unwrap()["github"]["logs"], 0);
         assert_eq!(managed_state.lock().unwrap().uses, expected_uses[..1]);
 
-        // Job 40 failed. Its receipt can contradict run 10, but never
-        // authorize a skip. An unknown outcome stops before any blob read.
+        // A missing receipt on the newest candidate source still runs the leg:
+        // there is nothing to verify that job against.
         let jobs12 = dir.0.join("jobs12");
         let original12 = fs::read(&jobs12).unwrap();
+        fs::remove_file(dir.0.join("log40")).unwrap();
+        let (unproven, _) = inspect(&legs, &runs, &[&[40]]);
+        assert_eq!(
+            unproven["jobs"][0]["legs"][0]["reason"],
+            "managed receipt unavailable"
+        );
+        // A missing intervening receipt is safe only when the job succeeded and the
+        // matching blocking step completed successfully or was skipped. A failed
+        // non-blocking step keeps job 40 from being a source itself.
+        for (job_conclusion, conclusion, skip) in [
+            ("success", "success", true),
+            ("success", "skipped", true),
+            ("failure", "success", false),
+            ("failure", "failure", false),
+            ("failure", "timed_out", false),
+            ("cancelled", "cancelled", false),
+        ] {
+            let mut job: Value = serde_json::from_slice(&original12).unwrap();
+            job["jobs"][0]["conclusion"] = json!(job_conclusion);
+            job["jobs"][0]["steps"][0]["conclusion"] = json!(conclusion);
+            job["jobs"][0]["steps"].as_array_mut().unwrap().push(json!(
+                {"number":4,"name":"Upload","status":"completed","conclusion":"failure"}
+            ));
+            fs::write(&jobs12, job.to_string()).unwrap();
+            // A veto stops after the unreadable receipt; a skip goes on to verify the older passes.
+            let waves: &[&[usize]] = if skip {
+                &[&[40], &[30], &[20]]
+            } else {
+                &[&[40]]
+            };
+            let (report, _) = inspect(&legs, &runs, waves);
+            assert_eq!(
+                report["jobs"][0]["legs"][0]["decision"],
+                if skip { "skip" } else { "run" },
+                "{job_conclusion}/{conclusion}"
+            );
+        }
+        fs::write(&jobs12, &original12).unwrap();
+        fs::write(dir.0.join("log40"), &saved_log40).unwrap();
+
+        // Job 40 failed. Its receipt can contradict run 10, but never
+        // authorize a skip. An unknown outcome stops before any blob read.
         let mut failed12: Value = serde_json::from_slice(&original12).unwrap();
         failed12["jobs"][0]["conclusion"] = json!("failure");
         failed12["jobs"][0]["steps"][0]["conclusion"] = json!("failure");
