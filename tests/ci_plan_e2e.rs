@@ -3659,7 +3659,7 @@ exec cat "$HOME/$name"
         assert_eq!(remaining.unwrap()["include"], json!(&legs[..1]));
         assert_eq!(
             report["jobs"][0]["legs"][0]["reason"],
-            "unplannable: protected-fingerprint, step 1"
+            "unplannable: protected-disabled, step 1"
         );
         assert_eq!(last_reach.borrow().as_ref().unwrap()["service"]["blobs"], 1);
         assert!(managed_state.lock().unwrap().uses.is_empty());
@@ -3702,7 +3702,7 @@ exec cat "$HOME/$name"
         assert_eq!(remaining.unwrap()["include"], json!([legs[0]]));
         assert_eq!(
             cheap["jobs"][0]["legs"][0]["reason"],
-            "unplannable: protected-fingerprint, step 1"
+            "unplannable: protected-disabled, step 1"
         );
         assert_eq!(cheap["jobs"][0]["legs"][1]["decision"], "skip");
         assert_eq!(
@@ -3730,7 +3730,7 @@ exec cat "$HOME/$name"
         assert_eq!(remaining.unwrap()["include"], json!([legs[0]]));
         assert_eq!(
             boundary["jobs"][0]["legs"][0]["reason"],
-            "unplannable: protected-fingerprint, step 1"
+            "unplannable: protected-disabled, step 1"
         );
         assert_eq!(boundary["jobs"][0]["legs"][1]["decision"], "skip");
         assert_eq!(managed_state.lock().unwrap().uses, expected_uses[1..]);
@@ -3753,7 +3753,7 @@ exec cat "$HOME/$name"
             assert_eq!(pressured["jobs"][0]["legs"][0]["decision"], "run");
             assert_eq!(
                 pressured["jobs"][0]["legs"][0]["reason"],
-                "unplannable: protected-fingerprint, step 1"
+                "unplannable: protected-disabled, step 1"
             );
             assert_eq!(pressured["jobs"][0]["legs"][1]["decision"], "skip");
             assert_eq!(
@@ -3843,7 +3843,7 @@ exec cat "$HOME/$name"
         assert_eq!(remaining.unwrap()["include"], json!(legs));
         assert_eq!(
             no_receipt["jobs"][0]["legs"][0]["reason"],
-            "unplannable: protected-fingerprint, step 1"
+            "unplannable: protected-disabled, step 1"
         );
         assert_eq!(no_receipt["jobs"][0]["legs"][1]["decision"], "run");
         assert_eq!(
