@@ -949,6 +949,29 @@ fn successful_steps(job: &PastJob, leg: &Leg) -> Option<ParsedLog> {
     })
 }
 
+// A later job with no failed step reported no verdict that could contradict a
+// pass: its cancelled commands never finished, and its successful ones agree.
+// Stoop contests a pass whose inputs fail, and contested passes are refused.
+// So evidence missing for such a job, such as an unreadable receipt or a
+// cancelled run, cannot veto. A recorded failure is still honoured.
+fn verdict_free(job: &PastJob, keys: &[String], parsed: &Result<ParsedLog, String>) -> bool {
+    job.job_id != 0
+        && job
+            .step_conclusions
+            .iter()
+            .all(|(_, conclusion)| !matches!(conclusion.as_str(), "failure" | "timed_out"))
+        && parsed.as_ref().map_or(true, |parsed| {
+            let recorded = || parsed.outcomes.values().flatten();
+            !recorded().any(|outcome| matches!(outcome, LaterOutcome::Failed(_)))
+                && (keys
+                    .iter()
+                    .any(|key| parsed.outcomes.get(key).is_none_or(Vec::is_empty))
+                    || recorded().any(|outcome| {
+                        matches!(outcome, LaterOutcome::Unknown | LaterOutcome::Unbound)
+                    }))
+        })
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 enum LaterVeto {
     #[default]
@@ -2016,6 +2039,9 @@ impl<'s> Sources<'s> {
                 }
                 Err(_) => Err("later-outcome-unknown".to_owned()),
             };
+            if verdict_free(&target.job, &leg.commands, &parsed) {
+                continue;
+            }
             self.observe(&target, parsed, &mut work.walk)?;
         }
         let bound = Self::bound_job(source, &leg.commands, &self.managed_candidates);
@@ -2475,7 +2501,7 @@ impl<'s> Sources<'s> {
                 let bound = Self::bound_job(&older, keys, &self.managed_candidates).into_owned();
                 let parsed = match cache.get(&bound, id, leg.digest.as_deref()) {
                     Ok(receipt) => managed_receipt(&receipt, keys, false)
-                        .map_err(|_| "later-outcome-unknown")?,
+                        .map_err(|_| "later-outcome-unknown".to_owned()),
                     Err(_)
                         if cache.absent(&bound)
                             && !bound.sha.is_empty()
@@ -2483,11 +2509,15 @@ impl<'s> Sources<'s> {
                                 .source_matches(id, &bound, &Gate::Proof)
                                 .unwrap_or(false) =>
                     {
-                        successful_steps(&bound, leg).ok_or("later-outcome-unknown")?
+                        successful_steps(&bound, leg)
+                            .ok_or_else(|| "later-outcome-unknown".to_owned())
                     }
-                    Err(_) => return Err("later-outcome-unknown".into()),
+                    Err(_) => Err("later-outcome-unknown".to_owned()),
                 };
-                let outcomes = replay_outcomes(parsed.outcomes, keys, &indices)?;
+                if verdict_free(&bound, keys, &parsed) {
+                    continue;
+                }
+                let outcomes = replay_outcomes(parsed?.outcomes, keys, &indices)?;
                 replay_later.push((Cow::Owned(bound), outcomes));
             }
         }
@@ -4515,6 +4545,55 @@ jobs:
             outcomes["sh-one"],
             [LaterOutcome::Passed(format!("p-{}", "b".repeat(32)))]
         );
+    }
+
+    #[test]
+    fn a_job_with_no_failed_step_cannot_veto_without_evidence() {
+        let keys = vec!["sh-one".to_owned()];
+        let mut job = PastJob {
+            run_id: 1,
+            attempt: 1,
+            job_id: 2,
+            sha: "a".repeat(40),
+            pr_head: None,
+            name: "test".into(),
+            url: String::new(),
+            elapsed: None,
+            success: false,
+            job_success: false,
+            inert: false,
+            steps: Vec::new(),
+            step_conclusions: vec![("test".into(), "cancelled".into())],
+        };
+        let log = |outcomes: &[LaterOutcome]| -> Result<ParsedLog, String> {
+            let mut map = BTreeMap::new();
+            if !outcomes.is_empty() {
+                map.insert("sh-one".to_owned(), outcomes.to_vec());
+            }
+            Ok(ParsedLog {
+                outcomes: map,
+                steps: None,
+            })
+        };
+        let unread: Result<ParsedLog, String> = Err("later-outcome-unknown".into());
+        assert!(verdict_free(&job, &keys, &unread));
+        assert!(verdict_free(&job, &keys, &log(&[])));
+        assert!(verdict_free(&job, &keys, &log(&[LaterOutcome::Unknown])));
+        // Readable, complete evidence is still checked; a failure is honoured.
+        assert!(!verdict_free(&job, &keys, &log(&[LaterOutcome::Skipped])));
+        assert!(!verdict_free(
+            &job,
+            &keys,
+            &log(&[LaterOutcome::Failed("x".into())])
+        ));
+        for conclusion in ["failure", "timed_out"] {
+            job.step_conclusions = vec![("test".into(), conclusion.into())];
+            assert!(!verdict_free(&job, &keys, &unread), "{conclusion}");
+        }
+        // A rerun barrier row stands for jobs that were not observed.
+        job.step_conclusions.clear();
+        job.job_id = 0;
+        assert!(!verdict_free(&job, &keys, &unread));
     }
 
     #[test]
