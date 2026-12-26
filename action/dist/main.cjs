@@ -115317,6 +115317,10 @@ function exportEnvironment(coreApi, env, state3) {
 }
 async function setup(options) {
   const { env, coreApi, cacheApi, actionDir, inputMode, binary } = options;
+  if (options.inputPlanProtectedFromGit === "1") {
+    env.STOOP_PLAN_PROTECTED_FROM_GIT = "1";
+    coreApi.exportVariable("STOOP_PLAN_PROTECTED_FROM_GIT", "1");
+  }
   const managed = options.inputSharedPasses === "managed";
   const key = env.STOOP_SECRET_KEY;
   delete env.STOOP_SECRET_KEY;
@@ -115618,6 +115622,7 @@ if (typeof require !== "undefined" && require.main === module) {
     inputScope: getInput("scope"),
     inputLookupTimeout: getInput("lookup-timeout"),
     inputDtrace: getInput("dtrace"),
+    inputPlanProtectedFromGit: getInput("plan-protected-from-git"),
     inputMatrix: getInput("matrix", { trimWhitespace: false }),
     inputIdentityEnv: getInput("identity-env", { trimWhitespace: false }),
     binary: getInput("binary"),

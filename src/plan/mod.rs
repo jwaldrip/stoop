@@ -549,6 +549,7 @@ fn build<S: attest::KeySource>(
         event,
         explain: o.explain,
         prefilter: o.prefilter,
+        protected_from_git: std::env::var("STOOP_PLAN_PROTECTED_FROM_GIT").as_deref() == Ok("1"),
     };
     let mut results = Vec::new();
     let mut skip = Vec::new();

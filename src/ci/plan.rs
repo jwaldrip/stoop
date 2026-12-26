@@ -88,7 +88,7 @@ pub(crate) fn receipt(outcome: &run::Outcome) {
 
 /// Constructed only after native job success, an identical workflow blob,
 /// successful named steps, verified receipts and matching proof fingerprints.
-pub(crate) struct VerifiedJob(JobRecord);
+pub(crate) struct VerifiedJob(JobRecord, pub(crate) bool);
 impl VerifiedJob {
     pub(crate) fn record(&self) -> &JobRecord {
         &self.0
@@ -2417,21 +2417,24 @@ impl<'s> Sources<'s> {
             actions: Vec::new(),
             images: Vec::new(),
         };
-        let source = VerifiedJob(JobRecord {
-            created,
-            started: 0,
-            status: Some(RecordStatus::Passed),
-            failed: None,
-            actions: BTreeMap::new(),
-            commit: Some(job.sha.clone()),
-            host: BTreeMap::new(),
-            event_path: self.ctx.event_path.clone(),
-            run: Some(format!("{}/{}", job.run_id, job.attempt)),
-            steps,
-            attest: None,
-            workflow_ref: None,
-            job_workflow_ref: None,
-        });
+        let source = VerifiedJob(
+            JobRecord {
+                created,
+                started: 0,
+                status: Some(RecordStatus::Passed),
+                failed: None,
+                actions: BTreeMap::new(),
+                commit: Some(job.sha.clone()),
+                host: BTreeMap::new(),
+                event_path: self.ctx.event_path.clone(),
+                run: Some(format!("{}/{}", job.run_id, job.attempt)),
+                steps,
+                attest: None,
+                workflow_ref: None,
+                job_workflow_ref: None,
+            },
+            leg.restore_safe,
+        );
         let verdict = eval::with_verified_job(&spec, &mut self.ctx, &source);
         if !verdict.skip {
             if verdict.code == Code::Unplannable {
@@ -3058,6 +3061,8 @@ fn execute(o: &Options) -> Result<Plan, String> {
             event: gh.event_id(),
             explain: false,
             prefilter: Prefilter::On,
+            protected_from_git: std::env::var("STOOP_PLAN_PROTECTED_FROM_GIT").as_deref()
+                == Ok("1"),
         };
         let order = if managed.is_some() {
             managed_order(&entries, &history)

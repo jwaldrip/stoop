@@ -247,6 +247,7 @@ impl Fixture {
                 event: None,
                 explain: false,
                 prefilter,
+                protected_from_git: false,
             },
         )
     }

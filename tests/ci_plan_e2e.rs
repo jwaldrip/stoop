@@ -2773,6 +2773,8 @@ jobs:
         fs::write(root.join("input"), "optional").unwrap();
         git(&["commit", "-qam", "look for optional settings"]);
         checkout_sha = git(&["rev-parse", "HEAD"]);
+        // An untracked protected file still requires checkout comparison.
+        fs::write(root.join(".env.zzprivate"), "private fixture").unwrap();
         let mut later = Vec::new();
         for (run_id, job_id) in [("11", 30), ("12", 40)] {
             managed_state.lock().unwrap().scenario = "force-miss".into();
@@ -2813,6 +2815,7 @@ jobs:
                     .unwrap(),
             );
         }
+        fs::remove_file(root.join(".env.zzprivate")).unwrap();
         let mut state = managed_state.lock().unwrap();
         let first = &later[0];
         assert_eq!(first["key"], key);
@@ -3478,7 +3481,7 @@ exec cat "$HOME/$name"
         assert_eq!(remaining.unwrap()["include"], json!(&legs[..1]));
         assert_eq!(
             report["jobs"][0]["legs"][0]["reason"],
-            "unplannable: protected-absence, step 1"
+            "unplannable: protected-fingerprint, step 1"
         );
         assert_eq!(last_reach.borrow().as_ref().unwrap()["service"]["blobs"], 1);
         assert!(managed_state.lock().unwrap().uses.is_empty());
@@ -3521,7 +3524,7 @@ exec cat "$HOME/$name"
         assert_eq!(remaining.unwrap()["include"], json!([legs[0]]));
         assert_eq!(
             cheap["jobs"][0]["legs"][0]["reason"],
-            "unplannable: protected-absence, step 1"
+            "unplannable: protected-fingerprint, step 1"
         );
         assert_eq!(cheap["jobs"][0]["legs"][1]["decision"], "skip");
         assert_eq!(
@@ -3549,7 +3552,7 @@ exec cat "$HOME/$name"
         assert_eq!(remaining.unwrap()["include"], json!([legs[0]]));
         assert_eq!(
             boundary["jobs"][0]["legs"][0]["reason"],
-            "unplannable: protected-absence, step 1"
+            "unplannable: protected-fingerprint, step 1"
         );
         assert_eq!(boundary["jobs"][0]["legs"][1]["decision"], "skip");
         assert_eq!(managed_state.lock().unwrap().uses, expected_uses[1..]);
@@ -3572,7 +3575,7 @@ exec cat "$HOME/$name"
             assert_eq!(pressured["jobs"][0]["legs"][0]["decision"], "run");
             assert_eq!(
                 pressured["jobs"][0]["legs"][0]["reason"],
-                "unplannable: protected-absence, step 1"
+                "unplannable: protected-fingerprint, step 1"
             );
             assert_eq!(pressured["jobs"][0]["legs"][1]["decision"], "skip");
             assert_eq!(
@@ -3662,7 +3665,7 @@ exec cat "$HOME/$name"
         assert_eq!(remaining.unwrap()["include"], json!(legs));
         assert_eq!(
             no_receipt["jobs"][0]["legs"][0]["reason"],
-            "unplannable: protected-absence, step 1"
+            "unplannable: protected-fingerprint, step 1"
         );
         assert_eq!(no_receipt["jobs"][0]["legs"][1]["decision"], "run");
         assert_eq!(

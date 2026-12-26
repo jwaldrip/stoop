@@ -1750,6 +1750,9 @@ pub fn env_str(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
+pub(crate) const RESTORE_UNPLANNABLE: &str =
+    "its outputs are restored on a skip, which a planned job skip cannot do";
+
 /// The proof salt: the exact bytes of `STOOP_ENV_SALT`. A salt that is not UTF-8 still keys every
 /// hash, so it can never fall back to the unsalted hashes a remote would publish. An empty or
 /// blank salt is unset, as before.
@@ -7635,9 +7638,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 other => other,
             };
             if let Some(prepared) = prepared {
-                let reason =
-                    "its outputs are restored on a skip, which a planned job skip cannot do";
-                proof.unplannable.push(reason.to_owned());
+                proof.unplannable.push(RESTORE_UNPLANNABLE.to_owned());
                 let outputs_store = o
                     .resolved_outputs
                     .as_ref()

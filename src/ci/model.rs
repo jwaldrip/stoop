@@ -50,6 +50,8 @@ pub(crate) struct Leg {
     pub max_ages: Vec<Option<u64>>,
     #[serde(skip)]
     pub ignores: Vec<Vec<String>>,
+    #[serde(skip)]
+    pub restore_safe: bool,
 }
 
 pub(crate) fn add_matrix(matrices: &mut BTreeMap<String, Value>, arg: &str) -> Result<(), String> {
@@ -479,8 +481,28 @@ fn leg_model(context: &JobContext<'_>, value: Value) -> Result<Leg, String> {
     let mut max_ages = Vec::new();
     let mut ignores = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut restore_safe = true;
     for step in steps {
+        if step
+            .get("uses")
+            .and_then(Value::as_str)
+            .is_some_and(|uses| {
+                uses.split_once('@').is_none_or(|(name, _)| {
+                    let name = name.to_ascii_lowercase();
+                    !(matches!(
+                        name.as_str(),
+                        "actions/checkout" | "jwaldrip/stoop" | "actions/cache/restore"
+                    ) || name.starts_with("actions/setup-"))
+                })
+            })
+        {
+            // Unknown actions can have post hooks that save workspace paths.
+            restore_safe = false;
+        }
         let Some(body) = step.get("run") else {
+            if !primary.is_empty() {
+                restore_safe = false;
+            }
             continue;
         };
         let shell = default(w, job, step, "shell")
@@ -490,6 +512,9 @@ fn leg_model(context: &JobContext<'_>, value: Value) -> Result<Leg, String> {
         let body = body.as_str().ok_or("invalid run step")?;
         let ordinary = installed.is_some() && !shell.split_ascii_whitespace().any(|s| s == "stoop");
         if ordinary && body != "${{ matrix.leg.run }}" && !body.starts_with("stoop run ") {
+            if !primary.is_empty() {
+                restore_safe = false;
+            }
             continue;
         }
         let body = matrix::render(body, &value)?;
@@ -509,6 +534,9 @@ fn leg_model(context: &JobContext<'_>, value: Value) -> Result<Leg, String> {
         }
         let invocation = if ordinary {
             if !body.starts_with("stoop run ") {
+                if !primary.is_empty() {
+                    restore_safe = false;
+                }
                 continue;
             }
             let Some(parsed) = literal_run(&body) else {
@@ -679,6 +707,7 @@ fn leg_model(context: &JobContext<'_>, value: Value) -> Result<Leg, String> {
         directories,
         max_ages,
         ignores,
+        restore_safe,
     })
 }
 
@@ -1689,6 +1718,7 @@ fn inventory_impl(context: &InventoryContext<'_>) -> Result<Vec<Entry>, String> 
                         directories: Vec::new(),
                         max_ages: Vec::new(),
                         ignores: Vec::new(),
+                        restore_safe: false,
                     },
                 };
                 entry.legs.push(leg);
@@ -1763,6 +1793,64 @@ mod tests {
     }
 
     const TEST: &str = "on: push\njobs:\n  unit:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - name: Run\n        run: cargo test\n";
+
+    #[test]
+    fn restored_outputs_cannot_be_consumed_after_the_last_traced_step() {
+        let source = TEST.replace(
+            "      - name: Run\n        run: cargo test",
+            "      - uses: jwaldrip/stoop@v0\n        with:\n          scope: unit\n      - name: Run\n        run: cargo test\n        shell: stoop sh {0}",
+        );
+        let neutral = BTreeSet::from(["unit".to_owned()]);
+        for (suffix, safe) in [
+            ("", true),
+            ("      - run: cat out/file\n", false),
+            ("      - uses: actions/upload-artifact@v4\n", false),
+            ("      - uses: actions/cache@v4\n", false),
+        ] {
+            let workflow = crate::gha::workflow::parse(
+                ".github/workflows/test.yml",
+                &format!("{source}{suffix}"),
+            )
+            .unwrap();
+            let entries = planning_inventory(
+                &workflow,
+                "planner",
+                &BTreeMap::new(),
+                None,
+                &BTreeMap::new(),
+                &neutral,
+            )
+            .unwrap();
+            let entry = entries.iter().find(|entry| entry.id == "unit").unwrap();
+            assert_eq!(entry.legs[0].restore_safe, safe, "{suffix}");
+        }
+        for (action, safe) in [
+            ("actions/cache@v4", false),
+            ("actions/cache/save@v4", false),
+            ("actions/cache/restore@v4", true),
+            ("actions/setup-node@v4", true),
+            ("swatinem/rust-cache@v2", false),
+            ("example/unknown@v1", false),
+        ] {
+            let text = source.replace(
+                "      - name: Run",
+                &format!("      - uses: {action}\n      - name: Run"),
+            );
+            let workflow =
+                crate::gha::workflow::parse(".github/workflows/test.yml", &text).unwrap();
+            let entries = planning_inventory(
+                &workflow,
+                "planner",
+                &BTreeMap::new(),
+                None,
+                &BTreeMap::new(),
+                &neutral,
+            )
+            .unwrap();
+            let entry = entries.iter().find(|entry| entry.id == "unit").unwrap();
+            assert_eq!(entry.legs[0].restore_safe, safe, "{action}");
+        }
+    }
 
     #[test]
     fn managed_v0_is_eligible_with_or_without_neutral_setup() {
