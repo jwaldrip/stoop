@@ -843,7 +843,9 @@ case "$6" in
   */actions/jobs/1[34][0-9]/logs) [ -z "$STOOP_TEST_MANAGED" ] || exit 97; if [ -f "$HOME/old-gh" ]; then [ -z "$7" ] || exit 2; else [ "$7" = --allow-escape-sequences ] || exit 2; fi; id=${6##*/jobs/}; name=log${id%/*};;
   */actions/runs/3[0-9]/attempts/1/jobs\?*) id=${6##*/runs/}; name=jobs${id%%/*};;
   */actions/runs/3[0-9]) name=run${6##*/};;
+  */actions/runs/11/attempts/1/jobs\?*) if [ -f "$HOME/jobs11-attempt1" ]; then name=jobs11-attempt1; else name=jobs11; fi;;
   */actions/runs/11/attempts/[12]/jobs\?*) name=jobs11;;
+  */actions/runs/10/attempts/1/jobs\?*) if [ -f "$HOME/jobs10-attempt1" ]; then name=jobs10-attempt1; else name=jobs; fi;;
   */actions/runs/10/attempts/[12]/jobs\?*) name=jobs;;
   */actions/workflows/5/runs\?*) name=runs;;
   */actions/workflows/5) name=workflow;;
@@ -2218,6 +2220,124 @@ exec cat "$HOME/$name"
     .unwrap();
     fs::write(root.join("input"), first).unwrap();
     let restored = commit();
+
+    // A failed-jobs rerun must retain the first attempt's outcomes.
+    let mut rerun = newer_run.clone();
+    rerun["head_sha"] = json!(old);
+    rerun["run_attempt"] = json!(2);
+    fs::write(dir.0.join("run11"), rerun.to_string()).unwrap();
+    fs::write(
+        dir.0.join("runs"),
+        json!({"total_count":2,"workflow_runs":[rerun, old_run]}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.0.join("jobs11"),
+        json!({"total_count":1,"jobs":[{
+            "id":22,"run_id":11,"run_attempt":2,"name":"test",
+            "status":"completed","conclusion":"success",
+            "steps":[{"number":3,"name":"Check input","status":"completed","conclusion":"success"}]
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let first_attempt = dir.0.join("jobs11-attempt1");
+    fs::write(
+        &first_attempt,
+        json!({"total_count":1,"jobs":[{
+            "id":21,"run_id":11,"run_attempt":1,"name":"matrix.leg.name",
+            "status":"completed","conclusion":"skipped","steps":[]
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let unexpanded = managed_plan("good", &restored);
+    assert_eq!(unexpanded["skip"], ",test,", "{unexpanded}");
+    assert!(unexpanded["jobs"][0]["legs"][0]["log"]
+        .as_str()
+        .unwrap()
+        .contains("/runs/10/"));
+
+    fs::write(
+        &first_attempt,
+        json!({"total_count":1,"jobs":[{
+            "id":21,"run_id":11,"run_attempt":1,"name":"test",
+            "status":"completed","conclusion":"failure",
+            "steps":[{"number":3,"name":"Check input","status":"completed","conclusion":"failure"}]
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let signature = managed_state.lock().unwrap().envelopes[key]["signature"].clone();
+    let failure = json!({"key":key,"signature":signature});
+    fs::write(
+        dir.0.join("log11"),
+        format!("2026-01-01T00:00:00.000Z stoop: ci-fail-v1 {failure}\n"),
+    )
+    .unwrap();
+    let contradicted = managed_plan("good", &restored);
+    assert_eq!(contradicted["skip"], ",", "{contradicted}");
+    assert_eq!(
+        contradicted["jobs"][0]["legs"][0]["reason"],
+        "pass-contradicted"
+    );
+    fs::remove_file(dir.0.join("log11")).unwrap();
+    let missing_failure = managed_plan("good", &restored);
+    assert_eq!(missing_failure["skip"], ",", "{missing_failure}");
+    assert_eq!(
+        missing_failure["jobs"][0]["legs"][0]["reason"],
+        "later-outcome-unknown"
+    );
+    fs::remove_file(first_attempt).unwrap();
+
+    // A rerun may omit a successful first-attempt job or carry a copy.
+    let mut producer_rerun = old_run.clone();
+    producer_rerun["run_attempt"] = json!(2);
+    fs::write(dir.0.join("run"), producer_rerun.to_string()).unwrap();
+    fs::write(
+        dir.0.join("runs"),
+        json!({"total_count":1,"workflow_runs":[producer_rerun]}).to_string(),
+    )
+    .unwrap();
+    let original_jobs = fs::read(dir.0.join("jobs")).unwrap();
+    fs::write(dir.0.join("jobs10-attempt1"), &original_jobs).unwrap();
+    fs::write(
+        dir.0.join("jobs"),
+        json!({"total_count":1,"jobs":[{
+            "id":24,"run_id":10,"run_attempt":2,"name":"other",
+            "status":"completed","conclusion":"success","steps":[]
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let absent_copy = managed_plan("good", &restored);
+    assert_eq!(absent_copy["skip"], ",test,", "{absent_copy}");
+    fs::write(
+        dir.0.join("jobs"),
+        json!({"total_count":1,"jobs":[{
+            "id":24,"run_id":10,"run_attempt":2,"name":"test",
+            "status":"completed","conclusion":"success",
+            "steps":[{"number":3,"name":"Check input","status":"completed","conclusion":"success"}]
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let copied = managed_plan("good", &restored);
+    assert_eq!(copied["skip"], ",test,", "{copied}");
+    fs::write(
+        dir.0.join("jobs10-attempt1"),
+        json!({"total_count":1,"jobs":[{
+            "id":20,"run_id":10,"run_attempt":1,"name":"matrix.leg.name",
+            "status":"completed","conclusion":"skipped","steps":[]
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let only_second_attempt = managed_plan("good", &restored);
+    assert_eq!(only_second_attempt["skip"], ",", "{only_second_attempt}");
+    fs::remove_file(dir.0.join("jobs10-attempt1")).unwrap();
+    fs::write(dir.0.join("jobs"), original_jobs).unwrap();
+    fs::write(dir.0.join("run"), old_run.to_string()).unwrap();
 
     // A later job can fail for another command. Its passing receipt must
     // still exist at the final read, even if the older producer survives.
