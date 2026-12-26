@@ -949,6 +949,33 @@ fn successful_steps(job: &PastJob, leg: &Leg) -> Option<ParsedLog> {
     })
 }
 
+// A later job that succeeded or was cancelled, with no failed step, reported no
+// verdict that could contradict a pass. Its missing or unreadable evidence
+// cannot veto, and neither can the commands a cancellation never finished.
+// Stoop contests a pass whose inputs fail, and contested passes are refused.
+// A recorded failure, and a readable successful job, are checked as before.
+fn verdict_free(job: &PastJob, keys: &[String], parsed: &Result<ParsedLog, String>) -> bool {
+    job.job_id != 0
+        && (job.job_success || job.job_cancelled)
+        // A job with no reported steps may have run unobserved.
+        && !job.step_conclusions.is_empty()
+        && job
+            .step_conclusions
+            .iter()
+            .all(|(_, conclusion)| !matches!(conclusion.as_str(), "failure" | "timed_out"))
+        && parsed.as_ref().map_or(true, |parsed| {
+            let recorded = || parsed.outcomes.values().flatten();
+            job.job_cancelled
+                && !recorded().any(|outcome| matches!(outcome, LaterOutcome::Failed(_)))
+                && (keys
+                    .iter()
+                    .any(|key| parsed.outcomes.get(key).is_none_or(Vec::is_empty))
+                    || recorded().any(|outcome| {
+                        matches!(outcome, LaterOutcome::Unknown | LaterOutcome::Unbound)
+                    }))
+        })
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 enum LaterVeto {
     #[default]
@@ -2016,6 +2043,9 @@ impl<'s> Sources<'s> {
                 }
                 Err(_) => Err("later-outcome-unknown".to_owned()),
             };
+            if verdict_free(&target.job, &leg.commands, &parsed) {
+                continue;
+            }
             self.observe(&target, parsed, &mut work.walk)?;
         }
         let bound = Self::bound_job(source, &leg.commands, &self.managed_candidates);
@@ -2475,7 +2505,7 @@ impl<'s> Sources<'s> {
                 let bound = Self::bound_job(&older, keys, &self.managed_candidates).into_owned();
                 let parsed = match cache.get(&bound, id, leg.digest.as_deref()) {
                     Ok(receipt) => managed_receipt(&receipt, keys, false)
-                        .map_err(|_| "later-outcome-unknown")?,
+                        .map_err(|_| "later-outcome-unknown".to_owned()),
                     Err(_)
                         if cache.absent(&bound)
                             && !bound.sha.is_empty()
@@ -2483,11 +2513,15 @@ impl<'s> Sources<'s> {
                                 .source_matches(id, &bound, &Gate::Proof)
                                 .unwrap_or(false) =>
                     {
-                        successful_steps(&bound, leg).ok_or("later-outcome-unknown")?
+                        successful_steps(&bound, leg)
+                            .ok_or_else(|| "later-outcome-unknown".to_owned())
                     }
-                    Err(_) => return Err("later-outcome-unknown".into()),
+                    Err(_) => Err("later-outcome-unknown".to_owned()),
                 };
-                let outcomes = replay_outcomes(parsed.outcomes, keys, &indices)?;
+                if verdict_free(&bound, keys, &parsed) {
+                    continue;
+                }
+                let outcomes = replay_outcomes(parsed?.outcomes, keys, &indices)?;
                 replay_later.push((Cow::Owned(bound), outcomes));
             }
         }
@@ -3865,6 +3899,7 @@ jobs:
             elapsed,
             success,
             job_success: success,
+            job_cancelled: false,
             inert: false,
             steps: Vec::new(),
             step_conclusions: Vec::new(),
@@ -4330,6 +4365,7 @@ jobs:
             elapsed: None,
             success: true,
             job_success: true,
+            job_cancelled: false,
             inert: false,
             steps: Vec::new(),
             step_conclusions: Vec::new(),
@@ -4392,6 +4428,7 @@ jobs:
             elapsed: None,
             success: false,
             job_success: false,
+            job_cancelled: false,
             inert: false,
             steps: Vec::new(),
             step_conclusions: Vec::new(),
@@ -4463,6 +4500,7 @@ jobs:
             elapsed: None,
             success: true,
             job_success: true,
+            job_cancelled: false,
             inert: false,
             steps: vec!["test".into()],
             step_conclusions: Vec::new(),
@@ -4518,6 +4556,68 @@ jobs:
     }
 
     #[test]
+    fn only_unfailed_later_jobs_lose_their_veto_without_evidence() {
+        let keys = vec!["sh-one".to_owned()];
+        let mut job = PastJob {
+            run_id: 1,
+            attempt: 1,
+            job_id: 2,
+            sha: "a".repeat(40),
+            pr_head: None,
+            name: "test".into(),
+            url: String::new(),
+            elapsed: None,
+            success: false,
+            job_success: false,
+            job_cancelled: true,
+            inert: false,
+            steps: Vec::new(),
+            step_conclusions: vec![("test".into(), "cancelled".into())],
+        };
+        let log = |outcomes: &[LaterOutcome]| -> Result<ParsedLog, String> {
+            let mut map = BTreeMap::new();
+            if !outcomes.is_empty() {
+                map.insert("sh-one".to_owned(), outcomes.to_vec());
+            }
+            Ok(ParsedLog {
+                outcomes: map,
+                steps: None,
+            })
+        };
+        let unread: Result<ParsedLog, String> = Err("later-outcome-unknown".into());
+        assert!(verdict_free(&job, &keys, &unread));
+        assert!(verdict_free(&job, &keys, &log(&[])));
+        assert!(verdict_free(&job, &keys, &log(&[LaterOutcome::Unknown])));
+        // Readable, complete evidence is still checked; a failure is honoured.
+        assert!(!verdict_free(&job, &keys, &log(&[LaterOutcome::Skipped])));
+        assert!(!verdict_free(
+            &job,
+            &keys,
+            &log(&[LaterOutcome::Failed("x".into())])
+        ));
+        for conclusion in ["failure", "timed_out"] {
+            job.step_conclusions = vec![("test".into(), conclusion.into())];
+            assert!(!verdict_free(&job, &keys, &unread), "{conclusion}");
+        }
+        // A successful job's unreadable receipt is free; its readable unknown is not.
+        job.step_conclusions = vec![("test".into(), "success".into())];
+        (job.job_success, job.job_cancelled) = (true, false);
+        assert!(verdict_free(&job, &keys, &unread));
+        assert!(!verdict_free(&job, &keys, &log(&[LaterOutcome::Unknown])));
+        // A failed job needs evidence even when its listed steps passed.
+        job.job_success = false;
+        assert!(!verdict_free(&job, &keys, &unread));
+        // A cancelled job that reported no steps may have run unobserved.
+        job.job_cancelled = true;
+        job.step_conclusions.clear();
+        assert!(!verdict_free(&job, &keys, &unread));
+        // A rerun barrier row stands for jobs that were not observed.
+        job.step_conclusions = vec![("test".into(), "cancelled".into())];
+        job.job_id = 0;
+        assert!(!verdict_free(&job, &keys, &unread));
+    }
+
+    #[test]
     fn missing_receipt_requires_unique_blocking_step_success() {
         let entries = inventory();
         let leg = &entries[0].legs[0];
@@ -4533,6 +4633,7 @@ jobs:
             elapsed: None,
             success: false,
             job_success: true,
+            job_cancelled: false,
             inert: false,
             steps: Vec::new(),
             step_conclusions: vec![(leg.steps[0].clone(), "success".into())],
@@ -4573,6 +4674,7 @@ jobs:
             elapsed: None,
             success: true,
             job_success: true,
+            job_cancelled: false,
             inert: false,
             steps: Vec::new(),
             step_conclusions: Vec::new(),
@@ -4789,6 +4891,7 @@ jobs:
             elapsed: None,
             success: true,
             job_success: true,
+            job_cancelled: false,
             inert: false,
             steps: vec!["test".into()],
             step_conclusions: Vec::new(),

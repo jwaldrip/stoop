@@ -3775,6 +3775,19 @@ exec cat "$HOME/$name"
                 "{receipt}"
             );
         }
+        // A cancelled job in which no step failed reported no verdict, so its
+        // unreadable receipt cannot veto the older passes.
+        let mut cancelled: Value = serde_json::from_slice(&original12).unwrap();
+        cancelled["jobs"][0]["conclusion"] = json!("cancelled");
+        cancelled["jobs"][0]["steps"][0]["conclusion"] = json!("cancelled");
+        fs::write(&jobs12, cancelled.to_string()).unwrap();
+        managed_state
+            .lock()
+            .unwrap()
+            .receipt_overrides
+            .insert("40".into(), json!({"status":"unreadable"}));
+        let (report, _) = inspect(&legs, &runs, &[&[40], &[30], &[20]]);
+        assert_eq!(report["jobs"][0]["legs"][0]["decision"], "skip");
         managed_state.lock().unwrap().receipt_overrides.remove("40");
         fs::write(&jobs12, &original12).unwrap();
         fs::write(dir.0.join("log40"), &saved_log40).unwrap();

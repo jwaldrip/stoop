@@ -30,6 +30,8 @@ pub(crate) struct PastJob {
     pub success: bool,
     // The job itself concluded success, whether or not this row can source a proof.
     pub job_success: bool,
+    // Concluded cancelled, so a command it did not finish reached no verdict.
+    pub job_cancelled: bool,
     pub inert: bool,
     pub steps: Vec<String>,
     pub step_conclusions: Vec<(String, String)>,
@@ -1168,6 +1170,7 @@ fn recent_with(
                         },
                         success,
                         job_success: status == "completed" && job_conclusion == "success",
+                        job_cancelled: status == "completed" && job_conclusion == "cancelled",
                         inert,
                         steps: step_names,
                         step_conclusions,
@@ -1226,6 +1229,7 @@ fn recent_with(
                                 elapsed: None,
                                 success: false,
                                 job_success: false,
+                                job_cancelled: false,
                                 inert: false,
                                 steps: Vec::new(),
                                 step_conclusions: Vec::new(),
