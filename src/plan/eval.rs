@@ -739,7 +739,16 @@ fn run(spec: &JobSpec, ctx: &mut PlanCtx<'_>, record: &JobRecord, shortcut: bool
     let mut counts = Evidence::new(record);
     let mut notes = Vec::new();
     let before = ctx.tree.blob_reads();
-    let mut result = evaluate(spec, ctx, record, shortcut, &mut counts, &mut notes, false);
+    let mut result = evaluate(
+        spec,
+        ctx,
+        record,
+        shortcut,
+        &mut counts,
+        &mut notes,
+        false,
+        false,
+    );
     counts.blob_reads = ctx.tree.blob_reads() - before;
     if result.skip {
         counts.record_digest = spec
@@ -807,7 +816,92 @@ pub(crate) fn with_verified_job(
         &mut evidence,
         &mut Vec::new(),
         true,
+        job.1,
     )
+}
+
+/// Compare protected inputs without including their paths in planner diagnostics.
+fn compare_protected(
+    tree: &mut VirtualTree<'_>,
+    input: &Input,
+    salt: Option<&[u8]>,
+    step: usize,
+) -> Option<Decision> {
+    let cause = protected_cause(input)?;
+    let refuse = || {
+        decision(
+            Code::Unplannable,
+            format!("step {step}: a protected input needs a checkout comparison"),
+        )
+        .with_cause(cause, step, None)
+    };
+    if !valid_path(&input.path) || input.path == "." || tree.overlay_affects(&input.path) {
+        return Some(refuse());
+    }
+    let changed = |cause| {
+        decision(
+            Code::InputChanged,
+            format!("step {step}: a protected input changed"),
+        )
+        .with_cause(cause, step, None)
+    };
+    if input.id == "n" {
+        return match tree.state(&input.path) {
+            Ok(State::Absent) if tree.absent_from_tree(&input.path) => {
+                let mut path = tree.tree.root().to_path_buf();
+                let mut parts = input.path.split('/').peekable();
+                loop {
+                    let Some(part) = parts.next() else {
+                        break Some(refuse());
+                    };
+                    path.push(part);
+                    match std::fs::symlink_metadata(&path) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => break None,
+                        Ok(meta) if parts.peek().is_some() && meta.is_dir() => {}
+                        _ => break Some(refuse()),
+                    }
+                }
+            }
+            Ok(State::Absent) | Err(_) => Some(refuse()),
+            Ok(_) => Some(changed(Cause::InputAppeared)),
+        };
+    }
+    if !crate::input::protected_id(&input.id) {
+        return Some(refuse());
+    }
+    let Some(Entry::Blob { oid, exec }) = tree.tree.entry(&input.path).cloned() else {
+        return Some(refuse());
+    };
+    if !matches!(
+        tree.state(&input.path),
+        Ok(State::File(Identity::Object(_, _)))
+    ) || !matches!(tree.tree.conversion(&input.path), Ok(None))
+    {
+        return Some(refuse());
+    }
+    let raw = match tree.tree.file_id(&oid, exec) {
+        Ok(raw) => raw,
+        Err(_) => return Some(refuse()),
+    };
+    let Some((kind, hash)) = raw.split_once(':') else {
+        return Some(refuse());
+    };
+    let digest = if let Some(salt) = salt {
+        let key = blake3::derive_key("stoop protected input v1", salt);
+        let mut hasher = blake3::Hasher::new_keyed(&key);
+        hasher
+            .update(input.path.as_bytes())
+            .update(&[0])
+            .update(hash.as_bytes());
+        hasher.finalize().to_hex().to_string()
+    } else {
+        hash.to_owned()
+    };
+    if input.id == format!("p{kind}:{digest}") {
+        None
+    } else {
+        Some(changed(Cause::InputContent))
+    }
 }
 
 fn protected_cause(input: &Input) -> Option<Cause> {
@@ -850,6 +944,7 @@ fn evaluate(
     evidence: &mut Evidence,
     notes: &mut Vec<String>,
     verified_job: bool,
+    restore_safe: bool,
 ) -> Decision {
     if record
         .event_path
@@ -929,6 +1024,7 @@ fn evaluate(
     evidence.steps = steps.len();
     let mut assumed_env = BTreeSet::new();
     let explain = ctx.explain;
+    let protected_salt = ctx.salt.clone();
     let mut tree = VirtualTree {
         tree: ctx.tree,
         overlay: BTreeMap::new(),
@@ -1024,13 +1120,14 @@ fn evaluate(
             };
         }
         for input in &proof.inputs {
-            if let Some(cause) = protected_cause(input) {
-                // Never tag a protected name, even when the caller supplies a salt.
-                stop!(decision(
-                    Code::Unplannable,
-                    format!("step {index}: a protected input needs a checkout comparison"),
-                )
-                .with_cause(cause, *index, None));
+            if protected_cause(input).is_some() {
+                if let Some(result) =
+                    compare_protected(&mut tree, input, protected_salt.as_deref(), *index)
+                {
+                    stop!(result);
+                }
+                evidence.inputs += 1;
+                continue;
             }
             if input.path.contains('\u{fffd}')
                 || input.path.chars().any(char::is_control)
@@ -1212,7 +1309,7 @@ fn evaluate(
                 assumed_env.insert(name.clone());
             }
         }
-        if proof.restore.is_some() {
+        if !restore_safe && proof.restore.is_some() {
             stop!(decision(
                 Code::Unplannable,
                 format!("step {index}: its outputs are restored on a skip, which a planned job skip cannot do")
@@ -1226,11 +1323,10 @@ fn evaluate(
                 format!("step {index}: {}", crate::log::LOG_UNPLANNABLE)
             ));
         }
-        if let Some(reason) = proof
-            .unplannable
-            .iter()
-            .find(|reason| !verified_job || reason.as_str() != crate::log::LOG_UNPLANNABLE)
-        {
+        if let Some(reason) = proof.unplannable.iter().find(|reason| {
+            (!verified_job || reason.as_str() != crate::log::LOG_UNPLANNABLE)
+                && (!restore_safe || reason.as_str() != crate::run::RESTORE_UNPLANNABLE)
+        }) {
             stop!(decision(
                 Code::Unplannable,
                 format!("step {index}: {reason}")
@@ -2111,35 +2207,149 @@ mod tests {
 
     #[test]
     fn a_git_tree_alone_cannot_prove_checkout_specific_protected_inputs() {
-        for (id, cause, label) in [
-            ("n".to_owned(), Cause::ProtectedAbsence, "protected-absence"),
-            (
-                format!("pf:{}", "1".repeat(64)),
-                Cause::ProtectedFingerprint,
-                "protected-fingerprint",
-            ),
-            (
-                format!("px:{}", "2".repeat(64)),
-                Cause::ProtectedFingerprint,
-                "protected-fingerprint",
-            ),
-        ] {
-            let mut f = Fixture::new();
-            let p = proof(vec![input(".env.local", &id)]);
-            let pre = needs_checkout(&p, 1).unwrap();
-            f.install(vec![p]);
-            let result = f.decide(BTreeMap::new());
-            assert_eq!(result.code, Code::Unplannable);
-            assert_cause(&result, cause, 1, None);
-            let expected = format!("unplannable: {label}, step 1");
-            assert_eq!(result.safe_reason(None), expected);
-            assert_eq!(result.safe_reason(Some(b"salt")), expected);
-            assert_eq!(pre.code, result.code);
-            assert_eq!(pre.cause, result.cause);
-            assert_eq!(pre.safe_reason(None), expected);
-            assert_eq!(pre.safe_reason(Some(b"salt")), expected);
-        }
-        assert!(needs_checkout(&proof(vec![input("dir/a", &file_id(b"tracked"))]), 1).is_none());
+        let mut f = Fixture::new();
+        let path = ".env.local";
+        fs::write(f.root.join(path), b"tracked").unwrap();
+        git(&f.root, &["add", "-f", path]);
+        git(
+            &f.root,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "add",
+            ],
+        );
+        f.tree = GitTree::load(&f.root, "HEAD").unwrap();
+        let id = format!("p{}", file_id(b"tracked"));
+        f.install(vec![proof(vec![input(path, &id)])]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+
+        fs::write(f.root.join(path), b"changed").unwrap();
+        git(&f.root, &["add", "-f", path]);
+        git(
+            &f.root,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "change",
+            ],
+        );
+        f.tree = GitTree::load(&f.root, "HEAD").unwrap();
+        let result = f.decide(BTreeMap::new());
+        assert_eq!(result.code, Code::InputChanged);
+        assert_cause(&result, Cause::InputContent, 1, None);
+        assert!(!result.detail.contains(path));
+    }
+
+    #[test]
+    fn protected_absence_and_untracked_file_stay_sound() {
+        let mut f = Fixture::new();
+        let path = ".env.local";
+        f.install(vec![proof(vec![input(path, "n")])]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        fs::write(f.root.join(path), b"present").unwrap();
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Unplannable);
+        git(&f.root, &["add", "-f", path]);
+        git(
+            &f.root,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "add",
+            ],
+        );
+        f.tree = GitTree::load(&f.root, "HEAD").unwrap();
+        let result = f.decide(BTreeMap::new());
+        assert_eq!(result.code, Code::InputChanged);
+        assert_cause(&result, Cause::InputAppeared, 1, None);
+
+        let mut g = Fixture::new();
+        fs::write(g.root.join(path), b"present").unwrap();
+        g.install(vec![proof(vec![input(
+            path,
+            &format!("p{}", file_id(b"present")),
+        )])]);
+        let result = g.decide(BTreeMap::new());
+        assert_eq!(result.code, Code::Unplannable);
+        assert!(!result.detail.contains(path));
+    }
+
+    #[test]
+    fn protected_file_checks_execute_bit_and_salt() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut f = Fixture::new();
+        let path = ".env.local";
+        fs::write(f.root.join(path), b"tracked").unwrap();
+        fs::set_permissions(f.root.join(path), fs::Permissions::from_mode(0o755)).unwrap();
+        git(&f.root, &["add", "-f", path]);
+        git(
+            &f.root,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "add",
+            ],
+        );
+        f.tree = GitTree::load(&f.root, "HEAD").unwrap();
+        let hash = blake3::hash(b"tracked").to_hex().to_string();
+        let id = format!("px:{hash}");
+        f.install(vec![proof(vec![input(path, &id)])]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+
+        fs::set_permissions(f.root.join(path), fs::Permissions::from_mode(0o644)).unwrap();
+        git(&f.root, &["add", "-f", path]);
+        git(
+            &f.root,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "mode",
+            ],
+        );
+        f.tree = GitTree::load(&f.root, "HEAD").unwrap();
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::InputChanged);
+
+        let key = blake3::derive_key("stoop protected input v1", b"secret");
+        let mut hasher = blake3::Hasher::new_keyed(&key);
+        hasher
+            .update(path.as_bytes())
+            .update(&[0])
+            .update(hash.as_bytes());
+        let salted = format!("pf:{}", hasher.finalize().to_hex());
+        let mut tree = VirtualTree {
+            tree: &mut f.tree,
+            overlay: BTreeMap::new(),
+            erased: BTreeSet::new(),
+            ignore: None,
+        };
+        assert_eq!(
+            compare_protected(&mut tree, &input(path, &salted), None, 1)
+                .unwrap()
+                .code,
+            Code::InputChanged
+        );
+        assert!(compare_protected(&mut tree, &input(path, &salted), Some(b"secret"), 1).is_none());
     }
 
     #[test]
@@ -3527,6 +3737,56 @@ mod tests {
             .detail
             .contains("its outputs are restored on a skip, which a planned job skip cannot do"));
     }
+    #[test]
+    fn verified_job_restore_only_skips_when_no_later_consumer() {
+        let mut f = Fixture::new();
+        let mut p = proof(vec![]);
+        p.restore = Some(crate::outputs::Restore {
+            v: 1,
+            roots: vec!["out".into()],
+            manifest: format!("m-{}", "a".repeat(64)),
+            entries: 1,
+            bytes: 0,
+            mac: None,
+            content: None,
+            derived: false,
+        });
+        p.unplannable.push(crate::run::RESTORE_UNPLANNABLE.into());
+        f.install(vec![p]);
+        let record = f.jobs.load("job-test").remove(0);
+        for (safe, code) in [(true, Code::Proved), (false, Code::Unplannable)] {
+            let mut ctx = PlanCtx {
+                tree: &mut f.tree,
+                proofs: &f.proofs,
+                jobs: &f.jobs,
+                check: &Accept,
+                now: 100,
+                max_age: 50,
+                github_vars: BTreeMap::new(),
+                salt: None,
+                event_path: None,
+                event: None,
+                explain: false,
+                prefilter: Prefilter::On,
+            };
+            let mut evidence = Evidence::new(&record);
+            assert_eq!(
+                evaluate(
+                    &f.spec,
+                    &mut ctx,
+                    &record,
+                    true,
+                    &mut evidence,
+                    &mut Vec::new(),
+                    true,
+                    safe
+                )
+                .code,
+                code
+            );
+        }
+    }
+
     #[test]
     fn mutant_planner_ignores_the_log_field_without_reason() {
         let log = |object: Option<String>| crate::log::LogRef {
