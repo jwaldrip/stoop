@@ -949,20 +949,22 @@ fn successful_steps(job: &PastJob, leg: &Leg) -> Option<ParsedLog> {
     })
 }
 
-// A later job with no failed step reported no verdict that could contradict a
-// pass: its cancelled commands never finished, and its successful ones agree.
+// A later job that succeeded or was cancelled, with no failed step, reported no
+// verdict that could contradict a pass. Its missing or unreadable evidence
+// cannot veto, and neither can the commands a cancellation never finished.
 // Stoop contests a pass whose inputs fail, and contested passes are refused.
-// So evidence missing for such a job, such as an unreadable receipt or a
-// cancelled run, cannot veto. A recorded failure is still honoured.
+// A recorded failure, and a readable successful job, are checked as before.
 fn verdict_free(job: &PastJob, keys: &[String], parsed: &Result<ParsedLog, String>) -> bool {
     job.job_id != 0
+        && (job.job_success || job.job_cancelled)
         && job
             .step_conclusions
             .iter()
             .all(|(_, conclusion)| !matches!(conclusion.as_str(), "failure" | "timed_out"))
         && parsed.as_ref().map_or(true, |parsed| {
             let recorded = || parsed.outcomes.values().flatten();
-            !recorded().any(|outcome| matches!(outcome, LaterOutcome::Failed(_)))
+            job.job_cancelled
+                && !recorded().any(|outcome| matches!(outcome, LaterOutcome::Failed(_)))
                 && (keys
                     .iter()
                     .any(|key| parsed.outcomes.get(key).is_none_or(Vec::is_empty))
@@ -3895,6 +3897,7 @@ jobs:
             elapsed,
             success,
             job_success: success,
+            job_cancelled: false,
             inert: false,
             steps: Vec::new(),
             step_conclusions: Vec::new(),
@@ -4360,6 +4363,7 @@ jobs:
             elapsed: None,
             success: true,
             job_success: true,
+            job_cancelled: false,
             inert: false,
             steps: Vec::new(),
             step_conclusions: Vec::new(),
@@ -4422,6 +4426,7 @@ jobs:
             elapsed: None,
             success: false,
             job_success: false,
+            job_cancelled: false,
             inert: false,
             steps: Vec::new(),
             step_conclusions: Vec::new(),
@@ -4493,6 +4498,7 @@ jobs:
             elapsed: None,
             success: true,
             job_success: true,
+            job_cancelled: false,
             inert: false,
             steps: vec!["test".into()],
             step_conclusions: Vec::new(),
@@ -4548,7 +4554,7 @@ jobs:
     }
 
     #[test]
-    fn a_job_with_no_failed_step_cannot_veto_without_evidence() {
+    fn only_unfailed_later_jobs_lose_their_veto_without_evidence() {
         let keys = vec!["sh-one".to_owned()];
         let mut job = PastJob {
             run_id: 1,
@@ -4561,6 +4567,7 @@ jobs:
             elapsed: None,
             success: false,
             job_success: false,
+            job_cancelled: true,
             inert: false,
             steps: Vec::new(),
             step_conclusions: vec![("test".into(), "cancelled".into())],
@@ -4590,7 +4597,16 @@ jobs:
             job.step_conclusions = vec![("test".into(), conclusion.into())];
             assert!(!verdict_free(&job, &keys, &unread), "{conclusion}");
         }
+        // A successful job's unreadable receipt is free; its readable unknown is not.
+        job.step_conclusions = vec![("test".into(), "success".into())];
+        (job.job_success, job.job_cancelled) = (true, false);
+        assert!(verdict_free(&job, &keys, &unread));
+        assert!(!verdict_free(&job, &keys, &log(&[LaterOutcome::Unknown])));
+        // A failed job needs evidence even when its listed steps passed.
+        job.job_success = false;
+        assert!(!verdict_free(&job, &keys, &unread));
         // A rerun barrier row stands for jobs that were not observed.
+        job.job_cancelled = true;
         job.step_conclusions.clear();
         job.job_id = 0;
         assert!(!verdict_free(&job, &keys, &unread));
@@ -4612,6 +4628,7 @@ jobs:
             elapsed: None,
             success: false,
             job_success: true,
+            job_cancelled: false,
             inert: false,
             steps: Vec::new(),
             step_conclusions: vec![(leg.steps[0].clone(), "success".into())],
@@ -4652,6 +4669,7 @@ jobs:
             elapsed: None,
             success: true,
             job_success: true,
+            job_cancelled: false,
             inert: false,
             steps: Vec::new(),
             step_conclusions: Vec::new(),
@@ -4868,6 +4886,7 @@ jobs:
             elapsed: None,
             success: true,
             job_success: true,
+            job_cancelled: false,
             inert: false,
             steps: vec!["test".into()],
             step_conclusions: Vec::new(),

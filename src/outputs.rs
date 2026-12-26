@@ -3244,8 +3244,8 @@ mod unix {
             };
             let value = ManifestSeed(budget)
                 .deserialize(&mut decoder)
-                .map_err(&classify)?;
-            decoder.end().map_err(&classify)?;
+                .map_err(classify)?;
+            decoder.end().map_err(classify)?;
             value
         };
         budget.retain(0).map_err(|_| damaged())?;
