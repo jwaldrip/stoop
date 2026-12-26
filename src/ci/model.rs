@@ -518,6 +518,9 @@ fn leg_model(context: &JobContext<'_>, value: Value) -> Result<Leg, String> {
         }
         let invocation = if ordinary {
             if !body.starts_with("stoop run ") {
+                if !primary.is_empty() {
+                    restore_safe = false;
+                }
                 continue;
             }
             let Some(parsed) = literal_run(&body) else {
