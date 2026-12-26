@@ -1273,7 +1273,9 @@ enum EvidenceKind {
 
 fn replay_original_run(origin: &crate::pass::Origin) -> Option<u64> {
     let run = origin.run_id.parse::<u64>().ok()?;
-    (run != 0 && run.to_string() == origin.run_id && origin.run_attempt == 1).then_some(run)
+    // A pass recorded by a rerun attempt is as good as any other; the interval back to it still judges every
+    // later attempt. Refusing it would leave that command running until its inputs change.
+    (run != 0 && run.to_string() == origin.run_id && origin.run_attempt != 0).then_some(run)
 }
 
 fn matching_evidence<'a>(
@@ -4786,13 +4788,13 @@ jobs:
     }
 
     #[test]
-    fn replay_original_recording_must_be_from_first_attempt() {
+    fn replay_original_recording_needs_a_real_run_and_attempt() {
         let origin = |run: &str, attempt| crate::pass::Origin {
             run_id: run.into(),
             run_attempt: attempt,
         };
         assert_eq!(replay_original_run(&origin("10", 1)), Some(10));
-        assert_eq!(replay_original_run(&origin("10", 2)), None);
+        assert_eq!(replay_original_run(&origin("10", 2)), Some(10));
         assert_eq!(replay_original_run(&origin("10", 0)), None);
         assert_eq!(replay_original_run(&origin("0", 1)), None);
         assert_eq!(replay_original_run(&origin("010", 1)), None);

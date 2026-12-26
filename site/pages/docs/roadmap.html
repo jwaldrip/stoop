@@ -16,7 +16,10 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.22.6</h2>
+<h2 id="shipped">Released in 0.22.7</h2>
+<p>The CI planner uses passes that a re-run recorded. Before, a command recorded on a second attempt kept starting a runner until its inputs changed.</p>
+
+<h2 id="release-0-22-6">Released in 0.22.6</h2>
 <p>Re-running a job no longer stops the CI planner from leaving work out. It now reads every attempt of a rerun and keeps running only what an attempt could have failed. Before, one rerun could keep every check running until it aged out of the planner's history.</p>
 
 <h2 id="release-0-22-5">Released in 0.22.5</h2>
