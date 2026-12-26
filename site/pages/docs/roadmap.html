@@ -16,7 +16,10 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.22.5</h2>
+<h2 id="shipped">Released in 0.22.6</h2>
+<p>Re-running a job no longer stops the CI planner from leaving work out. It now reads every attempt of a rerun and keeps running only what an attempt could have failed. Before, one rerun could keep every check running until it aged out of the planner's history.</p>
+
+<h2 id="release-0-22-5">Released in 0.22.5</h2>
 <p>The CI planner leaves out more work. A job whose commands restore build outputs can now be left out when nothing after those commands could read them. Jobs that save an Actions cache still run.</p>
 <p>A repository whose job setup writes no protected files, such as <code>.env</code> or keys, into the workspace can set <code>STOOP_PLAN_PROTECTED_FROM_GIT=1</code> on its plan job, or the <code>plan-protected-from-git</code> action input. The planner then verifies protected files from git instead of starting a runner to check them. Without it, nothing changes.</p>
 
