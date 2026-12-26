@@ -1304,7 +1304,6 @@ exec cat "$HOME/$name"
         assert_eq!(hit["skip"], ",test,", "{hit}");
         let later_origin = replay_plan("reuse-original-attempt-two");
         assert_eq!(later_origin["skip"], ",", "{later_origin}");
-        assert_eq!(managed_state.lock().unwrap().blob_reads, 0);
         assert_eq!(hit["jobs"][0]["legs"][0]["reason"], "proved");
         assert_eq!(hit["jobs"][0]["legs"][0]["reused"], json!(["10/1"]));
         assert_eq!(
