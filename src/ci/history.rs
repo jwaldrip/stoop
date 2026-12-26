@@ -1037,6 +1037,7 @@ fn recent_with(
                     break 'pages;
                 }
             }
+            let mut cancelled = conclusion == "cancelled";
             let mut ids = HashSet::new();
             let first_row = out.len();
             let mut fetched = 0usize;
@@ -1126,6 +1127,7 @@ fn recent_with(
                             let status = text(job, "status")?;
                             let job_conclusion =
                                 job.get("conclusion").and_then(Value::as_str).unwrap_or("");
+                            cancelled |= job_conclusion == "cancelled";
                             // Skipped matrices can share an unevaluated name. Their IDs still
                             // count for pagination, but none can supply execution evidence.
                             if status == "completed" && job_conclusion == "skipped" {
@@ -1293,6 +1295,10 @@ fn recent_with(
                             step_conclusions: Vec::new(),
                         });
                     }
+                }
+                if cancelled {
+                    cancelled_rerun = true;
+                    continue;
                 }
             }
             if attempt > 1 && scope.planned.is_none() {
@@ -2944,7 +2950,7 @@ mod tests {
             let eligible = BTreeSet::from(["test (linux)"]);
             let budget = Budget::with_cap(true, 400);
             let scoped = run_scoped(&omitted, 100_000, &budget, Some(&eligible)).unwrap();
-            assert_eq!(scoped.len(), 3);
+            assert_eq!(scoped.len(), 2);
             assert!(scoped.iter().any(|row| row.name == "other" && row.success));
             assert!(scoped.iter().any(|row| row.name == "test (linux)"
                 && row.run_id == 11
