@@ -16,7 +16,11 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.22.4</h2>
+<h2 id="shipped">Released in 0.22.5</h2>
+<p>The CI planner leaves out more work. A job whose commands restore build outputs can now be left out when nothing after those commands could read them. Jobs that save an Actions cache still run.</p>
+<p>A repository whose job setup writes no protected files, such as <code>.env</code> or keys, into the workspace can set <code>STOOP_PLAN_PROTECTED_FROM_GIT=1</code> on its plan job, or the <code>plan-protected-from-git</code> action input. The planner then verifies protected files from git instead of starting a runner to check them. Without it, nothing changes.</p>
+
+<h2 id="release-0-22-4">Released in 0.22.4</h2>
 <p>A runner queue priority such as <code>;job.priority=3</code> no longer changes a matrix leg's identity. A workflow can queue some runs ahead of others and still match the passes earlier runs recorded.</p>
 
 <h2 id="release-0-22-3">Released in 0.22.3</h2>
