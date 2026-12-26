@@ -1317,6 +1317,60 @@ exec cat "$HOME/$name"
             .flatten()
             .any(|id| id["job_id"] == "21"));
 
+        // A replay reaches its original pass through all attempts of a rerun.
+        let mut intervening = replay_run.clone();
+        intervening["id"] = json!(11);
+        intervening["run_attempt"] = json!(2);
+        fs::write(dir.0.join("run11"), intervening.to_string()).unwrap();
+        fs::write(
+            dir.0.join("runs"),
+            json!({"total_count":2,"workflow_runs":[replay_run, intervening]}).to_string(),
+        )
+        .unwrap();
+        fs::write(dir.0.join("jobs11"), json!({"total_count":1,"jobs":[{
+            "id":24,"run_id":11,"run_attempt":2,"name":"test",
+            "status":"completed","conclusion":"success",
+            "steps":[{"number":3,"name":"Check input","status":"completed","conclusion":"success"}]
+        }]}).to_string()).unwrap();
+        fs::write(
+            dir.0.join("jobs11-attempt1"),
+            json!({"total_count":1,"jobs":[{
+                "id":23,"run_id":11,"run_attempt":1,"name":"matrix.leg.name",
+                "status":"completed","conclusion":"skipped","steps":[]
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        let clean_rerun = replay_plan("batch");
+        assert_eq!(clean_rerun["skip"], ",test,", "{clean_rerun}");
+        fs::write(dir.0.join("jobs11-attempt1"), json!({"total_count":1,"jobs":[{
+            "id":23,"run_id":11,"run_attempt":1,"name":"test",
+            "status":"completed","conclusion":"failure",
+            "steps":[{"number":3,"name":"Check input","status":"completed","conclusion":"failure"}]
+        }]}).to_string()).unwrap();
+        let signature = managed_state.lock().unwrap().envelopes[key]["signature"].clone();
+        let failure = json!({"key":key,"signature":signature});
+        fs::write(
+            dir.0.join("log23"),
+            format!("2026-01-01T00:00:00.000Z stoop: ci-fail-v1 {failure}\n"),
+        )
+        .unwrap();
+        let failed_rerun = replay_plan("batch");
+        assert_eq!(failed_rerun["skip"], ",", "{failed_rerun}");
+        assert_eq!(
+            failed_rerun["jobs"][0]["legs"][0]["reason"],
+            "pass-contradicted"
+        );
+        fs::remove_file(dir.0.join("jobs11-attempt1")).unwrap();
+        fs::remove_file(dir.0.join("jobs11")).unwrap();
+        fs::remove_file(dir.0.join("run11")).unwrap();
+        fs::remove_file(dir.0.join("log23")).unwrap();
+        fs::write(
+            dir.0.join("runs"),
+            json!({"total_count":1,"workflow_runs":[replay_run]}).to_string(),
+        )
+        .unwrap();
+
         // This pass was actually recorded by the planning run, not merely
         // relabeled as one. The replay witness must not launder it.
         let previous_producer = {
