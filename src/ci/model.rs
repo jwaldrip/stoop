@@ -115,7 +115,22 @@ fn digest(prefix: &str, domain: &[u8], bytes: &[u8]) -> String {
 
 pub(crate) fn leg_digest(value: &Value) -> String {
     // serde_json's default map representation sorts keys recursively.
+    // Queue priority never changes the machine, so it never changes the leg.
+    let value = unprioritized_value(value);
     digest("l-", b"stoop-ci-leg-v1\0", value.to_string().as_bytes())
+}
+
+fn unprioritized_value(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(crate::report::price::unprioritized(text).to_owned()),
+        Value::Array(items) => Value::Array(items.iter().map(unprioritized_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, item)| (key.clone(), unprioritized_value(item)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 pub(crate) fn universe_digest(legs: &[String]) -> String {
@@ -2575,6 +2590,11 @@ jobs:
             leg_digest(&json!({"a":{"a":3,"z":2},"z":1}))
         );
         assert_ne!(leg_digest(&json!({"x":1})), leg_digest(&json!({"x":2})));
+        // A merge group that queues its legs first runs the same legs.
+        assert_eq!(
+            leg_digest(&json!({"leg":{"runner":["pool;job.priority=3", "feature"]}})),
+            leg_digest(&json!({"leg":{"runner":["pool", "feature"]}}))
+        );
         let mut runners = BTreeMap::new();
         assert!(add_runner(&mut runners, "pool.x=linux/aarch64").is_ok());
         assert!(add_runner(&mut runners, "pool.x=linux/aarch64").is_err());
