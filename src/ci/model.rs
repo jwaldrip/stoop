@@ -483,6 +483,22 @@ fn leg_model(context: &JobContext<'_>, value: Value) -> Result<Leg, String> {
     let mut seen = BTreeSet::new();
     let mut restore_safe = true;
     for step in steps {
+        if step
+            .get("uses")
+            .and_then(Value::as_str)
+            .is_some_and(|uses| {
+                uses.split_once('@').is_none_or(|(name, _)| {
+                    let name = name.to_ascii_lowercase();
+                    !(matches!(
+                        name.as_str(),
+                        "actions/checkout" | "jwaldrip/stoop" | "actions/cache/restore"
+                    ) || name.starts_with("actions/setup-"))
+                })
+            })
+        {
+            // Unknown actions can have post hooks that save workspace paths.
+            restore_safe = false;
+        }
         let Some(body) = step.get("run") else {
             if !primary.is_empty() {
                 restore_safe = false;
@@ -1807,6 +1823,32 @@ mod tests {
             .unwrap();
             let entry = entries.iter().find(|entry| entry.id == "unit").unwrap();
             assert_eq!(entry.legs[0].restore_safe, safe, "{suffix}");
+        }
+        for (action, safe) in [
+            ("actions/cache@v4", false),
+            ("actions/cache/save@v4", false),
+            ("actions/cache/restore@v4", true),
+            ("actions/setup-node@v4", true),
+            ("swatinem/rust-cache@v2", false),
+            ("example/unknown@v1", false),
+        ] {
+            let text = source.replace(
+                "      - name: Run",
+                &format!("      - uses: {action}\n      - name: Run"),
+            );
+            let workflow =
+                crate::gha::workflow::parse(".github/workflows/test.yml", &text).unwrap();
+            let entries = planning_inventory(
+                &workflow,
+                "planner",
+                &BTreeMap::new(),
+                None,
+                &BTreeMap::new(),
+                &neutral,
+            )
+            .unwrap();
+            let entry = entries.iter().find(|entry| entry.id == "unit").unwrap();
+            assert_eq!(entry.legs[0].restore_safe, safe, "{action}");
         }
     }
 

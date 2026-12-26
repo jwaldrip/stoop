@@ -48,6 +48,7 @@ pub struct PlanCtx<'a> {
     pub explain: bool,
     /// Whether recorded git blob ids may decide content comparisons.
     pub prefilter: Prefilter,
+    pub protected_from_git: bool,
 }
 
 fn decision(code: Code, detail: String) -> Decision {
@@ -824,6 +825,8 @@ fn compare_protected(
     input: &Input,
     salt: Option<&[u8]>,
     step: usize,
+    enabled: bool,
+    windows: bool,
 ) -> Option<Decision> {
     let cause = protected_cause(input)?;
     let refuse = || {
@@ -833,7 +836,15 @@ fn compare_protected(
         )
         .with_cause(cause, step, None)
     };
-    if !valid_path(&input.path) || input.path == "." || tree.overlay_affects(&input.path) {
+    if !enabled
+        || !valid_path(&input.path)
+        || input.path == "."
+        || tree.overlay_affects(&input.path)
+        || input
+            .path
+            .match_indices('/')
+            .any(|(i, _)| matches!(tree.tree.entry(&input.path[..i]), Some(Entry::Gitlink)))
+    {
         return Some(refuse());
     }
     let changed = |cause| {
@@ -864,7 +875,7 @@ fn compare_protected(
             Ok(_) => Some(changed(Cause::InputAppeared)),
         };
     }
-    if !crate::input::protected_id(&input.id) {
+    if windows || !crate::input::protected_id(&input.id) {
         return Some(refuse());
     }
     let Some(Entry::Blob { oid, exec }) = tree.tree.entry(&input.path).cloned() else {
@@ -1022,6 +1033,7 @@ fn evaluate(
     let mut assumed_env = BTreeSet::new();
     let explain = ctx.explain;
     let protected_salt = ctx.salt.clone();
+    let protected_from_git = ctx.protected_from_git;
     let mut tree = VirtualTree {
         tree: ctx.tree,
         overlay: BTreeMap::new(),
@@ -1118,9 +1130,17 @@ fn evaluate(
         }
         for input in &proof.inputs {
             if protected_cause(input).is_some() {
-                if let Some(result) =
-                    compare_protected(&mut tree, input, protected_salt.as_deref(), *index)
-                {
+                if let Some(result) = compare_protected(
+                    &mut tree,
+                    input,
+                    protected_salt.as_deref(),
+                    *index,
+                    protected_from_git,
+                    proof
+                        .provenance
+                        .as_ref()
+                        .is_none_or(|p| p.os.eq_ignore_ascii_case("windows")),
+                ) {
                     stop!(result);
                 }
                 evidence.inputs += 1;
@@ -1741,6 +1761,9 @@ mod tests {
                 .unwrap();
         }
         fn decide(&mut self, vars: BTreeMap<String, String>) -> Decision {
+            self.decide_protected(vars, false)
+        }
+        fn decide_protected(&mut self, vars: BTreeMap<String, String>, enabled: bool) -> Decision {
             decide(
                 &self.spec,
                 &mut PlanCtx {
@@ -1756,6 +1779,7 @@ mod tests {
                     event: None,
                     explain: false,
                     prefilter: Prefilter::On,
+                    protected_from_git: enabled,
                 },
             )
         }
@@ -2223,7 +2247,8 @@ mod tests {
         f.tree = GitTree::load(&f.root, "HEAD").unwrap();
         let id = format!("p{}", file_id(b"tracked"));
         f.install(vec![proof(vec![input(path, &id)])]);
-        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Unplannable);
+        assert_eq!(f.decide_protected(BTreeMap::new(), true).code, Code::Proved);
 
         fs::write(f.root.join(path), b"changed").unwrap();
         git(&f.root, &["add", "-f", path]);
@@ -2240,7 +2265,7 @@ mod tests {
             ],
         );
         f.tree = GitTree::load(&f.root, "HEAD").unwrap();
-        let result = f.decide(BTreeMap::new());
+        let result = f.decide_protected(BTreeMap::new(), true);
         assert_eq!(result.code, Code::InputChanged);
         assert_cause(&result, Cause::InputContent, 1, None);
         assert!(!result.detail.contains(path));
@@ -2251,9 +2276,13 @@ mod tests {
         let mut f = Fixture::new();
         let path = ".env.local";
         f.install(vec![proof(vec![input(path, "n")])]);
-        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
-        fs::write(f.root.join(path), b"present").unwrap();
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Unplannable);
+        assert_eq!(f.decide_protected(BTreeMap::new(), true).code, Code::Proved);
+        fs::write(f.root.join(path), b"present").unwrap();
+        assert_eq!(
+            f.decide_protected(BTreeMap::new(), true).code,
+            Code::Unplannable
+        );
         git(&f.root, &["add", "-f", path]);
         git(
             &f.root,
@@ -2268,7 +2297,7 @@ mod tests {
             ],
         );
         f.tree = GitTree::load(&f.root, "HEAD").unwrap();
-        let result = f.decide(BTreeMap::new());
+        let result = f.decide_protected(BTreeMap::new(), true);
         assert_eq!(result.code, Code::InputChanged);
         assert_cause(&result, Cause::InputAppeared, 1, None);
 
@@ -2308,7 +2337,7 @@ mod tests {
         let hash = blake3::hash(b"tracked").to_hex().to_string();
         let id = format!("px:{hash}");
         f.install(vec![proof(vec![input(path, &id)])]);
-        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        assert_eq!(f.decide_protected(BTreeMap::new(), true).code, Code::Proved);
 
         fs::set_permissions(f.root.join(path), fs::Permissions::from_mode(0o644)).unwrap();
         git(&f.root, &["add", "-f", path]);
@@ -2325,7 +2354,10 @@ mod tests {
             ],
         );
         f.tree = GitTree::load(&f.root, "HEAD").unwrap();
-        assert_eq!(f.decide(BTreeMap::new()).code, Code::InputChanged);
+        assert_eq!(
+            f.decide_protected(BTreeMap::new(), true).code,
+            Code::InputChanged
+        );
 
         let key = blake3::derive_key("stoop protected input v1", b"secret");
         let mut hasher = blake3::Hasher::new_keyed(&key);
@@ -2341,12 +2373,74 @@ mod tests {
             ignore: None,
         };
         assert_eq!(
-            compare_protected(&mut tree, &input(path, &salted), None, 1)
+            compare_protected(&mut tree, &input(path, &salted), None, 1, true, false)
                 .unwrap()
                 .code,
             Code::InputChanged
         );
-        assert!(compare_protected(&mut tree, &input(path, &salted), Some(b"secret"), 1).is_none());
+        assert!(compare_protected(
+            &mut tree,
+            &input(path, &salted),
+            Some(b"secret"),
+            1,
+            true,
+            false
+        )
+        .is_none());
+        assert_eq!(
+            compare_protected(
+                &mut tree,
+                &input(path, &salted),
+                Some(b"secret"),
+                1,
+                true,
+                true
+            )
+            .unwrap()
+            .code,
+            Code::Unplannable
+        );
+    }
+
+    #[test]
+    fn protected_absence_under_gitlink_stays_unplannable() {
+        let mut f = Fixture::new();
+        let sha = Command::new("git")
+            .current_dir(&f.root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(sha.status.success());
+        let sha = String::from_utf8(sha.stdout).unwrap();
+        git(
+            &f.root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000",
+                sha.trim(),
+                "nested",
+            ],
+        );
+        git(
+            &f.root,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "gitlink",
+            ],
+        );
+        f.tree = GitTree::load(&f.root, "HEAD").unwrap();
+        f.install(vec![proof(vec![input("nested/.env.local", "n")])]);
+        assert_eq!(
+            f.decide_protected(BTreeMap::new(), true).code,
+            Code::Unplannable
+        );
     }
 
     #[test]
@@ -3113,6 +3207,7 @@ mod tests {
                 event: Some(file_id(b"new")),
                 explain: false,
                 prefilter: Prefilter::On,
+                protected_from_git: false,
                 check: &Accept,
                 salt: None,
                 event_path: None,
@@ -3252,6 +3347,7 @@ mod tests {
                 event: Some(file_id(b"event")),
                 explain: false,
                 prefilter: Prefilter::On,
+                protected_from_git: false,
                 check: &Accept,
                 salt: None,
                 event_path: None,
@@ -3280,6 +3376,7 @@ mod tests {
             event: None,
             explain: false,
             prefilter: Prefilter::On,
+            protected_from_git: false,
             check: &super::super::spec::Unverified,
             salt: None,
             event_path: None,
@@ -3765,6 +3862,7 @@ mod tests {
                 event: None,
                 explain: false,
                 prefilter: Prefilter::On,
+                protected_from_git: false,
             };
             let mut evidence = Evidence::new(&record);
             assert_eq!(
@@ -3878,6 +3976,7 @@ mod tests {
             event: Some(file_id(b"bad")),
             explain: false,
             prefilter: Prefilter::On,
+            protected_from_git: false,
         };
         assert_eq!(decide(&f.spec, &mut ctx).code, Code::InputChanged);
         ctx.event = Some(file_id(b"event"));
@@ -4692,6 +4791,7 @@ mod tests {
             event: None,
             explain: false,
             prefilter: Prefilter::On,
+            protected_from_git: false,
         };
         let d = decide(&f.spec, &mut ctx);
         assert_eq!(d.code, Code::Unattested);
@@ -5052,6 +5152,7 @@ mod tests {
                     event: None,
                     explain: false,
                     prefilter: Prefilter::On,
+                    protected_from_git: false,
                 },
             )
         };
@@ -5228,6 +5329,7 @@ mod tests {
                 event: None,
                 explain: false,
                 prefilter,
+                protected_from_git: false,
             },
             &record,
         )
@@ -6138,6 +6240,7 @@ mod tests {
                 event: None,
                 explain: false,
                 prefilter,
+                protected_from_git: false,
             },
         )
     }
@@ -6431,6 +6534,7 @@ mod tests {
                 event: None,
                 explain: false,
                 prefilter: mode,
+                protected_from_git: false,
             },
             &record,
         )

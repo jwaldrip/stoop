@@ -16,6 +16,10 @@ inputs:
     description: Newline-separated environment variable names to include in command identities
     required: false
     default: ''
+  plan-protected-from-git:
+    description: Set to '1' only when job setup writes no protected files into the workspace
+    required: false
+    default: ''
   lookup-timeout:
     description: Maximum proof lookup time in seconds, from 1 to 300
     required: false

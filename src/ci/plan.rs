@@ -3061,6 +3061,8 @@ fn execute(o: &Options) -> Result<Plan, String> {
             event: gh.event_id(),
             explain: false,
             prefilter: Prefilter::On,
+            protected_from_git: std::env::var("STOOP_PLAN_PROTECTED_FROM_GIT").as_deref()
+                == Ok("1"),
         };
         let order = if managed.is_some() {
             managed_order(&entries, &history)

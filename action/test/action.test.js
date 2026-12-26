@@ -368,6 +368,15 @@ test('the post step stops the relay it was told about and removes its directory,
   assert.throws(() => process.kill(sleeper.pid, 0));
 });
 
+test('protected tree planning is exported only by explicit opt-in', async () => {
+  for (const [input, expected] of [['', undefined], ['0', undefined], ['1', '1']]) {
+    const ctx = await context();
+    ctx.inputPlanProtectedFromGit = input;
+    await setup(ctx);
+    assert.equal(ctx.coreApi.vars.STOOP_PLAN_PROTECTED_FROM_GIT, expected);
+  }
+});
+
 test('scope overrides and lookup timeout are applied; dtrace is ignored', async () => {
   for (const [scope, mode] of [['e1-a', 'off'], ['e1-b', 'on']]) {
     const ctx = await context({GITHUB_JOB: 'same-job'});
