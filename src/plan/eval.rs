@@ -746,8 +746,7 @@ fn run(spec: &JobSpec, ctx: &mut PlanCtx<'_>, record: &JobRecord, shortcut: bool
         shortcut,
         &mut counts,
         &mut notes,
-        false,
-        false,
+        (false, false),
     );
     counts.blob_reads = ctx.tree.blob_reads() - before;
     if result.skip {
@@ -815,8 +814,7 @@ pub(crate) fn with_verified_job(
         true,
         &mut evidence,
         &mut Vec::new(),
-        true,
-        job.1,
+        (true, job.1),
     )
 }
 
@@ -943,8 +941,7 @@ fn evaluate(
     shortcut: bool,
     evidence: &mut Evidence,
     notes: &mut Vec<String>,
-    verified_job: bool,
-    restore_safe: bool,
+    (verified_job, restore_safe): (bool, bool),
 ) -> Decision {
     if record
         .event_path
@@ -3778,8 +3775,7 @@ mod tests {
                     true,
                     &mut evidence,
                     &mut Vec::new(),
-                    true,
-                    safe
+                    (true, safe)
                 )
                 .code,
                 code
