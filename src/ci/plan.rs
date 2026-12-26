@@ -1063,10 +1063,17 @@ fn replay_interval(
             .enumerate()
             .filter(|(_, job)| job.run_id == run)
             .collect();
-        let end = match matching.as_slice() {
-            [] => jobs.len(),
-            [(index, job)] if *index > position && job.attempt == origin.run_attempt => *index,
-            _ => return Err("later-outcome-unknown"),
+        let end = if matching.is_empty() {
+            jobs.len()
+        } else {
+            let origins: Vec<_> = matching
+                .iter()
+                .filter(|(_, job)| job.attempt == origin.run_attempt && job.job_id != 0)
+                .collect();
+            match origins.as_slice() {
+                [(index, _)] if *index > position => *index,
+                _ => return Err("later-outcome-unknown"),
+            }
         };
         ends.push((i, end));
     }
@@ -1079,12 +1086,12 @@ fn replay_interval(
         if active.is_empty() {
             break;
         }
-        if job.attempt != 1 {
+        if job.job_id == 0 {
             return Err("later-outcome-unknown");
         }
         if jobs
             .get(index + 1)
-            .is_some_and(|next| next.run_id == job.run_id)
+            .is_some_and(|next| (next.run_id, next.attempt) == (job.run_id, job.attempt))
         {
             return Err("later-outcome-unknown");
         }
@@ -1262,6 +1269,11 @@ fn producer_evidence<'a>(
 enum EvidenceKind {
     Recorded,
     Reused,
+}
+
+fn replay_original_run(origin: &crate::pass::Origin) -> Option<u64> {
+    let run = origin.run_id.parse::<u64>().ok()?;
+    (run != 0 && run.to_string() == origin.run_id && origin.run_attempt == 1).then_some(run)
 }
 
 fn matching_evidence<'a>(
@@ -1640,15 +1652,9 @@ impl<'s> Sources<'s> {
                 let Some(original) = candidate.recorded_checkout.as_ref() else {
                     continue;
                 };
-                let Ok(run) = candidate.pass.origin.run_id.parse::<u64>() else {
+                let Some(run) = replay_original_run(&candidate.pass.origin) else {
                     continue;
                 };
-                if run == 0
-                    || run.to_string() != candidate.pass.origin.run_id
-                    || candidate.pass.origin.run_attempt == 0
-                {
-                    continue;
-                }
                 // The source hash includes the exact logical YAML job ID.
                 // Renamed jobs cannot inherit reuse, even if their commands match.
                 let current = run::env_str("GITHUB_RUN_ID")
@@ -1855,12 +1861,12 @@ impl<'s> Sources<'s> {
             // recording to an older collision, even for the same job name.
             if jobs
                 .peek()
-                .is_some_and(|(_, next)| next.run_id == job.run_id)
+                .is_some_and(|(_, next)| (next.run_id, next.attempt) == (job.run_id, job.attempt))
             {
                 return Err("Ambiguous GitHub job names".into());
             }
             walk.reason.note(Rejection::NoSuccess);
-            if job.attempt != 1 {
+            if job.job_id == 0 || (job.attempt != 1 && self.managed.is_none()) {
                 return Err("later-outcome-unknown".into());
             }
             if job.inert {
@@ -1869,7 +1875,7 @@ impl<'s> Sources<'s> {
             // Even a source that needs disk can veto a different, older
             // recording. Keep its outcome pending until we know there is none.
             pending.push(job);
-            if !job.success {
+            if !job.success || job.attempt != 1 {
                 continue;
             }
             if leg
@@ -4738,7 +4744,24 @@ jobs:
         assert!(replay_interval(&history, &history[1], &[selection("40", 1)], 50).is_err());
         assert!(replay_interval(&history, &history[1], &[selection("20", 2)], 50).is_err());
         let mut retried = history.clone();
-        retried[2].attempt = 2;
+        retried.insert(2, job(25, 2));
+        let interval = replay_interval(&retried, &retried[1], &selections, 50).unwrap();
+        assert_eq!((interval[0].0.run_id, interval[0].0.attempt), (25, 2));
+        assert_eq!((interval[1].0.run_id, interval[1].0.attempt), (25, 1));
+        retried.insert(4, job(20, 2));
+        let at_first = replay_interval(&retried, &retried[1], &[selection("20", 1)], 50).unwrap();
+        assert_eq!(
+            (
+                at_first.last().unwrap().0.run_id,
+                at_first.last().unwrap().0.attempt
+            ),
+            (20, 2)
+        );
+        let at_second = replay_interval(&retried, &retried[1], &[selection("20", 2)], 50).unwrap();
+        assert!(at_second.iter().all(|(row, _)| row.run_id != 20));
+        retried.remove(4);
+        assert!(replay_interval(&retried, &retried[1], &[selection("20", 2)], 50).is_err());
+        retried[2].job_id = 0;
         assert!(replay_interval(&retried, &retried[1], &selections, 50).is_err());
         let mut ambiguous = history.clone();
         ambiguous.insert(3, job(25, 1));
@@ -4760,6 +4783,19 @@ jobs:
             LaterVeto::CompareFailure
         );
         assert!(replay_outcomes(first, &keys, &[0, 1]).is_err());
+    }
+
+    #[test]
+    fn replay_original_recording_must_be_from_first_attempt() {
+        let origin = |run: &str, attempt| crate::pass::Origin {
+            run_id: run.into(),
+            run_attempt: attempt,
+        };
+        assert_eq!(replay_original_run(&origin("10", 1)), Some(10));
+        assert_eq!(replay_original_run(&origin("10", 2)), None);
+        assert_eq!(replay_original_run(&origin("10", 0)), None);
+        assert_eq!(replay_original_run(&origin("0", 1)), None);
+        assert_eq!(replay_original_run(&origin("010", 1)), None);
     }
 
     #[test]

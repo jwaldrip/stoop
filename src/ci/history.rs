@@ -42,6 +42,7 @@ const RUNS_PER_PAGE: usize = 100;
 const MAX_RUN_PAGES: usize = 5;
 const MAX_JOBS: usize = 500;
 const MAX_SOURCE_RUNS: usize = 8;
+const MAX_RUN_ATTEMPTS: u64 = 3;
 const MAX_JOB_RETRIES: u8 = 3;
 pub(super) const MAX_READS_IN_FLIGHT: usize = 4;
 const BUDGET_EXHAUSTED: &str = "GitHub request budget exhausted";
@@ -1023,7 +1024,14 @@ fn recent_with(
                 || (control_runs > 0 && source_runs + control_runs >= MAX_SOURCE_RUNS)
             {
                 let pages = MAX_JOBS.div_ceil(jobs_per_page(attempt)) as u64;
-                let reads = pages + 1 + u64::from(scope.budget.retries_left.get());
+                let earlier = if scope.planned.is_some() && attempt <= MAX_RUN_ATTEMPTS {
+                    (1..attempt)
+                        .map(|a| MAX_JOBS.div_ceil(jobs_per_page(a)) as u64)
+                        .sum()
+                } else {
+                    0
+                };
+                let reads = pages + earlier + 1 + u64::from(scope.budget.retries_left.get());
                 if scope.budget.remaining() < reads + scope.budget.cap.div_ceil(2) {
                     finished = true;
                     break 'pages;
@@ -1033,7 +1041,6 @@ fn recent_with(
             let mut ids = HashSet::new();
             let first_row = out.len();
             let mut fetched = 0usize;
-            let mut expected: Option<usize> = None;
             let mut all_idle = true;
             let mut planned_idle = true;
             let mut observe = |name: &str, idle: bool| {
@@ -1042,161 +1049,198 @@ fn recent_with(
                     planned_idle = scope.planned.is_some_and(|p| !p.legs.contains(name));
                 }
             };
-            let width = jobs_per_page(attempt);
-            let job_path = |page| {
-                format!(
+            let mut complete = true;
+            let reads: u64 = (1..attempt.min(MAX_RUN_ATTEMPTS + 1))
+                .map(|a| MAX_JOBS.div_ceil(jobs_per_page(a)) as u64)
+                .sum::<u64>()
+                + 1;
+            let last = if scope.planned.is_some() && attempt <= MAX_RUN_ATTEMPTS {
+                1
+            } else {
+                attempt
+            };
+            if attempt > MAX_RUN_ATTEMPTS && scope.planned.is_some() {
+                complete = false;
+            }
+            for this_attempt in (last..=attempt).rev() {
+                if this_attempt + 1 == attempt
+                    && scope.budget.remaining() < reads + scope.budget.cap.div_ceil(2)
+                {
+                    complete = false;
+                    break;
+                }
+                let mut expected: Option<usize> = None;
+                let mut attempt_fetched = 0usize;
+                let mut read_attempt = || -> Result<(), String> {
+                    let attempt = this_attempt;
+                    let width = jobs_per_page(attempt);
+                    let job_path = |page| {
+                        format!(
                     "{base}/actions/runs/{id}/attempts/{attempt}/jobs?per_page={width}&page={page}"
                 )
-            };
-            let mut pages = Vec::new().into_iter();
-            for job_page in 1..=MAX_JOBS.div_ceil(width) {
-                // Only a validated total proves more pages are mandatory. Keep at most
-                // one wave in memory; read any short-page tail one page at a time.
-                if managed && pages.as_slice().is_empty() {
-                    let last = expected.unwrap_or(0).div_ceil(width);
-                    if job_page < last {
-                        let end = last.min(job_page + MAX_READS_IN_FLIGHT - 1);
-                        let paths: Vec<_> = (job_page..=end).map(job_path).collect();
-                        pages = fetch.many(&paths).into_iter();
-                        if pages.len() != paths.len() {
+                    };
+                    let mut pages = Vec::new().into_iter();
+                    for job_page in 1..=MAX_JOBS.div_ceil(width) {
+                        // Only a validated total proves more pages are mandatory. Keep at most
+                        // one wave in memory; read any short-page tail one page at a time.
+                        if managed && pages.as_slice().is_empty() {
+                            let last = expected.unwrap_or(0).div_ceil(width);
+                            if job_page < last {
+                                let end = last.min(job_page + MAX_READS_IN_FLIGHT - 1);
+                                let paths: Vec<_> = (job_page..=end).map(job_path).collect();
+                                pages = fetch.many(&paths).into_iter();
+                                if pages.len() != paths.len() {
+                                    return Err("Incomplete GitHub jobs".into());
+                                }
+                            }
+                        }
+                        let listing = pages
+                            .next()
+                            .unwrap_or_else(|| fetch.one(&job_path(job_page)))?;
+                        let total = listing
+                            .get("total_count")
+                            .and_then(Value::as_u64)
+                            .ok_or("Incomplete GitHub response")?
+                            as usize;
+                        if total > MAX_JOBS || expected.is_some_and(|n| n != total) {
+                            return Err("Incomplete GitHub jobs".into());
+                        }
+                        expected = Some(total);
+                        let jobs = listing
+                            .get("jobs")
+                            .and_then(Value::as_array)
+                            .ok_or("Incomplete GitHub response")?;
+                        if jobs.len() > width || attempt_fetched + jobs.len() > total {
+                            return Err("Invalid GitHub jobs".into());
+                        }
+                        for job in jobs {
+                            let job_id = num(job, "id")?;
+                            if !ids.insert(job_id)
+                                || num(job, "run_id")? != id
+                                || num(job, "run_attempt")? != attempt
+                                || (job.get("head_sha").is_some()
+                                    && !text(job, "head_sha")?.eq_ignore_ascii_case(&commit))
+                            {
+                                return Err("Inconsistent GitHub job".into());
+                            }
+                            let name = text(job, "name")?;
+                            let status = text(job, "status")?;
+                            let job_conclusion =
+                                job.get("conclusion").and_then(Value::as_str).unwrap_or("");
+                            cancelled |= job_conclusion == "cancelled";
+                            // Skipped matrices can share an unevaluated name. Their IDs still
+                            // count for pagination, but none can supply execution evidence.
+                            if status == "completed" && job_conclusion == "skipped" {
+                                let idle = job.get("steps").is_none_or(|steps| {
+                                    steps.as_array().is_some_and(Vec::is_empty)
+                                });
+                                observe(name, idle);
+                                continue;
+                            }
+                            let steps = job
+                                .get("steps")
+                                .and_then(Value::as_array)
+                                .ok_or("Incomplete GitHub steps")?;
+                            let mut step_names = Vec::new();
+                            let mut step_conclusions = Vec::new();
+                            let mut step_numbers = HashSet::new();
+                            let mut steps_success = true;
+                            for step in steps {
+                                if !step_numbers.insert(num(step, "number")?) {
+                                    return Err("Invalid GitHub steps".into());
+                                }
+                                let step_name = text(step, "name")?;
+                                let step_status = text(step, "status")?;
+                                let step_conclusion =
+                                    step.get("conclusion").and_then(Value::as_str).unwrap_or("");
+                                step_conclusions.push((
+                                    step_name.to_owned(),
+                                    if step_status == "completed" {
+                                        step_conclusion
+                                    } else {
+                                        ""
+                                    }
+                                    .to_owned(),
+                                ));
+                                if step_status != "completed"
+                                    || !matches!(step_conclusion, "success" | "skipped")
+                                {
+                                    steps_success = false;
+                                }
+                                if step_status == "completed" && step_conclusion == "success" {
+                                    step_names.push(step_name.to_owned());
+                                }
+                            }
+                            let inert = (attempt == 1 || scope.planned.is_some())
+                                && super::cancelled_before_assignment(job);
+                            observe(name, inert);
+                            // Only cited jobs add sources. Retain every other row
+                            // for vetoes, including those between a newer replay
+                            // and the command that originally produced its pass.
+                            let source = if cited_only {
+                                scope.planned.is_some_and(|p| p.legs.contains(name))
+                                    && citations.contains(&(id, job_id))
+                            } else {
+                                extended_to.is_none_or(|target| target == id)
+                            };
+                            let success = source
+                                && status == "completed"
+                                && job_conclusion == "success"
+                                && steps_success
+                                && !step_names.is_empty();
+                            out.push(PastJob {
+                                run_id: id,
+                                attempt,
+                                job_id,
+                                sha: if is_pr { String::new() } else { commit.clone() },
+                                pr_head: is_pr.then(|| commit.clone()),
+                                name: name.to_owned(),
+                                url: format!(
+                                    "https://github.com/{repo}/actions/runs/{id}/job/{job_id}"
+                                ),
+                                elapsed: if managed && success {
+                                    job_seconds(job)
+                                } else {
+                                    None
+                                },
+                                success,
+                                job_success: status == "completed" && job_conclusion == "success",
+                                job_cancelled: status == "completed"
+                                    && job_conclusion == "cancelled",
+                                inert,
+                                steps: step_names,
+                                step_conclusions,
+                            });
+                        }
+                        attempt_fetched += jobs.len();
+                        if attempt_fetched == total {
+                            break;
+                        }
+                        if jobs.is_empty() {
                             return Err("Incomplete GitHub jobs".into());
                         }
                     }
-                }
-                let listing = pages
-                    .next()
-                    .unwrap_or_else(|| fetch.one(&job_path(job_page)))?;
-                let total = listing
-                    .get("total_count")
-                    .and_then(Value::as_u64)
-                    .ok_or("Incomplete GitHub response")? as usize;
-                if total > MAX_JOBS || expected.is_some_and(|n| n != total) {
-                    return Err("Incomplete GitHub jobs".into());
-                }
-                expected = Some(total);
-                let jobs = listing
-                    .get("jobs")
-                    .and_then(Value::as_array)
-                    .ok_or("Incomplete GitHub response")?;
-                if jobs.len() > width || fetched + jobs.len() > total {
-                    return Err("Invalid GitHub jobs".into());
-                }
-                for job in jobs {
-                    let job_id = num(job, "id")?;
-                    if !ids.insert(job_id)
-                        || num(job, "run_id")? != id
-                        || num(job, "run_attempt")? != attempt
-                        || (job.get("head_sha").is_some()
-                            && !text(job, "head_sha")?.eq_ignore_ascii_case(&commit))
-                    {
-                        return Err("Inconsistent GitHub job".into());
+                    if attempt_fetched != expected.unwrap_or(0) {
+                        return Err("Incomplete GitHub jobs".into());
                     }
-                    let name = text(job, "name")?;
-                    let status = text(job, "status")?;
-                    let job_conclusion =
-                        job.get("conclusion").and_then(Value::as_str).unwrap_or("");
-                    cancelled |= job_conclusion == "cancelled";
-                    // Skipped matrices can share an unevaluated name. Their IDs still
-                    // count for pagination, but none can supply execution evidence.
-                    if status == "completed" && job_conclusion == "skipped" {
-                        let idle = job
-                            .get("steps")
-                            .is_none_or(|steps| steps.as_array().is_some_and(Vec::is_empty));
-                        observe(name, idle);
-                        continue;
-                    }
-                    let steps = job
-                        .get("steps")
-                        .and_then(Value::as_array)
-                        .ok_or("Incomplete GitHub steps")?;
-                    let mut step_names = Vec::new();
-                    let mut step_conclusions = Vec::new();
-                    let mut step_numbers = HashSet::new();
-                    let mut steps_success = true;
-                    for step in steps {
-                        if !step_numbers.insert(num(step, "number")?) {
-                            return Err("Invalid GitHub steps".into());
-                        }
-                        let step_name = text(step, "name")?;
-                        let step_status = text(step, "status")?;
-                        let step_conclusion =
-                            step.get("conclusion").and_then(Value::as_str).unwrap_or("");
-                        step_conclusions.push((
-                            step_name.to_owned(),
-                            if step_status == "completed" {
-                                step_conclusion
-                            } else {
-                                ""
-                            }
-                            .to_owned(),
-                        ));
-                        if step_status != "completed"
-                            || !matches!(step_conclusion, "success" | "skipped")
-                        {
-                            steps_success = false;
-                        }
-                        if step_status == "completed" && step_conclusion == "success" {
-                            step_names.push(step_name.to_owned());
-                        }
-                    }
-                    let inert = attempt == 1 && super::cancelled_before_assignment(job);
-                    observe(name, inert);
-                    // Only cited jobs add sources. Retain every other row
-                    // for vetoes, including those between a newer replay
-                    // and the command that originally produced its pass.
-                    let source = if cited_only {
-                        scope.planned.is_some_and(|p| p.legs.contains(name))
-                            && citations.contains(&(id, job_id))
-                    } else {
-                        extended_to.is_none_or(|target| target == id)
-                    };
-                    let success = source
-                        && status == "completed"
-                        && job_conclusion == "success"
-                        && steps_success
-                        && !step_names.is_empty();
-                    out.push(PastJob {
-                        run_id: id,
-                        attempt,
-                        job_id,
-                        sha: if is_pr { String::new() } else { commit.clone() },
-                        pr_head: is_pr.then(|| commit.clone()),
-                        name: name.to_owned(),
-                        url: format!("https://github.com/{repo}/actions/runs/{id}/job/{job_id}"),
-                        elapsed: if managed && success {
-                            job_seconds(job)
-                        } else {
-                            None
-                        },
-                        success,
-                        job_success: status == "completed" && job_conclusion == "success",
-                        job_cancelled: status == "completed" && job_conclusion == "cancelled",
-                        inert,
-                        steps: step_names,
-                        step_conclusions,
-                    });
-                }
-                fetched += jobs.len();
-                if fetched == total {
+                    Ok(())
+                };
+                let result = read_attempt();
+                if this_attempt == attempt {
+                    result?;
+                } else if result.is_err() || attempt_fetched == 0 {
+                    complete = false;
                     break;
                 }
-                if jobs.is_empty() {
-                    return Err("Incomplete GitHub jobs".into());
-                }
+                fetched += attempt_fetched;
             }
-            if fetched != expected.unwrap_or(0) {
-                return Err("Incomplete GitHub jobs".into());
-            }
-            // A rerun may have started while its jobs were paged. Do not use an older attempt.
+            // Validate identity after all attempts have been read.
             let final_run = fetch.one(&format!("{base}/actions/runs/{id}"))?;
             if num(&final_run, "id")? != id
-                || num(&final_run, "run_attempt")? != attempt
                 || num(&final_run, "workflow_id")? != workflow_id
                 || text(&final_run, "path")? != workflow
                 || repository_id(&final_run, "repository")? != repo_id
                 || repository_id(&final_run, "head_repository")? != repo_id
-                || text(&final_run, "status")? != "completed"
-                || text(&final_run, "conclusion")? != conclusion
                 || text(&final_run, "event")? != event
                 || text(&final_run, "created_at")? != created_at
                 || sha(&final_run)? != commit
@@ -1204,43 +1248,62 @@ fn recent_with(
             {
                 return Err("GitHub run changed during lookup".into());
             }
+            let final_attempt = num(&final_run, "run_attempt")?;
+            let final_status = text(&final_run, "status")?;
+            if final_attempt == attempt
+                && final_status == "completed"
+                && text(&final_run, "conclusion")? == conclusion
+            {
+                // The listed attempt remained stable.
+            } else if scope.planned.is_some() && final_attempt > attempt {
+                if final_status == "completed" || attempt.checked_add(1) != Some(final_attempt) {
+                    complete = false;
+                }
+            } else {
+                return Err("GitHub run changed during lookup".into());
+            }
             if exact_queue && extended_to.is_none() {
                 queue_run = Some(id);
             }
-            // The latest attempt can omit a job that failed on an earlier attempt.
-            // Keep this attempt's verified rows, but never look past a rerun
-            // for an older pass: an earlier attempt can contain a failure.
-            // Still validate the rest of this run page.
-            if attempt > 1 {
-                // A rerun of failed jobs omits unaffected names entirely.
-                // Keep a barrier for those names as well, so a replay cannot
-                // jump past an unobserved earlier attempt.
+            // An incomplete rerun may hide an execution of any planned leg.
+            // Replace its planned rows with barriers before considering older passes.
+            if !complete {
                 if let Some(planned) = &scope.planned {
+                    let mut index = 0;
+                    out.retain(|job| {
+                        let keep = index < first_row || !planned.legs.contains(job.name.as_str());
+                        index += 1;
+                        keep
+                    });
+                    all_idle = false;
+                    planned_idle = false;
                     for name in planned.legs {
-                        if !out[first_row..].iter().any(|job| job.name == *name) {
-                            out.push(PastJob {
-                                run_id: id,
-                                attempt,
-                                job_id: 0,
-                                sha: String::new(),
-                                pr_head: None,
-                                name: (*name).to_owned(),
-                                url: String::new(),
-                                elapsed: None,
-                                success: false,
-                                job_success: false,
-                                job_cancelled: false,
-                                inert: false,
-                                steps: Vec::new(),
-                                step_conclusions: Vec::new(),
-                            });
-                        }
+                        out.push(PastJob {
+                            run_id: id,
+                            attempt,
+                            job_id: 0,
+                            sha: String::new(),
+                            pr_head: None,
+                            name: (*name).to_owned(),
+                            url: String::new(),
+                            elapsed: None,
+                            success: false,
+                            job_success: false,
+                            job_cancelled: false,
+                            inert: false,
+                            steps: Vec::new(),
+                            step_conclusions: Vec::new(),
+                        });
                     }
                 }
-                if cancelled || scope.planned.is_none() {
+                if cancelled {
                     cancelled_rerun = true;
                     continue;
                 }
+            }
+            if attempt > 1 && scope.planned.is_none() {
+                cancelled_rerun = true;
+                continue;
             }
             // Charge every page and the final identity before deciding. Only
             // discount unrelated work while history has used less than half
@@ -1772,6 +1835,149 @@ mod tests {
 
     fn run(f: &HashMap<String, Value>, age: u64) -> Result<Vec<PastJob>, String> {
         run_managed(f, age, false)
+    }
+
+    #[test]
+    fn a_failed_first_attempt_stays_visible_behind_a_passing_rerun() {
+        let mut f = fixtures_with_attempt(2);
+        let path = format!("/repos/{REPO}/actions/runs/10/attempts/1/jobs?per_page=50&page=1");
+        let first = json!({"total_count":1,"jobs":[{
+            "id":21,"run_id":10,"run_attempt":1,"name":"test (linux)",
+            "status":"completed","conclusion":"failure",
+            "steps":[{"number":1,"name":"test","status":"completed","conclusion":"failure"}]
+        }]});
+        f.insert(path.clone(), first.clone());
+        let eligible = BTreeSet::from(["test (linux)", "other"]);
+        let check = |data: &HashMap<String, Value>, cap| {
+            run_scoped(data, 100_000, &Budget::with_cap(true, cap), Some(&eligible)).unwrap()
+        };
+        let rows = check(&f, 400);
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.attempt, r.job_id))
+                .collect::<Vec<_>>(),
+            [(2, 20), (1, 21)]
+        );
+        assert!(rows[0].success);
+        assert!(!rows[1].success);
+
+        let mut skipped = f.clone();
+        skipped.get_mut(&path).unwrap()["jobs"][0]["name"] = json!("matrix.leg.name");
+        skipped.get_mut(&path).unwrap()["jobs"][0]["conclusion"] = json!("skipped");
+        skipped.get_mut(&path).unwrap()["jobs"][0]["steps"] = json!([]);
+        assert_eq!(
+            check(&skipped, 400)
+                .iter()
+                .map(|r| (r.attempt, r.job_id))
+                .collect::<Vec<_>>(),
+            [(2, 20)]
+        );
+
+        let mut copied = f.clone();
+        copied.get_mut(&path).unwrap()["jobs"][0]["conclusion"] = json!("success");
+        copied.get_mut(&path).unwrap()["jobs"][0]["steps"][0]["conclusion"] = json!("success");
+        assert_eq!(
+            check(&copied, 400)
+                .iter()
+                .map(|r| r.job_id)
+                .collect::<Vec<_>>(),
+            [20, 21]
+        );
+
+        for bad in [
+            None,
+            Some(json!({"total_count":2,"jobs":first["jobs"]})),
+            Some(json!({"total_count":0,"jobs":[]})),
+            Some(json!({"total_count":1,"jobs":[{"id":21,"run_id":10,"run_attempt":2}]})),
+            Some(json!({"total_count":1,"jobs":[{"id":20,"run_id":10,"run_attempt":1}]})),
+        ] {
+            let mut changed = f.clone();
+            if let Some(value) = bad {
+                changed.insert(path.clone(), value);
+            } else {
+                changed.remove(&path);
+            }
+            let rows = check(&changed, 400);
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|r| r.job_id == 0 && r.attempt == 2));
+        }
+        let rows = check(&f, 12);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.job_id == 0));
+
+        let too_many = fixtures_with_attempt(4);
+        let path4 = format!("/repos/{REPO}/actions/runs/10/attempts/4/jobs?per_page=25&page=1");
+        assert!(too_many.contains_key(&path4));
+        let rows = check(&too_many, 400);
+        assert!(rows.iter().all(|r| r.job_id == 0 && r.attempt == 4));
+    }
+
+    #[test]
+    fn rerun_reads_cost_only_the_earlier_pages() {
+        let eligible = BTreeSet::from(["test (linux)"]);
+        for attempt in [1, 2] {
+            let mut f = fixtures_with_attempt(attempt);
+            if attempt == 2 {
+                f.insert(
+                    format!("/repos/{REPO}/actions/runs/10/attempts/1/jobs?per_page=50&page=1"),
+                    json!({"total_count":1,"jobs":[{"id":21,"run_id":10,"run_attempt":1,
+                        "name":"matrix.leg.name","status":"completed","conclusion":"skipped","steps":[]}]}),
+                );
+            }
+            let budget = Budget::with_cap(true, 400);
+            let scope = budget.history_scope(Some(Planned {
+                legs: &eligible,
+                planner: None,
+                receipts: None,
+            }));
+            let mut endpoints = Vec::new();
+            let fetch = |path: &str| {
+                endpoints.push(path.to_owned());
+                budget.request(|| f.get(path).cloned().ok_or_else(|| "missing".to_owned()))
+            };
+            recent_with(REPO, WORKFLOW, 99, 100_000, NOW, scope, fetch).unwrap();
+            let job_paths: Vec<_> = endpoints
+                .iter()
+                .filter(|p| p.contains("/attempts/"))
+                .cloned()
+                .collect();
+            let mut expected = vec![format!(
+                "/repos/{REPO}/actions/runs/10/attempts/{attempt}/jobs?per_page={}&page=1",
+                jobs_per_page(attempt)
+            )];
+            if attempt == 2 {
+                expected.push(format!(
+                    "/repos/{REPO}/actions/runs/10/attempts/1/jobs?per_page=50&page=1"
+                ));
+            }
+            assert_eq!(job_paths, expected);
+        }
+    }
+
+    #[test]
+    fn planned_rerun_racing_with_lookup_blocks_unobserved_attempts() {
+        let f = fixtures_with_attempt(1);
+        let final_path = format!("/repos/{REPO}/actions/runs/10");
+        let eligible = BTreeSet::from(["test (linux)"]);
+        for (attempt, status, barrier) in [
+            (2, "in_progress", false),
+            (2, "completed", true),
+            (3, "in_progress", true),
+            (3, "completed", true),
+        ] {
+            let mut changed = f.clone();
+            changed.get_mut(&final_path).unwrap()["run_attempt"] = json!(attempt);
+            changed.get_mut(&final_path).unwrap()["status"] = json!(status);
+            let rows = run_scoped(
+                &changed,
+                100_000,
+                &Budget::with_cap(true, 400),
+                Some(&eligible),
+            )
+            .unwrap();
+            assert_eq!(rows[0].job_id == 0, barrier);
+            assert!(run_managed(&changed, 100_000, true).is_err());
+        }
     }
 
     fn run_managed(
@@ -2689,7 +2895,7 @@ mod tests {
     }
 
     fn cancelled_prefix(count: u64, attempt: u64) -> HashMap<String, Value> {
-        let mut f = fixtures();
+        let mut f = fixtures_with_attempt(1);
         let producer = run_list(&mut f)["workflow_runs"][0].clone();
         let mut runs = Vec::new();
         for id in 11..11 + count {
@@ -2952,8 +3158,8 @@ mod tests {
         // 20 pages, a final identity read and three possible retries.
         for (count, cap, reaches_source, reads) in [
             (15, 40, false, 20),
-            (15, 115, false, 34),
-            (15, 116, true, 36),
+            (15, 95, false, 34),
+            (15, 96, true, 36),
             (16, 400, false, 36),
         ] {
             let budget = Budget::with_cap(true, cap);
@@ -3305,13 +3511,9 @@ mod tests {
             json!({"total_count":0,"jobs":[]}),
         );
         let rows = read(&canceled, 400).unwrap();
-        assert_eq!(rows.len(), 18);
-        assert_eq!(
-            rows.iter()
-                .filter(|row| row.run_id == 19 && row.attempt == 2)
-                .count(),
-            2
-        );
+        assert_eq!(rows.len(), 19);
+        assert!(rows.iter().any(|row| row.run_id == 19 && row.attempt == 1));
+        assert!(!rows.iter().any(|row| row.run_id == 19 && row.job_id == 0));
     }
 
     #[test]
