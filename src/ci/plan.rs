@@ -1271,6 +1271,11 @@ enum EvidenceKind {
     Reused,
 }
 
+fn replay_original_run(origin: &crate::pass::Origin) -> Option<u64> {
+    let run = origin.run_id.parse::<u64>().ok()?;
+    (run != 0 && run.to_string() == origin.run_id && origin.run_attempt == 1).then_some(run)
+}
+
 fn matching_evidence<'a>(
     rows: &'a [crate::pass::Candidate],
     run_id: &'a str,
@@ -1647,15 +1652,9 @@ impl<'s> Sources<'s> {
                 let Some(original) = candidate.recorded_checkout.as_ref() else {
                     continue;
                 };
-                let Ok(run) = candidate.pass.origin.run_id.parse::<u64>() else {
+                let Some(run) = replay_original_run(&candidate.pass.origin) else {
                     continue;
                 };
-                if run == 0
-                    || run.to_string() != candidate.pass.origin.run_id
-                    || candidate.pass.origin.run_attempt == 0
-                {
-                    continue;
-                }
                 // The source hash includes the exact logical YAML job ID.
                 // Renamed jobs cannot inherit reuse, even if their commands match.
                 let current = run::env_str("GITHUB_RUN_ID")
@@ -4784,6 +4783,19 @@ jobs:
             LaterVeto::CompareFailure
         );
         assert!(replay_outcomes(first, &keys, &[0, 1]).is_err());
+    }
+
+    #[test]
+    fn replay_original_recording_must_be_from_first_attempt() {
+        let origin = |run: &str, attempt| crate::pass::Origin {
+            run_id: run.into(),
+            run_attempt: attempt,
+        };
+        assert_eq!(replay_original_run(&origin("10", 1)), Some(10));
+        assert_eq!(replay_original_run(&origin("10", 2)), None);
+        assert_eq!(replay_original_run(&origin("10", 0)), None);
+        assert_eq!(replay_original_run(&origin("0", 1)), None);
+        assert_eq!(replay_original_run(&origin("010", 1)), None);
     }
 
     #[test]

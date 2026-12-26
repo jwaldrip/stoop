@@ -1256,7 +1256,7 @@ fn recent_with(
             {
                 // The listed attempt remained stable.
             } else if scope.planned.is_some() && final_attempt > attempt {
-                if final_status == "completed" {
+                if final_status == "completed" || attempt.checked_add(1) != Some(final_attempt) {
                     complete = false;
                 }
             } else {
@@ -1955,13 +1955,18 @@ mod tests {
     }
 
     #[test]
-    fn planned_rerun_racing_with_lookup_only_blocks_completed_new_attempts() {
+    fn planned_rerun_racing_with_lookup_blocks_unobserved_attempts() {
         let f = fixtures_with_attempt(1);
         let final_path = format!("/repos/{REPO}/actions/runs/10");
         let eligible = BTreeSet::from(["test (linux)"]);
-        for (status, barrier) in [("in_progress", false), ("completed", true)] {
+        for (attempt, status, barrier) in [
+            (2, "in_progress", false),
+            (2, "completed", true),
+            (3, "in_progress", true),
+            (3, "completed", true),
+        ] {
             let mut changed = f.clone();
-            changed.get_mut(&final_path).unwrap()["run_attempt"] = json!(2);
+            changed.get_mut(&final_path).unwrap()["run_attempt"] = json!(attempt);
             changed.get_mut(&final_path).unwrap()["status"] = json!(status);
             let rows = run_scoped(
                 &changed,

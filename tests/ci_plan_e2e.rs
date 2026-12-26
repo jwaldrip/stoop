@@ -105,6 +105,8 @@ impl ManagedFixture {
                 origin["run_id"] = json!("11");
             } else if scenario == "reuse-current-original" {
                 origin["run_id"] = json!("99");
+            } else if scenario == "reuse-original-attempt-two" {
+                origin["run_attempt"] = json!(2);
             }
             let contested = if scenario == "contested"
                 || (changed && matches!(scenario, "contest-after-fetch" | "throttle-then-contest"))
@@ -1300,6 +1302,9 @@ exec cat "$HOME/$name"
         };
         let hit = replay_plan("batch");
         assert_eq!(hit["skip"], ",test,", "{hit}");
+        let later_origin = replay_plan("reuse-original-attempt-two");
+        assert_eq!(later_origin["skip"], ",", "{later_origin}");
+        assert_eq!(managed_state.lock().unwrap().blob_reads, 0);
         assert_eq!(hit["jobs"][0]["legs"][0]["reason"], "proved");
         assert_eq!(hit["jobs"][0]["legs"][0]["reused"], json!(["10/1"]));
         assert_eq!(
