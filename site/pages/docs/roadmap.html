@@ -16,7 +16,10 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.22.2</h2>
+<h2 id="shipped">Released in 0.22.3</h2>
+<p>The CI planner leaves out more proven work on a busy repository. A later job that succeeded, or was cancelled after reporting its steps, with none of them failed, no longer keeps a check in the run when its receipt is missing or unreadable. A later failed job still needs a readable receipt, and a recorded failure still overturns a pass. Builds with Rust 1.101 pass clippy again.</p>
+
+<h2 id="release-0-22-2">Released in 0.22.2</h2>
 <p>Namespace's <code>;job.priority=&lt;n&gt;</code> runner suffix only orders queued jobs, so the CI planner now maps it to the same platform and keys the job the same as without it. A workflow can give some runs a higher priority and still skip the work earlier runs proved.</p>
 
 <h2 id="release-0-22-1">Released in 0.22.1</h2>
