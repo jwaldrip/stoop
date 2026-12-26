@@ -180,7 +180,9 @@ impl PathCategory {
 /// name one.
 pub(crate) fn path_category(path: &str, is_dir: bool) -> Option<PathCategory> {
     let mut docker = false;
+    let mut dependency = false;
     for segment in path.split('/') {
+        dependency |= segment == "node_modules";
         if docker && segment.eq_ignore_ascii_case("config.json") {
             return Some(PathCategory::DockerConfig);
         }
@@ -212,7 +214,9 @@ pub(crate) fn path_category(path: &str, is_dir: bool) -> Option<PathCategory> {
     if credential_config(name) {
         return Some(PathCategory::CredentialConfig);
     }
-    if name.starts_with("credentials") {
+    // A published package's own source, such as `credentials.d.ts`, is code and not a secret.
+    // Holding it kept every build that type-checks it from being planned.
+    if name.starts_with("credentials") && !(dependency && is_source_file(name)) {
         return Some(PathCategory::CredentialsName);
     }
     if ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"]
@@ -231,6 +235,14 @@ pub(crate) fn path_category(path: &str, is_dir: bool) -> Option<PathCategory> {
         return Some(PathCategory::TerraformState);
     }
     None
+}
+
+fn is_source_file(name: &str) -> bool {
+    [
+        ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".map",
+    ]
+    .iter()
+    .any(|suffix| name.ends_with(suffix))
 }
 
 /// A path rule for a file name, or `None`. Directories only match the rules that name one.
@@ -671,6 +683,26 @@ mod tests {
             None,
             "a directory named .env is a virtualenv"
         );
+    }
+
+    #[test]
+    fn dependency_source_named_credentials_is_not_a_secret() {
+        for path in [
+            "node_modules/.pnpm/a@1.0.0/node_modules/a/build/src/auth/credentials.d.ts",
+            "app/node_modules/a/credentials.js",
+            "node_modules/a/credentials.d.ts.map",
+        ] {
+            assert_eq!(path_category(path, false), None, "{path}");
+        }
+        for path in [
+            "node_modules/a/credentials.json",
+            "node_modules/a/credentials",
+            "node_modules/a/.env",
+            "src/credentials.ts",
+            "credentials.py",
+        ] {
+            assert!(path_category(path, false).is_some(), "{path}");
+        }
     }
 
     #[test]
