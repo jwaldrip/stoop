@@ -1883,6 +1883,7 @@ mod tests {
             Some(json!({"total_count":2,"jobs":first["jobs"]})),
             Some(json!({"total_count":0,"jobs":[]})),
             Some(json!({"total_count":1,"jobs":[{"id":21,"run_id":10,"run_attempt":2}]})),
+            Some(json!({"total_count":1,"jobs":[{"id":20,"run_id":10,"run_attempt":1}]})),
         ] {
             let mut changed = f.clone();
             if let Some(value) = bad {
@@ -1903,6 +1904,48 @@ mod tests {
         assert!(too_many.contains_key(&path4));
         let rows = check(&too_many, 400);
         assert!(rows.iter().all(|r| r.job_id == 0 && r.attempt == 4));
+    }
+
+    #[test]
+    fn rerun_reads_cost_only_the_earlier_pages() {
+        let eligible = BTreeSet::from(["test (linux)"]);
+        for attempt in [1, 2] {
+            let mut f = fixtures_with_attempt(attempt);
+            if attempt == 2 {
+                f.insert(
+                    format!("/repos/{REPO}/actions/runs/10/attempts/1/jobs?per_page=50&page=1"),
+                    json!({"total_count":1,"jobs":[{"id":21,"run_id":10,"run_attempt":1,
+                        "name":"matrix.leg.name","status":"completed","conclusion":"skipped","steps":[]}]}),
+                );
+            }
+            let budget = Budget::with_cap(true, 400);
+            let scope = budget.history_scope(Some(Planned {
+                legs: &eligible,
+                planner: None,
+                receipts: None,
+            }));
+            let mut endpoints = Vec::new();
+            let fetch = |path: &str| {
+                endpoints.push(path.to_owned());
+                budget.request(|| f.get(path).cloned().ok_or_else(|| "missing".to_owned()))
+            };
+            recent_with(REPO, WORKFLOW, 99, 100_000, NOW, scope, fetch).unwrap();
+            let job_paths: Vec<_> = endpoints
+                .iter()
+                .filter(|p| p.contains("/attempts/"))
+                .cloned()
+                .collect();
+            let mut expected = vec![format!(
+                "/repos/{REPO}/actions/runs/10/attempts/{attempt}/jobs?per_page={}&page=1",
+                jobs_per_page(attempt)
+            )];
+            if attempt == 2 {
+                expected.push(format!(
+                    "/repos/{REPO}/actions/runs/10/attempts/1/jobs?per_page=50&page=1"
+                ));
+            }
+            assert_eq!(job_paths, expected);
+        }
     }
 
     #[test]
