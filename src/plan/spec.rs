@@ -84,6 +84,18 @@ pub(super) enum Cause {
     GithubVariable,
     ProtectedAbsence,
     ProtectedFingerprint,
+    ProtectedPrior,
+    ProtectedDisabled,
+    ProtectedInvalidPath,
+    ProtectedOverlay,
+    ProtectedGitlink,
+    ProtectedAbsenceUncertain,
+    ProtectedWindows,
+    ProtectedLegacy,
+    ProtectedUntracked,
+    ProtectedState,
+    ProtectedConversion,
+    ProtectedRead,
     UnsupportedInput,
 }
 

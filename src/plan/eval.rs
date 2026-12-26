@@ -828,24 +828,29 @@ fn compare_protected(
     enabled: bool,
     windows: bool,
 ) -> Option<Decision> {
-    let cause = protected_cause(input)?;
-    let refuse = || {
+    protected_cause(input)?;
+    let refuse = |cause| {
         decision(
             Code::Unplannable,
             format!("step {step}: a protected input needs a checkout comparison"),
         )
         .with_cause(cause, step, None)
     };
-    if !enabled
-        || !valid_path(&input.path)
-        || input.path == "."
-        || tree.overlay_affects(&input.path)
-        || input
-            .path
-            .match_indices('/')
-            .any(|(i, _)| matches!(tree.tree.entry(&input.path[..i]), Some(Entry::Gitlink)))
+    if !enabled {
+        return Some(refuse(Cause::ProtectedDisabled));
+    }
+    if !valid_path(&input.path) || input.path == "." {
+        return Some(refuse(Cause::ProtectedInvalidPath));
+    }
+    if tree.overlay_affects(&input.path) {
+        return Some(refuse(Cause::ProtectedOverlay));
+    }
+    if input
+        .path
+        .match_indices('/')
+        .any(|(i, _)| matches!(tree.tree.entry(&input.path[..i]), Some(Entry::Gitlink)))
     {
-        return Some(refuse());
+        return Some(refuse(Cause::ProtectedGitlink));
     }
     let changed = |cause| {
         decision(
@@ -861,39 +866,44 @@ fn compare_protected(
                 let mut parts = input.path.split('/').peekable();
                 loop {
                     let Some(part) = parts.next() else {
-                        break Some(refuse());
+                        break Some(refuse(Cause::ProtectedAbsenceUncertain));
                     };
                     path.push(part);
                     match std::fs::symlink_metadata(&path) {
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => break None,
                         Ok(meta) if parts.peek().is_some() && meta.is_dir() => {}
-                        _ => break Some(refuse()),
+                        _ => break Some(refuse(Cause::ProtectedAbsenceUncertain)),
                     }
                 }
             }
-            Ok(State::Absent) | Err(_) => Some(refuse()),
+            Ok(State::Absent) | Err(_) => Some(refuse(Cause::ProtectedAbsenceUncertain)),
             Ok(_) => Some(changed(Cause::InputAppeared)),
         };
     }
-    if windows || !crate::input::protected_id(&input.id) {
-        return Some(refuse());
+    if windows {
+        return Some(refuse(Cause::ProtectedWindows));
+    }
+    if !crate::input::protected_id(&input.id) {
+        return Some(refuse(Cause::ProtectedLegacy));
     }
     let Some(Entry::Blob { oid, exec }) = tree.tree.entry(&input.path).cloned() else {
-        return Some(refuse());
+        return Some(refuse(Cause::ProtectedUntracked));
     };
     if !matches!(
         tree.state(&input.path),
         Ok(State::File(Identity::Object(_, _)))
-    ) || !matches!(tree.tree.conversion(&input.path), Ok(None))
-    {
-        return Some(refuse());
+    ) {
+        return Some(refuse(Cause::ProtectedState));
+    }
+    if !matches!(tree.tree.conversion(&input.path), Ok(None)) {
+        return Some(refuse(Cause::ProtectedConversion));
     }
     let raw = match tree.tree.file_id(&oid, exec) {
         Ok(raw) => raw,
-        Err(_) => return Some(refuse()),
+        Err(_) => return Some(refuse(Cause::ProtectedRead)),
     };
     let Some((kind, hash)) = raw.split_once(':') else {
-        return Some(refuse());
+        return Some(refuse(Cause::ProtectedRead));
     };
     let digest = if let Some(salt) = salt {
         let key = blake3::derive_key("stoop protected input v1", salt);
@@ -927,13 +937,18 @@ fn protected_cause(input: &Input) -> Option<Cause> {
 /// Whether a verified proof names a protected prior or input that needs a checkout comparison.
 #[cfg(unix)]
 pub(crate) fn needs_checkout(proof: &Proof, step: usize) -> Option<Decision> {
-    if let Some(cause) = proof.priors.iter().flatten().find_map(protected_cause) {
+    if proof
+        .priors
+        .iter()
+        .flatten()
+        .any(|prior| protected_cause(prior).is_some())
+    {
         return Some(
             decision(
                 Code::Unplannable,
                 format!("step {step}: a protected prior needs a checkout comparison"),
             )
-            .with_cause(cause, step, None),
+            .with_cause(Cause::ProtectedPrior, step, None),
         );
     }
     proof.inputs.iter().find_map(protected_cause).map(|cause| {
@@ -1104,12 +1119,12 @@ fn evaluate(
             for prior in priors {
                 // A Git tree says nothing about the previous contents of a
                 // protected checkout file. This also covers legacy Git markers.
-                if let Some(cause) = protected_cause(prior) {
+                if protected_cause(prior).is_some() {
                     return decision(
                         Code::Unplannable,
                         format!("step {index}: a protected prior needs a checkout comparison"),
                     )
-                    .with_cause(cause, *index, None);
+                    .with_cause(Cause::ProtectedPrior, *index, None);
                 }
                 if output_paths.contains(prior.path.as_str()) {
                     match pair_priors.entry(prior.path.as_str()) {
@@ -2403,6 +2418,61 @@ mod tests {
     }
 
     #[test]
+    fn protected_refusals_identify_the_guard_without_exposing_the_path() {
+        let mut f = Fixture::new();
+        let mut tree = VirtualTree {
+            tree: &mut f.tree,
+            overlay: BTreeMap::new(),
+            erased: BTreeSet::new(),
+            ignore: None,
+        };
+        let protected = format!("pf:{}", "1".repeat(64));
+        for (path, id, enabled, windows, cause) in [
+            (
+                ".env.local",
+                protected.as_str(),
+                false,
+                false,
+                Cause::ProtectedDisabled,
+            ),
+            (
+                "../.env.local",
+                protected.as_str(),
+                true,
+                false,
+                Cause::ProtectedInvalidPath,
+            ),
+            (
+                ".env.local",
+                protected.as_str(),
+                true,
+                true,
+                Cause::ProtectedWindows,
+            ),
+            (
+                ".env.local",
+                "f:legacy",
+                true,
+                false,
+                Cause::ProtectedLegacy,
+            ),
+            (
+                ".env.local",
+                protected.as_str(),
+                true,
+                false,
+                Cause::ProtectedUntracked,
+            ),
+        ] {
+            let verdict = compare_protected(&mut tree, &input(path, id), None, 1, enabled, windows)
+                .expect("guard must refuse");
+            assert_eq!(verdict.code, Code::Unplannable);
+            assert_cause(&verdict, cause, 1, None);
+            assert!(!verdict.safe_reason(Some(b"salt")).contains(path));
+        }
+    }
+
+    #[test]
     fn protected_absence_under_gitlink_stays_unplannable() {
         let mut f = Fixture::new();
         let sha = Command::new("git")
@@ -2461,12 +2531,7 @@ mod tests {
             f.install(vec![p]);
             let result = f.decide(BTreeMap::new());
             assert_eq!(result.code, Code::Unplannable);
-            let cause = if matches!(id.as_str(), "n" | "a") {
-                Cause::ProtectedAbsence
-            } else {
-                Cause::ProtectedFingerprint
-            };
-            assert_cause(&result, cause, 1, None);
+            assert_cause(&result, Cause::ProtectedPrior, 1, None);
             assert!(!result.detail.contains(".env.local"));
             assert!(!result.safe_reason(Some(b"salt")).contains(".env.local"));
             assert_eq!(pre.code, result.code);
@@ -2481,7 +2546,7 @@ mod tests {
         both.priors = Some(vec![input(".env.local", "n")]);
         assert_eq!(
             needs_checkout(&both, 1).unwrap().safe_reason(None),
-            "unplannable: protected-absence, step 1"
+            "unplannable: protected-prior, step 1"
         );
     }
 
