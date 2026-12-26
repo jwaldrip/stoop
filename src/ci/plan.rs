@@ -957,6 +957,8 @@ fn successful_steps(job: &PastJob, leg: &Leg) -> Option<ParsedLog> {
 fn verdict_free(job: &PastJob, keys: &[String], parsed: &Result<ParsedLog, String>) -> bool {
     job.job_id != 0
         && (job.job_success || job.job_cancelled)
+        // A job with no reported steps may have run unobserved.
+        && !job.step_conclusions.is_empty()
         && job
             .step_conclusions
             .iter()
@@ -4605,9 +4607,12 @@ jobs:
         // A failed job needs evidence even when its listed steps passed.
         job.job_success = false;
         assert!(!verdict_free(&job, &keys, &unread));
-        // A rerun barrier row stands for jobs that were not observed.
+        // A cancelled job that reported no steps may have run unobserved.
         job.job_cancelled = true;
         job.step_conclusions.clear();
+        assert!(!verdict_free(&job, &keys, &unread));
+        // A rerun barrier row stands for jobs that were not observed.
+        job.step_conclusions = vec![("test".into(), "cancelled".into())];
         job.job_id = 0;
         assert!(!verdict_free(&job, &keys, &unread));
     }
