@@ -16,8 +16,9 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.22.8</h2>
-<p>The CI planner reports why a protected input or prior needs a checkout comparison without exposing its path. These reasons do not change which checks run.</p>
+<h2 id="shipped">Released in 0.22.9</h2>
+<p>The CI planner leaves out builds that type-check a dependency with a file such as <code>credentials.d.ts</code>. A source file under <code>node_modules</code> is no longer treated as a secret, so it no longer stops the planner. <code>credentials.json</code>, <code>.env</code>, key files and your own source files are unchanged.</p>
+<p>The planner also reports why a protected input or prior needs a checkout comparison, without exposing its path. 0.22.8 carried this and was not published.</p>
 
 <h2 id="release-0-22-7">Released in 0.22.7</h2>
 <p>The CI planner uses passes that a re-run recorded. Before, a command recorded on a second attempt kept starting a runner until its inputs changed.</p>
