@@ -1,6 +1,6 @@
 <!--meta {"title": "FAQ", "description": "Short answers about stoop: safety, speed, caches, monorepos, Node, macOS, and where the idea comes from.", "lede": "The questions people ask first, answered short.", "image": "07-dusk", "alt": "A lone peregrine high over a limestone escarpment at dusk."}-->
 <h2 id="safe">Can a skip hide a broken build?</h2>
-<p>A skip can miss toolchains, files Git does not track, network services, the clock and randomness. The overlay can record and skip a network-dependent run; see <a href="blind-spots.html#network">network limits and probes</a>. Use a probe for external state and <code>STOOP_FULL=1</code> for a full run.</p>
+<p>A skip can miss toolchains, files Git does not track, network services, the clock and randomness. The overlay can record and skip a network-dependent run; see <a href="blind-spots.html#network">network limits and probes</a>. Use a probe for external state.</p>
 
 <h2 id="fast">How fast is a skip?</h2>
 <p>A skip compares the recorded inputs, including the contents of the tracked files the command observed. Its cost depends on what the command observed.</p>

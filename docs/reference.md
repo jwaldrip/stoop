@@ -152,7 +152,7 @@ Set `STOOP_ALLOW_USES` in workflow or job environment to a comma- or newline-sep
 | GitHub event payload and known GitHub variables | Compared with the plan job's values |
 | Probe or unknown setup | The job runs |
 
-The default maximum age is seven days; `stoop plan --max-age` can set a shorter, positive ceiling. A trusted full run should re-prove jobs regularly. The planner does not restore outputs or run probes. A step whose proof kept outputs, by default or with `--restore`, is unplannable.
+The default maximum age is seven days; `stoop plan --max-age` can set a shorter, positive ceiling. The planner does not restore outputs or run probes. A step whose proof kept outputs, by default or with `--restore`, is unplannable.
 
 Journal planning without `--ci` refuses steps with a non-empty recorded log. The Actions planner above instead links to the recording or replay job. Commands that stoop on a runner still replay their logs.
 

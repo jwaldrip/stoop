@@ -1,4 +1,4 @@
-<!--meta {"title": "Blind spots", "description": "What the overlay cannot observe, and how probes, expiry and full runs cover some gaps.", "lede": "The overlay sees repository requests. Here are its limits.", "image": "05-fog", "alt": "A peregrine on a dead branch, half lost in valley fog."}-->
+<!--meta {"title": "Blind spots", "description": "What the overlay cannot observe, and how probes and expiry cover some gaps.", "lede": "The overlay sees repository requests. Here are its limits.", "image": "05-fog", "alt": "A peregrine on a dead branch, half lost in valley fog."}-->
 <h2 id="network">The network</h2>
 <p>The overlay does not observe network activity or local-service state. A network-dependent command can be recorded and skipped even when a response changes. Use a probe to check that state, or leave the step unwrapped.</p>
 <p>Under the Linux tracer fallback, a network or local-service connection prevents recording unless you provide <code>--allow-network</code> or a probe. The overlay does not track network traffic, and <code>--allow-network</code> does not change an overlay run. See <a href="how-it-works.html#trace">how fallback works</a>.</p>
@@ -27,7 +27,6 @@
 <p>A test that depends on today's date or a random seed depends on state the overlay does not observe. Two settings bound how long that can hide:</p>
 <ul>
   <li><strong>Expiry.</strong> A proof stops counting after 7 days by default. <code>--max-age</code> changes that; shorter is safer.</li>
-  <li><strong>The nightly full run.</strong> <code>STOOP_FULL=1</code> never skips and still records, so a scheduled run re-proves everything. See <a href="ci.html#nightly">the recipe</a>.</li>
 </ul>
 <p>Flaky tests stay flaky. If one passes once, stoop records that pass. The determinism check on the <a href="roadmap.html">roadmap</a> is aimed at this.</p>
 
@@ -91,7 +90,7 @@
 <h2 id="actions">Actions and runner tools</h2>
 <p>Job records compare each downloaded action repository tree with the runner's action copy when the journal opens. Composite actions' nested refs are checked too. A later plan resolves the refs and downloads the trees again. Unsupported entries, missing copies, unresolved refs, and changed contents make the job run.</p>
 <p>The comparison is a snapshot. Files changed while an action executes or after the journal opens are outside it. Committed <code>node_modules</code> are included in the tree; packages installed or modified at runtime are not.</p>
-<p>The runner's tool cache, preinstalled actions, system software, and tools downloaded by setup actions can change without changing the action tree. Use pinned tool versions, probes, expiration, and full runs to bound those changes.</p>
+<p>The runner's tool cache, preinstalled actions, system software, and tools downloaded by setup actions can change without changing the action tree. Use pinned tool versions, probes and expiration to bound those changes.</p>
 <h3 id="action-trust">Runner and action trust</h3>
 <p>Planning assumes the runner would fetch the same GitHub API archive for the resolved commit. Stoop does not inspect a future runner copy, so an action served from a package with different runtime content would not be detected by this check. A digest-pinned <code>docker://</code> image is identified by its digest; stoop does not inspect the image bytes.</p>
 <p>A job record is as trustworthy as the runners that run the protected branch. A runner that keeps state between jobs and also runs untrusted code can mislead the planner, just as it can mislead any CI result. Stoop does not detect this.</p>
