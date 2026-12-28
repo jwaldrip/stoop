@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -74,33 +74,6 @@ fn check_interrupted() -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("check interrupted by signal {signal}"))
-    }
-}
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Result<Self, String> {
-        // A fixed parent avoids commas and colons in the bind-mount argument.
-        let mut template = b"/tmp/stoop-check-XXXXXX\0".to_vec();
-        let result = unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) };
-        if result.is_null() {
-            return Err(format!(
-                "create check directory: {}",
-                io::Error::last_os_error()
-            ));
-        }
-        template.pop();
-        let mut scratch = Self(PathBuf::from(OsString::from_vec(template)));
-        scratch.0 =
-            fs::canonicalize(&scratch.0).map_err(|e| format!("resolve check directory: {e}"))?;
-        Ok(scratch)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -370,35 +343,6 @@ impl Drop for Running {
     }
 }
 
-fn read_regular(dir: &File, name: &str, max: usize) -> Result<Vec<u8>, String> {
-    let name = std::ffi::CString::new(name).map_err(|_| "invalid output name")?;
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(format!("open check output: {}", io::Error::last_os_error()));
-    }
-    let file = unsafe { File::from_raw_fd(fd) };
-    let metadata = file
-        .metadata()
-        .map_err(|e| format!("stat check output: {e}"))?;
-    if !metadata.is_file() || metadata.len() > max as u64 || metadata.nlink() != 1 {
-        return Err("unsafe or oversized check output".into());
-    }
-    let mut data = Vec::new();
-    file.take(max as u64 + 1)
-        .read_to_end(&mut data)
-        .map_err(|e| format!("read check output: {e}"))?;
-    if data.len() > max {
-        return Err("check output exceeds limit".into());
-    }
-    Ok(data)
-}
-
 fn guest_status(sentinel: &[u8], code: i32) -> Result<i32, String> {
     let text = std::str::from_utf8(sentinel).map_err(|_| "invalid guest status")?;
     let number = text.strip_suffix('\n').ok_or("invalid guest status")?;
@@ -410,9 +354,21 @@ fn guest_status(sentinel: &[u8], code: i32) -> Result<i32, String> {
 }
 
 fn guest_script(outputs: &[String]) -> String {
-    let mut script = String::from("set -eu; umask 022; mkdir -p /tmp/stoop/work /tmp/stoop/home; tar -xf /stoop/in/tree.tar -C /tmp/stoop/work; cd /tmp/stoop/work; set +e; \"$@\" </dev/null; s=$?; set -e; ");
+    // Only the wrapper writes to stdout: a status line, then a tar on
+    // success. No TTY, no writable host path, no control fd in the check.
+    let mut script = String::from(
+        r#"set -eu
+umask 022
+mkdir -p /tmp/stoop/work /tmp/stoop/home
+tar -xf /stoop/in/tree.tar -C /tmp/stoop/work
+cd /tmp/stoop/work
+s=0
+"$@" </dev/null >&2 || s=$?
+printf '%s\n' "$s"
+"#,
+    );
     if !outputs.is_empty() {
-        script.push_str("if [ \"$s\" -eq 0 ]; then tar -cf /stoop/out/outputs.tar --");
+        script.push_str("if [ \"$s\" -eq 0 ]; then tar -cf - --");
         for path in outputs {
             // Validation forbids quotes; escaping also keeps this safe in isolation.
             script.push_str(" '");
@@ -421,8 +377,118 @@ fn guest_script(outputs: &[String]) -> String {
         }
         script.push_str("; fi; ");
     }
-    script.push_str("printf '%s\\n' \"$s\" > /stoop/out/status; exit \"$s\"");
+    script.push_str("exit \"$s\"");
     script
+}
+
+fn decode_output(
+    mut payload: Vec<u8>,
+    code: i32,
+    declared: bool,
+) -> Result<(i32, Vec<u8>), String> {
+    let end = payload
+        .iter()
+        .take(4)
+        .position(|&b| b == b'\n')
+        .ok_or("missing guest status")?;
+    let status = guest_status(&payload[..=end], code)?;
+    payload.drain(..=end);
+    if payload.len() > MAX_OUTPUTS || (status != 0 || !declared) && !payload.is_empty() {
+        return Err("unexpected or oversized guest output".into());
+    }
+    Ok((status, payload))
+}
+
+// Drain both pipes together. A guest can produce a full log while the engine
+// is returning a binary tar. Never let either pipe block the other.
+fn receive(running: &mut Running, declared: bool) -> Result<Capture, String> {
+    let mut stdout = running
+        .child
+        .stdout
+        .take()
+        .ok_or("missing container stdout")?;
+    let mut stderr = running
+        .child
+        .stderr
+        .take()
+        .ok_or("missing container stderr")?;
+    let mut pipes = [stdout.as_raw_fd(), stderr.as_raw_fd()].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    let mut log = Some(Vec::new());
+    let mut payload = Vec::new();
+    let mut status = None;
+    let mut ended = None;
+    let mut buffer = [0u8; 32768];
+    while status.is_none() || pipes.iter().any(|p| p.fd >= 0) {
+        check_interrupted()?;
+        if status.is_none() {
+            status = running.child.try_wait().map_err(|e| e.to_string())?;
+            if status.is_some() {
+                ended = Some(Instant::now());
+            }
+        }
+        if ended.is_some_and(|at| at.elapsed() > Duration::from_secs(5)) {
+            return Err("container pipes remained open after exit".into());
+        }
+        // SAFETY: poll borrows two live descriptors; a negative fd is ignored.
+        let ready = unsafe { libc::poll(pipes.as_mut_ptr(), 2, 50) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.to_string());
+        }
+        for (index, pipe) in pipes.iter_mut().enumerate() {
+            if pipe.revents == 0 {
+                continue;
+            }
+            let n = if index == 0 {
+                stdout.read(&mut buffer)
+            } else {
+                stderr.read(&mut buffer)
+            }
+            .map_err(|e| e.to_string())?;
+            if n == 0 {
+                pipe.fd = -1;
+                continue;
+            }
+            if index == 0 {
+                let capacity = if declared { MAX_OUTPUTS + 4 } else { 4 };
+                if payload.len() + n > capacity {
+                    return Err("guest output exceeds limit".into());
+                }
+                payload.extend_from_slice(&buffer[..n]);
+            } else {
+                super::display_log(&buffer[..n])?;
+                if let Some(bytes) = &mut log {
+                    if bytes.len() + n <= MAX_LOG {
+                        bytes.extend_from_slice(&buffer[..n]);
+                    } else {
+                        log = None;
+                    }
+                }
+            }
+        }
+    }
+    check_interrupted()?;
+    let status = status.ok_or("missing container exit status")?;
+    let code = status.code().ok_or_else(|| {
+        format!(
+            "container engine terminated by signal {}",
+            status.signal().unwrap_or(0)
+        )
+    })?;
+    let (status, outputs) = decode_output(payload, code, declared)?;
+    running.armed = false;
+    Ok(Capture {
+        status,
+        log,
+        outputs,
+    })
 }
 
 pub(super) fn execute(
@@ -435,19 +501,17 @@ pub(super) fn execute(
         return Err("unsupported container engine".into());
     }
     let _signals = Signals::install()?;
-    let scratch = Scratch::new()?;
+    let scratch = crate::sys::CheckScratch::new()?;
     let input = scratch.0.join("in");
-    let output = scratch.0.join("out");
-    fs::create_dir(&input)
-        .and_then(|_| fs::create_dir(&output))
-        .map_err(|e| format!("create mount directories: {e}"))?;
-    fs::set_permissions(&input, fs::Permissions::from_mode(0o700))
+    // The private parent is 0700. Only the read-only mount inside it must
+    // be accessible to the fixed guest user, independent of host UID/umask.
+    fs::create_dir(&input).map_err(|e| e.to_string())?;
+    let archive = input.join("tree.tar");
+    export_tree(root, tree, &archive)?;
+    fs::set_permissions(&archive, fs::Permissions::from_mode(0o444))
+        .and_then(|()| fs::set_permissions(&input, fs::Permissions::from_mode(0o755)))
         .map_err(|e| format!("set mount permissions: {e}"))?;
-    fs::set_permissions(&output, fs::Permissions::from_mode(0o700))
-        .map_err(|e| format!("set mount permissions: {e}"))?;
-    export_tree(root, tree, &input.join("tree.tar"))?;
     check_interrupted()?;
-    let dir = File::open(&output).map_err(|e| format!("open output directory: {e}"))?;
     let suffix = scratch
         .0
         .file_name()
@@ -471,9 +535,7 @@ pub(super) fn execute(
     }
     command.args([
         "--user",
-        &format!("{}:{}", unsafe { libc::geteuid() }, unsafe {
-            libc::getegid()
-        }),
+        "65532:65532",
         "--cap-drop",
         "ALL",
         "--memory",
@@ -490,13 +552,30 @@ pub(super) fn execute(
             "type=bind,source={},target=/stoop/in,readonly",
             input.display()
         ),
-        "--mount",
-        &format!("type=bind,source={},target=/stoop/out", output.display()),
         "--entrypoint",
         "/bin/sh",
         "-e",
         "HOME=/tmp/stoop/home",
     ]);
+    // Docker also synthesizes both spellings from the client configuration.
+    // Explicit empty values override those defaults without passing host data.
+    for var in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "FTP_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "ftp_proxy",
+        "all_proxy",
+        "no_proxy",
+    ] {
+        command.env_remove(var);
+        if !spec.env.contains_key(var) {
+            command.arg("-e").arg(format!("{var}="));
+        }
+    }
     for (key, value) in &spec.env {
         command.arg("-e").arg(format!("{key}={value}"));
     }
@@ -506,36 +585,10 @@ pub(super) fn execute(
         .arg(guest_script(&spec.outputs))
         .arg("stoop-check")
         .args(&spec.run);
-    let mut fds = [0; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(format!("create log pipe: {}", io::Error::last_os_error()));
-    }
-    let mut reader = unsafe { File::from_raw_fd(fds[0]) };
-    let writer = unsafe { File::from_raw_fd(fds[1]) };
-    for fd in [reader.as_raw_fd(), writer.as_raw_fd()] {
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            return Err(format!(
-                "configure log pipe: {}",
-                io::Error::last_os_error()
-            ));
-        }
-    }
-    let stderr = writer
-        .try_clone()
-        .map_err(|e| format!("clone log pipe: {e}"))?;
-    let flags = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0
-        || unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-    {
-        return Err(format!(
-            "configure log pipe: {}",
-            io::Error::last_os_error()
-        ));
-    }
     let child = command
         .stdin(Stdio::null())
-        .stdout(Stdio::from(writer))
-        .stderr(Stdio::from(stderr))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("start container: {e}"))?;
     drop(command);
@@ -545,73 +598,7 @@ pub(super) fn execute(
         name,
         armed: true,
     };
-    let mut log = Some(Vec::new());
-    let mut status = None;
-    let mut ended = None;
-    let mut eof = false;
-    let mut buffer = [0u8; 8192];
-    while status.is_none() || !eof {
-        check_interrupted()?;
-        if status.is_none() {
-            status = running
-                .child
-                .try_wait()
-                .map_err(|e| format!("wait for container: {e}"))?;
-            if status.is_some() {
-                ended = Some(Instant::now());
-            }
-        }
-        match reader.read(&mut buffer) {
-            Ok(0) => {
-                eof = true;
-                if status.is_none() {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            }
-            Ok(n) => {
-                super::display_log(&buffer[..n])?;
-                if let Some(bytes) = &mut log {
-                    if bytes.len() + n <= MAX_LOG {
-                        bytes.extend_from_slice(&buffer[..n]);
-                    } else {
-                        log = None;
-                    }
-                }
-            }
-            Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock
-                    || e.kind() == io::ErrorKind::Interrupted =>
-            {
-                if ended.is_some_and(|at| at.elapsed() > Duration::from_secs(5)) {
-                    return Err("container log pipe remained open after exit".into());
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => return Err(format!("read container log: {e}")),
-        }
-    }
-    check_interrupted()?;
-    let status = status.ok_or("missing container exit status")?;
-    let code = status.code().ok_or_else(|| {
-        format!(
-            "container engine terminated by signal {}",
-            status.signal().unwrap_or(0)
-        )
-    })?;
-    let sentinel = read_regular(&dir, "status", 16)?;
-    let guest = guest_status(&sentinel, code)?;
-    let outputs = if guest == 0 && !spec.outputs.is_empty() {
-        read_regular(&dir, "outputs.tar", MAX_OUTPUTS)?
-    } else {
-        Vec::new()
-    };
-    check_interrupted()?;
-    running.armed = false;
-    Ok(Capture {
-        status: guest,
-        log,
-        outputs,
-    })
+    receive(&mut running, !spec.outputs.is_empty())
 }
 
 #[cfg(test)]
@@ -657,18 +644,14 @@ mod tests {
     }
 
     #[test]
-    fn output_reader_rejects_links_fifos_and_oversized_files() {
-        let scratch = Scratch::new().unwrap();
-        let dir = File::open(&scratch.0).unwrap();
-        fs::write(scratch.0.join("file"), b"abc").unwrap();
-        assert_eq!(read_regular(&dir, "file", 3).unwrap(), b"abc");
-        assert!(read_regular(&dir, "file", 2).is_err());
-        std::os::unix::fs::symlink("file", scratch.0.join("symlink")).unwrap();
-        assert!(read_regular(&dir, "symlink", 3).is_err());
-        fs::hard_link(scratch.0.join("file"), scratch.0.join("hardlink")).unwrap();
-        assert!(read_regular(&dir, "hardlink", 3).is_err());
-        let fifo = std::ffi::CString::new(scratch.0.join("fifo").as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        assert!(read_regular(&dir, "fifo", 3).is_err());
+    fn empty_output_cannot_hide_extra_or_mismatched_data() {
+        assert!(decode_output(b"0\nextra".to_vec(), 0, false).is_err());
+        assert!(decode_output(b"7\npartial".to_vec(), 7, true).is_err());
+        assert!(decode_output(b"0\n".to_vec(), 7, false).is_err());
+        assert!(decode_output(Vec::new(), 0, false).is_err());
+        assert_eq!(
+            decode_output(b"0\n\0\xff".to_vec(), 0, true).unwrap(),
+            (0, vec![0, 255])
+        );
     }
 }

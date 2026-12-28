@@ -17,6 +17,9 @@ const BUILD: &str = r#"set -eu
 [ "$CI" = true ]
 [ -z "${TEST_HOST_ONLY-}" ]
 [ -z "${GITHUB_TOKEN-}" ]
+[ "$(id -u):$(id -g)" = 65532:65532 ]
+[ -z "${HTTP_PROXY-}${http_proxy-}${HTTPS_PROXY-}${https_proxy-}${NO_PROXY-}${no_proxy-}${FTP_PROXY-}${ftp_proxy-}${ALL_PROXY-}${all_proxy-}" ]
+[ ! -e /stoop/out ]
 [ ! -e .git ] && [ ! -e untracked ] && [ ! -e foo.txt ] || exit 14
 [ -x build ] && [ -L link ] && [ "$(cat link)" = apple ] || exit 15
 printf 'checked %s\n' "$(cat Foo.txt)"
@@ -35,15 +38,15 @@ echo run >> "$CALLS"
 for arg do
   case "$arg" in
     type=bind,source=*,target=/stoop/in,readonly) in=${arg#*source=}; in=${in%%,*} ;;
-    type=bind,source=*,target=/stoop/out) out=${arg#*source=}; out=${out%%,*} ;;
+    type=bind,*) exit 70 ;;
   esac
 done
-tar -xOf "$in/tree.tar" Foo.txt
-printf '%s\n' "${GUEST_STATUS-0}" > "$out/status"
+tar -xOf "$in/tree.tar" Foo.txt >&2
+printf '%s\n' "${GUEST_STATUS-0}"
 if [ -n "${FAIL-}" ]; then exit "$FAIL"; fi
 if [ -n "${ARTIFACTS-}" ]; then
-  cd "$out"; mkdir dist; printf result > dist/result; printf 'done\n' > report
-  tar --format=ustar -cf outputs.tar dist report
+  cd "$in/.."; mkdir dist; printf result > dist/result; printf 'done\n' > report
+  tar --format=ustar -cf - dist report
 fi
 "#;
 
@@ -145,6 +148,9 @@ run = ["cat", "Foo.txt"]
         fs::write(t.source.join(".gitattributes"), "Foo.txt export-ignore\n").unwrap();
         symlink("Foo.txt", t.source.join("link")).unwrap();
         fs::create_dir(t.dir.join("bin")).unwrap();
+        fs::create_dir(t.dir.join("docker-config")).unwrap();
+        fs::write(t.dir.join("docker-config/config.json"),
+            r#"{"proxies":{"default":{"httpProxy":"http://test.invalid","httpsProxy":"http://test.invalid","noProxy":"test.invalid","ftpProxy":"http://test.invalid","allProxy":"http://test.invalid"}}}"#).unwrap();
         if !native {
             let docker = t.dir.join("bin/docker");
             fs::write(&docker, ENGINE).unwrap();
@@ -238,6 +244,8 @@ run = ["cat", "Foo.txt"]
             .env("GIT_ALLOW_PROTOCOL", "file")
             .env("CALLS", self.dir.join("calls"))
             .env("TEST_HOST_ONLY", "not-guest-data")
+            .env("DOCKER_CONFIG", self.dir.join("docker-config"))
+            .env("HTTP_PROXY", "http://test.invalid")
             .current_dir(if consumer {
                 &self.consumer
             } else {
@@ -368,7 +376,23 @@ fn trust_is_scoped_and_refetched_and_failures_supersede_passes() {
         .args(["--remote", "absent"])
         .output()
         .unwrap();
-    t.assert_plan(unavailable, false, "ls-remote");
+    t.assert_plan(unavailable, false, "configured");
+    // Never select a local directory just because its name matches --remote.
+    symlink(t.dir.join("remote"), t.consumer.join("absent")).unwrap();
+    git(
+        &t.consumer,
+        &[
+            "config",
+            "remote.absent.fetch",
+            "+refs/heads/*:refs/remotes/absent/*",
+        ],
+    );
+    let local = t
+        .plan("path")
+        .args(["--remote", "absent"])
+        .output()
+        .unwrap();
+    t.assert_plan(local, false, "configured");
 }
 
 #[test]
@@ -386,6 +410,18 @@ fn dirty_frozen_tests_and_insecure_or_missing_keys_never_publish() {
     assert_eq!(private.status.code(), Some(2));
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(t.source.join("build"), "exit 1\n").unwrap();
+    fs::write(t.consumer.join("build"), "exit 1\n").unwrap();
+    for flag in ["assume-unchanged", "skip-worktree"] {
+        for root in [&t.source, &t.consumer] {
+            git(root, &["update-index", &format!("--{flag}"), "build"]);
+        }
+        let result = t.publish("build").output().unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        t.assert_plan(t.plan("hidden").output().unwrap(), false, "hidden");
+        for root in [&t.source, &t.consumer] {
+            git(root, &["update-index", &format!("--no-{flag}"), "build"]);
+        }
+    }
     fs::remove_file(t.consumer.join("build")).unwrap();
     for staged in [false, true] {
         if staged {
@@ -412,7 +448,7 @@ fn outer_shell_and_run_cannot_cache_a_check() {
     let script = t.dir.join("step.sh");
     fs::write(
         &script,
-        format!("'{binary}' check run lint --engine docker\n"),
+        format!("'{binary}' 'check' run lint --engine docker\n"),
     )
     .unwrap();
     for _ in 0..2 {

@@ -16,6 +16,83 @@ use super::workflow;
 const HELP: &str = "Usage: stoop gha lint [--config <path>] [--format text|json]";
 const ACTION: &str = "jwaldrip/stoop";
 
+/// The outer shell recorder must not cache a signed check. Reuse the
+/// linter's quoting rules rather than matching words in comments or strings.
+pub(crate) fn calls_check(script: &str) -> bool {
+    if !script.contains("stoop") || !script.contains("check") {
+        return false;
+    }
+    for line in script.lines() {
+        let mut quote = None;
+        let mut start = 0;
+        for (i, ch) in line
+            .char_indices()
+            .chain(std::iter::once((line.len(), '\n')))
+        {
+            if let Some(q) = quote {
+                if ch == q {
+                    quote = None;
+                }
+                continue;
+            }
+            if matches!(ch, '\'' | '"') {
+                quote = Some(ch);
+                continue;
+            }
+            if !matches!(ch, ';' | '&' | '|' | '\n' | '#' | '>' | '<') {
+                continue;
+            }
+            let command = line[start..i].trim();
+            if command.contains("stoop") {
+                let mut simple = command;
+                while let Some((word, tail)) = simple.split_once(char::is_whitespace) {
+                    if !word.contains('=')
+                        && !matches!(word, "env" | "command" | "exec" | "if" | "then" | "do")
+                    {
+                        break;
+                    }
+                    simple = tail.trim_start();
+                }
+                if let Some(words) = shell::words(simple).or_else(|| {
+                    shell::words(
+                        &simple
+                            .split_ascii_whitespace()
+                            .take(2)
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    )
+                }) {
+                    if let [exe, verb, ..] = words.as_slice() {
+                        if Path::new(&exe.text).file_name() == Some(std::ffi::OsStr::new("stoop"))
+                            && verb.text == "check"
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if ch == '#' {
+                break;
+            }
+            start = i + ch.len_utf8();
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn signed_check_calls_are_commands_not_mentions() {
+    assert!(calls_check(
+        "set -e; '/bin/stoop' \"check\" run build # test"
+    ));
+    assert!(calls_check("CI=true stoop check run build"));
+    assert!(!calls_check(
+        "# stoop check run build\necho 'stoop check run test'"
+    ));
+    assert!(!calls_check("printf '%s' 'x; stoop check run test'"));
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {

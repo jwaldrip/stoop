@@ -161,6 +161,31 @@ impl Candidate {
     }
 
     fn ensure_current(&self) -> Result<(), String> {
+        // A normal diff can silently ignore assume-unchanged or sparse files.
+        // ls-files -v marks them lowercase or S instead of H. Stream records
+        // so a large checkout does not become a second copy of the tree.
+        use std::io::BufRead;
+        let mut child = git(&self.root)
+            .args(["ls-files", "-v", "-z"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let mut entries = io::BufReader::new(child.stdout.take().unwrap());
+        let mut entry = Vec::new();
+        let result = loop {
+            entry.clear();
+            match entries.read_until(0, &mut entry) {
+                Ok(0) => break Ok(()),
+                Ok(_) if entry.starts_with(b"H ") && entry.ends_with(&[0]) => {}
+                _ => break Err("cannot check hidden or unmerged tracked files; use a full index"),
+            }
+        };
+        drop(entries);
+        let status = child.wait().map_err(|e| e.to_string())?;
+        result?;
+        if !status.success() {
+            return Err("cannot read Git index flags".into());
+        }
         for args in [
             &[
                 "diff",
@@ -282,6 +307,7 @@ fn accept(
     }
     let replay = evidence::lookup(remote, check, &candidate.tree)?;
     candidate.ensure_current()?;
+    evidence::fresh(replay.finished, check.max_age, evidence::clock()?)?;
     if let Some(into) = o.into {
         outputs::restore(&replay.outputs, roots, into)?;
     } else if !replay.outputs.is_empty() {

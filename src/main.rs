@@ -2082,14 +2082,9 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString], started: std::tim
     o.transient
         .push(pathutil::to_key(&root, std::path::Path::new(script)));
     o.mention = String::from_utf8_lossy(&body).into_owned();
-    if o.mention.contains("stoop") && o.mention.contains("check") {
-        let words = o.mention.split_ascii_whitespace();
-        if words.clone().zip(words.skip(1)).any(|(exe, verb)| {
-            verb == "check" && exe.trim_end_matches(['\'', '"']).ends_with("stoop")
-        }) {
-            o.always = true;
-            o.no_record = true;
-        }
+    if gha::lint::calls_check(&o.mention) {
+        o.always = true;
+        o.no_record = true;
     }
     let mut argv: Vec<OsString> = vec![sys::bash()];
     argv.extend(

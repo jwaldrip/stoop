@@ -3,6 +3,36 @@
 use std::fs::OpenOptions;
 use std::process::ExitStatus;
 
+/// A private top-level directory with an engine-safe mount name.
+#[cfg(unix)]
+pub(crate) struct CheckScratch(pub std::path::PathBuf);
+
+#[cfg(unix)]
+impl CheckScratch {
+    pub fn new() -> Result<Self, String> {
+        use std::os::unix::ffi::OsStringExt;
+        let mut template = b"/tmp/stoop-check-XXXXXX\0".to_vec();
+        // SAFETY: writable, NUL-terminated template with six trailing Xs.
+        if unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null() {
+            return Err(format!(
+                "create check directory: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        template.pop();
+        let mut dir = Self(std::ffi::OsString::from_vec(template).into());
+        dir.0 = dir.0.canonicalize().map_err(|e| e.to_string())?;
+        Ok(dir)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for CheckScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Files stoop creates for its own use are private to the user where the platform has modes.
 pub trait Private {
     /// Owner read and write only on Unix. Windows has no mode bits, so nothing changes there.

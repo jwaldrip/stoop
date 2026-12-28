@@ -6,5 +6,5 @@ platform="linux/arm64"
 run=["sh", "-ec", "mkdir dist; uname -m > dist/arch; echo signed-on-apple"]
 outputs=["dist"]
 [signers.test]
-key="ed25519:CX3dnLe9448IHI0o7UxJ011qXlGoRIwK-9xbpFSt1RY"
+key="ed25519:NbveuPrTi8Ir61EGY_mM-KY6-zeJ_rh5KMFfBg40CHQ"
 checks=["build"]

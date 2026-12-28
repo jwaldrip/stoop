@@ -219,8 +219,30 @@ impl Snapshot<'_> {
         if names.iter().any(|name| !self.refs.contains_key(name)) {
             return Err(Failure::NotListed.to_string());
         }
+        // A signed check fetch never writes candidate refs or objects to the
+        // checkout. The temporary object directory lives through cat-file only.
+        #[cfg(unix)]
+        let scratch = self
+            .secure
+            .then(crate::sys::CheckScratch::new)
+            .transpose()?;
+        #[cfg(unix)]
+        let mode = scratch.as_ref().map_or(GitMode::Normal, |dir| {
+            GitMode::Evidence(&dir.0, self.left.get())
+        });
+        #[cfg(not(unix))]
+        let mode = GitMode::Normal;
         for chunk in names.chunks(500) {
-            let specs: Vec<String> = chunk.iter().map(|name| format!("+{name}:{name}")).collect();
+            let specs: Vec<String> = chunk
+                .iter()
+                .map(|name| {
+                    if self.secure {
+                        name.clone()
+                    } else {
+                        format!("+{name}:{name}")
+                    }
+                })
+                .collect();
             let mut args = vec![
                 "-c",
                 "gc.auto=0",
@@ -232,12 +254,20 @@ impl Snapshot<'_> {
                 "--no-recurse-submodules",
             ];
             if self.secure {
-                args.extend(["--no-prune", "--no-write-fetch-head", "--refmap="]);
+                args.extend([
+                    "--no-prune",
+                    "--no-write-fetch-head",
+                    "--refmap=",
+                    "--refetch",
+                    "--keep",
+                    "--no-auto-maintenance",
+                    "--no-filter",
+                ]);
             }
             args.extend(["--", self.remote.remote.as_str()]);
             args.extend(specs.iter().map(String::as_str));
             run_git_inner(
-                self.secure,
+                mode,
                 self.remote,
                 Operation::Fetch,
                 (self.deadline, self.limits.deadline),
@@ -247,7 +277,7 @@ impl Snapshot<'_> {
             )?;
         }
         run_git_inner(
-            self.secure,
+            mode,
             self.remote,
             Operation::CatFile,
             (self.deadline, self.limits.deadline),
@@ -258,7 +288,8 @@ impl Snapshot<'_> {
                 let mut input = input.ok_or_else(output_error)?;
                 let mut output = BufReader::new(output.ok_or_else(output_error)?);
                 for name in names {
-                    writeln!(input, "{name}")
+                    let object = if self.secure { &self.refs[name] } else { name };
+                    writeln!(input, "{object}")
                         .and_then(|()| input.flush())
                         .map_err(|_| output_error())?;
                     let mut header = [0u8; 512];
@@ -640,11 +671,27 @@ fn run_git<T>(
         Option<TimedPipe<ChildStdout>>,
     ) -> Result<T, String>,
 ) -> Result<T, String> {
-    run_git_inner(false, remote, op, (deadline, duration), args, pipes, work)
+    run_git_inner(
+        GitMode::Normal,
+        remote,
+        op,
+        (deadline, duration),
+        args,
+        pipes,
+        work,
+    )
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(not(unix), allow(dead_code))]
+enum GitMode<'a> {
+    Normal,
+    Protected,
+    Evidence(&'a std::path::Path, u64),
 }
 
 fn run_git_inner<T>(
-    secure: bool,
+    mode: GitMode<'_>,
     remote: &Remote,
     op: Operation,
     (deadline, duration): (Instant, Duration),
@@ -655,6 +702,7 @@ fn run_git_inner<T>(
         Option<TimedPipe<ChildStdout>>,
     ) -> Result<T, String>,
 ) -> Result<T, String> {
+    let secure = !matches!(mode, GitMode::Normal);
     let (input, output) = pipes;
     if Instant::now() >= deadline {
         return Err(Failure::Deadline(duration).to_string());
@@ -699,6 +747,33 @@ fn run_git_inner<T>(
             let key = key.to_string_lossy();
             if key.starts_with("GIT_CONFIG_KEY_") || key.starts_with("GIT_CONFIG_VALUE_") {
                 command.env_remove(key.as_ref());
+            }
+        }
+    }
+    #[cfg(unix)]
+    if let GitMode::Evidence(objects, max) = mode {
+        command.env("GIT_OBJECT_DIRECTORY", objects);
+        // --keep retains one pack, rather than inflating each object into a
+        // loose file. Bound it at write time, before inspecting blob sizes.
+        if op == Operation::Fetch {
+            command.env(
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                checks::alternate(remote, deadline)?,
+            );
+            let limit = max.saturating_add(1024 * 1024);
+            // SAFETY: setrlimit is confined to the child before exec, with no
+            // allocation or locks. The read end still checks expanded sizes.
+            unsafe {
+                command.pre_exec(move || {
+                    let bounds = libc::rlimit {
+                        rlim_cur: limit,
+                        rlim_max: limit,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_FSIZE, &bounds) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
             }
         }
     }

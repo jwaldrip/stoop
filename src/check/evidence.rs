@@ -24,7 +24,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const SCHEMA: &str = "stoop.check/1";
+// v2 fixes the guest UID/GID and carries status and files on a separate pipe.
+const SCHEMA: &str = "stoop.check/2";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const BILLION: u64 = 1_000_000_000;
 
@@ -231,6 +232,7 @@ pub(super) fn publish(
 
 pub(super) struct Replay {
     pub signer: String,
+    pub finished: u64,
     pub log: Vec<u8>,
     pub outputs: Vec<u8>,
 }
@@ -300,13 +302,27 @@ fn open<'a>(
     })
 }
 
+pub(super) fn fresh(finished: u64, max_age: u64, now: u64) -> Result<(), String> {
+    if finished < now.saturating_sub(max_age * BILLION) {
+        return Err("signed check expired".into());
+    }
+    Ok(())
+}
+
 pub(super) fn lookup(remote: &Remote, check: &Check, tree: &str) -> Result<Replay, String> {
     if check.keys.is_empty() {
         return Err("no trusted signing key for this check".into());
     }
-    let snapshot = remote.check_snapshot(tree, &check.name)?;
     let now = clock()?;
     let oldest = now.saturating_sub(check.max_age * BILLION);
+    let snapshot = remote.check_snapshot(tree, &check.name, |leaf| {
+        let mut parts = leaf.split('-');
+        parts.next().is_some_and(|id| check.keys.contains_key(id))
+            && parts
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some_and(|t| t >= oldest / BILLION)
+    })?;
     let identity = check.identity();
     // Names are hints only. An unrelated writer never gets to vote. Conflicting
     // results at the same signed instant favour the failure.
@@ -319,9 +335,6 @@ pub(super) fn lookup(remote: &Remote, check: &Check, tree: &str) -> Result<Repla
         let Some(time) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
             continue;
         };
-        if !check.keys.contains_key(id) || time < oldest / BILLION {
-            continue;
-        }
         let (last, refs) = latest.entry(id).or_default();
         if time > *last {
             *last = time;
@@ -359,6 +372,7 @@ pub(super) fn lookup(remote: &Remote, check: &Check, tree: &str) -> Result<Repla
                 record.finished,
                 Replay {
                     signer: id.to_owned(),
+                    finished: record.finished,
                     log: record.log.to_vec(),
                     outputs: record.outputs.to_vec(),
                 },

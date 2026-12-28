@@ -429,7 +429,7 @@ fn check_listing_is_scoped_and_changed_blobs_fail_closed() {
     fixture.update(&format!("refs/tags/x/{name}"), &first);
 
     let client = fixture.client();
-    let snapshot = client.check_snapshot(&tree, "lint").unwrap();
+    let snapshot = client.check_snapshot(&tree, "lint", |_| true).unwrap();
     assert_eq!(snapshot.names().collect::<Vec<_>>(), vec![name.as_str()]);
     snapshot
         .fetch(std::slice::from_ref(&name), |_, data| {
@@ -438,10 +438,21 @@ fn check_listing_is_scoped_and_changed_blobs_fail_closed() {
         })
         .unwrap();
 
-    let snapshot = client.check_snapshot(&tree, "lint").unwrap();
+    let snapshot = client.check_snapshot(&tree, "lint", |_| true).unwrap();
     fixture.update(&name, &second);
     assert!(snapshot.fetch(&[name], |_, _| Ok(())).is_err());
-    assert!(client.check_snapshot(&tree, "lint/*").is_err());
+    assert!(client.check_snapshot(&tree, "lint/*", |_| true).is_err());
+    assert!(fixture
+        .git(&fixture.local, &["for-each-ref", "refs/stoop-checks"])
+        .is_empty());
+    assert!(!fixture
+        .command(&fixture.local)
+        .args(["cat-file", "-e", &first])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(!fixture.local.join(".git/FETCH_HEAD").exists());
 }
 
 #[test]
@@ -468,7 +479,35 @@ fn check_listing_rejects_more_than_256_matching_refs() {
         }
     }
     assert!(child.wait_with_output().unwrap().status.success());
-    assert!(fixture.client().check_snapshot(&tree, "lint").is_err());
+    let client = fixture.client();
+    assert!(client.check_snapshot(&tree, "lint", |_| true).is_err());
+    let fresh = format!("refs/stoop-checks/{tree}/lint/0123456789abcdef-2-0123456789abcdef");
+    fixture.update(&fresh, &blob);
+    let snapshot = client
+        .check_snapshot(&tree, "lint", |leaf| leaf.contains("-2-"))
+        .unwrap();
+    assert_eq!(snapshot.names().collect::<Vec<_>>(), vec![fresh.as_str()]);
+}
+
+#[test]
+fn oversized_check_is_not_retained_in_the_checkout() {
+    let fixture = Fixture::new();
+    let tree = "a".repeat(40);
+    let blob = fixture.blob(&[b'x'; 1024]);
+    let name = format!("refs/stoop-checks/{tree}/lint/0123456789abcdef-1-fedcba9876543210");
+    fixture.update(&name, &blob);
+    let client = fixture.client();
+    let mut snapshot = client.check_snapshot(&tree, "lint", |_| true).unwrap();
+    snapshot.limits.blob_bytes = 100;
+    let message = snapshot.fetch(&[name], |_, _| Ok(())).unwrap_err();
+    assert!(message.contains("exceeds 100 bytes"), "{message}");
+    assert!(!fixture
+        .command(&fixture.local)
+        .args(["cat-file", "-e", &blob])
+        .output()
+        .unwrap()
+        .status
+        .success());
 }
 
 #[test]
@@ -488,7 +527,7 @@ fn check_publish_is_write_gated_and_never_replaces_a_blob() {
     assert!(client
         .publish_check(&tree, "lint", leaf, b"second")
         .is_err());
-    let snapshot = client.check_snapshot(&tree, "lint").unwrap();
+    let snapshot = client.check_snapshot(&tree, "lint", |_| true).unwrap();
     let names: Vec<_> = snapshot.names().map(str::to_owned).collect();
     snapshot
         .fetch(&names, |_, data| {

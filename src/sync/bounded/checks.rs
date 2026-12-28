@@ -41,6 +41,20 @@ fn remote_name(remote: &Remote) -> Result<(), String> {
     {
         return Err("invalid remote".into());
     }
+    // Git treats an unknown remote name as a path. A checkout can contain
+    // such a directory; only accept a URL configured outside the tree.
+    let setting = format!("remote.{}.url", remote.remote);
+    let url = output(
+        remote,
+        Operation::LsRemote,
+        deadline()?,
+        &["config", "--local", "--get", &setting],
+        16 * 1024,
+    )
+    .map_err(|_| "signed checks require a configured Git remote")?;
+    if url.trim_ascii().is_empty() {
+        return Err("signed checks require a configured Git remote".into());
+    }
     Ok(())
 }
 
@@ -59,7 +73,7 @@ fn output(
     max: u64,
 ) -> Result<Vec<u8>, String> {
     run_git_inner(
-        true,
+        GitMode::Protected,
         remote,
         op,
         (until, CHECK_LIMITS.deadline),
@@ -80,11 +94,34 @@ fn output(
     )
 }
 
+// Git checks connectivity against local refs even on --refetch. Make the
+// existing object store readable during fetch only, never during admission.
+pub(super) fn alternate(remote: &Remote, until: Instant) -> Result<std::ffi::OsString, String> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut path = output(
+        remote,
+        Operation::CatFile,
+        until,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ],
+        16 * 1024,
+    )?;
+    if path.pop() != Some(b'\n') || !path.starts_with(b"/") || path.contains(&b':') {
+        return Err("cannot isolate Git object storage".into());
+    }
+    Ok(std::ffi::OsString::from_vec(path))
+}
+
 fn listed(
     listing: &[u8],
     prefix: &str,
     exact: bool,
     max: usize,
+    keep: impl Fn(&str) -> bool,
 ) -> Result<BTreeMap<String, String>, String> {
     let mut refs = BTreeMap::new();
     if listing.is_empty() {
@@ -105,6 +142,9 @@ fn listed(
         }
         let name = std::str::from_utf8(name).map_err(|_| Failure::Listing.to_string())?;
         let id = std::str::from_utf8(id).map_err(|_| Failure::Listing.to_string())?;
+        if !keep(&name[prefix.len()..]) {
+            continue;
+        }
         if !oid(id)
             || (!exact && !component(&name[prefix.len()..]))
             || refs.insert(name.to_owned(), id.to_owned()).is_some()
@@ -119,7 +159,12 @@ fn listed(
 }
 
 impl Remote {
-    pub(crate) fn check_snapshot(&self, tree: &str, name: &str) -> Result<Snapshot<'_>, String> {
+    pub(crate) fn check_snapshot(
+        &self,
+        tree: &str,
+        name: &str,
+        keep: impl Fn(&str) -> bool,
+    ) -> Result<Snapshot<'_>, String> {
         remote_name(self)?;
         let prefix = check_prefix(tree, name)?;
         let pattern = format!("{prefix}*");
@@ -131,7 +176,7 @@ impl Remote {
             &["ls-remote", "--refs", "--", &self.remote, &pattern],
             CHECK_LIMITS.listing_bytes,
         )?;
-        let refs = listed(&listing, &prefix, false, CHECK_LIMITS.refs)?;
+        let refs = listed(&listing, &prefix, false, CHECK_LIMITS.refs, keep)?;
         Ok(Snapshot {
             remote: self,
             refs,
@@ -156,7 +201,7 @@ impl Remote {
             &["ls-remote", "--refs", "--", &self.remote, &branch_ref],
             CHECK_LIMITS.listing_bytes,
         )?;
-        let refs = listed(&listing, &branch_ref, true, 1)?;
+        let refs = listed(&listing, &branch_ref, true, 1, |_| true)?;
         let expected = refs
             .get(&branch_ref)
             .ok_or_else(|| "protected branch unavailable".to_string())?;
@@ -167,7 +212,7 @@ impl Remote {
         );
         let spec = format!("{branch_ref}:{local_ref}");
         run_git_inner(
-            true,
+            GitMode::Protected,
             self,
             Operation::Fetch,
             (until, CHECK_LIMITS.deadline),
@@ -249,7 +294,7 @@ impl Remote {
             )
         })();
         let cleanup = run_git_inner(
-            true,
+            GitMode::Protected,
             self,
             Operation::UpdateRef,
             (until, CHECK_LIMITS.deadline),
@@ -300,7 +345,7 @@ impl Remote {
         }
         let until = deadline()?;
         let hash = run_git_inner(
-            true,
+            GitMode::Protected,
             self,
             Operation::HashObject,
             (until, CHECK_LIMITS.deadline),
@@ -331,7 +376,7 @@ impl Remote {
         }
         let spec = format!("{hash}:{prefix}{leaf}");
         run_git_inner(
-            true,
+            GitMode::Protected,
             self,
             Operation::Push,
             (until, CHECK_LIMITS.deadline),
