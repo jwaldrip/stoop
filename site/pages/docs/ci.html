@@ -75,7 +75,7 @@ steps:
 <p><a href="https://github.com/jwaldrip/stoop/blob/main/collector/OPERATIONS.md#shared-passes-setup">Deploy the service in your own project</a> if you prefer to operate it. Firestore holds the index. Your bucket holds proofs, path lists, captured files and replay logs. The plaintext <code>--url</code> relay refuses Stoop-operated and <code>stoop.build</code> origins.</p>
 <h3 id="shared-pass-trust">Shared pass service trust</h3>
 <p>Any process running as the job's user can publish passes for that repository. The relay socket is in an owner-only directory with mode 0600; it is not a boundary between processes belonging to that user.</p>
-<p>The service checks the CI provider's signed identity token and admits only projects on your allowlist. Keep untrusted code, including fork jobs, out of jobs that can publish. A failing full run can contest a matching pass. Schedule a nightly <code>STOOP_FULL=1</code> run to execute checks even when they match.</p>
+<p>The service checks the CI provider's signed identity token and admits only projects on your allowlist. Keep untrusted code, including fork jobs, out of jobs that can publish. A failing full run can contest a matching pass.</p>
 <h3 id="service-configuration">Configure the service</h3>
 <p>Set <code>STOOP_PASS_URL</code> in CI to the service's HTTPS origin, without a path or trailing slash. The examples use it as both the address and token audience. Configure <code>PASSES_PROVIDERS</code> on the service for providers other than GitHub. Add each allowed project to <code>PASSES_REPOSITORIES</code>. Use IDs from the signed token, not display names.</p>
 <table>
@@ -213,7 +213,7 @@ steps:
 <h3 id="cache-writer-trust">Limit cache writers</h3>
 <p>A proof records what a command read and wrote, not who ran it. A pull request can record a proof for a command its author chose; a later run restoring that scope can skip on a match. GitHub confines that proof to the pull request's later runs, unless the workflow grants a low-trust trigger write access.</p>
 <p>Do not grant a write-capable <code>cache-mode</code> to <code>pull_request_target</code>, <code>issue_comment</code> or <code>workflow_run</code>. Such a job can save a validly attested store into the default branch's scope because verification does not check the event. GitHub withholds cache writes from these triggers by default.</p>
-<p>Stoop does not rerun a command to catch a planted proof. Set <code>STOOP_FULL=1</code> on a job that must execute everything, as the scheduled run does. A pull request's own green is its author's claim; the default branch's runs check it.</p>
+<p>Stoop does not rerun a command to catch a planted proof. Set <code>STOOP_FULL=1</code> on a job that must execute everything. A pull request's own green is its author's claim; the default branch's runs check it.</p>
 <h3 id="relay">Proofs across refs</h3>
 <p>With the artifact relay rather than managed mode, the Action publishes each eligible command's proof, log and output bundles as soon as the command passes in a private repository. A merge queue run can use a pull request's result even if the job name, workflow and cache scope differ. There is no minimum duration. A payload can hold up to 8 MiB and stays available for one day by default.</p>
 <p>After a local miss, the Action searches artifacts by command key, version, operating system and architecture. It can check multiple input signatures for the same command, including those from one workflow run.</p>
@@ -609,7 +609,7 @@ pins = ['0123456789abcdef0123456789abcdef01234567']
 
 [coverage]
 pending = ['legacy.yml/*', 'checks.yml/migrating']
-twins = [['ci.yml/test', 'nightly.yml/test']]
+twins = [['ci.yml/test', 'release.yml/test']]
 
 [checks]
 patterns = ['\bmy-check-command\b']
@@ -643,10 +643,3 @@ inputs = ['example/runner:script']</code></pre>
 <p>The JSON result has <code>schema: \"stoop.gha.lint/1\"</code> and a <code>findings</code> array. Each finding contains <code>path</code>, one-based <code>line</code>, <code>rule</code>, and <code>message</code>.</p>
 
 
-<h2 id="nightly">The nightly full run</h2>
-<p>The overlay cannot see the clock. Re-prove everything on a schedule so a test that depends on today's date can't hide behind a proof for long:</p>
-<pre><code><span class="k">on</span>:
-  <span class="k">schedule</span>:
-    - <span class="k">cron</span>: "17 4 * * *"
-<span class="k">env</span>:
-  <span class="k">STOOP_FULL</span>: "1"            <span class="c"># never skip, still record</span></code></pre>

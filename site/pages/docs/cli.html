@@ -304,7 +304,7 @@ stoop report ci --input ci.json --output run.html</code></pre>
 <table>
   <thead><tr><th>Variable</th><th>Effect</th></tr></thead>
   <tbody>
-    <tr><td><code>STOOP_FULL=1</code></td><td>Never skip; still record. For the nightly full run.</td></tr>
+    <tr><td><code>STOOP_FULL=1</code></td><td>Never skip; still record.</td></tr>
     <tr><td><code>STOOP_PASS_MODE=on</code></td><td>Use a pass service through the job's relay.</td></tr>
     <tr><td><code>STOOP_PASS_SEALED=1</code></td><td>Managed-job marker selecting encrypted sharing, even if a job must run locally.</td></tr>
     <tr><td><code>STOOP_SECRET_KEY</code></td><td>Repository-specific managed-pass key, supplied only to the trusted action setup step or relay startup. Never expose it to wrapped commands, logs or command arguments.</td></tr>

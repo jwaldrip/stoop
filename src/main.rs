@@ -192,7 +192,7 @@ LEGACY PLACEHOLDERS
   declared option arities still guide placeholder removal.
 
 ENVIRONMENT
-  STOOP_FULL=1      never skip; still record (nightly runs)
+  STOOP_FULL=1      never skip; still record
   STOOP_NO_RECORD=1 check proofs without recording or tracing a miss
   STOOP_LOOKUP_TIMEOUT=300s  Limit proof loading, hashing, sync fetch and probes
                     (0 disables). A timeout runs plainly without recording.
@@ -261,9 +261,9 @@ OPTIONAL GIT TRANSPORT
 BLIND SPOTS
   The overlay observes the repository, not network traffic, the clock, or
   randomness. A networked step can be skipped unless a --probe names the
-  external state it depends on. Proofs expire (--max-age) and STOOP_FULL=1
-  re-proves everything, which bounds what the clock can hide. Output written inside the
-  repository must still be in place for a skip unless stoop captured it and it is absent.
+  external state it depends on. Proofs expire (--max-age), which bounds what
+  the clock can hide. Output written inside the repository must still be in
+  place for a skip unless stoop captured it and it is absent.
   List throwaway output in .stoopignore. On Unix, a non-terminal run captures its log;
   a skip replays it or runs again if it is unavailable. Logs are plaintext in the store.
   Environment names count when the command or its inputs name them, a runtime
