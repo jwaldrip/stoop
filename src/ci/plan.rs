@@ -36,6 +36,35 @@ use std::{
 const HELP: &str = "stoop plan --ci [--workflow PATH] [--plan-job ID] [--matrix JOB=FILE]... [--runner LABEL=PLATFORM]... [--neutral-setup ID]... [--setup-input PATH]... [--budget SECS] [--max-age DUR] [--format text|json|github] [--output FILE]\nOnly a verified prior run with matching command proofs and evidence can skip. Declare tracked setup files or directories with --setup-input for jobs using --neutral-setup.";
 const PREFIX: &str = "stoop: ci-pass-v1 ";
 const PREFIX_V2: &str = "stoop: ci-pass-v2 ";
+// This opt-in diagnostic names only files already tracked in this checkout.
+// Normal planner output never exposes paths, including protected or local inputs.
+fn mismatch_diagnostic(
+    run: u64,
+    mismatch: Option<&(usize, String, String)>,
+    tracked: impl FnOnce(&str) -> bool,
+) -> Option<Value> {
+    let (step, path, _) = mismatch?;
+    let path = (eval::valid_path(path)
+        && path != "."
+        && !crate::capture_guard::protected_input(path)
+        && tracked(path))
+    .then_some(path);
+    Some(json!({ "run": run, "step": step, "input": path }))
+}
+
+fn tracked_input(path: &str) -> bool {
+    Command::new("git")
+        .args([
+            "ls-files",
+            "--error-unmatch",
+            "--",
+            &format!(":(literal){path}"),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
 const REUSE_PREFIX: &str = "stoop: ci-reuse-v1 ";
 const FAIL_PREFIX: &str = "stoop: ci-fail-v1 ";
 const MAX_OUTPUT: usize = 450 * 1024;
@@ -2445,6 +2474,13 @@ impl<'s> Sources<'s> {
         );
         let verdict = eval::with_verified_job(&spec, &mut self.ctx, &source);
         if !verdict.skip {
+            if std::env::var("STOOP_CI_DEBUG_INPUTS").as_deref() == Ok("1") {
+                if let Some(diagnostic) =
+                    mismatch_diagnostic(job.run_id, verdict.mismatches.first(), tracked_input)
+                {
+                    eprintln!("stoop: ci-input-mismatch-v1 {diagnostic}");
+                }
+            }
             if verdict.code == Code::Unplannable {
                 // load_managed_pass verified the path list against the actual
                 // recording. Remember only the ID, never a protected name.
@@ -3296,6 +3332,27 @@ mod tests {
     use crate::pass::{BatchError, BatchPage, BatchResult, CallError, Candidate, CandidateQuery};
     use crate::stepkey;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn mismatch_diagnostic_names_only_tracked_unprotected_inputs() {
+        let input = (2, "apps/example/test.mjs".to_owned(), "changed".to_owned());
+        assert_eq!(
+            mismatch_diagnostic(42, Some(&input), |_| true),
+            Some(json!({"run": 42, "step": 2, "input": "apps/example/test.mjs"}))
+        );
+        assert_eq!(
+            mismatch_diagnostic(42, Some(&input), |_| false),
+            Some(json!({"run": 42, "step": 2, "input": null}))
+        );
+        for path in [".env", "../secret", "/absolute"] {
+            let input = (1, path.to_owned(), "changed".to_owned());
+            assert_eq!(
+                mismatch_diagnostic(42, Some(&input), |_| panic!("unsafe path checked")),
+                Some(json!({"run": 42, "step": 1, "input": null}))
+            );
+        }
+        assert!(mismatch_diagnostic(42, None, |_| true).is_none());
+    }
 
     fn receipt_fixture(outcomes: Vec<crate::pass::ReceiptOutcome>) -> crate::pass::JobReceipt {
         crate::pass::JobReceipt {
