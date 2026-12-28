@@ -1317,6 +1317,18 @@ fn recent_with(
                 idle_runs += 1;
                 continue;
             }
+            // Keep every row as a possible veto, but runs without a usable
+            // source must not crowd successful runs out of the source window.
+            if !out[first_row..].iter().any(|job| {
+                job.success
+                    && scope
+                        .planned
+                        .as_ref()
+                        .is_none_or(|planned| planned.legs.contains(job.name.as_str()))
+            }) {
+                control_runs += 1;
+                continue;
+            }
             source_runs += 1;
             if source_runs == MAX_SOURCE_RUNS {
                 // Only spend unused idle slots on a known target on this
@@ -3011,15 +3023,36 @@ mod tests {
     }
 
     #[test]
-    fn idle_runs_use_at_most_eight_extra_slots() {
+    fn cancelled_started_runs_do_not_hide_an_older_successful_source() {
+        let mut f = cancelled_prefix(12, 1);
+        for id in 11..23 {
+            let path =
+                format!("/repos/{REPO}/actions/runs/{id}/attempts/1/jobs?per_page=50&page=1");
+            let job = &mut f.get_mut(&path).unwrap()["jobs"][0];
+            job["runner_id"] = json!(42);
+            job["steps"] = json!([{
+                "number": 1, "name": "test", "status": "completed", "conclusion": "cancelled"
+            }]);
+        }
+        let eligible = BTreeSet::from(["test (linux)"]);
+        let budget = Budget::with_cap(true, 400);
+        let rows = run_scoped(&f, 100_000, &budget, Some(&eligible)).unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.job_cancelled && !row.inert)
+                .count(),
+            12
+        );
+        assert!(rows.iter().any(|row| row.run_id == 10 && row.success));
+    }
+
+    #[test]
+    fn idle_runs_do_not_hide_a_successful_source() {
         for count in [8, 15, 16] {
             let f = cancelled_prefix(count, 1);
             let result = run_managed(&f, 100_000, true).unwrap();
             assert_eq!(result.iter().filter(|j| j.inert).count() as u64, count);
-            assert_eq!(
-                result.iter().any(|j| j.run_id == 10 && j.success),
-                count < 16
-            );
+            assert!(result.iter().any(|j| j.run_id == 10 && j.success));
         }
         let mut f = cancelled_prefix(8, 1);
         for id in 11..19 {
@@ -3049,17 +3082,17 @@ mod tests {
     }
 
     #[test]
-    fn a_started_job_in_a_cancelled_run_counts_even_when_its_name_differs() {
+    fn a_started_job_in_a_cancelled_run_is_preserved_before_the_source() {
         let f = setup_prefix(8);
         let result = run_managed(&f, 100_000, true).unwrap();
-        assert_eq!(result.len(), 16);
+        assert_eq!(result.len(), 17);
         assert_eq!(result.iter().filter(|job| job.inert).count(), 8);
         assert_eq!(result.iter().filter(|job| job.name == "setup").count(), 8);
-        assert!(result.iter().all(|job| job.run_id != 10));
+        assert!(result.iter().any(|job| job.run_id == 10 && job.success));
     }
 
     #[test]
-    fn only_managed_plans_with_named_legs_can_discount_started_setup_jobs() {
+    fn started_setup_jobs_are_preserved_for_all_plans() {
         let f = setup_prefix(8);
         let eligible = BTreeSet::from(["test (linux)"]);
         let budget = Budget::with_cap(true, 400);
@@ -3079,13 +3112,13 @@ mod tests {
         ] {
             let budget = Budget::with_cap(managed, 400);
             let rows = run_scoped(&f, 100_000, &budget, Some(&names)).unwrap();
-            assert_eq!(rows.len(), 16);
-            assert!(rows.iter().all(|job| job.run_id != 10));
+            assert_eq!(rows.len(), 17);
+            assert!(rows.iter().any(|job| job.run_id == 10 && job.success));
         }
     }
 
     #[test]
-    fn a_started_planned_leg_on_a_later_page_spends_the_slot() {
+    fn a_started_planned_leg_on_a_later_page_is_preserved() {
         let mut f = setup_prefix(8);
         for id in 11..19 {
             let path =
@@ -3104,8 +3137,8 @@ mod tests {
         let eligible = BTreeSet::from(["test (linux)", "test (mac)"]);
         let budget = Budget::with_cap(true, 400);
         let rows = run_scoped(&f, 100_000, &budget, Some(&eligible)).unwrap();
-        assert_eq!(rows.len(), 24);
-        assert!(rows.iter().all(|row| row.run_id != 10));
+        assert_eq!(rows.len(), 25);
+        assert!(rows.iter().any(|row| row.run_id == 10 && row.success));
         for run in rows.as_chunks::<3>().0 {
             assert_eq!(run[2].name, "test (mac)");
             assert!(!run[2].inert && !run[2].success);
@@ -3116,9 +3149,9 @@ mod tests {
     fn only_skipped_planned_legs_without_steps_are_idle() {
         for (steps, reaches_source) in [
             (json!([]), true),
-            (Value::Null, false),
-            (json!({}), false),
-            (json!([{"number":1}]), false),
+            (Value::Null, true),
+            (json!({}), true),
+            (json!([{"number":1}]), true),
         ] {
             let mut f = setup_prefix(8);
             for id in 11..19 {
@@ -3152,7 +3185,7 @@ mod tests {
     }
 
     #[test]
-    fn scoped_idle_slots_use_the_post_identity_history_budget_and_stop_at_sixteen() {
+    fn source_free_runs_respect_the_post_identity_history_budget() {
         let eligible = BTreeSet::from(["test (linux)"]);
         // The 16th run is a rerun. After 34 requests it needs room for
         // 20 pages, a final identity read and three possible retries.
@@ -3160,7 +3193,7 @@ mod tests {
             (15, 40, false, 20),
             (15, 95, false, 34),
             (15, 96, true, 36),
-            (16, 400, false, 36),
+            (16, 400, true, 38),
         ] {
             let budget = Budget::with_cap(true, cap);
             let rows = run_scoped(&setup_prefix(count), 100_000, &budget, Some(&eligible)).unwrap();
@@ -3612,7 +3645,7 @@ mod tests {
                 item["conclusion"] = json!("failure");
             }
             runs.push(item.clone());
-            if id < 18 {
+            if id < 19 {
                 f.insert(format!("/repos/{REPO}/actions/runs/{id}"), item);
                 let mut job = f
                     [&format!("/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=25&page=1")]
@@ -3632,7 +3665,7 @@ mod tests {
         run_list(&mut f)["total_count"] = json!(900);
         run_list(&mut f)["workflow_runs"] = json!(runs);
         let result = run(&f, 100_000).unwrap();
-        assert_eq!(result.len(), 8);
+        assert_eq!(result.len(), 9);
         assert!(result[0].success);
         assert!(result[1].success);
         assert!(!result[2].success);
