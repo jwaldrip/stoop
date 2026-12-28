@@ -4194,21 +4194,31 @@ exec cat "$HOME/$name"
         let link = "[original job](https://github.com/example/project/actions/runs/10/job/20)";
         assert!(fs::read_to_string(&summary).unwrap().contains(link));
 
-        // Even an unrelated cancelled rerun stops the search. A started
-        // rendered matrix name spends a slot even if that job failed.
-        for (ids, attempt, names) in [(19..=19, 2, &controls[..]), (12..=19, 1, &rendered[..1])] {
-            cancelled_prefix(ids, attempt, names);
-            managed_state.lock().unwrap().begin_plan("batch");
-            fs::write(&calls, "").unwrap();
-            let (report, remaining) = plan(&legs, false, Some(&managed_socket));
-            assert_eq!(remaining.unwrap()["include"], json!(legs), "{report}");
-            let requests = fs::read_to_string(&calls).unwrap();
-            assert!(
-                !requests.contains("/actions/runs/10/attempts/"),
-                "{requests}"
-            );
-            assert!(!requests.contains("/logs"), "{requests}");
-        }
+        // Even an unrelated cancelled rerun stops the search.
+        cancelled_prefix(19..=19, 2, &controls);
+        managed_state.lock().unwrap().begin_plan("batch");
+        fs::write(&calls, "").unwrap();
+        let (report, remaining) = plan(&legs, false, Some(&managed_socket));
+        assert_eq!(remaining.unwrap()["include"], json!(legs), "{report}");
+        let requests = fs::read_to_string(&calls).unwrap();
+        assert!(
+            !requests.contains("/actions/runs/10/attempts/"),
+            "{requests}"
+        );
+        assert!(!requests.contains("/logs"), "{requests}");
+
+        // Cancelled runs without a success do not hide the older recordings,
+        // and the failure they hold still stops its own leg from being reused.
+        cancelled_prefix(12..=19, 1, &rendered[..1]);
+        managed_state.lock().unwrap().begin_plan("batch");
+        fs::write(&calls, "").unwrap();
+        let (report, remaining) = plan(&legs, false, Some(&managed_socket));
+        assert_eq!(remaining.unwrap()["include"], json!(&legs[..1]), "{report}");
+        let requests = fs::read_to_string(&calls).unwrap();
+        assert!(
+            requests.contains("/actions/runs/10/attempts/"),
+            "{requests}"
+        );
 
         // Eight legs have three intervening outcomes. The first two unknowns
         // stop only their own leg. A newer matching failure on the third

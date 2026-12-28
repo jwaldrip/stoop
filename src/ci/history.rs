@@ -1317,15 +1317,17 @@ fn recent_with(
                 idle_runs += 1;
                 continue;
             }
-            // Keep every row as a possible veto, but runs without a usable
-            // source must not crowd successful runs out of the source window.
-            if !out[first_row..].iter().any(|job| {
-                job.success
-                    && scope
-                        .planned
-                        .as_ref()
-                        .is_none_or(|planned| planned.legs.contains(job.name.as_str()))
-            }) {
+            // Keep every row as a possible veto, but a cancelled run without a
+            // usable source must not crowd successful runs out of the window.
+            if cancelled
+                && !out[first_row..].iter().any(|job| {
+                    job.success
+                        && scope
+                            .planned
+                            .as_ref()
+                            .is_none_or(|planned| planned.legs.contains(job.name.as_str()))
+                })
+            {
                 control_runs += 1;
                 continue;
             }
@@ -3645,7 +3647,7 @@ mod tests {
                 item["conclusion"] = json!("failure");
             }
             runs.push(item.clone());
-            if id < 19 {
+            if id < 18 {
                 f.insert(format!("/repos/{REPO}/actions/runs/{id}"), item);
                 let mut job = f
                     [&format!("/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=25&page=1")]
@@ -3665,7 +3667,7 @@ mod tests {
         run_list(&mut f)["total_count"] = json!(900);
         run_list(&mut f)["workflow_runs"] = json!(runs);
         let result = run(&f, 100_000).unwrap();
-        assert_eq!(result.len(), 9);
+        assert_eq!(result.len(), 8);
         assert!(result[0].success);
         assert!(result[1].success);
         assert!(!result[2].success);
