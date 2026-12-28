@@ -1,0 +1,54 @@
+name: Signed container checks
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths: &inputs
+      - 'src/check/**'
+      - 'src/sync/**'
+      - 'src/sync.rs'
+      - 'src/main.rs'
+      - 'src/outputs.rs'
+      - 'src/capture_guard.rs'
+      - 'src/gha/actions.rs'
+      - 'src/pass.rs'
+      - 'Cargo.*'
+      - 'tests/check_e2e.rs'
+      - 'tests/fixtures/check/**'
+      - '.github/workflows/check-gate.yml'
+  push:
+    branches: [main]
+    paths: *inputs
+permissions:
+  contents: read
+concurrency:
+  group: signed-checks-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  plan:
+    name: Docker publisher and fresh CI consumer
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      skip: ${{ steps.verify.outputs.skip }}
+      check: ${{ steps.verify.outputs.check }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - id: verify
+        # stoop: unwrapped -- exercises this checkout's CLI and Docker. Both Git repos and the signing key are disposable.
+        run: |
+          export STOOP_TEST_CHECK_OUTPUT="$RUNNER_TEMP/signed-check-decision"
+          cargo test --locked --test check_e2e native_container -- --ignored --nocapture
+          cat "$STOOP_TEST_CHECK_OUTPUT" >> "$GITHUB_OUTPUT"
+  build:
+    name: Check runner (must be skipped)
+    needs: plan
+    if: needs.plan.outputs.check != 'build' || needs.plan.outputs.skip != 'true'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Reject an unexpected runner allocation
+        run: |
+          echo '::error::The verified build started a runner.'
+          exit 1

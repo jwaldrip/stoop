@@ -71,6 +71,15 @@
 
 <h3 id="command-ci-totals">CI totals</h3>
 <p>For <a href="privacy.html#totals">CI totals</a>, GitHub Actions jobs can send <code>baseline_ms</code> (Full) and <code>work_ms</code> (Ran) directly or through the <a href="ci.html#report-action">reporter workflow</a>. If a skip has no recorded duration, the job still contributes its counts but stays out of the comparison. Use <code>stoop report --dry-run</code> to inspect the pending report.</p>
+<h2 id="signed-checks">Signed container checks</h2>
+<p>Run a standalone check on a developer or agent machine before CI assigns a runner. This is opt-in. Put the named check, digest-pinned Linux image and authorized public keys in <code>.stoop-checks.toml</code> on a protected branch. The workflow and the choice of that branch must also be trusted.</p>
+<pre><code>stoop check keygen
+stoop check run test --publish
+stoop check plan test --trust main --format json
+stoop check run test --trust main</code></pre>
+<p><code>keygen</code> prints a public key. Keep the private key outside Git. Run <code>--publish</code> on a clean committed tree using Apple container or Docker. CI fetches the policy from <code>main</code> and verifies the signature, exact tree, command, image, log and declared outputs. Only a matching <code>skip=true</code> permits omitting that check. Use <code>--format github</code> to write the check name and decision to the step outputs. With <code>--trust</code>, a runner can also replay the result or execute the protected check on a miss.</p>
+<p>Use <code>--into NEW_DIR</code> for checks that produce files. Logs and outputs travel as signed Git objects readable by the repository's readers. A signature says who vouched for a result, not whether their machine is trustworthy. See the <a href="https://github.com/jwaldrip/stoop/blob/main/docs/reference.md#signed-container-checks">policy, workflow and limits</a>.</p>
+
 <h2 id="ci-report">Read a CI run</h2>
 <p>Available in Stoop 0.19.0 and later. The source runs may use older versions. Their logs determine which measurements the report can show.</p>
 <p>Use <code>stoop report ci</code> to see which jobs started, which commands ran and which proofs Stoop reused. Give it the first GitHub Actions run ID and, optionally, a later run from the same repository. Append <code>:ATTEMPT</code> to select an attempt. The command reads GitHub with <code>gh</code> and never reruns the checks.</p>

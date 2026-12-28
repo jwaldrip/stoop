@@ -4,6 +4,8 @@ compile_error!("fault-injection is not available in release builds");
 mod attest;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod capture_guard;
+#[cfg(unix)]
+mod check;
 mod ci;
 mod ci_env;
 mod env_relevance;
@@ -119,6 +121,9 @@ USAGE
     --shared-passes managed                     use encrypted storage on an admitted GitHub repo
     --key-only --write --repository OWNER/REPO  initialize its managed key without editing workflows
   stoop ci verify --needs FILE                 verify the plan and required job coverage
+  stoop check keygen                            create a local signing key and print its public key
+  stoop check run NAME [--publish]              run a pinned container on the committed tree
+  stoop check plan NAME --trust BRANCH          verify a signed check before assigning a runner
   stoop plan --ci [--format github] select checks before runner allocation
   stoop plan [options]                          plan experimental job skips
   stoop gha lint [--config FILE] [--format text|json]  check workflow policy
@@ -542,7 +547,7 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         Some(
             c @ ("run" | "explain" | "sh" | "ls" | "forget" | "pull" | "prune" | "plan" | "mcp"
             | "summary" | "store" | "stats" | "report" | "badge" | "gha" | "ci" | "doctor"
-            | "relay" | "outputs"),
+            | "relay" | "outputs" | "check"),
         ) => {
             let c = c.to_string();
             args.remove(0);
@@ -598,6 +603,15 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
     }
     if cmd == "ci" {
         return ci::cmd(&args);
+    }
+    if cmd == "check" {
+        #[cfg(unix)]
+        return check::command(&args);
+        #[cfg(not(unix))]
+        {
+            eprintln!("stoop: container checks require Unix");
+            return 2;
+        }
     }
     #[cfg(unix)]
     if cmd == "plan" && args.first().is_some_and(|arg| arg == "--ci") {
@@ -896,6 +910,10 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         }
         c => {
             o.argv = rest;
+            if c == "run" && check_invocation(&o.argv) {
+                o.always = true;
+                o.no_record = true;
+            }
             if c == "run" || c == "explain" {
                 match stepkey::runtime_identity(&o.identity_env) {
                     Ok(identity) => o.identity = identity,
@@ -1915,6 +1933,13 @@ fn jobs_for(o: &Opts) -> job::JobStore {
     job::JobStore::new(run::store_for(o, &cwd, &root))
 }
 
+// Only the check planner can decide whether this work is reusable. An outer
+// recorder cannot observe the protected branch, the keyring or the guest.
+fn check_invocation(argv: &[OsString]) -> bool {
+    matches!(argv, [exe, verb, ..] if verb == "check"
+        && std::path::Path::new(exe).file_name() == Some(OsStr::new("stoop")))
+}
+
 fn parse(args: &[OsString]) -> Result<(Opts, Vec<OsString>), String> {
     let mut o = Opts::default();
     let mut i = 0;
@@ -2057,6 +2082,15 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString], started: std::tim
     o.transient
         .push(pathutil::to_key(&root, std::path::Path::new(script)));
     o.mention = String::from_utf8_lossy(&body).into_owned();
+    if o.mention.contains("stoop") && o.mention.contains("check") {
+        let words = o.mention.split_ascii_whitespace();
+        if words.clone().zip(words.skip(1)).any(|(exe, verb)| {
+            verb == "check" && exe.trim_end_matches(['\'', '"']).ends_with("stoop")
+        }) {
+            o.always = true;
+            o.no_record = true;
+        }
+    }
     let mut argv: Vec<OsString> = vec![sys::bash()];
     argv.extend(
         ["--noprofile", "--norc", "-eo", "pipefail", "--"]

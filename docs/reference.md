@@ -24,6 +24,70 @@ Up to 8 proofs are kept per key, so steps that leave no output in the repository
 
 A failure on matching inputs invalidates that pass. A failure elsewhere in the workflow does not invalidate successful commands. Set `STOOP_DROP_ON_FAILURE=1` to drop all local proofs for a failed command key, including other input versions. The Action leaves the switch unset. Cleanup after a lookup timeout uses a bounded lock wait. If cleanup cannot remove a proof, stoop marks the key refused; `stoop forget KEY` clears the refusal in the same store. If the marker cannot be written either, stoop warns that an old proof may still be used. Copies on a sync remote, if any, are not invalidated.
 
+## Signed container checks
+
+Use `stoop check` for a deterministic, standalone check you want a developer or agent to run before CI allocates a runner. It does not consult ordinary passes, Git sync, a hosted service or the GitHub receipt planner. No repository trusts a developer by default.
+
+Run `stoop check keygen` on the producer. It prints the Ed25519 **public** key and creates a private `check-key` under `$XDG_CONFIG_HOME/stoop` (default `~/.config/stoop`) without overwriting an existing key. Keep this directory outside the checkout. Anyone able to use the private key, including an agent running as that user, can assert a result. This is a signed statement by that machine, not hardware attestation.
+
+Commit `.stoop-checks.toml` on a protected branch. Choose a unique repository ID and use the public key printed by `keygen`. For example, this check runs a tracked script on arm64:
+
+```toml
+version = 1
+repository = "example/project"
+
+[checks.test]
+image = "docker.io/library/ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391"
+platform = "linux/arm64"
+run = ["sh", "ci/test.sh"]
+env = { CI = "true" }
+max_age = "1d"
+
+[signers.developer]
+key = "ed25519:PUBLIC_KEY_FROM_KEYGEN"
+checks = ["test"]
+```
+
+Use a full image digest and an argument vector. `platform` is `linux/arm64` or `linux/amd64`. The producer and fallback runner must have the matching native CPU. `--engine container` is the macOS default, `--engine docker` the Linux default. The guest runs as the caller's numeric UID and GID with `HOME=/tmp/stoop/home`, `memory = "4G"` by default, and only the image and declared environment. Keep secrets out of the declaration. The image needs `/bin/sh`, `mkdir` and `tar`. Network access is off by default. Bake dependencies into the image or explicitly set `network = true` if the result remains reusable despite network access. Stoop does not verify remote responses, the kernel, the clock or the trustworthiness of the producer.
+
+Commit the source, then run `stoop check run test --publish` before pushing the branch. The guest reads the committed Git tree on its own filesystem, not the host checkout. There is no `.git` or untracked content. Tracked edits, including staged files or frozen tests overlaid on a checkout, cause a refusal. Commit such an overlay separately. Submodules and links that escape the tree are unsupported.
+
+### Gate one matching job
+
+Use a trusted CLI installation, workflow and remote. Never take `--trust`, the remote or the choice of job from a pull request. In a fresh checkout, run `stoop check plan test --trust main --format json`. The `skip` boolean applies only to the named check. The combined log goes to stderr so stdout stays machine readable. A missing or rejected result is a successful plan with `skip=false`; malformed invocations fail. Only an explicit, matching `true` can omit the check. For GitHub Actions, after checkout and Stoop setup on the planner and check jobs:
+
+```yaml
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.test.outputs.skip }}
+      check: ${{ steps.test.outputs.check }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jwaldrip/stoop@v0
+      - id: test
+        run: stoop check plan test --trust main --format github
+  test:
+    needs: plan
+    if: ${{ !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.check != 'test' || needs.plan.outputs.skip != 'true') }}
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jwaldrip/stoop@v0
+      - run: stoop check run test --trust main
+```
+
+Keep the planner required. Do not gate unrelated steps, a matrix, deployments or jobs with other side effects on this result. `--format github` requires the checked-out commit to match `GITHUB_SHA`. `run --trust main` also checks for reuse. On a miss it runs the **protected** definition against the candidate tree. If the protected definition itself is unavailable, this command fails rather than substituting a candidate's definition. `run` without `--trust` always executes the local committed definition. `STOOP_FULL=1`, `STOOP_OFF=1`, shadow mode and scheduled Actions runs disable skipping. `--publish` and `--trust` are mutually exclusive.
+
+### Evidence and outputs
+
+Both sides default to `--remote origin`. The host writes one blob under `refs/stoop-checks/<tree>/<check>/` per publication. A failed push warns and does not change the command's exit code. Treat the log and any outputs as readable by everyone with repository access. They are signed, not encrypted. Use a remote that supports custom refs and protect it from deletion: a writer can withhold results, including later failures. Removing a key from the protected policy revokes its authority on the next fetch. Old records are not removed by ordinary `stoop prune`.
+
+A skip needs an authorized key for this check, the same Stoop version, repository ID, full tree and execution definition, an unexpired successful signature, and the original log and output bytes. `max_age` comes from the protected branch and ranges from `1s` to `7d` (default `7d`). A trusted signer's latest reported failure blocks reuse. Missing bytes, a changed check, a new tree, an unavailable remote or a verification error keep the job in the plan.
+
+For a check with `outputs = ["dist", "report.txt"]`, supply `--into NEW_DIR` at consumption. Every declared root must be present. Stoop restores regular files and directories below a new destination with an existing parent, refusing links, traversal and overwrites. A plan cannot omit this check without restoring its outputs. Transfer that directory to downstream workers yourself or consume the check there with `stoop check run build --trust main --into result`. A published log is limited to 1 MiB and the output tar to 60 MiB. Sensitive or oversized logs are not published as passes. Missing or invalid outputs fail the check. Use `stoop run -- check` to run an executable literally named `check`.
+
 ## Workflow setup and shard identity
 
 `stoop ci setup` previews a diff and lists job and command keys. `--write` applies the edit. `--check` exits 1 if setup would change the file and 2 for invalid input. Setup uses `jwaldrip/stoop@v0` by default. Use `--action-ref SHA` for a specific release commit or `--workflow .github/workflows/ci.yml` to select a workflow. `--format json` prints the inventory. `--plan-job` and `--plan-runner` select the planner job ID and runner. The default planner needs read access to contents and Actions.

@@ -408,3 +408,138 @@ fn large_batch_is_read_in_request_order_without_pipe_deadlock() {
         .unwrap();
     assert_eq!(index, names.len());
 }
+
+#[test]
+fn check_listing_is_scoped_and_changed_blobs_fail_closed() {
+    let fixture = Fixture::new();
+    let tree = "a".repeat(40);
+    let other_tree = "b".repeat(40);
+    let first = fixture.blob(b"first");
+    let second = fixture.blob(b"second");
+    let name = format!("refs/stoop-checks/{tree}/lint/0123456789abcdef-1-fedcba9876543210");
+    fixture.update(&name, &first);
+    fixture.update(
+        &format!("refs/stoop-checks/{tree}/other/irrelevant"),
+        &first,
+    );
+    fixture.update(
+        &format!("refs/stoop-checks/{other_tree}/lint/irrelevant"),
+        &first,
+    );
+    fixture.update(&format!("refs/tags/x/{name}"), &first);
+
+    let client = fixture.client();
+    let snapshot = client.check_snapshot(&tree, "lint").unwrap();
+    assert_eq!(snapshot.names().collect::<Vec<_>>(), vec![name.as_str()]);
+    snapshot
+        .fetch(std::slice::from_ref(&name), |_, data| {
+            assert_eq!(data, b"first");
+            Ok(())
+        })
+        .unwrap();
+
+    let snapshot = client.check_snapshot(&tree, "lint").unwrap();
+    fixture.update(&name, &second);
+    assert!(snapshot.fetch(&[name], |_, _| Ok(())).is_err());
+    assert!(client.check_snapshot(&tree, "lint/*").is_err());
+}
+
+#[test]
+fn check_listing_rejects_more_than_256_matching_refs() {
+    let fixture = Fixture::new();
+    let tree = "a".repeat(40);
+    let blob = fixture.blob(b"evidence");
+    let mut child = fixture
+        .command(&fixture.remote)
+        .args(["update-ref", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut input = child.stdin.take().unwrap();
+        for n in 0..257 {
+            writeln!(
+                input,
+                "update refs/stoop-checks/{tree}/lint/{n:016x}-1-0123456789abcdef {blob}"
+            )
+            .unwrap();
+        }
+    }
+    assert!(child.wait_with_output().unwrap().status.success());
+    assert!(fixture.client().check_snapshot(&tree, "lint").is_err());
+}
+
+#[test]
+fn check_publish_is_write_gated_and_never_replaces_a_blob() {
+    let fixture = Fixture::new();
+    let tree = "a".repeat(40);
+    let leaf = "0123456789abcdef-123-fedcba9876543210";
+    assert!(fixture
+        .client()
+        .publish_check(&tree, "lint", leaf, b"first")
+        .is_err());
+    let client = Remote::from_spec("git", &fixture.local, true).unwrap();
+    assert!(client
+        .publish_check(&tree, "lint", "invalid", b"first")
+        .is_err());
+    client.publish_check(&tree, "lint", leaf, b"first").unwrap();
+    assert!(client
+        .publish_check(&tree, "lint", leaf, b"second")
+        .is_err());
+    let snapshot = client.check_snapshot(&tree, "lint").unwrap();
+    let names: Vec<_> = snapshot.names().map(str::to_owned).collect();
+    snapshot
+        .fetch(&names, |_, data| {
+            assert_eq!(data, b"first");
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn policy_requires_the_live_protected_branch_and_regular_file() {
+    let fixture = Fixture::new();
+    let local = &fixture.local;
+    fixture.git(local, &["config", "user.email", "test@example.invalid"]);
+    fixture.git(local, &["config", "user.name", "Test"]);
+    fs::write(local.join(".stoop-checks.toml"), b"policy = true\n").unwrap();
+    fixture.git(local, &["add", ".stoop-checks.toml"]);
+    fixture.git(local, &["commit", "-qm", "policy"]);
+    fixture.git(
+        local,
+        &["push", "-q", "origin", "HEAD:refs/heads/protected"],
+    );
+    let client = fixture.client();
+    assert_eq!(
+        client.trusted_check_policy("protected").unwrap(),
+        b"policy = true\n"
+    );
+    fixture.git(
+        &fixture.remote,
+        &["update-ref", "-d", "refs/heads/protected"],
+    );
+    assert!(client.trusted_check_policy("protected").is_err());
+    assert!(client.trusted_check_policy("protected/*").is_err());
+
+    fs::remove_file(local.join(".stoop-checks.toml")).unwrap();
+    std::os::unix::fs::symlink("target", local.join(".stoop-checks.toml")).unwrap();
+    fixture.git(local, &["add", ".stoop-checks.toml"]);
+    fixture.git(local, &["commit", "-qm", "symlink"]);
+    fixture.git(
+        local,
+        &["push", "-q", "origin", "HEAD:refs/heads/protected"],
+    );
+    assert!(client.trusted_check_policy("protected").is_err());
+
+    fs::remove_file(local.join(".stoop-checks.toml")).unwrap();
+    fs::write(local.join(".stoop-checks.toml"), vec![b'x'; 128 * 1024 + 1]).unwrap();
+    fixture.git(local, &["add", ".stoop-checks.toml"]);
+    fixture.git(local, &["commit", "-qm", "oversized policy"]);
+    fixture.git(
+        local,
+        &["push", "-q", "origin", "HEAD:refs/heads/protected"],
+    );
+    assert!(client.trusted_check_policy("protected").is_err());
+}

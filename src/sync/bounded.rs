@@ -37,6 +37,14 @@ pub enum Operation {
     LsRemote,
     Fetch,
     CatFile,
+    #[cfg(unix)]
+    HashObject,
+    #[cfg(unix)]
+    Push,
+    #[cfg(unix)]
+    UpdateRef,
+    #[cfg(unix)]
+    LsTree,
 }
 
 impl fmt::Display for Operation {
@@ -45,6 +53,14 @@ impl fmt::Display for Operation {
             Self::LsRemote => "ls-remote",
             Self::Fetch => "fetch",
             Self::CatFile => "cat-file",
+            #[cfg(unix)]
+            Self::HashObject => "hash-object",
+            #[cfg(unix)]
+            Self::Push => "push",
+            #[cfg(unix)]
+            Self::UpdateRef => "update-ref",
+            #[cfg(unix)]
+            Self::LsTree => "ls-tree",
         })
     }
 }
@@ -98,6 +114,7 @@ pub struct Snapshot<'a> {
     limits: Limits,
     deadline: Instant,
     left: Cell<u64>,
+    secure: bool,
 }
 
 impl Remote {
@@ -134,6 +151,7 @@ impl Remote {
             limits,
             deadline,
             left: Cell::new(limits.total_bytes),
+            secure: false,
         })
     }
 }
@@ -185,6 +203,11 @@ impl Snapshot<'_> {
         self.refs.contains_key(name)
     }
 
+    #[cfg(unix)]
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.refs.keys().map(String::as_str)
+    }
+
     pub fn fetch(
         &self,
         names: &[String],
@@ -207,25 +230,27 @@ impl Snapshot<'_> {
                 "--quiet",
                 "--no-tags",
                 "--no-recurse-submodules",
-                "--",
-                self.remote.remote.as_str(),
             ];
+            if self.secure {
+                args.extend(["--no-prune", "--no-write-fetch-head", "--refmap="]);
+            }
+            args.extend(["--", self.remote.remote.as_str()]);
             args.extend(specs.iter().map(String::as_str));
-            run_git(
+            run_git_inner(
+                self.secure,
                 self.remote,
                 Operation::Fetch,
-                self.deadline,
-                self.limits.deadline,
+                (self.deadline, self.limits.deadline),
                 &args,
                 (false, false),
                 |_, _| Ok(()),
             )?;
         }
-        run_git(
+        run_git_inner(
+            self.secure,
             self.remote,
             Operation::CatFile,
-            self.deadline,
-            self.limits.deadline,
+            (self.deadline, self.limits.deadline),
             &["cat-file", "--batch"],
             (true, true),
             |input, output| {
@@ -615,20 +640,36 @@ fn run_git<T>(
         Option<TimedPipe<ChildStdout>>,
     ) -> Result<T, String>,
 ) -> Result<T, String> {
+    run_git_inner(false, remote, op, (deadline, duration), args, pipes, work)
+}
+
+fn run_git_inner<T>(
+    secure: bool,
+    remote: &Remote,
+    op: Operation,
+    (deadline, duration): (Instant, Duration),
+    args: &[&str],
+    pipes: (bool, bool),
+    work: impl FnOnce(
+        Option<TimedPipe<ChildStdin>>,
+        Option<TimedPipe<ChildStdout>>,
+    ) -> Result<T, String>,
+) -> Result<T, String> {
     let (input, output) = pipes;
     if Instant::now() >= deadline {
         return Err(Failure::Deadline(duration).to_string());
     }
     let mut command = Command::new("git");
+    command.arg("-C").arg(&remote.repo).args([
+        "-c",
+        "http.lowSpeedLimit=1000",
+        "-c",
+        "http.lowSpeedTime=20",
+    ]);
+    if secure {
+        command.args(["-c", "core.hooksPath=/dev/null"]);
+    }
     command
-        .arg("-C")
-        .arg(&remote.repo)
-        .args([
-            "-c",
-            "http.lowSpeedLimit=1000",
-            "-c",
-            "http.lowSpeedTime=20",
-        ])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
@@ -643,6 +684,24 @@ fn run_git<T>(
             Stdio::null()
         })
         .stderr(Stdio::null());
+    if secure {
+        command
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env_remove("GIT_NAMESPACE")
+            .env_remove("GIT_SHALLOW_FILE")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_REPLACE_REF_BASE");
+        for (key, _) in std::env::vars_os() {
+            let key = key.to_string_lossy();
+            if key.starts_with("GIT_CONFIG_KEY_") || key.starts_with("GIT_CONFIG_VALUE_") {
+                command.env_remove(key.as_ref());
+            }
+        }
+    }
     #[cfg(unix)]
     command.process_group(0);
     #[cfg(test)]
@@ -705,6 +764,10 @@ fn run_git<T>(
         Outcome::Lost => Err(Failure::Wait(op).to_string()),
     }
 }
+
+#[cfg(unix)]
+#[path = "bounded/checks.rs"]
+mod checks;
 
 #[cfg(all(test, unix))]
 #[path = "bounded_tests.rs"]
