@@ -91,8 +91,8 @@ export function runShim(argv, env = process.env) {
     return 1;
   }
   if (first === 'store') return ['verify', 'attest'].includes(argv[1]) ? 1 : 0;
-  if (first === 'ci') {
-    console.error('stoop: cannot run ci: stoop is not installed');
+  if (first === 'ci' || first === 'check') {
+    console.error(`stoop: cannot run ${first}: stoop is not installed`);
     return 1;
   }
   if (first === 'plan' && argv.includes('--ci')) {

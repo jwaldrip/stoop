@@ -29,29 +29,31 @@ function run(kind, args, env = {}) {
 }
 
 for (const [name, execute] of shims) {
-  test(`${name}: reserved ci subcommands fail without running a ci executable`, async () => {
-    const bin = path.join(root, `${name}-bin`);
-    const marker = path.join(root, `${name}-ci-ran`);
-    await mkdir(bin);
-    if (!windows) {
-      const ci = path.join(bin, 'ci');
-      await writeFile(ci, `#!/bin/sh\nprintf ran > '${marker}'\n`);
-      await chmod(ci, 0o755);
-    }
-    const env = {PATH: `${bin}${path.delimiter}${process.env.PATH || ''}`};
-    for (const args of [['ci', 'setup', '--check'], ['ci'], ['ci', 'unknown']]) {
-      const result = run(execute, args, env);
-      assert.equal(result.status, 1);
-      assert.match(result.stderr, /stoop: cannot run ci: stoop is not installed/);
-      assert.equal(result.stdout, '');
-      await assert.rejects(access(marker), {code: 'ENOENT'});
-    }
-    if (!windows) {
-      const result = run(execute, ['run', '--', 'ci'], env);
-      assert.equal(result.status, 0, result.stderr);
-      assert.equal(await readFile(marker, 'utf8'), 'ran');
-    }
-  });
+  for (const verb of ['ci', 'check']) {
+    test(`${name}: reserved ${verb} subcommands fail without running a ${verb} executable`, async () => {
+      const bin = path.join(root, `${name}-${verb}-bin`);
+      const marker = path.join(root, `${name}-${verb}-ran`);
+      await mkdir(bin);
+      if (!windows) {
+        const file = path.join(bin, verb);
+        await writeFile(file, `#!/bin/sh\nprintf ran > '${marker}'\n`);
+        await chmod(file, 0o755);
+      }
+      const env = {PATH: `${bin}${path.delimiter}${process.env.PATH || ''}`};
+      for (const args of [[verb, 'setup', '--check'], [verb], [verb, 'unknown'], [verb, 'run', 'test']]) {
+        const result = run(execute, args, env);
+        assert.equal(result.status, 1);
+        assert.ok(result.stderr.includes(`stoop: cannot run ${verb}: stoop is not installed`));
+        assert.equal(result.stdout, '');
+        await assert.rejects(access(marker), {code: 'ENOENT'});
+      }
+      if (!windows) {
+        const result = run(execute, ['run', '--', verb], env);
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(await readFile(marker, 'utf8'), 'ran');
+      }
+    });
+  }
 
   test(`${name}: store verify and attest cannot succeed in fallback`, () => {
     for (const command of ['verify', 'attest']) assert.equal(run(execute, ['store', command]).status, 1, command);

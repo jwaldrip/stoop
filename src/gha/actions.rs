@@ -52,7 +52,7 @@ pub struct Tree {
     files: BTreeMap<String, File>,
 }
 
-fn valid_path(path: &str) -> bool {
+pub(crate) fn valid_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= MAX_PATH
         && !path.contains(['\\', '\0', ':'])

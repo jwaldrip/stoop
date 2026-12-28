@@ -894,7 +894,7 @@ pub fn pack_bundles(
 /// checking that every named manifest and object exists, matches its digest and fits within
 /// `budget`. Any missing, damaged, mismatched or over-budget named bundle fails the call.
 #[cfg(unix)]
-pub(crate) use unix::pack_selected_bundles;
+pub(crate) use unix::{child_dir, new_file, pack_selected_bundles, with_new_directory};
 
 /// The bytes of every file under `path`; links are not followed.
 #[cfg(unix)]
@@ -1451,7 +1451,7 @@ mod unix {
         Ok(file)
     }
 
-    fn new_file(parent: &File, name: &OsStr) -> io::Result<File> {
+    pub(crate) fn new_file(parent: &File, name: &OsStr) -> io::Result<File> {
         let f = private_file(parent, name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL)?;
         // SAFETY: f is the newly created regular file.
         if unsafe { libc::fchmod(f.as_raw_fd(), 0o600) } != 0 {
@@ -5347,6 +5347,44 @@ mod unix {
             remove_owned(&dir, &child)?;
         }
         remove_dir_at(parent, name)
+    }
+
+    /// Open one validated component under a private staging directory.
+    pub(crate) fn child_dir(parent: &File, name: &OsStr) -> io::Result<File> {
+        dir_at(parent, name, true, true, format_args!("output directory"))
+    }
+
+    /// Populate a sibling stage, then publish the entire set without ever
+    /// replacing an existing destination or following a directory symlink.
+    pub(crate) fn with_new_directory(
+        into: &Path,
+        fill: impl FnOnce(&File) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let dest = into.file_name().ok_or("expected a new output directory")?;
+        let base = if into.is_absolute() { "/" } else { "." };
+        let mut parent = File::open(base).map_err(|e| e.to_string())?;
+        for part in into.parent().unwrap_or(Path::new("")).components() {
+            match part {
+                Component::RootDir | Component::CurDir => continue,
+                Component::Normal(name) if !name.as_bytes().eq_ignore_ascii_case(b".git") => {
+                    parent = dir_at(&parent, name, false, true, format_args!("output parent"))
+                        .map_err(|e| format!("cannot open output parent: {e}"))?;
+                }
+                _ => return Err("unsafe output parent".into()),
+            }
+        }
+        if dest.as_bytes().eq_ignore_ascii_case(b".git") {
+            return Err("cannot restore into .git".into());
+        }
+        let (name, stage) = fresh_stage(&parent, None).map_err(|e| e.to_string())?;
+        let result = fill(&stage).and_then(|()| {
+            rename_noreplace(&parent, &name, &parent, dest)
+                .map_err(|e| format!("cannot install outputs in a new directory: {e}"))
+        });
+        if result.is_err() {
+            let _ = remove_owned(&parent, &name);
+        }
+        result
     }
 
     struct CreatedPath {

@@ -37,6 +37,14 @@ pub enum Operation {
     LsRemote,
     Fetch,
     CatFile,
+    #[cfg(unix)]
+    HashObject,
+    #[cfg(unix)]
+    Push,
+    #[cfg(unix)]
+    UpdateRef,
+    #[cfg(unix)]
+    LsTree,
 }
 
 impl fmt::Display for Operation {
@@ -45,6 +53,14 @@ impl fmt::Display for Operation {
             Self::LsRemote => "ls-remote",
             Self::Fetch => "fetch",
             Self::CatFile => "cat-file",
+            #[cfg(unix)]
+            Self::HashObject => "hash-object",
+            #[cfg(unix)]
+            Self::Push => "push",
+            #[cfg(unix)]
+            Self::UpdateRef => "update-ref",
+            #[cfg(unix)]
+            Self::LsTree => "ls-tree",
         })
     }
 }
@@ -98,6 +114,7 @@ pub struct Snapshot<'a> {
     limits: Limits,
     deadline: Instant,
     left: Cell<u64>,
+    secure: bool,
 }
 
 impl Remote {
@@ -134,6 +151,7 @@ impl Remote {
             limits,
             deadline,
             left: Cell::new(limits.total_bytes),
+            secure: false,
         })
     }
 }
@@ -185,6 +203,11 @@ impl Snapshot<'_> {
         self.refs.contains_key(name)
     }
 
+    #[cfg(unix)]
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.refs.keys().map(String::as_str)
+    }
+
     pub fn fetch(
         &self,
         names: &[String],
@@ -196,8 +219,30 @@ impl Snapshot<'_> {
         if names.iter().any(|name| !self.refs.contains_key(name)) {
             return Err(Failure::NotListed.to_string());
         }
+        // A signed check fetch never writes candidate refs or objects to the
+        // checkout. The temporary object directory lives through cat-file only.
+        #[cfg(unix)]
+        let scratch = self
+            .secure
+            .then(crate::sys::CheckScratch::new)
+            .transpose()?;
+        #[cfg(unix)]
+        let mode = scratch.as_ref().map_or(GitMode::Normal, |dir| {
+            GitMode::Evidence(&dir.0, self.left.get())
+        });
+        #[cfg(not(unix))]
+        let mode = GitMode::Normal;
         for chunk in names.chunks(500) {
-            let specs: Vec<String> = chunk.iter().map(|name| format!("+{name}:{name}")).collect();
+            let specs: Vec<String> = chunk
+                .iter()
+                .map(|name| {
+                    if self.secure {
+                        name.clone()
+                    } else {
+                        format!("+{name}:{name}")
+                    }
+                })
+                .collect();
             let mut args = vec![
                 "-c",
                 "gc.auto=0",
@@ -207,25 +252,35 @@ impl Snapshot<'_> {
                 "--quiet",
                 "--no-tags",
                 "--no-recurse-submodules",
-                "--",
-                self.remote.remote.as_str(),
             ];
+            if self.secure {
+                args.extend([
+                    "--no-prune",
+                    "--no-write-fetch-head",
+                    "--refmap=",
+                    "--refetch",
+                    "--keep",
+                    "--no-auto-maintenance",
+                    "--no-filter",
+                ]);
+            }
+            args.extend(["--", self.remote.remote.as_str()]);
             args.extend(specs.iter().map(String::as_str));
-            run_git(
+            run_git_inner(
+                mode,
                 self.remote,
                 Operation::Fetch,
-                self.deadline,
-                self.limits.deadline,
+                (self.deadline, self.limits.deadline),
                 &args,
                 (false, false),
                 |_, _| Ok(()),
             )?;
         }
-        run_git(
+        run_git_inner(
+            mode,
             self.remote,
             Operation::CatFile,
-            self.deadline,
-            self.limits.deadline,
+            (self.deadline, self.limits.deadline),
             &["cat-file", "--batch"],
             (true, true),
             |input, output| {
@@ -233,7 +288,8 @@ impl Snapshot<'_> {
                 let mut input = input.ok_or_else(output_error)?;
                 let mut output = BufReader::new(output.ok_or_else(output_error)?);
                 for name in names {
-                    writeln!(input, "{name}")
+                    let object = if self.secure { &self.refs[name] } else { name };
+                    writeln!(input, "{object}")
                         .and_then(|()| input.flush())
                         .map_err(|_| output_error())?;
                     let mut header = [0u8; 512];
@@ -615,20 +671,53 @@ fn run_git<T>(
         Option<TimedPipe<ChildStdout>>,
     ) -> Result<T, String>,
 ) -> Result<T, String> {
+    run_git_inner(
+        GitMode::Normal,
+        remote,
+        op,
+        (deadline, duration),
+        args,
+        pipes,
+        work,
+    )
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(not(unix), allow(dead_code))]
+enum GitMode<'a> {
+    Normal,
+    Protected,
+    Evidence(&'a std::path::Path, u64),
+}
+
+fn run_git_inner<T>(
+    mode: GitMode<'_>,
+    remote: &Remote,
+    op: Operation,
+    (deadline, duration): (Instant, Duration),
+    args: &[&str],
+    pipes: (bool, bool),
+    work: impl FnOnce(
+        Option<TimedPipe<ChildStdin>>,
+        Option<TimedPipe<ChildStdout>>,
+    ) -> Result<T, String>,
+) -> Result<T, String> {
+    let secure = !matches!(mode, GitMode::Normal);
     let (input, output) = pipes;
     if Instant::now() >= deadline {
         return Err(Failure::Deadline(duration).to_string());
     }
     let mut command = Command::new("git");
+    command.arg("-C").arg(&remote.repo).args([
+        "-c",
+        "http.lowSpeedLimit=1000",
+        "-c",
+        "http.lowSpeedTime=20",
+    ]);
+    if secure {
+        command.args(["-c", "core.hooksPath=/dev/null"]);
+    }
     command
-        .arg("-C")
-        .arg(&remote.repo)
-        .args([
-            "-c",
-            "http.lowSpeedLimit=1000",
-            "-c",
-            "http.lowSpeedTime=20",
-        ])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
@@ -643,6 +732,51 @@ fn run_git<T>(
             Stdio::null()
         })
         .stderr(Stdio::null());
+    if secure {
+        command
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env_remove("GIT_NAMESPACE")
+            .env_remove("GIT_SHALLOW_FILE")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_REPLACE_REF_BASE");
+        for (key, _) in std::env::vars_os() {
+            let key = key.to_string_lossy();
+            if key.starts_with("GIT_CONFIG_KEY_") || key.starts_with("GIT_CONFIG_VALUE_") {
+                command.env_remove(key.as_ref());
+            }
+        }
+    }
+    #[cfg(unix)]
+    if let GitMode::Evidence(objects, max) = mode {
+        command.env("GIT_OBJECT_DIRECTORY", objects);
+        // --keep retains one pack, rather than inflating each object into a
+        // loose file. Bound it at write time, before inspecting blob sizes.
+        if op == Operation::Fetch {
+            command.env(
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                checks::alternate(remote, deadline)?,
+            );
+            let limit = max.saturating_add(1024 * 1024);
+            // SAFETY: setrlimit is confined to the child before exec, with no
+            // allocation or locks. The read end still checks expanded sizes.
+            unsafe {
+                command.pre_exec(move || {
+                    let bounds = libc::rlimit {
+                        rlim_cur: limit,
+                        rlim_max: limit,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_FSIZE, &bounds) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
     #[cfg(unix)]
     command.process_group(0);
     #[cfg(test)]
@@ -705,6 +839,10 @@ fn run_git<T>(
         Outcome::Lost => Err(Failure::Wait(op).to_string()),
     }
 }
+
+#[cfg(unix)]
+#[path = "bounded/checks.rs"]
+mod checks;
 
 #[cfg(all(test, unix))]
 #[path = "bounded_tests.rs"]

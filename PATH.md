@@ -1,3 +1,7 @@
+# Signed container checks
+
+Run `cargo test --locked --test check_e2e native_container -- --ignored --nocapture` on an Apple silicon Mac with Apple container or on an arm64 Linux runner with Docker. The test uses a temporary Git remote and a throwaway key. It runs `stoop check run build --publish` on a committed tree, then `stoop check plan build --trust main --into result --format json` in a fresh checkout with no signing key. Expect `skip=true`, the original log and the declared file under `result`. A changed tree must print `skip=false`. No runner should start for an accepted check. The Linux integration workflow checks that decision against the job result.
+
 # Stoop CI setup
 
 Run `stoop ci setup` in a GitHub Actions repository. Review the proposed changes and the job and shard keys, then run `stoop ci setup --write` and `stoop ci setup --check`. A second write must leave the workflows unchanged. The same command in the same shard keeps its key across runs and branches. Different shards get distinct keys without naming each command by hand.
