@@ -330,6 +330,9 @@ func (s *Firestore) registerEnvironment(ctx context.Context, repo string, u Usag
 			(current.RetainUntil != nil && !current.RetainUntil.Equal(*original.RetainUntil)) {
 			return ErrNotFound
 		}
+		if current.Pass.ProofHash != u.ProofHash {
+			return nil
+		}
 		next, changed, err := addEnvironment(current, u.Environment, *u.witness, repo)
 		if err != nil || !changed {
 			return err

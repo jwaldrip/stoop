@@ -240,7 +240,7 @@ func (s *Firestore) candidates(ctx context.Context, repo, key, cursor, environme
 		if environment != "" {
 			for _, witness := range item.Environments {
 				if witness.ID == environment {
-					checkout := replayCheckoutForOrigin(witness.Origin, repo)
+					checkout := environmentCheckoutForOrigin(witness.Origin, repo)
 					if checkout == nil {
 						return CandidatePage{}, ErrInvalid
 					}
@@ -484,6 +484,7 @@ func publishDuplicateUpdates(old storedPass, env Envelope, origin Origin, durati
 			firestore.Update{Path: "pass.proof_hash", Value: env.ProofHash},
 			firestore.Update{Path: "pass.origin", Value: origin},
 			firestore.Update{Path: "reuses", Value: firestore.Delete},
+			firestore.Update{Path: "environments", Value: firestore.Delete},
 			firestore.Update{Path: "log_verified", Value: true})
 		if old.Manifest != env.manifest {
 			updates = append(updates, firestore.Update{Path: "manifest", Value: env.manifest})
@@ -521,12 +522,12 @@ func addEnvironment(item storedPass, id string, origin Origin, repo string) ([]E
 	}
 	seen := make(map[string]bool, len(item.Environments))
 	for _, prior := range item.Environments {
-		if !environmentPattern.MatchString(prior.ID) || seen[prior.ID] || replayCheckoutForOrigin(prior.Origin, repo) == nil {
+		if !environmentPattern.MatchString(prior.ID) || seen[prior.ID] || environmentCheckoutForOrigin(prior.Origin, repo) == nil {
 			return nil, false, ErrInvalid
 		}
 		seen[prior.ID] = true
 	}
-	if id == "" || item.Pass.ContestedBy != nil || replayCheckoutForOrigin(origin, repo) == nil || seen[id] {
+	if id == "" || item.Pass.ContestedBy != nil || environmentCheckoutForOrigin(origin, repo) == nil || seen[id] {
 		return item.Environments, false, nil
 	}
 	next := make([]EnvironmentWitness, 0, 16)
@@ -584,7 +585,7 @@ func (s *Firestore) Publish(ctx context.Context, repo string, env Envelope, orig
 					if err != nil {
 						return err
 					}
-					if old.Pathset == env.Pathset.ID && old.Content == env.Content {
+					if env.sealed && old.Pass.ProofHash == env.ProofHash && old.Pathset == env.Pathset.ID && old.Content == env.Content {
 						next, changed, err := addEnvironment(old, env.Environment, origin, repo)
 						if err != nil {
 							return err
@@ -607,10 +608,12 @@ func (s *Firestore) Publish(ctx context.Context, repo string, env Envelope, orig
 			Pathset: env.Pathset.ID, Content: env.Content, DurationMS: duration, LogVerified: &env.logConfirmed,
 			ExpireAt: now.Add(idleWindow(env.idle)), RetainUntil: &ceiling, Manifest: env.manifest,
 		}
-		var err error
-		item.Environments, _, err = addEnvironment(item, env.Environment, origin, repo)
-		if err != nil {
-			return err
+		if env.sealed {
+			var err error
+			item.Environments, _, err = addEnvironment(item, env.Environment, origin, repo)
+			if err != nil {
+				return err
+			}
 		}
 		if contestedBy != nil {
 			item.ExpireAt = ceiling

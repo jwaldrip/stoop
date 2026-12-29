@@ -364,6 +364,8 @@ func (h *Handler) candidatePage(ctx context.Context, repo string, q candidateQue
 	var err error
 	if q.Environment == "" {
 		page, err = h.Index.Candidates(ctx, repo, q.Key, cursor, now)
+	} else if !h.Sealed {
+		return nil, ErrInvalid
 	} else if index, ok := h.Index.(interface {
 		CandidatesEnvironment(context.Context, string, string, string, string, time.Time) (CandidatePage, error)
 	}); ok {
@@ -529,6 +531,14 @@ func replayCheckoutForOrigin(origin Origin, tenant string) *candidateCheckout {
 		return nil
 	}
 	return &candidateCheckout{SHA: origin.SHA, JobID: origin.JobID}
+}
+
+// OIDC does not establish the head repository of a pull request.
+func environmentCheckoutForOrigin(origin Origin, tenant string) *candidateCheckout {
+	if origin.Event != "push" && origin.Event != "merge_group" {
+		return nil
+	}
+	return replayCheckoutForOrigin(origin, tenant)
 }
 
 // Legacy stored origins lack the repository name, but preserve the signed
@@ -770,7 +780,7 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			return
 		}
 		req.idle, req.now = idleWindow(h.Idle), h.now
-		if req.Replay && req.Environment != "" && replayCheckoutForOrigin(origin, repo) != nil {
+		if h.Sealed && req.Replay && req.Environment != "" && environmentCheckoutForOrigin(origin, repo) != nil {
 			req.witness = &origin
 		}
 		if h.Sealed && req.Replay && replayCheckoutForOrigin(origin, repo) != nil {

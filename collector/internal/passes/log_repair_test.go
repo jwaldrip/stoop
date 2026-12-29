@@ -61,6 +61,8 @@ func (i *repairIndex) Publish(_ context.Context, _ string, env Envelope, origin 
 			i.old.Manifest = u.Value.(string)
 		case "reuses":
 			i.old.Reuses = nil
+		case "environments":
+			i.old.Environments = nil
 		case "log_verified":
 			v := u.Value.(bool)
 			i.old.LogVerified = &v

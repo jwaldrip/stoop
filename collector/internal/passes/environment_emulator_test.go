@@ -14,16 +14,16 @@ func TestEnvironmentWitnessFirestore(t *testing.T) {
 	const repo = "42"
 	environment := "je-" + idleHash(1)
 	other := "je-" + idleHash(2)
-	origin := replayOrigin()
+	origin, _, _ := environmentSecurityFixture()
 	makeEnv := func(key string, n int, env string) Envelope {
-		return Envelope{Key: key, Signature: "s-" + idleHash(n), Pathset: Pathset{ID: "ps-" + idleHash(n+1000), BlobHash: idleHash(n + 1000)}, Content: "c-" + idleHash(n+2000), ProofHash: idleHash(n + 3000), Environment: env, idle: Retention, protected: now.Add(Retention)}
+		return Envelope{Key: key, Signature: "s-" + idleHash(n), Pathset: Pathset{ID: "ps-" + idleHash(n+1000), BlobHash: idleHash(n + 1000)}, Content: "c-" + idleHash(n+2000), ProofHash: idleHash(n + 3000), Environment: env, sealed: true, idle: Retention, protected: now.Add(Retention)}
 	}
 	for i, tc := range []struct {
 		name   string
 		change func(*Origin)
 		want   bool
 	}{
-		{"pull request", func(*Origin) {}, true},
+		{"pull request", func(o *Origin) { *o = replayOrigin() }, false},
 		{"push", func(o *Origin) {
 			o.Event = "push"
 			o.Ref = "refs/heads/main"
