@@ -261,7 +261,11 @@ pub(crate) fn current(root: &Path, key: &str) -> Option<String> {
     {
         return None;
     }
-    if std::str::from_utf8(&git(root, &["rev-parse", "HEAD"])?)?.trim() != sha {
+    if std::str::from_utf8(&git(root, &["rev-parse", "HEAD"])?)
+        .ok()?
+        .trim()
+        != sha
+    {
         return None;
     }
     let repo = crate::run::env_str("GITHUB_REPOSITORY")?;
@@ -342,8 +346,13 @@ mod tests {
     use super::*;
 
     fn fixture_text(matrix: &str, matrix_input: &str) -> String {
+        let name = if matrix.contains("fromJSON") {
+            "    name: ${{ matrix.leg.id }}\n"
+        } else {
+            ""
+        };
         format!(
-            "on: push\njobs:\n  stoop-plan:\n    steps:\n      - id: plan\n        run: stoop plan --ci --format github\n  unit:\n    runs-on: ubuntu-latest\n{matrix}    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - uses: jwaldrip/stoop@v0\n        with:\n          scope: unit\n{matrix_input}      - run: cargo test\n        shell: stoop sh {{0}}\n"
+            "on: push\njobs:\n  stoop-plan:\n    steps:\n      - id: plan\n        run: stoop plan --ci --format github\n  unit:\n{name}    runs-on: ubuntu-latest\n{matrix}    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - uses: jwaldrip/stoop@v0\n        with:\n          scope: unit\n{matrix_input}      - run: cargo test\n        shell: stoop sh {{0}}\n"
         )
     }
 

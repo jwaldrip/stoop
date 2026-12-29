@@ -2631,7 +2631,7 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
             }
             if let Some(client) = crate::pass::Client::configured() {
                 let probe = runtime.failure_probe.clone().or_else(|| {
-                    let store = Store::new(runtime.store.as_ref()?);
+                    let store = Store::new(runtime.store.as_ref()?.to_path_buf());
                     let proof = store
                         .load_checked(&outcome.key)
                         .ok()?
