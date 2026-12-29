@@ -307,6 +307,25 @@ fn a_later_step_that_can_fail_the_job_keeps_the_runner() {
     );
     wired.record(&sha, "test", "", RUN, &[]);
     assert_eq!(wired.plan(&sha, &["test"], &[]), ",test,");
+
+    // `|| true` cannot fail the job, unless the command can end the shell first.
+    for (run, skip) in [
+        ("node report.mjs emit || true", ",test,"),
+        ("exit 1 || true", ","),
+        ("node report.mjs $ARGS || true", ","),
+        ("node report.mjs && exit 1 || true", ","),
+    ] {
+        let after = format!("      - shell: bash\n        run: {run}\n        if: always()\n");
+        let sha = wired.workflow(
+            RUN,
+            &[Job {
+                after: &after,
+                ..test_job()
+            }],
+        );
+        wired.record(&sha, "test", "", RUN, &[]);
+        assert_eq!(wired.plan(&sha, &["test"], &[]), skip, "{run}");
+    }
 }
 
 #[test]

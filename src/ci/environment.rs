@@ -130,7 +130,7 @@ pub(crate) fn for_leg(
         }
         // What runs while commands are still ahead must leave an environment
         // the planner can establish.
-        let runs_on_success = step["continue-on-error"] == true || !model::cleanup_only(step);
+        let runs_on_success = step["continue-on-error"] == true || !model::failure_only(step);
         if next < leg.commands.len() && runs_on_success && !is_stoop {
             const UNKNOWN: &str = "setup can change the environment before launch";
             if let Some(uses) = step["uses"].as_str() {

@@ -407,9 +407,44 @@ pub(super) fn step_name(step: &Value, leg: &Value) -> Option<String> {
 
 /// A step that cannot turn a job whose commands succeeded into a failed one.
 pub(super) fn cleanup_only(step: &Value) -> bool {
-    if step["continue-on-error"] == true {
-        return true;
+    step["continue-on-error"] == true || failure_only(step) || cannot_fail(step)
+}
+
+/// `program plain-arguments || true` under an explicit bash or sh shell
+/// succeeds whatever the program does. Anything the shell would expand, a
+/// second statement, or a builtin that ends the shell can still fail the step.
+fn cannot_fail(step: &Value) -> bool {
+    if !matches!(
+        step["shell"].as_str(),
+        Some("bash" | "sh" | "bash -e {0}" | "sh -e {0}")
+    ) || step.get("working-directory").is_some()
+        || step.get("timeout-minutes").is_some()
+    {
+        return false;
     }
+    let Some(command) = step["run"]
+        .as_str()
+        .and_then(|run| run.trim().strip_suffix(" || true"))
+    else {
+        return false;
+    };
+    let plain = |c: char| c.is_ascii_alphanumeric() || " _./-=:@".contains(c);
+    let program = command.split_ascii_whitespace().next().unwrap_or_default();
+    command.chars().all(plain)
+        && !program.is_empty()
+        && !program.contains('=')
+        && !ENDS_SHELL.contains(&program)
+}
+
+/// Builtins and keywords that can end the shell before `||` is reached,
+/// including the POSIX special builtins, whose errors exit `sh`.
+const ENDS_SHELL: &[&str] = &[
+    ".", ":", "break", "builtin", "command", "continue", "eval", "exec", "exit", "export",
+    "logout", "readonly", "return", "set", "shift", "source", "time", "times", "trap", "unset",
+];
+
+/// A step that runs only when the job has already failed or been cancelled.
+pub(super) fn failure_only(step: &Value) -> bool {
     let Some(mut condition) = step["if"].as_str().map(str::trim) else {
         return false;
     };
