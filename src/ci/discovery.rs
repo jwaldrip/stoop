@@ -316,6 +316,7 @@ impl<'a> Lookup<'a> {
             .map(|key| CandidateQuery {
                 key: key.to_owned(),
                 cursor: self.partial.get(key).map(|scan| scan.cursor.clone()),
+                environment: None,
             })
             .collect();
         let first = self.stats.discovery_requests == 0 && self.stats.revalidation_requests == 0;

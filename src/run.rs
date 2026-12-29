@@ -2067,6 +2067,8 @@ struct Runtime {
     matched_shared_hash: Option<String>,
     replayed_log: bool,
     failure_signature: Option<String>,
+    #[cfg(unix)]
+    failure_probe: Option<crate::pass::Probe>,
     hook_mode: bool,
     pass_unauthenticated: bool,
     #[cfg(unix)]
@@ -2628,6 +2630,62 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
                 runtime.report.receipt_failure = Some(signature.to_owned());
             }
             if let Some(client) = crate::pass::Client::configured() {
+                let probe = runtime.failure_probe.clone().or_else(|| {
+                    let store = Store::new(runtime.store.as_ref()?);
+                    let proof = store
+                        .load_checked(&outcome.key)
+                        .ok()?
+                        .into_iter()
+                        .find(|proof| proof.signature(&outcome.key) == signature)?;
+                    let (pathset, content) = proof.shared_index()?;
+                    Some(crate::pass::Probe {
+                        pathset: pathset.id,
+                        content,
+                    })
+                });
+                let environment = env_str("GITHUB_WORKSPACE").and_then(|root| {
+                    crate::ci::environment::current(Path::new(&root), &outcome.key)
+                });
+                if let (Some(probe), Some(environment)) = (probe, environment) {
+                    let mut cursor = None;
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    for _ in 0..crate::pass::MAX_CANDIDATE_PAGES {
+                        let query = crate::pass::CandidateQuery {
+                            key: outcome.key.clone(),
+                            cursor,
+                            environment: Some(environment.clone()),
+                        };
+                        let Ok(mut results) = client.batch_candidates(&[query], Some(deadline))
+                        else {
+                            eprintln!("stoop: could not list matching passes to contest");
+                            break;
+                        };
+                        let Some(page) = results.pop().and_then(|result| result.page) else {
+                            eprintln!("stoop: could not list matching passes to contest");
+                            break;
+                        };
+                        for candidate in page.candidates {
+                            if candidate.pathset.id == probe.pathset
+                                && candidate.content == probe.content
+                                && candidate.pass.signature != signature
+                                && candidate.pass.contested_by.is_none()
+                            {
+                                if let Err(error) =
+                                    client.contradict(&outcome.key, &candidate.pass.signature)
+                                {
+                                    eprintln!(
+                                        "stoop: could not contest matching pass: {}",
+                                        safe(&error.to_string())
+                                    );
+                                }
+                            }
+                        }
+                        cursor = page.next_cursor;
+                        if cursor.is_none() {
+                            break;
+                        }
+                    }
+                }
                 if let Err(error) = client.contradict(&outcome.key, signature) {
                     eprintln!(
                         "stoop: could not publish contradiction: {}; continuing",
@@ -5583,6 +5641,7 @@ fn publish_shared(
                 created: proof.created,
                 duration_ms: proof.duration_ms,
                 repair_logless: proof.log.is_some(),
+                environment: crate::ci::environment::current(cx.root, key),
             },
             required_blobs,
             deadline,
@@ -7568,7 +7627,18 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                         .is_ok_and(|bytes| bytes.len() as u64 <= crate::pass::MAX_BLOB_SIZE)
                 {
                     RUNTIME.with(|runtime| {
-                        runtime.borrow_mut().failure_signature = Some(proof.signature(&key));
+                        let mut runtime = runtime.borrow_mut();
+                        runtime.failure_signature = Some(proof.signature(&key));
+                        #[cfg(unix)]
+                        {
+                            runtime.failure_probe =
+                                proof
+                                    .shared_index()
+                                    .map(|(pathset, content)| crate::pass::Probe {
+                                        pathset: pathset.id,
+                                        content,
+                                    });
+                        }
                     });
                 }
                 return Outcome {

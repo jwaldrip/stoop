@@ -1,0 +1,490 @@
+//! Shared job-environment identity for planning and recording.
+use super::model;
+use crate::gha::{
+    matrix,
+    workflow::{self, Workflow},
+};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    process::Command,
+};
+
+#[derive(Default)]
+pub(crate) struct PlanArgs {
+    pub plan: String,
+    pub runners: BTreeMap<String, String>,
+    pub neutral: BTreeSet<String>,
+    pub setup_inputs: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
+pub(crate) struct TreeEntry {
+    pub path: String,
+    pub mode: String,
+    pub oid: String,
+}
+
+fn hidden_context(value: &Value) -> bool {
+    match value {
+        Value::String(s) => {
+            let compact: String = s
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .flat_map(char::to_lowercase)
+                .collect();
+            compact.contains("vars.")
+                || compact.contains("vars[")
+                || compact.contains("secrets.")
+                || compact.contains("secrets[")
+        }
+        Value::Array(a) => a.iter().any(hidden_context),
+        Value::Object(m) => m.values().any(hidden_context),
+        _ => false,
+    }
+}
+
+fn cleanup_only(step: &Value) -> bool {
+    let Some(mut condition) = step["if"].as_str().map(str::trim) else {
+        return false;
+    };
+    if let Some(inner) = condition
+        .strip_prefix("${{")
+        .and_then(|s| s.strip_suffix("}}"))
+    {
+        condition = inner.trim();
+    }
+    matches!(
+        condition.to_ascii_lowercase().as_str(),
+        "always()" | "failure()" | "cancelled()"
+    )
+}
+
+pub(crate) fn for_leg(
+    w: &Workflow,
+    plan: &PlanArgs,
+    id: &str,
+    value: &Value,
+    scope: Option<&str>,
+    setup: &[TreeEntry],
+) -> Result<BTreeMap<String, String>, String> {
+    let job = w.root["jobs"].get(id).ok_or("missing job")?;
+    let steps = job["steps"].as_array().ok_or("missing steps")?;
+    let (leg, runner) = model::environment_leg(
+        w,
+        &plan.plan,
+        id,
+        value.clone(),
+        scope,
+        &plan.runners,
+        &plan.neutral,
+    )?;
+    if leg.unresolved.is_some() || leg.commands.is_empty() {
+        return Err("unresolved command".into());
+    }
+    if hidden_context(&w.root["env"])
+        || hidden_context(&w.root["defaults"])
+        || hidden_context(&job["env"])
+        || hidden_context(&job["defaults"])
+        || hidden_context(&job["permissions"])
+        || hidden_context(&job["runs-on"])
+    {
+        return Err("environment depends on an unavailable value".into());
+    }
+    let mut entries = setup.to_vec();
+    entries.sort();
+    if plan.neutral.contains(id) {
+        let present: BTreeSet<_> = entries.iter().map(|entry| entry.path.clone()).collect();
+        if present != plan.setup_inputs
+            || entries.iter().any(|entry| {
+                !valid_path(&entry.path)
+                    || !matches!(entry.mode.as_str(), "100644" | "100755" | "040000")
+                    || entry.oid.len() != 40
+                    || !entry
+                        .oid
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+        {
+            return Err("setup inputs unavailable".into());
+        }
+    }
+    if entries.windows(2).any(|pair| pair[0].path == pair[1].path) {
+        return Err("duplicate setup input".into());
+    }
+    let mut prefix = Vec::new();
+    let mut result = BTreeMap::new();
+    let mut next = 0;
+    for step in steps {
+        if model::setup_condition_false(&step["if"], value) {
+            continue;
+        }
+        if model::optional_lookup_step(job, step) {
+            continue;
+        }
+        let is_stoop = step["uses"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("jwaldrip/stoop@"));
+        if !is_stoop && hidden_context(step) {
+            return Err("setup depends on an unavailable value".into());
+        }
+        let body = step["run"].as_str();
+        let name = body.and_then(|body| {
+            let rendered = matrix::render(body, value).ok()?;
+            Some(
+                step.get("name")
+                    .and_then(Value::as_str)
+                    .and_then(|name| matrix::render(name, value).ok())
+                    .unwrap_or_else(|| {
+                        format!("Run {}", rendered.lines().next().unwrap_or_default().trim())
+                    }),
+            )
+        });
+        let command = next < leg.steps.len() && name.as_deref() == Some(&leg.steps[next]);
+        if next > 0 && !command && !cleanup_only(step) {
+            return Err("untraced step after command".into());
+        }
+        if is_stoop {
+            prefix.push(json!({"stoop": true}));
+        } else {
+            let mut normalized = step.clone();
+            let object = normalized.as_object_mut().ok_or("invalid step")?;
+            object.remove("name");
+            object.remove("timeout-minutes");
+            prefix.push(normalized);
+        }
+        if command {
+            let contract = json!({"runner": runner, "permissions": job.get("permissions").unwrap_or(&w.root["permissions"]),
+                "workflow_env": w.root["env"], "workflow_defaults": w.root["defaults"],
+                "job_env": job["env"], "job_defaults": job["defaults"],
+                "leg": model::leg_digest(value), "setup": if plan.neutral.contains(id) { &entries[..] } else { &[] }, "steps": prefix});
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"stoop-job-environment-v1\0");
+            serde_json::to_writer(&mut hash, &contract).map_err(|_| "cannot encode environment")?;
+            result.insert(
+                leg.commands[next].clone(),
+                format!("je-{}", hash.finalize().to_hex()),
+            );
+            next += 1;
+        }
+    }
+    if next != leg.commands.len() {
+        return Err("command step not found".into());
+    }
+    Ok(result)
+}
+
+fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let output = Command::new("git")
+        .current_dir(root)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .args(args)
+        .output()
+        .ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+fn valid_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.split('/').all(|part| {
+            !matches!(part, "" | "." | ".." | ".git")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
+}
+
+fn plan_args(w: &Workflow) -> Option<(PlanArgs, BTreeSet<String>)> {
+    let jobs = w.root["jobs"].as_object()?;
+    let mut found = None;
+    for (id, job) in jobs {
+        for step in job["steps"].as_array().into_iter().flatten() {
+            let Some(body) = step["run"].as_str() else {
+                continue;
+            };
+            let Some(rest) = body.strip_prefix("stoop plan --ci ") else {
+                continue;
+            };
+            if found.is_some() || step["id"] != "plan" {
+                return None;
+            }
+            let mut args = PlanArgs {
+                plan: id.clone(),
+                ..Default::default()
+            };
+            let mut setup = BTreeSet::new();
+            let mut words = rest.split_ascii_whitespace();
+            while let Some(flag) = words.next() {
+                let value = words.next()?;
+                match flag {
+                    "--runner" => model::add_runner(&mut args.runners, value).ok()?,
+                    "--neutral-setup"
+                        if model::valid_id(value) && args.neutral.insert(value.into()) => {}
+                    "--setup-input" if valid_path(value) && setup.insert(value.to_owned()) => {}
+                    "--matrix"
+                        if value
+                            .split_once('=')
+                            .is_some_and(|(id, path)| model::valid_id(id) && valid_path(path)) => {}
+                    "--format" | "--budget" | "--max-age" | "--output" => {}
+                    "--plan-job" if value == id => {}
+                    _ => return None,
+                }
+            }
+            args.setup_inputs = setup.clone();
+            found = Some((args, setup));
+        }
+    }
+    found
+}
+
+fn recorded(
+    w: &Workflow,
+    plan: &PlanArgs,
+    id: &str,
+    matrix: &Value,
+    key: &str,
+    scope: Option<&str>,
+    setup: &[TreeEntry],
+) -> Option<String> {
+    for_leg(w, plan, id, matrix, scope, setup).ok()?.remove(key)
+}
+
+pub(crate) fn current(root: &Path, key: &str) -> Option<String> {
+    let sha = crate::run::env_str("GITHUB_SHA")?;
+    if sha.len() != 40
+        || !sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || crate::run::env_str("GITHUB_WORKFLOW_SHA")? != sha
+    {
+        return None;
+    }
+    if std::str::from_utf8(&git(root, &["rev-parse", "HEAD"])?)?.trim() != sha {
+        return None;
+    }
+    let repo = crate::run::env_str("GITHUB_REPOSITORY")?;
+    let reference = crate::run::env_str("GITHUB_WORKFLOW_REF")?;
+    let (path, _) = reference
+        .strip_prefix(&repo)?
+        .strip_prefix('/')?
+        .split_once('@')?;
+    if !valid_path(path) || !path.starts_with(".github/workflows/") {
+        return None;
+    }
+    let spec = format!("{sha}:{path}");
+    let bytes = git(root, &["show", &spec])?;
+    let w = workflow::parse(path, std::str::from_utf8(&bytes).ok()?).ok()?;
+    let (plan, paths) = plan_args(&w)?;
+    let id = crate::run::env_str("GITHUB_JOB")?;
+    let job = w.root["jobs"].get(&id)?;
+    let is_matrix = job.pointer("/strategy/matrix").is_some();
+    let matrix = if is_matrix {
+        let raw = crate::run::env_str("STOOP_MATRIX_CONTEXT").or_else(|| {
+            job["steps"].as_array()?.iter().find(|s| {
+                s["uses"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("jwaldrip/stoop@"))
+                    && s.pointer("/with/matrix") == Some(&json!("${{ toJSON(matrix) }}"))
+            })?;
+            crate::run::env_str("STOOP_MATRIX")
+        })?;
+        let value: Value = serde_json::from_str(&raw).ok()?;
+        if !value.is_object() {
+            return None;
+        }
+        value
+    } else {
+        json!({})
+    };
+    let mut entries = Vec::new();
+    if plan.neutral.contains(&id) {
+        for path in paths {
+            let bytes = git(root, &["ls-tree", &sha, "--", &path])?;
+            let text = std::str::from_utf8(&bytes).ok()?.strip_suffix('\n')?;
+            let (header, actual) = text.split_once('\t')?;
+            if actual != path {
+                return None;
+            }
+            let mut parts = header.split_ascii_whitespace();
+            let mode = parts.next()?;
+            let kind = parts.next()?;
+            let oid = parts.next()?;
+            if parts.next().is_some()
+                || !matches!(
+                    (mode, kind),
+                    ("100644", "blob") | ("100755", "blob") | ("040000", "tree")
+                )
+                || oid.len() != 40
+                || !oid
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return None;
+            }
+            entries.push(TreeEntry {
+                path,
+                mode: mode.into(),
+                oid: oid.into(),
+            });
+        }
+    }
+    let store = crate::run::env_str("STOOP_STORE").map(std::path::PathBuf::from);
+    let scope = store
+        .as_deref()
+        .and_then(|store| crate::run::shared_scope(root, store));
+    recorded(&w, &plan, &id, &matrix, key, scope.as_deref(), &entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_text(matrix: &str, matrix_input: &str) -> String {
+        format!(
+            "on: push\njobs:\n  stoop-plan:\n    steps:\n      - id: plan\n        run: stoop plan --ci --format github\n  unit:\n    runs-on: ubuntu-latest\n{matrix}    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - uses: jwaldrip/stoop@v0\n        with:\n          scope: unit\n{matrix_input}      - run: cargo test\n        shell: stoop sh {{0}}\n"
+        )
+    }
+
+    fn fixture(matrix: &str, matrix_input: &str) -> Workflow {
+        workflow::parse(
+            ".github/workflows/check.yml",
+            &fixture_text(matrix, matrix_input),
+        )
+        .unwrap()
+    }
+
+    fn parity(w: Workflow, value: Value) {
+        let (plan, _) = plan_args(&w).unwrap();
+        let planned = for_leg(&w, &plan, "unit", &value, None, &[]).unwrap();
+        assert_eq!(planned.len(), 1);
+        let (key, digest) = planned.iter().next().unwrap();
+        assert_eq!(
+            recorded(&w, &plan, "unit", &value, key, None, &[]).as_deref(),
+            Some(digest.as_str())
+        );
+        assert!(digest.starts_with("je-") && digest.len() == 67);
+        let mut changed = w.clone();
+        changed.root["jobs"]["unit"]["env"] = json!({"MODE":"changed"});
+        assert_ne!(
+            for_leg(&changed, &plan, "unit", &value, None, &[])
+                .unwrap()
+                .get(key),
+            Some(digest)
+        );
+    }
+
+    #[test]
+    fn recorder_child() {
+        let Ok(root) = std::env::var("STOOP_PARITY_ROOT") else {
+            return;
+        };
+        let key = std::env::var("STOOP_PARITY_KEY").unwrap();
+        let expected = std::env::var("STOOP_PARITY_DIGEST").unwrap();
+        assert_eq!(
+            current(Path::new(&root), &key).as_deref(),
+            Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn recorder_and_planner_agree_on_plain_and_matrix_jobs() {
+        let cases = [
+            ("", "", json!({})),
+            ("    strategy:\n      matrix:\n        version: [one, two]\n", "          matrix: ${{ toJSON(matrix) }}\n", json!({"version":"one"})),
+            ("    strategy:\n      matrix: ${{ fromJSON(needs.stoop-plan.outputs.matrix-unit) }}\n", "          matrix: ${{ toJSON(matrix) }}\n", json!({"leg":{"id":"one","run":"cargo test"}})),
+        ];
+        for (index, (matrix, input, value)) in cases.into_iter().enumerate() {
+            let w = fixture(matrix, input);
+            parity(w.clone(), value.clone());
+            let (plan, _) = plan_args(&w).unwrap();
+            let planned = for_leg(&w, &plan, "unit", &value, None, &[]).unwrap();
+            let (key, digest) = planned.iter().next().unwrap();
+            let root = std::env::temp_dir().join(format!(
+                "stoop-environment-parity-{}-{index}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+            std::fs::write(
+                root.join(".github/workflows/check.yml"),
+                fixture_text(matrix, input),
+            )
+            .unwrap();
+            let git = |args: &[&str]| {
+                let output = Command::new("git")
+                    .current_dir(&root)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                output.stdout
+            };
+            git(&["init", "-q"]);
+            git(&["add", ".github/workflows/check.yml"]);
+            git(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "fixture",
+            ]);
+            let sha = String::from_utf8(git(&["rev-parse", "HEAD"]))
+                .unwrap()
+                .trim()
+                .to_owned();
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "ci::environment::tests::recorder_child",
+                    "--nocapture",
+                ])
+                .current_dir(&root)
+                .env("STOOP_PARITY_ROOT", &root)
+                .env("STOOP_PARITY_KEY", key)
+                .env("STOOP_PARITY_DIGEST", digest)
+                .env("GITHUB_SHA", &sha)
+                .env("GITHUB_WORKFLOW_SHA", &sha)
+                .env("GITHUB_REPOSITORY", "owner/repo")
+                .env(
+                    "GITHUB_WORKFLOW_REF",
+                    "owner/repo/.github/workflows/check.yml@refs/heads/main",
+                )
+                .env("GITHUB_JOB", "unit")
+                .env_remove("STOOP_STORE")
+                .env_remove("STOOP_MATRIX")
+                .env_remove("STOOP_MATRIX_CONTEXT");
+            if value != json!({}) {
+                child.env("STOOP_MATRIX_CONTEXT", value.to_string());
+            }
+            let status = child.status().unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+            assert!(
+                status.success(),
+                "recorder child failed for fixture {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn setup_and_trailing_untraced_steps_fail_closed() {
+        let base = fixture("", "");
+        let (plan, _) = plan_args(&base).unwrap();
+        let mut secret = base.clone();
+        secret.root["jobs"]["unit"]["steps"][0]["env"] = json!({"TOKEN":"${{ secrets.TOKEN }}"});
+        assert!(for_leg(&secret, &plan, "unit", &json!({}), None, &[]).is_err());
+        let mut trailing = base.clone();
+        trailing.root["jobs"]["unit"]["steps"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"run":"exit 1"}));
+        assert!(for_leg(&trailing, &plan, "unit", &json!({}), None, &[]).is_err());
+    }
+}

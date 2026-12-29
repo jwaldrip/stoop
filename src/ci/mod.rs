@@ -3,6 +3,8 @@
 mod discovery;
 mod edit;
 #[cfg(unix)]
+pub(crate) mod environment;
+#[cfg(unix)]
 mod history;
 mod model;
 #[cfg(unix)]

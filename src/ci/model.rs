@@ -979,7 +979,7 @@ fn setup_value_safe(value: &Value) -> bool {
 
 // Only prove an inactive setup when its condition is a direct matrix value or
 // a simple same-type comparison. Unknown conditions are treated as active.
-fn setup_condition_false(condition: &Value, leg: &Value) -> bool {
+pub(super) fn setup_condition_false(condition: &Value, leg: &Value) -> bool {
     if condition == false {
         return true;
     }
@@ -1059,7 +1059,7 @@ fn setup_condition_false(condition: &Value, leg: &Value) -> bool {
 
 // A failed token lookup may only affect the Stoop action's read-only lookup
 // credential. Do not extend this exception to arbitrary nonblocking steps.
-fn optional_lookup_step(job: &Value, step: &Value) -> bool {
+pub(super) fn optional_lookup_step(job: &Value, step: &Value) -> bool {
     let Some(uses) = step["uses"].as_str() else {
         return false;
     };
@@ -1552,6 +1552,56 @@ fn eligible(context: &JobContext<'_>, legs: &mut [Leg]) -> Result<(), String> {
         return Err("missing planner dependency".into());
     }
     Ok(())
+}
+
+pub(super) fn environment_leg(
+    w: &Workflow,
+    plan: &str,
+    id: &str,
+    value: Value,
+    scope: Option<&str>,
+    runners: &BTreeMap<String, String>,
+    neutral: &BTreeSet<String>,
+) -> Result<(Leg, String), String> {
+    let job = w.root["jobs"].get(id).ok_or("missing job")?;
+    let dynamic = job
+        .pointer("/strategy/matrix")
+        .is_some_and(Value::is_string);
+    let supplied = BTreeMap::new();
+    let optional_matrices = BTreeSet::new();
+    let inventory = InventoryContext {
+        w,
+        plan,
+        identity_env: &[],
+        supplied: &supplied,
+        scope,
+        optional_matrices: &optional_matrices,
+        runners,
+        neutral,
+        planning: true,
+    };
+    let context = JobContext {
+        inventory: &inventory,
+        id,
+        job,
+        gated: gated(job, plan, id),
+        dynamic,
+    };
+    let leg = leg_model(&context, value.clone())?;
+    let runner = if job["runs-on"].is_array() {
+        job["runs-on"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| scalar(v, &value))
+            .collect::<Result<Vec<_>, _>>()
+            .map(|v| json!(v).to_string())?
+    } else if let Some(array) = matrix_array(&job["runs-on"], &value) {
+        array.to_string()
+    } else {
+        scalar(&job["runs-on"], &value)?
+    };
+    Ok((leg, without_priority(runner)))
 }
 
 pub(crate) fn inventory_with(

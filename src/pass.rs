@@ -105,6 +105,8 @@ pub(crate) struct Envelope {
     pub duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub repair_logless: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -233,6 +235,8 @@ pub(crate) struct CandidateQuery {
     pub key: String,
     #[serde(deserialize_with = "deserialize_required_option")]
     pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -275,6 +279,10 @@ pub(crate) fn valid_queries(queries: &[CandidateQuery]) -> bool {
     (1..=MAX_BATCH_KEYS).contains(&queries.len())
         && queries.iter().enumerate().all(|(i, query)| {
             !query.key.is_empty()
+                && query
+                    .environment
+                    .as_deref()
+                    .is_none_or(|s| s.strip_prefix("je-").is_some_and(valid_hash))
                 && query.cursor.as_deref().is_none_or(valid_candidate_cursor)
                 && !queries[..i].iter().any(|other| other.key == query.key)
         })
@@ -520,6 +528,8 @@ pub(crate) enum Request {
         proof_hash: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         replay: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment: Option<String>,
     },
     Publish {
         publication_id: String,
@@ -1185,6 +1195,9 @@ impl Client {
                 signature: signature.into(),
                 proof_hash: proof_hash.into(),
                 replay,
+                environment: crate::run::env_str("GITHUB_WORKSPACE").and_then(|root| {
+                    crate::ci::environment::current(std::path::Path::new(&root), key)
+                }),
             },
             Some(deadline),
         )? {
@@ -1980,10 +1993,12 @@ pub(crate) mod tests {
             CandidateQuery {
                 key: "a".into(),
                 cursor: None,
+                environment: None,
             },
             CandidateQuery {
                 key: "b".into(),
                 cursor: Some(before.clone()),
+                environment: None,
             },
         ];
         let reply = json!({"results":[
@@ -2081,6 +2096,7 @@ pub(crate) mod tests {
         let q = |i: usize| CandidateQuery {
             key: i.to_string(),
             cursor: None,
+            environment: None,
         };
         assert!(valid_queries(
             &(0..MAX_BATCH_KEYS).map(q).collect::<Vec<_>>()
@@ -2090,6 +2106,7 @@ pub(crate) mod tests {
             vec![CandidateQuery {
                 key: String::new(),
                 cursor: None,
+                environment: None,
             }],
             vec![CandidateQuery {
                 cursor: Some("bad".into()),
@@ -2112,6 +2129,7 @@ pub(crate) mod tests {
         let q = [CandidateQuery {
             key: "k".into(),
             cursor: None,
+            environment: None,
         }];
         let (client, server, root) = candidate_page_server(
             "budget",
@@ -2159,6 +2177,7 @@ pub(crate) mod tests {
         let q = [CandidateQuery {
             key: "k".into(),
             cursor: None,
+            environment: None,
         }];
         let (client, server, root) = candidate_page_server(
             "batch-errors",
@@ -2854,6 +2873,7 @@ pub(crate) mod tests {
             created: 1,
             duration_ms: None,
             repair_logless: false,
+            environment: None,
         };
         let error = client
             .publish(envelope, hashes, Some(deadline))
@@ -2931,6 +2951,7 @@ pub(crate) mod tests {
             created: 1,
             duration_ms: None,
             repair_logless: false,
+            environment: None,
         };
         assert_eq!(
             client.publish(envelope, hashes, None).unwrap(),
