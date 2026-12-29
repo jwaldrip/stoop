@@ -395,12 +395,13 @@ fn recording_isolates_preparation_and_keeps_the_jobs_environment() {
     if !cfg!(debug_assertions) {
         return;
     }
-    let command = r#"test -z "$DO_NOT_TRACK" && cat input"#;
+    // A file the inventory writes is absent from a CI leg, so it is absent here too.
+    let command = r#"test -z "$DO_NOT_TRACK" && test ! -e made && cat input"#;
     let (world, recipient, signer) = World::new("isolation", &workflow(command, "stoop sh {0}"));
     let secret = world.dir.join("credentials");
     fs::write(&secret, "developer-secret\n").unwrap();
     let prepare = format!(
-        "[prepare]\nsetup = [[\"sh\", \"-c\", 'test -z \"$DEV_TOKEN\" && ! cat {}']]\n",
+        "[prepare]\ninventory = [[\"sh\", \"-c\", \"echo x >made\"]]\nsetup = [[\"sh\", \"-c\", 'test -z \"$DEV_TOKEN\" && ! cat {}']]\n",
         secret.display()
     );
     fs::write(
