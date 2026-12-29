@@ -1757,7 +1757,20 @@ pub(crate) const RESTORE_UNPLANNABLE: &str =
 /// hash, so it can never fall back to the unsalted hashes a remote would publish. An empty or
 /// blank salt is unset, as before.
 pub fn env_salt() -> Option<Vec<u8>> {
-    salt_from(SALT_VAR)
+    RECORD_SALT.get().cloned().or_else(|| salt_from(SALT_VAR))
+}
+
+/// How `stoop ci record` hands the salt to the `stoop sh` it starts.
+pub(crate) const RECORD_SALT_VAR: &str = "STOOP_RECORD_SALT";
+static RECORD_SALT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+/// Takes the recorder's salt and removes it, so keys are salted as in CI and no
+/// command sees it. Called before any thread or child exists.
+pub(crate) fn capture_record_salt() {
+    if let Some(salt) = salt_from(RECORD_SALT_VAR) {
+        let _ = RECORD_SALT.set(salt);
+    }
+    std::env::remove_var(RECORD_SALT_VAR);
 }
 
 fn salt_from(name: &str) -> Option<Vec<u8>> {

@@ -8,12 +8,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const LISTING_BYTES: u64 = 8 * 1024 * 1024;
 const TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+/// The most one fetch of the default branch may write. It carries no file
+/// contents unless the server ignores the filter.
+const POLICY_PACK_BYTES: u64 = 32 * 1024 * 1024;
 
 pub(crate) struct PassRemote {
     remote: Remote,
     scratch: crate::sys::CheckScratch,
     until: Cell<Instant>,
     budget: Duration,
+    policy_limit: u64,
 }
 
 /// `<seconds>-<16 hex>`.
@@ -46,14 +50,19 @@ impl PassRemote {
             scratch,
             until: Cell::new(Instant::now() + budget),
             budget,
+            policy_limit: POLICY_PACK_BYTES,
         };
         pass.run(Operation::UpdateRef, &["init", "--quiet", "--bare", "."])?;
         Ok(pass)
     }
 
     fn run(&self, op: Operation, args: &[&str]) -> Result<(), String> {
+        self.run_as(GitMode::Protected, op, args)
+    }
+
+    fn run_as(&self, mode: GitMode<'_>, op: Operation, args: &[&str]) -> Result<(), String> {
         run_git_inner(
-            GitMode::Protected,
+            mode,
             &self.remote,
             op,
             (self.until.get(), self.budget),
@@ -81,12 +90,14 @@ impl PassRemote {
             .and_then(|line| line.strip_prefix("ref: ")?.strip_suffix("\tHEAD"))
             .filter(|name| name.starts_with("refs/heads/"))
             .ok_or("the remote has no default branch")?;
-        self.run(
+        self.run_as(
+            GitMode::Capped(self.policy_limit),
             Operation::Fetch,
             &[
                 "fetch",
                 "--quiet",
                 "--no-tags",
+                "--keep",
                 "--depth=1",
                 "--filter=blob:none",
                 "--",
@@ -113,12 +124,14 @@ impl PassRemote {
             .read(Operation::CatFile, &["cat-file", "-e", &blob], 0)
             .is_err()
         {
-            self.run(
+            self.run_as(
+                GitMode::Capped(self.policy_limit),
                 Operation::Fetch,
                 &[
                     "fetch",
                     "--quiet",
                     "--no-tags",
+                    "--keep",
                     "--depth=1",
                     "--",
                     url,
@@ -271,6 +284,44 @@ impl PassRemote {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_that_ignores_the_filter_cannot_fill_the_disk() {
+        let dir = crate::sys::CheckScratch::new().unwrap();
+        let origin = dir.0.to_str().unwrap();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .arg("-C")
+                .arg(origin)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&["init", "--quiet", "-b", "main"]);
+        std::fs::write(dir.0.join("policy"), "version = 1\n").unwrap();
+        // Bytes that do not compress, so the pack is as large as the file.
+        let mut block = [0_u8; 32];
+        let noise: Vec<u8> = (0..16_384_u32)
+            .flat_map(|i| {
+                block = *blake3::hash(&i.to_le_bytes()).as_bytes();
+                block
+            })
+            .collect();
+        std::fs::write(dir.0.join("big"), noise).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "one"]);
+        let url = format!("file://{origin}");
+        let mut remote = PassRemote::open(&url, None, Duration::from_secs(30)).unwrap();
+        remote.policy_limit = 64 * 1024;
+        assert!(remote.default_branch_file("policy").is_err());
+        let remote = PassRemote::open(&url, None, Duration::from_secs(30)).unwrap();
+        assert_eq!(
+            remote.default_branch_file("policy").unwrap(),
+            b"version = 1\n"
+        );
+    }
 
     #[test]
     fn a_result_is_published_after_the_opening_budget_ran_out() {

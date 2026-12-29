@@ -24,6 +24,9 @@ use std::{
 const BILLION: u64 = 1_000_000_000;
 /// Records fetched per signer and command. Other branches record the same command.
 const PER_KEY: usize = 4;
+/// Proof bytes one plan keeps once expanded. Records compress well, so the
+/// transport's limit alone does not bound them.
+const MAX_EXPANDED: u64 = 128 * 1024 * 1024;
 /// Names whose value may differ on the recording machine: where things live, not what is run.
 pub(super) const HOST_ENV: &[&str] = &["CI", "HOME", "LANG", "PATH", "RUNNER_TEMP", "TMPDIR"];
 
@@ -314,17 +317,34 @@ struct Record {
 pub(super) struct Offers {
     pub policy: Policy,
     records: BTreeMap<String, Vec<Record>>,
+    /// `(signer, command key, seconds)` of records that could not be read. One
+    /// may report a failure, so it cancels as a failure would.
+    unreadable: Vec<(String, String, u64)>,
 }
 
-/// Who proved a skipped leg.
+/// The signer, command key and time a record's ref names.
+fn ref_parts(reference: &str) -> Option<(&str, &str, u64)> {
+    let mut parts = reference.strip_prefix(signed::REF_ROOT)?.split('/');
+    let (signer, key, leaf) = (parts.next()?, parts.next()?, parts.next()?);
+    Some((signer, key, leaf.split_once('-')?.0.parse().ok()?))
+}
+
+/// The signed passes that proved a skipped leg, one per command.
 pub(super) struct Signed {
+    pub commands: Vec<SignedBy>,
+    pub durations: Vec<Option<u64>>,
+}
+
+/// Who proved one command, and the ref that holds the record.
+#[derive(serde::Serialize)]
+pub(super) struct SignedBy {
     pub signer: String,
     pub key_id: String,
+    #[serde(rename = "ref")]
     pub reference: String,
     pub os: String,
     pub arch: String,
     pub finished: u64,
-    pub durations: Vec<Option<u64>>,
 }
 
 impl Offers {
@@ -334,28 +354,44 @@ impl Offers {
         remote: &PassRemote,
         wanted: &BTreeSet<String>,
         deadline: Instant,
+        mut left: u64,
         open: impl Fn(&str, &[u8]) -> Option<Vec<u8>>,
     ) -> Result<Self, String> {
         let trusted = policy.trusted();
         let signers: Vec<&str> = trusted.keys().map(String::as_str).collect();
         let oldest = (now_ns() / BILLION).saturating_sub(policy.max_age()?);
         let mut records: BTreeMap<String, Vec<Record>> = BTreeMap::new();
-        for (reference, sealed) in remote.records(&signers, wanted, oldest, PER_KEY)? {
+        let mut unreadable = Vec::new();
+        let mut fetched = remote.records(&signers, wanted, oldest, PER_KEY)?;
+        // Newest first, so the size limit keeps the newest passes.
+        fetched.sort_by_key(|(reference, _)| {
+            std::cmp::Reverse(ref_parts(reference).map(|(_, _, seconds)| seconds))
+        });
+        for (reference, sealed) in fetched {
+            // Stopping early could leave a pass without the failure that cancels it.
             if Instant::now() >= deadline {
-                break;
+                return Err("planning time exhausted".into());
             }
-            let Some(signer) = reference
-                .strip_prefix(signed::REF_ROOT)
-                .and_then(|rest| rest.split('/').next())
-                .and_then(|id| trusted.get(id))
-            else {
+            let Some((id, key, seconds)) = ref_parts(&reference) else {
+                continue;
+            };
+            let Some(signer) = trusted.get(id) else {
                 continue;
             };
             let verified = open(&reference, &sealed)
                 .ok_or_else(|| "cannot decrypt".to_string())
                 .and_then(|plaintext| signed::verify(&plaintext, &reference, &signer.1));
             match verified {
-                Ok((statement, proof)) => {
+                Ok((statement, mut proof)) => {
+                    // A failure only cancels; it needs no proof.
+                    if !statement.passed {
+                        proof = Vec::new();
+                    }
+                    let Some(rest) = left.checked_sub(proof.len() as u64) else {
+                        eprintln!("stoop: ignoring {reference}: the signed proofs are too large");
+                        continue;
+                    };
+                    left = rest;
                     records
                         .entry(statement.key.clone())
                         .or_default()
@@ -365,25 +401,38 @@ impl Offers {
                             proof,
                         })
                 }
-                Err(error) => eprintln!("stoop: ignoring {reference}: {}", run::safe(&error)),
+                Err(error) => {
+                    eprintln!("stoop: ignoring {reference}: {}", run::safe(&error));
+                    unreadable.push((id.to_owned(), key.to_owned(), seconds));
+                }
             }
         }
         for found in records.values_mut() {
             found.sort_by_key(|record| std::cmp::Reverse(record.statement.finished_ns));
         }
         drop(trusted);
-        Ok(Self { policy, records })
+        Ok(Self {
+            policy,
+            records,
+            unreadable,
+        })
     }
 
     /// Passes for a key, newest first. A signer's later failure cancels their passes.
     fn passes(&self, key: &str) -> impl Iterator<Item = &Record> {
         let records = self.records.get(key).map_or(&[][..], Vec::as_slice);
+        let key = key.to_owned();
         records.iter().filter(move |record| {
             record.statement.passed
                 && !records.iter().any(|other| {
                     !other.statement.passed
                         && other.statement.signer == record.statement.signer
                         && other.statement.finished_ns >= record.statement.finished_ns
+                })
+                && !self.unreadable.iter().any(|(signer, other, seconds)| {
+                    *signer == record.statement.signer
+                        && *other == key
+                        && *seconds >= record.statement.finished_ns / BILLION
                 })
         })
     }
@@ -425,7 +474,7 @@ impl Offers {
         };
         let mut proofs = Vec::new();
         let mut wall_ns = 0_u64;
-        let mut chosen: Option<&Record> = None;
+        let mut commands = Vec::new();
         let mut refusal = "no current signed pass".to_string();
         for (i, key) in leg.commands.iter().enumerate() {
             let Some(environment) = environments.get(key) else {
@@ -474,23 +523,26 @@ impl Offers {
                 return Some(Err(refusal));
             };
             wall_ns += record.statement.wall_ns();
-            chosen = Some(record);
+            let signer = self
+                .policy
+                .trusted()
+                .get(&record.statement.signer)
+                .map(|(name, _, _)| (*name).to_owned())?;
+            commands.push(SignedBy {
+                signer,
+                key_id: record.statement.signer.clone(),
+                reference: record.reference.clone(),
+                os: record.statement.os.clone(),
+                arch: record.statement.arch.clone(),
+                finished: record.statement.finished_ns / BILLION,
+            });
         }
-        let record = chosen?;
-        let signer = self
-            .policy
-            .trusted()
-            .get(&record.statement.signer)
-            .map(|(name, _, _)| (*name).to_owned())?;
-        Some(Ok(Signed {
-            signer,
-            key_id: record.statement.signer.clone(),
-            reference: record.reference.clone(),
-            os: record.statement.os.clone(),
-            arch: record.statement.arch.clone(),
-            finished: record.statement.finished_ns / BILLION,
-            durations: proofs.iter().map(|proof| proof.duration_ms).collect(),
-        }))
+        (!commands.is_empty()).then(|| {
+            Ok(Signed {
+                commands,
+                durations: proofs.iter().map(|proof| proof.duration_ms).collect(),
+            })
+        })
     }
 }
 
@@ -578,9 +630,14 @@ impl Planner {
             return Err("the policy names another recipient".into());
         }
         let name = policy.repository.clone();
-        let offers = Offers::fetch(policy, &remote, wanted, deadline, |reference, sealed| {
-            client.open_signed(&name, reference, sealed, deadline)
-        })?;
+        let offers = Offers::fetch(
+            policy,
+            &remote,
+            wanted,
+            deadline,
+            MAX_EXPANDED,
+            |reference, sealed| client.open_signed(&name, reference, sealed, deadline),
+        )?;
         let scratch = crate::sys::CheckScratch::new()?;
         Ok(Self {
             offers,
@@ -625,6 +682,8 @@ impl Planner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::time::Duration;
 
     fn record(signer: &str, passed: bool, finished_ns: u64) -> Record {
         Record {
@@ -666,6 +725,7 @@ mod tests {
         .unwrap();
         let offers = Offers {
             policy,
+            unreadable: Vec::new(),
             records: BTreeMap::from([(
                 "sh-1".to_owned(),
                 vec![
@@ -736,6 +796,68 @@ mod tests {
         }
         .admit(&mut tree, "unit", leg, 0, &environment, &statement, b"")
         .unwrap_err()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_record_that_cannot_be_read_cancels_and_proofs_are_bounded() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let origin = crate::sys::CheckScratch::new().unwrap();
+        let url = origin.0.to_str().unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "--quiet", "--bare", url])
+            .status()
+            .unwrap()
+            .success());
+        let der = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap();
+        let policy = || {
+            Policy::parse(
+                format!(
+                    "version=1\nrepository='owner/repo'\nrecipient='{}'\nworkflow='w'\n[signers.a]\nkey='{}'\nlegs=['*']\n",
+                    signed::encode_key("x25519", &[1; 32]),
+                    signed::encode_key("ed25519", pair.public_key().as_ref()),
+                )
+                .as_bytes(),
+                "owner/repo",
+            )
+            .unwrap()
+        };
+        let id = policy().trusted().into_keys().next().unwrap();
+        let remote = PassRemote::open(url, None, Duration::from_secs(30)).unwrap();
+        let base = now_ns() / BILLION - 100;
+        let publish = |key: &str, after: u64, passed: bool| {
+            let proof = vec![b'p'; 100];
+            let mut statement = record(&id, passed, (base + after) * BILLION).statement;
+            statement.key = key.into();
+            statement.proof_blake3 = blake3::hash(&proof).to_hex().to_string();
+            let (reference, bytes) = signed::sign(&statement, &proof, &pair).unwrap();
+            remote.publish(&reference, &bytes).unwrap();
+            reference
+        };
+        publish("sh-old", 10, true);
+        publish("sh-new", 20, true);
+        publish("sh-cancelled", 30, true);
+        let unreadable = publish("sh-cancelled", 40, false);
+        let wanted = ["sh-old", "sh-new", "sh-cancelled"]
+            .map(str::to_owned)
+            .into();
+        let fetch = |deadline: Instant| {
+            Offers::fetch(
+                policy(),
+                &remote,
+                &wanted,
+                deadline,
+                // Room for two of the three proofs; `sh-old` is the oldest.
+                250,
+                |reference, sealed| (reference != unreadable).then(|| sealed.to_vec()),
+            )
+        };
+        let offers = fetch(Instant::now() + Duration::from_secs(30)).unwrap();
+        assert_eq!(offers.passes("sh-new").count(), 1);
+        assert_eq!(offers.passes("sh-old").count(), 0);
+        assert_eq!(offers.passes("sh-cancelled").count(), 0);
+        assert!(fetch(Instant::now()).is_err());
     }
 
     #[test]

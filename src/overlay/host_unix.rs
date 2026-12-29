@@ -1436,9 +1436,20 @@ impl Host for UnixHost {
             pos += n as usize;
         }
         // A binary the command made and then runs may be read from the client's cache alone.
-        if self.portable && offset == 0 {
+        // The header may arrive over several writes, so any write into it re-reads it.
+        if self.portable && (offset as u64) < super::portable::HEAD as u64 {
+            use std::os::unix::fs::FileExt;
             if let Some(alias) = entry.aliases.first() {
-                self.refuse_native("wrote", &alias.path, data);
+                let mut head = [0; super::portable::HEAD];
+                // The written descriptor may be write-only.
+                let length = file.read_at(&mut head, 0).or_else(|_| {
+                    self.open_for_data(entry, alias, libc::O_RDONLY)?
+                        .read_at(&mut head, 0)
+                });
+                match length {
+                    Ok(length) => self.refuse_native("wrote", &alias.path, &head[..length]),
+                    Err(_) => self.refuse("a written file's header cannot be read"),
+                }
             }
         }
         // Completed pwrite calls are visible to host reads; crash durability is not required.

@@ -687,6 +687,8 @@ fn run_git<T>(
 enum GitMode<'a> {
     Normal,
     Protected,
+    /// Protected, with no file a fetch writes larger than this.
+    Capped(u64),
     Evidence(&'a std::path::Path, u64),
 }
 
@@ -754,16 +756,24 @@ fn run_git_inner<T>(
         }
     }
     #[cfg(unix)]
-    if let GitMode::Evidence(objects, max) = mode {
-        command.env("GIT_OBJECT_DIRECTORY", objects);
+    {
+        if let GitMode::Evidence(objects, _) = mode {
+            command.env("GIT_OBJECT_DIRECTORY", objects);
+            if op == Operation::Fetch {
+                command.env(
+                    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                    checks::alternate(remote, deadline)?,
+                );
+            }
+        }
         // --keep retains one pack, rather than inflating each object into a
         // loose file. Bound it at write time, before inspecting blob sizes.
-        if op == Operation::Fetch {
-            command.env(
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-                checks::alternate(remote, deadline)?,
-            );
-            let limit = max.saturating_add(1024 * 1024);
+        let limit = match mode {
+            GitMode::Evidence(_, max) => Some(max.saturating_add(1024 * 1024)),
+            GitMode::Capped(max) => Some(max),
+            GitMode::Normal | GitMode::Protected => None,
+        };
+        if let Some(limit) = limit.filter(|_| op == Operation::Fetch) {
             // SAFETY: setrlimit is confined to the child before exec, with no
             // allocation or locks. The read end still checks expanded sizes.
             unsafe {

@@ -514,6 +514,7 @@ fn main() {
     let started = std::time::Instant::now();
     install_panic_hook();
     run::capture_id_token_env();
+    run::capture_record_salt();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // The MCP server runs commands through further stoop processes, which read it themselves.
     if args.first().is_none_or(|command| command != "mcp") {

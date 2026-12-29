@@ -241,6 +241,8 @@ A pass counts only in the policy's `workflow`, when its signature and encryption
 - The command, or a file it read, names a variable only the runner has: the event, ref, run and commit variables, `GITHUB_WORKSPACE` (except as `$GITHUB_WORKSPACE/path` in the command, which names a checkout file), anything else set where the plan runs or written to `GITHUB_ENV` by setup, or a declared value the recording could not resolve. A command that reads the whole environment is refused too.
 - The recording took more than half of the step's or job's `timeout-minutes`.
 
+The plan step reads the policy and the records with its own token, so a private repository needs `env: GH_TOKEN: ${{ github.token }}` on it (`stoop ci setup` writes this). Records are opened by the managed pass relay, which is not started for forks, `pull_request_target` or `workflow_run`: an outsider can start those jobs, and the relay holds the key. Plans for them run every leg and say so.
+
 The branch, event and person do not matter, and no event forces a full run: scheduled runs reuse passes like any other. Passes count only within your repository; code from a fork cannot publish one, since publishing needs push access. A pass also expires after the policy's `max_age`, which guards commands that read the clock.
 
 A pass from another platform also needs a `[portable]` entry, the listed tool versions, and a recording made under these guards on macOS:

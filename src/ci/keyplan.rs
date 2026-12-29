@@ -455,6 +455,12 @@ pub(super) struct Inputs<'a> {
     pub setup: &'a [TreeEntry],
 }
 
+/// How long reading signed passes may take: 20 seconds, and no more than half of
+/// what is left, so checking them keeps the rest.
+fn signed_fetch_deadline(now: Instant, signed_deadline: Instant) -> Instant {
+    (now + signed_deadline.saturating_duration_since(now) / 2).min(now + Duration::from_secs(20))
+}
+
 pub(super) fn decide(
     input: Inputs<'_>,
     ctx: &mut PlanCtx<'_>,
@@ -519,17 +525,19 @@ pub(super) fn decide(
         rechecks: Cell::new(0),
         blob_gets: Cell::new(0),
     };
+    source.collect();
+    source.prefetch();
+    let signed_deadline = started + deadline.saturating_duration_since(started) * 7 / 8;
     // Signed passes come from developers' machines. Only a committed policy opts in,
-    // and the policy itself is read from the default branch.
+    // and the policy itself is read from the default branch. Managed passes are
+    // collected first, so signed ones never spend their budget.
+    let fetch_deadline = signed_fetch_deadline(Instant::now(), signed_deadline);
     let signed = signed::Planner::open(
         ctx.tree,
         &source.client,
         &source.order.iter().cloned().collect(),
-        Instant::now() + Duration::from_secs(20),
+        fetch_deadline,
     );
-    source.collect();
-    source.prefetch();
-    let signed_deadline = started + deadline.saturating_duration_since(started) * 7 / 8;
     let set_in_ci = signed::set_in_ci(workflow, &o.plan);
     let mut signed_offered = 0usize;
     let mut plan = select(entries, |id, leg| {
@@ -667,7 +675,18 @@ pub(super) fn decide(
 
 #[cfg(test)]
 mod tests {
-    use super::before_signature;
+    use super::{before_signature, signed_fetch_deadline};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn reading_signed_passes_keeps_half_of_the_remaining_budget() {
+        let now = Instant::now();
+        let at = |seconds| now + Duration::from_secs(seconds);
+        assert_eq!(signed_fetch_deadline(now, at(8)), at(4));
+        assert_eq!(signed_fetch_deadline(now, at(600)), at(20));
+        // Collection that used the whole budget leaves none to read with.
+        assert_eq!(signed_fetch_deadline(at(9), at(8)), at(9));
+    }
 
     #[test]
     fn preceding_cursor_handles_hex_borrow_and_rejects_invalid_signatures() {

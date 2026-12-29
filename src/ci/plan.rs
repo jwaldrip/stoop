@@ -355,9 +355,11 @@ fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven,
             let action = if omit { "skip" } else { "run" };
             let reason = result.as_ref().err().map_or("proved", String::as_str);
             let source = result.as_ref().ok().and_then(|pass| pass.url.as_deref());
-            let signed = result.as_ref().ok().and_then(|pass| pass.signed.as_ref()).map(|signed| {
-                json!({"signer":signed.signer,"key_id":signed.key_id,"ref":signed.reference,"os":signed.os,"arch":signed.arch,"finished":signed.finished})
-            });
+            let signed = result
+                .as_ref()
+                .ok()
+                .and_then(|pass| pass.signed.as_ref())
+                .map(|signed| json!(signed.commands));
             let measurements = if let Ok(pass) = &result {
                 let total = pass
                     .durations
@@ -370,13 +372,25 @@ fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven,
                     .unwrap_or_default();
                 let url = pass.url.as_deref().unwrap_or_default();
                 if let Some(signed) = &pass.signed {
+                    let mut who: Vec<String> = signed
+                        .commands
+                        .iter()
+                        .map(|by| {
+                            format!(
+                                "{} on {}/{}",
+                                crate::plan::output::escape(&by.signer),
+                                crate::plan::output::escape(&by.os),
+                                crate::plan::output::escape(&by.arch),
+                            )
+                        })
+                        .collect();
+                    who.sort();
+                    who.dedup();
                     summary.push_str(&format!(
-                        "* `{}` `{}`: skip, signed by {} on {}/{}{recorded}\n",
+                        "* `{}` `{}`: skip, signed by {}{recorded}\n",
                         job.id,
                         leg.key,
-                        crate::plan::output::escape(&signed.signer),
-                        crate::plan::output::escape(&signed.os),
-                        crate::plan::output::escape(&signed.arch),
+                        who.join(" and "),
                     ));
                 } else if pass.reused.is_empty() {
                     let label = if pass.managed_source {
@@ -546,6 +560,11 @@ fn execute(o: &Options) -> Result<Plan, String> {
             .then(crate::pass::Client::configured)
             .flatten();
         if managed.is_none() {
+            // Signed passes are opened by the same relay, which holds the key.
+            // It is not started where an outsider can start the job.
+            if root.join(crate::signed::POLICY_PATH).is_file() {
+                eprintln!("stoop: signed passes not read: this job has no managed pass relay (forks and events an outsider can start get none)");
+            }
             return Ok(run_all("stored pass service unavailable"));
         }
         let mut tree =

@@ -124,6 +124,18 @@ fn reading_a_native_binary_refuses_and_names_it() {
 }
 
 #[test]
+fn a_native_header_written_in_pieces_refuses() {
+    let Some(_serial) = serial() else { return };
+    let w = Workspace::new();
+    let script = "printf '\\177' >tool\nprintf 'ELF\\002\\001\\001\\000' >>tool\n";
+    let (status, _, stderr, proofs) = w.sh(script, true);
+    assert_eq!(status, 0, "{stderr}");
+    let line = stderr.lines().find(|line| line.starts_with(REFUSED));
+    assert!(line.is_some_and(|line| line.ends_with("tool")), "{stderr}");
+    assert!(proofs.is_empty(), "{stderr}");
+}
+
+#[test]
 fn only_listed_programs_and_loopback_are_reachable() {
     let Some(_serial) = serial() else { return };
     let w = Workspace::new();

@@ -261,6 +261,63 @@ fn policy(recipient: &str, signer: &str, run: &str, prepare: &str) -> String {
 }
 
 #[test]
+fn a_leg_of_two_commands_needs_both_passes_under_the_repositorys_salt() {
+    // The sealed relay override and the test remote exist in debug builds only.
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let two = "cat input\n        working-directory: sub\n        shell: stoop sh {0}\n      - name: Again\n        run: cat input";
+    let (world, recipient, signer) = World::new("salted", &workflow(two, "stoop sh {0}"));
+    let dev = world.dir.join("dev");
+    let policy = policy(&recipient, &signer, "cat input", "");
+    fs::write(dev.join(".stoop-passes.toml"), policy).unwrap();
+    fs::create_dir(dev.join("sub")).unwrap();
+    fs::write(dev.join("sub/other"), "kept\n").unwrap();
+    world.commit("policy");
+    let salt = [("STOOP_ENV_SALT", "pepper")];
+    let record = || {
+        let out = world
+            .command(STOOP)
+            .current_dir(&dev)
+            .envs(salt)
+            .args(["pass", "record", "unit/unit", "--publish"])
+            .output()
+            .unwrap();
+        text(&out)
+    };
+
+    // The first command fails, so the second is not one CI could skip alone.
+    let recorded = record();
+    assert!(
+        recorded.contains("an earlier command of the leg has no accepted pass"),
+        "{recorded}"
+    );
+    assert_eq!(world.plan_with("push", &salt).0, ",");
+
+    fs::write(dev.join("sub/input"), "hello\n").unwrap();
+    world.commit("input");
+    let recorded = record();
+    assert!(
+        recorded.contains("CI would skip 2 of 2 recorded commands"),
+        "{recorded}"
+    );
+    let (skip, _, log) = world.plan_with("push", &salt);
+    assert_eq!(skip, ",unit,", "{log}");
+    let sha = world.git(&world.dir.join("ci"), &["rev-parse", "HEAD"]);
+    let mut verify = world.command(STOOP);
+    world.runner(&mut verify, &sha);
+    let verify = verify
+        .current_dir(world.dir.join("ci"))
+        .args(["ci", "verify", "--needs"])
+        .arg(world.dir.join("needs.json"))
+        .output()
+        .unwrap();
+    assert!(verify.status.success(), "{}", text(&verify));
+    let shown = text(&verify);
+    assert_eq!(shown.matches("refs/stoop-passes/").count(), 2, "{shown}");
+}
+
+#[test]
 fn a_published_pass_skips_the_leg_until_its_inputs_or_trust_change() {
     // The sealed relay override and the test remote exist in debug builds only.
     if !cfg!(debug_assertions) {

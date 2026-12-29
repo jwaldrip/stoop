@@ -301,7 +301,13 @@ fn plan_block(
     } else {
         String::new()
     };
-    s.push_str(&format!("    steps:{nl}      - uses: {CHECKOUT}{nl}        with:{nl}          persist-credentials: false{nl}          fetch-depth: 0{nl}      - uses: jwaldrip/stoop@{pin}{comment}{nl}        with:{nl}          scope: stoop-plan{nl}{managed_input}      - id: plan{nl}        shell: bash{nl}        run: stoop plan --ci --format github{nl}"));
+    // Signed passes are read with the job's own token: the checkout keeps none.
+    let plan_env = if managed {
+        format!("        env:{nl}          GH_TOKEN: ${{{{ github.token }}}}{nl}")
+    } else {
+        String::new()
+    };
+    s.push_str(&format!("    steps:{nl}      - uses: {CHECKOUT}{nl}        with:{nl}          persist-credentials: false{nl}          fetch-depth: 0{nl}      - uses: jwaldrip/stoop@{pin}{comment}{nl}        with:{nl}          scope: stoop-plan{nl}{managed_input}      - id: plan{nl}{plan_env}        shell: bash{nl}        run: stoop plan --ci --format github{nl}"));
     s
 }
 

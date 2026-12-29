@@ -477,7 +477,22 @@ fn run(o: &Options) -> Result<Report, String> {
                         (None, Some(log)) => {
                             leg.get("signed").is_none() && original_log(log, &repository, run_id)
                         }
-                        (Some(_), None) => leg["log"].is_null() && leg.get("reused").is_none(),
+                        // One record per command, each named by its ref.
+                        (Some(entries), None) => {
+                            leg["log"].is_null()
+                                && leg.get("reused").is_none()
+                                && expected_leg.is_some_and(|expected| {
+                                    entries.as_array().is_some_and(|entries| {
+                                        entries.len() == expected.commands.len()
+                                            && entries.iter().zip(&expected.commands).all(
+                                                |(entry, command)| {
+                                                    crate::report::signed_key(entry)
+                                                        == Some(command.as_str())
+                                                },
+                                            )
+                                    })
+                                })
+                        }
                         _ => false,
                     };
                     if reason != Some("proved")
@@ -592,14 +607,20 @@ pub(crate) fn cmd(args: &[OsString]) -> i32 {
                     crate::report::reuse_label(log, reused),
                 );
             }
-            if let Some(signed) = &omitted.signed {
+            for signed in omitted
+                .signed
+                .iter()
+                .filter_map(serde_json::Value::as_array)
+                .flatten()
+            {
                 println!(
-                    "{} / {}: signed by {} on {}/{}",
+                    "{} / {}: signed by {} on {}/{}, {}",
                     omitted.job,
                     omitted.name,
                     crate::run::safe(signed["signer"].as_str().unwrap_or("")),
                     crate::run::safe(signed["os"].as_str().unwrap_or("")),
                     crate::run::safe(signed["arch"].as_str().unwrap_or("")),
+                    crate::run::safe(signed["ref"].as_str().unwrap_or("")),
                 );
             }
         }

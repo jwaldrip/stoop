@@ -402,6 +402,9 @@ impl Recording<'_> {
         if let Some(matrix) = &leg.dimension {
             command.env("STOOP_MATRIX", matrix);
         }
+        if let Some(salt) = std::env::var_os(run::SALT_VAR) {
+            command.env(run::RECORD_SALT_VAR, salt);
+        }
         if self.portable() {
             command.env("STOOP_PORTABLE", self.allowed(dir)?);
         }
@@ -453,8 +456,18 @@ impl Recording<'_> {
         Ok(file)
     }
 
-    /// Would the planner accept this proof for this commit?
-    fn verdict(&self, statement: &Statement, bytes: &[u8], dir: &Path) -> Result<(), String> {
+    /// Would the planner accept this proof for this commit? `earlier` holds the
+    /// accepted proofs of the leg's commands before this one.
+    fn verdict(
+        &self,
+        earlier: &[Proof],
+        statement: &Statement,
+        bytes: &[u8],
+        dir: &Path,
+    ) -> Result<Proof, String> {
+        if earlier.len() != self.index {
+            return Err("an earlier command of the leg has no accepted pass".into());
+        }
         let set_in_ci = BTreeSet::from(["CI".to_owned()]);
         let salt = run::env_salt();
         let mut tree = GitTree::load(&self.clone.repo, "HEAD").map_err(|e| e.0)?;
@@ -480,11 +493,14 @@ impl Recording<'_> {
             self.leg,
             self.earlier_ns + statement.wall_ns(),
         )?;
-        // Only the command at hand: earlier commands of the leg were checked on their own.
-        let mut one = self.leg.clone();
-        one.commands = vec![self.leg.commands[self.index].clone()];
-        one.max_ages = vec![self.leg.max_ages[self.index]];
-        one.ignores = vec![self.leg.ignores[self.index].clone()];
+        // The leg up to here, as the planner reads it: a later command is judged
+        // with what the earlier ones read and wrote.
+        let mut prefix = self.leg.clone();
+        prefix.commands.truncate(self.index + 1);
+        prefix.max_ages.truncate(self.index + 1);
+        prefix.ignores.truncate(self.index + 1);
+        let mut chain = earlier.to_vec();
+        chain.push(proof.clone());
         let proofs = Store::new(dir.join("verdict"));
         let jobs = JobStore::new(dir.join("verdict"));
         let mut ctx = PlanCtx {
@@ -506,16 +522,23 @@ impl Recording<'_> {
             &mut ctx,
             &self.clone.workflow,
             self.job,
-            &one,
-            &[proof],
+            &prefix,
+            &chain,
             &self.clone.sha,
             None,
             Some((statement.os.clone(), statement.arch.clone())),
-        )
+        )?;
+        Ok(proof)
     }
 
-    /// Record one command and report it: whether CI would skip it, and how long it took.
-    fn record(&self, dir: &Path, publish: bool) -> Result<(bool, u64), String> {
+    /// Record one command and report it: the proof CI would accept, if it would
+    /// skip the command, and how long it took.
+    fn record(
+        &self,
+        earlier: &[Proof],
+        dir: &Path,
+        publish: bool,
+    ) -> Result<(Option<Proof>, u64), String> {
         let name = leg_ref(self.job, self.leg);
         let policy = &self.session.policy;
         let started_ns = now_ns();
@@ -524,7 +547,7 @@ impl Recording<'_> {
             (Some(proof), true) => proof.shared_bytes(&[], None),
             (None, true) => {
                 eprintln!("stoop: {name}: passed, but nothing was recorded; nothing published");
-                return Ok((false, 0));
+                return Ok((None, 0));
             }
             (_, false) => Vec::new(),
         };
@@ -549,12 +572,12 @@ impl Recording<'_> {
             passed,
         };
         let verdict = if passed {
-            self.verdict(&statement, &bytes, dir)
+            self.verdict(earlier, &statement, &bytes, dir)
         } else {
             Err("the command failed".into())
         };
         match &verdict {
-            Ok(()) => eprintln!("stoop: {name}: CI would skip this command"),
+            Ok(_) => eprintln!("stoop: {name}: CI would skip this command"),
             Err(reason) => eprintln!("stoop: {name}: CI would run it: {}", run::safe(reason)),
         }
         // A failure is published too: it cancels this signer's earlier passes.
@@ -565,7 +588,7 @@ impl Recording<'_> {
             self.session.remote.publish(&reference, &sealed)?;
             eprintln!("stoop: {name}: published {reference}");
         }
-        Ok((verdict.is_ok(), statement.wall_ns()))
+        Ok((verdict.ok(), statement.wall_ns()))
     }
 }
 
@@ -616,6 +639,7 @@ fn record(wanted: &BTreeSet<String>, all: bool, publish: bool) -> Result<bool, S
                 &clone.setup,
             )?;
             let mut earlier_ns = 0;
+            let mut earlier = Vec::new();
             for index in 0..leg.commands.len() {
                 commands += 1;
                 let recording = Recording {
@@ -632,10 +656,11 @@ fn record(wanted: &BTreeSet<String>, all: bool, publish: bool) -> Result<bool, S
                 };
                 // A fresh folder no earlier command could write or plant links in.
                 let dir = crate::sys::CheckScratch::new()?;
-                match recording.record(&dir.0, publish) {
-                    Ok((skips, wall_ns)) => {
-                        skipped += usize::from(skips);
+                match recording.record(&earlier, &dir.0, publish) {
+                    Ok((proof, wall_ns)) => {
+                        skipped += usize::from(proof.is_some());
                         earlier_ns += wall_ns;
+                        earlier.extend(proof);
                     }
                     Err(error) => eprintln!("stoop: {}: {}", leg_ref(job, leg), run::safe(&error)),
                 }
