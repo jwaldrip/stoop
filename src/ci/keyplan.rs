@@ -2,7 +2,12 @@
 use super::*;
 use crate::ci::environment::{self, CommandEnvironment, PlanArgs, TreeEntry};
 use crate::pass::{Candidate, CandidateQuery, Client as PassClient};
+use std::borrow::Cow;
 use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Blob reads in flight at once. The pass service allows 10 requests per caller.
+const PREFETCH_WIDTH: usize = 8;
 
 struct KeySource {
     client: PassClient,
@@ -10,6 +15,9 @@ struct KeySource {
     // per key is enough.
     environment: BTreeMap<String, CommandEnvironment>,
     candidates: BTreeMap<String, Result<Vec<Candidate>, String>>,
+    blobs: BTreeMap<String, Vec<u8>>,
+    /// The proof deadline cut the current leg's search short.
+    cut_short: Cell<bool>,
     deadline: Instant,
     proof_deadline: Instant,
     discovery_deadline: Instant,
@@ -133,13 +141,92 @@ impl KeySource {
             .map(|command| command.digest.clone())
     }
 
-    fn blob(&self, hash: &str) -> Option<Vec<u8>> {
+    /// The rows `walk` may use, newest first.
+    fn usable<'a>(&self, rows: &'a [Candidate]) -> Vec<&'a Candidate> {
+        let mut rows: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                row.pass.contested_by.is_none()
+                    && row
+                        .witness
+                        .as_ref()
+                        .is_some_and(|w| w.valid() && w.run_id != self.current)
+            })
+            .collect();
+        rows.sort_by_key(|row| {
+            std::cmp::Reverse(
+                row.witness
+                    .as_ref()
+                    .and_then(|w| w.run_id.parse::<u64>().ok())
+                    .unwrap_or(0),
+            )
+        });
+        rows
+    }
+
+    /// Reads what `walk` will ask for, several at a time: each usable row's
+    /// path list and the newest row's proof. Newer rows go first, so the
+    /// deadline drops the least likely matches, and half of the proof window
+    /// stays for the walk.
+    fn prefetch(&mut self) {
+        let commands: Vec<_> = self
+            .order
+            .iter()
+            .filter_map(|key| self.candidates.get(key)?.as_ref().ok())
+            .map(|rows| self.usable(rows))
+            .collect();
+        let mut seen = BTreeSet::new();
+        let mut wanted = Vec::new();
+        for rank in 0..commands.iter().map(Vec::len).max().unwrap_or(0) {
+            for row in commands.iter().filter_map(|rows| rows.get(rank)) {
+                let proof = (rank == 0).then_some(&row.pass.proof_hash);
+                for hash in std::iter::once(&row.pathset.blob_hash).chain(proof) {
+                    if seen.insert(hash) {
+                        wanted.push(hash);
+                    }
+                }
+            }
+        }
+        let now = Instant::now();
+        let until = now + self.proof_deadline.saturating_duration_since(now) / 2;
+        let next = AtomicUsize::new(0);
+        let client = &self.client;
+        let read = || {
+            let mut got = Vec::new();
+            while Instant::now() < until {
+                let Some(&hash) = wanted.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    break;
+                };
+                let mut bytes = Vec::new();
+                if client.get_blob(hash, &mut bytes, Some(until)).is_ok() {
+                    got.push((hash.clone(), bytes));
+                }
+            }
+            got
+        };
+        self.blobs = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..PREFETCH_WIDTH.min(wanted.len()))
+                .map(|_| scope.spawn(read))
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap_or_default())
+                .collect()
+        });
+        let read_count = next.load(Ordering::Relaxed).min(wanted.len()) as u64;
+        self.blob_gets.set(self.blob_gets.get() + read_count);
+    }
+
+    fn blob(&self, hash: &str) -> Option<Cow<'_, [u8]>> {
+        if let Some(bytes) = self.blobs.get(hash) {
+            return Some(Cow::Borrowed(bytes));
+        }
         self.blob_gets.set(self.blob_gets.get() + 1);
         let mut bytes = Vec::new();
         self.client
             .get_blob(hash, &mut bytes, Some(self.proof_deadline))
             .ok()?;
-        Some(bytes)
+        Some(Cow::Owned(bytes))
     }
 
     fn check_row(
@@ -278,30 +365,17 @@ impl KeySource {
         if i == leg.commands.len() {
             return true;
         }
-        if Instant::now() >= self.proof_deadline {
-            return false;
-        }
         let Some(Ok(rows)) = self.candidates.get(&leg.commands[i]) else {
             return false;
         };
-        let mut rows: Vec<_> = rows
-            .iter()
-            .filter(|row| {
-                row.pass.contested_by.is_none()
-                    && row
-                        .witness
-                        .as_ref()
-                        .is_some_and(|w| w.valid() && w.run_id != self.current)
-            })
-            .collect();
-        rows.sort_by_key(|row| {
-            std::cmp::Reverse(
-                row.witness
-                    .as_ref()
-                    .and_then(|w| w.run_id.parse::<u64>().ok())
-                    .unwrap_or(0),
-            )
-        });
+        let rows = self.usable(rows);
+        if rows.is_empty() {
+            return false;
+        }
+        if Instant::now() >= self.proof_deadline {
+            self.cut_short.set(true);
+            return false;
+        }
         // Passes that share a path list can still differ in proof, so a failed
         // one does not rule out the next.
         let mut tried: BTreeMap<&str, usize> = BTreeMap::new();
@@ -362,6 +436,9 @@ impl KeySource {
                 }
                 selected.pop();
             }
+        }
+        if Instant::now() >= self.proof_deadline {
+            self.cut_short.set(true);
         }
         false
     }
@@ -501,6 +578,8 @@ pub(super) fn decide(
         client,
         environment: environments,
         candidates: BTreeMap::new(),
+        blobs: BTreeMap::new(),
+        cut_short: Cell::new(false),
         deadline,
         proof_deadline: Instant::now() + deadline.saturating_duration_since(Instant::now()) * 3 / 4,
         discovery_deadline: Instant::now() + deadline.saturating_duration_since(Instant::now()) / 2,
@@ -514,6 +593,7 @@ pub(super) fn decide(
         blob_gets: Cell::new(0),
     };
     source.collect();
+    source.prefetch();
     let mut plan = select(entries, |id, leg| {
         if let Some(reason) = errors.get(&leg.key) {
             return Err(reason.clone());
@@ -526,8 +606,14 @@ pub(super) fn decide(
             }
         }
         let mut chosen = Vec::new();
+        source.cut_short.set(false);
         if !source.walk(ctx, workflow, id, leg, 0, &mut chosen) {
-            return Err("no matching pass".into());
+            return Err(if source.cut_short.get() {
+                "budget exhausted"
+            } else {
+                "no matching pass"
+            }
+            .into());
         }
         if chosen
             .iter()

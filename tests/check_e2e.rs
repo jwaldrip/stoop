@@ -328,13 +328,14 @@ fn trust_is_scoped_and_refetched_and_failures_supersede_passes() {
             switch,
         );
     }
+    // No event refuses a stored pass, a schedule included.
     t.assert_plan(
-        t.plan("held")
+        t.plan("scheduled")
             .env("GITHUB_EVENT_NAME", "schedule")
             .output()
             .unwrap(),
-        false,
-        "fresh run",
+        true,
+        "verified",
     );
     t.assert_plan(
         t.plan("held")

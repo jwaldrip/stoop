@@ -504,7 +504,6 @@ fn execute(o: &Options) -> Result<Plan, String> {
         if ["STOOP_FULL", "STOOP_OFF", "STOOP_SHADOW"]
             .iter()
             .any(|k| run::env_switch(k, true))
-            || run::env_str("GITHUB_EVENT_NAME").as_deref() == Some("schedule")
         {
             return Ok(run_all("full run"));
         }
