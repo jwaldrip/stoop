@@ -474,6 +474,9 @@ impl Recording<'_> {
             let path = path.to_str().ok_or("a tool path is not UTF-8")?;
             list.push_str(&format!("{kind} {path}\n"));
         }
+        for package in policy.native_packages() {
+            list.push_str(&format!("native {package}\n"));
+        }
         let file = dir.join("allowed");
         fs::write(&file, list).map_err(|e| e.to_string())?;
         Ok(file)
@@ -587,6 +590,11 @@ impl Recording<'_> {
             arch: arch.into(),
             portable: self.portable(),
             tools: self.versions.clone(),
+            native: if self.portable() {
+                policy.native_packages()
+            } else {
+                Vec::new()
+            },
             proof_version: crate::trace::version::PROOF_VERSION,
             proof_blake3: blake3::hash(&bytes).to_hex().to_string(),
             commit: self.clone.sha.clone(),

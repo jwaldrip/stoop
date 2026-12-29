@@ -224,6 +224,9 @@ setup = [["pnpm", "install", "--frozen-lockfile"]]
 key = "ed25519:..."
 legs = ["test/*"]          # job/leg; a trailing * matches a prefix
 
+[native]                   # native binaries a portable recording may read
+"@esbuild/darwin-arm64" = ["0.28.1"]
+
 [tools.node]
 version = ["node", "--version"]
 expect = "v22.24.0"
@@ -250,12 +253,12 @@ The branch, event and person do not matter, and no event forces a full run: sche
 A pass from another platform also needs a `[portable]` entry, the listed tool versions, and a recording made under these guards on macOS:
 
 - A file name must match byte for byte, as on Linux; a wrong-case lookup finds nothing.
-- Reading or writing a native binary inside the repository records nothing.
+- Reading or writing a native binary inside the repository records nothing, except reading one from a package version `[native]` allows. The package is the folder under `node_modules` that holds the file, named and versioned by its `package.json`; versions are exact. A write still records nothing. The pass lists what it was allowed, and it stops counting once the default branch no longer allows all of it. Stoop assumes the listed package behaves the same on both platforms and cannot check the bytes CI would install, so keep the lockfile among the command's inputs.
 - The command runs under `sandbox-exec`: no network beyond loopback, and no program outside `tools`, `host_tools` and the repository.
 
 These guards do not make two platforms the same. They do not see a command that tolerates a denied program (`tool || true`), `uname` or `process.platform` branches, differences between bash versions, or reads outside the repository. Mark a leg portable only when its result cannot depend on the platform, and give it a Linux run somewhere else, such as on the default branch after its inputs change.
 
-`STOOP_PORTABLE` is how the recorder turns these guards on; it names a file listing the allowed executables, plus `read` and `write` lines that confine the command's files.
+`STOOP_PORTABLE` is how the recorder turns these guards on; it names a file listing the allowed executables, plus `read` and `write` lines that confine the command's files and `native NAME@VERSION` lines for the allowance.
 
 A signature proves who recorded a pass, not that they ran it honestly. Anyone who can read your signing key can publish one in your name, and anyone who can push refs can delete records.
 

@@ -209,6 +209,12 @@ impl Admission<'_> {
         if !statement.portable {
             return Err("it was recorded without the portable guards".into());
         }
+        let allowed = self.policy.native_packages();
+        if let Some(package) = statement.native.iter().find(|p| !allowed.contains(p)) {
+            return Err(format!(
+                "it was recorded allowing {package}, which the policy no longer allows"
+            ));
+        }
         // An overlay proof cannot say whether the network was used; the recording
         // sandbox is what keeps a portable run off it.
         if script.flags.iter().any(|flag| flag == "--allow-network") {
@@ -710,6 +716,7 @@ mod tests {
                 arch: "aarch64".into(),
                 portable: true,
                 tools: BTreeMap::new(),
+                native: Vec::new(),
                 proof_version: 0,
                 proof_blake3: String::new(),
                 commit: String::new(),

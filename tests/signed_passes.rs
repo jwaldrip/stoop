@@ -369,6 +369,22 @@ fn a_published_pass_skips_the_leg_until_its_inputs_or_trust_change() {
     let (skip, _, log) = world.plan("push");
     assert_eq!(skip, ",", "{log}");
     assert!(log.contains("not trusted for this leg"), "{log}");
+
+    // Only a pass from another platform records what native files it was allowed.
+    if cfg!(target_os = "macos") {
+        let allowing = format!("{}[native]\nesbuild = [\"0.28.1\"]\n", policy(&signer));
+        fs::write(dev.join(".stoop-passes.toml"), allowing).unwrap();
+        // A new input, so no earlier pass without the allowance can stand in.
+        fs::write(dev.join("input"), "native\n").unwrap();
+        world.commit("allow esbuild");
+        world.record();
+        assert_eq!(world.plan("push").0, ",unit,");
+        fs::write(dev.join(".stoop-passes.toml"), policy(&signer)).unwrap();
+        world.commit("revoke esbuild");
+        // The only pass for this input allowed the package, so the leg runs.
+        let (skip, _, log) = world.plan("push");
+        assert_eq!(skip, ",", "{log}");
+    }
 }
 
 /// Branch code that runs while recording sees none of the developer's
