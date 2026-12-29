@@ -64,7 +64,9 @@ struct Omitted {
     job: String,
     name: String,
     digest: Option<String>,
-    log: String,
+    log: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signed: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reused: Option<Vec<String>>,
 }
@@ -468,10 +470,19 @@ fn run(o: &Options) -> Result<Report, String> {
             match leg["decision"].as_str() {
                 Some("skip") => {
                     row.omitted += 1;
-                    let log = leg["log"].as_str().unwrap_or("");
+                    // Exactly one of a prior job's log or a signed pass accounts for it.
+                    let log = leg["log"].as_str();
+                    let signed = crate::report::signed(&leg["signed"]);
+                    let evidence = match (&signed, log) {
+                        (None, Some(log)) => {
+                            leg.get("signed").is_none() && original_log(log, &repository, run_id)
+                        }
+                        (Some(_), None) => leg["log"].is_null() && leg.get("reused").is_none(),
+                        _ => false,
+                    };
                     if reason != Some("proved")
                         || leg["would_skip"] != true
-                        || !original_log(log, &repository, run_id)
+                        || !evidence
                         || entry.reason.is_some()
                         || expected_leg.is_none_or(|l| l.unresolved.is_some())
                         || !job["reason"].is_null()
@@ -483,14 +494,19 @@ fn run(o: &Options) -> Result<Report, String> {
                             job: id.clone(),
                             name: name.into(),
                             digest: digest.map(str::to_owned),
-                            log: log.into(),
+                            log: log.map(str::to_owned),
+                            signed,
                             reused: reused.ok().flatten(),
                         });
                     }
                 }
                 Some("run") => {
                     row.ran += 1;
-                    if reason.is_none() || leg["would_skip"] != false || !leg["log"].is_null() {
+                    if reason.is_none()
+                        || leg["would_skip"] != false
+                        || !leg["log"].is_null()
+                        || leg.get("signed").is_some()
+                    {
                         problem(&mut row, "invalid run decision");
                     }
                     if let Some(expected) = expected_leg {
@@ -568,13 +584,22 @@ pub(crate) fn cmd(args: &[OsString]) -> i32 {
             }
         }
         for omitted in &report.omitted {
-            if let Some(reused) = &omitted.reused {
+            if let (Some(reused), Some(log)) = (&omitted.reused, &omitted.log) {
                 println!(
-                    "{} / {}: {} ({})",
+                    "{} / {}: {} ({log})",
                     omitted.job,
                     omitted.name,
-                    crate::report::reuse_label(&omitted.log, reused),
-                    omitted.log
+                    crate::report::reuse_label(log, reused),
+                );
+            }
+            if let Some(signed) = &omitted.signed {
+                println!(
+                    "{} / {}: signed by {} on {}/{}",
+                    omitted.job,
+                    omitted.name,
+                    crate::run::safe(signed["signer"].as_str().unwrap_or("")),
+                    crate::run::safe(signed["os"].as_str().unwrap_or("")),
+                    crate::run::safe(signed["arch"].as_str().unwrap_or("")),
                 );
             }
         }
@@ -665,7 +690,8 @@ mod tests {
             job: "build".into(),
             name: "Build".into(),
             digest: None,
-            log: "https://github.com/example/project/actions/runs/10/job/11".into(),
+            log: Some("https://github.com/example/project/actions/runs/10/job/11".into()),
+            signed: None,
             reused: crate::report::reused(leg.get("reused")).unwrap(),
         };
         assert_eq!(leg["commands"].as_array().unwrap().len(), 2);

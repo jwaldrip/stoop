@@ -7,6 +7,8 @@ pub(crate) mod environment;
 mod model;
 #[cfg(unix)]
 pub(crate) mod plan;
+#[cfg(unix)]
+mod record;
 mod setup;
 #[cfg(unix)]
 mod signed;
@@ -64,6 +66,11 @@ pub(crate) fn cancelled_before_assignment(job: &serde_json::Value) -> bool {
         None => allow_missing,
     };
     no_group && unnamed("runner_name") && unnamed("runner_group_name")
+}
+
+#[cfg(unix)]
+pub(crate) fn pass_cmd(args: &[std::ffi::OsString]) -> i32 {
+    record::cmd(args)
 }
 
 pub(crate) fn cmd(args: &[std::ffi::OsString]) -> i32 {

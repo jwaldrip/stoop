@@ -78,7 +78,7 @@ jobs:
       - run: stoop check run test --trust main
 ```
 
-Keep the planner required. Do not gate unrelated steps, a matrix, deployments or jobs with other side effects on this result. `--format github` requires the checked-out commit to match `GITHUB_SHA`. `run --trust main` also checks for reuse. On a miss it runs the **protected** definition against the candidate tree. If the protected definition itself is unavailable, this command fails rather than substituting a candidate's definition. `run` without `--trust` always executes the local committed definition. `STOOP_FULL=1`, `STOOP_OFF=1`, shadow mode and scheduled Actions runs disable skipping. `--publish` and `--trust` are mutually exclusive.
+Keep the planner required. Do not gate unrelated steps, a matrix, deployments or jobs with other side effects on this result. `--format github` requires the checked-out commit to match `GITHUB_SHA`. `run --trust main` also checks for reuse. On a miss it runs the **protected** definition against the candidate tree. If the protected definition itself is unavailable, this command fails rather than substituting a candidate's definition. `run` without `--trust` always executes the local committed definition. `STOOP_FULL=1`, `STOOP_OFF=1` and shadow mode disable skipping. No event does: the maximum age bounds what a file trace cannot see, such as the clock. `--publish` and `--trust` are mutually exclusive.
 
 ### Evidence and outputs
 
@@ -189,6 +189,64 @@ Other integrations can use the same commands:
 - `stoop store merge --store DIR --from PACKED_DIR [--key KEY]` merges the proofs under `PACKED_DIR/proofs`, newest first per key. With `--key` it reads only that command's file and requires exactly one proof. That candidate gets a slot for validation even if the local history is full. An existing refusal still wins.
 
 Bundles are read through the proof store they were recorded with: the outputs store belongs to one proof store, and a packed copy is another. Every digest is verified when a bundle is written and again when the Action's outputs relay hands it to the CLI.
+
+## Signed local passes
+
+A developer can record a CI leg on their own machine and publish it, so `stoop plan --ci` omits that leg:
+
+```sh
+stoop pass keygen                          # once; prints your public key
+stoop pass record test/unit --publish      # records HEAD in a clean clone
+stoop pass record --all --publish          # every portable leg your key is trusted for
+stoop pass status
+```
+
+`record` runs the leg's commands in a clean clone of the committed tree with only the job's declared environment, then applies the planner's own checks and prints whether CI would skip it. A failing command publishes a failure, which cancels your earlier passes for that command. Records are refs under `refs/stoop-passes/`, pushed with your normal Git access, encrypted to the repository's CI and signed with your key.
+
+The repository opts in with `.stoop-passes.toml`. The planner looks for the file in the committed tree and reads its contents from the default branch only, so a pull request cannot add its own signer.
+
+```toml
+version = 1
+repository = "owner/name"
+recipient = "x25519:..."   # printed by the plan step as "stoop: signed pass recipient ..."
+workflow = ".github/workflows/ci.yml"
+max_age = "3d"             # 1h to 7d
+
+[prepare]                  # run by the recorder in its clean clone
+inventory = [["node", "scripts/legs.mjs", "--out", "ci-plan"]]
+setup = [["pnpm", "install", "--frozen-lockfile"]]
+
+[signers.ana]
+key = "ed25519:..."
+legs = ["test/*"]          # job/leg; a trailing * matches a prefix
+
+[tools.node]
+version = ["node", "--version"]
+expect = "v22.24.0"
+pin = "node-22.24.0"       # must appear in the leg's job steps
+
+[portable."test/unit"]     # a machine of another platform may prove this leg
+run = "node --test test/unit.mjs"   # the exact command CI runs
+tools = ["node"]
+host_tools = ["bash"]
+reason = "node:test over repository files"
+```
+
+A pass counts when its signature and encryption match the policy, its job environment and command match what CI would run, every file it read is unchanged, and it recorded no environment name the job does not declare (apart from where things live, such as `PATH`, `HOME` and `GITHUB_WORKSPACE`). The branch, event and person do not matter. Forks cannot publish one, since publishing needs push access.
+
+A pass from another platform also needs a `[portable]` entry, the listed tool versions, and a recording made under these guards on macOS:
+
+- A file name must match byte for byte, as on Linux; a wrong-case lookup finds nothing.
+- Reading or writing a native binary inside the repository records nothing.
+- The command runs under `sandbox-exec`: no network beyond loopback, and no program outside `tools`, `host_tools` and the repository.
+
+These guards do not make two platforms the same. They do not see a command that tolerates a denied program (`tool || true`), `uname` or `process.platform` branches, differences between bash versions, or reads outside the repository. Mark a leg portable only when its result cannot depend on the platform, and give it a Linux run somewhere else, such as on the default branch after its inputs change.
+
+`STOOP_PORTABLE` is how the recorder turns these guards on; it names a file listing the allowed executables.
+
+A signature proves who recorded a pass, not that they ran it honestly. Anyone who can read your signing key can publish one in your name, and anyone who can push refs can delete records.
+
+`stoop ci verify` accepts a skipped leg with exactly one of a prior job's log or a signed pass.
 
 ## Building and running on Windows
 

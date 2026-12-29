@@ -480,6 +480,7 @@ pub(super) fn decide(
         runners: o.runners.clone(),
         neutral: o.neutral.clone(),
         setup_inputs: o.setup_inputs.clone(),
+        matrices: Vec::new(),
         root: root.to_path_buf(),
     };
     let mut environments = BTreeMap::new();

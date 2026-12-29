@@ -64,7 +64,7 @@ fn key_path(root: &Path, create: bool) -> Result<PathBuf, String> {
     Ok(dir.join("check-key"))
 }
 
-pub(super) fn keygen(root: &Path) -> Result<(), String> {
+pub(crate) fn keygen(root: &Path) -> Result<(), String> {
     let path = key_path(root, true)?;
     let der = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
         .map_err(|_| "cannot generate signing key")?;
@@ -82,7 +82,7 @@ pub(super) fn keygen(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn signing_key(root: &Path) -> Result<Ed25519KeyPair, String> {
+pub(crate) fn signing_key(root: &Path) -> Result<Ed25519KeyPair, String> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)

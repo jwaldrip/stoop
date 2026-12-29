@@ -83,7 +83,7 @@ pub(crate) fn receipt(outcome: &run::Outcome) {
 /// successful named steps, verified receipts and matching proof fingerprints,
 /// or from signed passes the policy admits.
 pub(crate) struct VerifiedJob {
-    record: JobRecord,
+    pub(super) record: JobRecord,
     pub(crate) restore_safe: bool,
     /// The platform of a signed pass recorded on another machine.
     pub(crate) recorded_on: Option<(String, String)>,

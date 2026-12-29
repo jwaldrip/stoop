@@ -106457,8 +106457,7 @@ function canWriteCache(mode) {
 
 // src/lib/role.js
 function resolveRole(env) {
-  const record = canWriteCache(env.ACTIONS_CACHE_MODE);
-  return { role: record ? "record" : "check", full: record && env.GITHUB_EVENT_NAME === "schedule" };
+  return { role: canWriteCache(env.ACTIONS_CACHE_MODE) ? "record" : "check" };
 }
 
 // src/lib/relay-artifacts.js
@@ -115185,7 +115184,6 @@ function exportEnvironment(coreApi, env, state3) {
   set("STOOP_LEARN_VOLATILE", "0");
   if (state3.role === "check") set("STOOP_NO_RECORD", "1");
   if (state3.mode === "off") set("STOOP_OFF", "1");
-  if (state3.full) set("STOOP_FULL", "1");
   if (state3.outputs) set("STOOP_OUTPUTS_STORE", state3.outputs.store);
   if (state3.relay) set("STOOP_OUTPUTS_RELAY", state3.relay.socket);
   if (state3.peerRelay) set("STOOP_PEER_RELAY", "1");
@@ -115281,7 +115279,7 @@ async function setup(options) {
     trusted = false;
   }
   const role = resolveRole(env);
-  if (trusted) Object.assign(role, { role: "record", full: env.GITHUB_EVENT_NAME === "schedule" });
+  if (trusted) role.role = "record";
   const common = {
     mode: resolved.mode,
     ...role,

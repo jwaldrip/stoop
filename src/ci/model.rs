@@ -21,7 +21,7 @@ pub(crate) struct Entry {
     pub matrix: Option<Value>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct Leg {
     pub key: String,

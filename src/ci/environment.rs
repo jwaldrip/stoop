@@ -18,6 +18,8 @@ pub(crate) struct PlanArgs {
     pub runners: BTreeMap<String, String>,
     pub neutral: BTreeSet<String>,
     pub setup_inputs: BTreeSet<String>,
+    /// The plan step's `--matrix` values, as written.
+    pub matrices: Vec<String>,
     /// The checkout that working directories resolve against.
     pub root: std::path::PathBuf,
 }
@@ -236,7 +238,7 @@ fn valid_path(path: &str) -> bool {
         })
 }
 
-fn plan_args(w: &Workflow) -> Option<(PlanArgs, BTreeSet<String>)> {
+pub(super) fn plan_args(w: &Workflow) -> Option<(PlanArgs, BTreeSet<String>)> {
     let jobs = w.root["jobs"].as_object()?;
     let mut found = None;
     for (id, job) in jobs {
@@ -266,7 +268,10 @@ fn plan_args(w: &Workflow) -> Option<(PlanArgs, BTreeSet<String>)> {
                     "--matrix"
                         if value
                             .split_once('=')
-                            .is_some_and(|(id, path)| model::valid_id(id) && valid_path(path)) => {}
+                            .is_some_and(|(id, path)| model::valid_id(id) && valid_path(path)) =>
+                    {
+                        args.matrices.push(value.into())
+                    }
                     "--format" | "--budget" | "--max-age" | "--output" => {}
                     "--plan-job" if value == id => {}
                     _ => return None,

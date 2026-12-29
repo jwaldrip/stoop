@@ -123,6 +123,7 @@ USAGE
     --shared-passes managed                     use encrypted storage on an admitted GitHub repo
     --key-only --write --repository OWNER/REPO  initialize its managed key without editing workflows
   stoop ci verify --needs FILE                 verify the plan and required job coverage
+  stoop pass record JOB/LEG... [--publish]      record a CI leg here and publish a signed pass
   stoop check keygen                            create a local signing key and print its public key
   stoop check run NAME [--publish]              run a pinned container on the committed tree
   stoop check plan NAME --trust BRANCH          verify a signed check before assigning a runner
@@ -553,7 +554,7 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         Some(
             c @ ("run" | "explain" | "sh" | "ls" | "forget" | "pull" | "prune" | "plan" | "mcp"
             | "summary" | "store" | "stats" | "report" | "badge" | "gha" | "ci" | "doctor"
-            | "relay" | "outputs" | "check"),
+            | "relay" | "outputs" | "check" | "pass"),
         ) => {
             let c = c.to_string();
             args.remove(0);
@@ -609,6 +610,15 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
     }
     if cmd == "ci" {
         return ci::cmd(&args);
+    }
+    if cmd == "pass" {
+        #[cfg(unix)]
+        return ci::pass_cmd(&args);
+        #[cfg(not(unix))]
+        {
+            eprintln!("stoop: signed passes require Unix");
+            return 2;
+        }
     }
     if cmd == "check" {
         #[cfg(unix)]

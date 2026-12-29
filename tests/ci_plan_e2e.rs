@@ -943,7 +943,6 @@ fn only_a_committed_github_omission_reports_pass_use() {
         ("STOOP_FULL", "1"),
         ("STOOP_OFF", "1"),
         ("STOOP_SHADOW", "1"),
-        ("GITHUB_EVENT_NAME", "schedule"),
     ] {
         // The workflow command accepts only `--format github`.
         let mut command = m.planner("key-plan", &m.legs, "github");

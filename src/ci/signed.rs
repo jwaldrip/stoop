@@ -201,12 +201,20 @@ impl Admission<'_> {
         if !statement.portable {
             return Err("it was recorded without the portable guards".into());
         }
-        if script.flags.iter().any(|flag| flag == "--allow-network")
-            || proof.allow_network != Some(false)
-            || !proof.probes.is_empty()
-            || proof.restore.is_some()
+        // An overlay proof cannot say whether the network was used; the recording
+        // sandbox is what keeps a portable run off it.
+        if script.flags.iter().any(|flag| flag == "--allow-network") {
+            return Err("a portable command cannot use the network".into());
+        }
+        if !proof.probes.is_empty() {
+            return Err("a portable command cannot use probes".into());
+        }
+        if proof
+            .restore
+            .as_ref()
+            .is_some_and(|restore| !restore.derived)
         {
-            return Err("a portable command cannot use the network, probes or outputs".into());
+            return Err("a portable command cannot declare outputs".into());
         }
         let setup: Vec<String> = self.workflow.root["jobs"][job]["steps"]
             .as_array()
@@ -385,6 +393,7 @@ impl Offers {
     }
 
     /// Prove every command of a leg from signed passes. `None` when none was offered.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prove(
         &self,
         admission: &Admission<'_>,
@@ -599,5 +608,67 @@ impl Planner {
             environments,
             deadline,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(signer: &str, passed: bool, finished_ns: u64) -> Record {
+        Record {
+            reference: format!("{signer}-{finished_ns}"),
+            statement: Statement {
+                schema: Statement::schema(),
+                repository: "owner/repo".into(),
+                recipient: String::new(),
+                signer: signer.into(),
+                leg: "unit/unit".into(),
+                key: "sh-1".into(),
+                environment: String::new(),
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                portable: true,
+                tools: BTreeMap::new(),
+                proof_version: 0,
+                proof_blake3: String::new(),
+                commit: String::new(),
+                started_ns: finished_ns,
+                finished_ns,
+                passed,
+            },
+            proof: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_later_failure_cancels_only_that_signers_earlier_passes() {
+        let policy = Policy::parse(
+            format!(
+                "version=1\nrepository='owner/repo'\nrecipient='{}'\nworkflow='w'\n[signers.a]\nkey='{}'\nlegs=['*']\n",
+                signed::encode_key("x25519", &[1; 32]),
+                signed::encode_key("ed25519", &[2; 32]),
+            )
+            .as_bytes(),
+            "owner/repo",
+        )
+        .unwrap();
+        let offers = Offers {
+            policy,
+            records: BTreeMap::from([(
+                "sh-1".to_owned(),
+                vec![
+                    record("a", true, 9),
+                    record("a", false, 7),
+                    record("b", true, 6),
+                    record("a", true, 5),
+                ],
+            )]),
+        };
+        let passes: Vec<&str> = offers
+            .passes("sh-1")
+            .map(|record| record.reference.as_str())
+            .collect();
+        assert_eq!(passes, ["a-9", "b-6"]);
     }
 }

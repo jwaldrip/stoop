@@ -159,6 +159,10 @@ impl PassRemote {
             .collect())
     }
 
+    pub(crate) fn count(&self, signer: &str) -> Result<usize, String> {
+        self.listed(signer).map(|refs| refs.len())
+    }
+
     /// The newest records of the wanted command keys from trusted signers only,
     /// none older than `oldest`.
     pub(crate) fn records(

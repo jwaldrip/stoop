@@ -46,6 +46,27 @@ pub(crate) fn reused(value: Option<&Value>) -> Result<Option<Vec<String>>, &'sta
     Ok(Some(result))
 }
 
+/// The evidence of a leg skipped by a signed pass, which has no job log: only the
+/// named fields, each in its expected form.
+pub(crate) fn signed(value: &Value) -> Option<Value> {
+    let text = |name: &str| {
+        value[name]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+    };
+    let (signer, key_id, reference, os, arch) = (
+        text("signer")?,
+        text("key_id")?,
+        text("ref")?,
+        text("os")?,
+        text("arch")?,
+    );
+    let finished = value["finished"].as_u64()?;
+    reference.starts_with("refs/stoop-passes/").then(|| {
+        serde_json::json!({"signer":signer,"key_id":key_id,"ref":reference,"os":os,"arch":arch,"finished":finished})
+    })
+}
+
 pub(crate) fn reuse_label(log: &str, reused: &[String]) -> String {
     let run = log
         .split_once("/actions/runs/")

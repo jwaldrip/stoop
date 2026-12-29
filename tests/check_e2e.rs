@@ -330,14 +330,6 @@ fn trust_is_scoped_and_refetched_and_failures_supersede_passes() {
     }
     t.assert_plan(
         t.plan("held")
-            .env("GITHUB_EVENT_NAME", "schedule")
-            .output()
-            .unwrap(),
-        false,
-        "fresh run",
-    );
-    t.assert_plan(
-        t.plan("held")
             .env("GITHUB_ACTIONS", "true")
             .env("GITHUB_SHA", "different")
             .output()
