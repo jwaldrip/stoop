@@ -58,7 +58,9 @@ pub(crate) struct Leg {
     pub scripts: Vec<Option<Script>>,
 }
 
+/// Only the unix recorder and planner read these.
 #[derive(Clone, Debug)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct Script {
     pub body: String,
     /// The `stoop sh` options of the step's shell.

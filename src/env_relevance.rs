@@ -283,6 +283,7 @@ const SHELL_DUMP: &str = concat!(
 );
 
 /// Whether shell text holds a form that prints the whole environment.
+#[cfg(unix)]
 pub(crate) fn shell_dumps(text: &[u8]) -> bool {
     static PATTERN: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
         regex::bytes::Regex::new(SHELL_DUMP).expect("constant shell dump pattern")

@@ -37,6 +37,7 @@ struct Config {
 type Confine = super::confine::Confine;
 #[cfg(not(unix))]
 #[derive(Default)]
+#[allow(dead_code)]
 struct Confine {
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,

@@ -236,12 +236,19 @@ impl World {
 }
 
 fn workflow(command: &str, shell: &str) -> String {
+    // Only macOS can record for another platform, so elsewhere the job runs on
+    // the recording machine's.
+    let runner = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "ubuntu-24.04-arm"
+    } else {
+        "ubuntu-latest"
+    };
     let checkout = "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n";
     let action = |scope: &str| {
         format!("      - uses: jwaldrip/stoop@v0\n        with:\n          scope: {scope}\n")
     };
     format!(
-        "name: Check\non: push\njobs:\n  stoop-plan:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n    outputs:\n      skip: ${{{{ steps.plan.outputs.skip }}}}\n    steps:\n{checkout}{}      - id: plan\n        shell: bash\n        run: stoop plan --ci --format github --neutral-setup unit\n  unit:\n    needs: [stoop-plan]\n    if: ${{{{ !cancelled() && (needs.stoop-plan.result != 'success' || !contains(needs.stoop-plan.outputs.skip, ',unit,')) }}}}\n    runs-on: ubuntu-latest\n    steps:\n{checkout}{}      - name: Check input\n        run: {command}\n        shell: {shell}\n",
+        "name: Check\non: push\njobs:\n  stoop-plan:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n    outputs:\n      skip: ${{{{ steps.plan.outputs.skip }}}}\n    steps:\n{checkout}{}      - id: plan\n        shell: bash\n        run: stoop plan --ci --format github --neutral-setup unit\n  unit:\n    needs: [stoop-plan]\n    if: ${{{{ !cancelled() && (needs.stoop-plan.result != 'success' || !contains(needs.stoop-plan.outputs.skip, ',unit,')) }}}}\n    runs-on: {runner}\n    steps:\n{checkout}{}      - name: Check input\n        run: {command}\n        shell: {shell}\n",
         action("stoop-plan"),
         action("unit"),
     )
