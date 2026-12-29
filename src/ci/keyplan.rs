@@ -423,6 +423,11 @@ pub(super) fn decide(
         current,
         setup,
     } = input;
+    let started = Instant::now();
+    let eligible_legs_count = eligible_legs(entries).count();
+    let eligible_commands_count: usize = eligible_legs(entries)
+        .map(|(_, leg)| leg.commands.len())
+        .sum();
     let args = PlanArgs {
         plan: o.plan.clone(),
         runners: o.runners.clone(),
@@ -524,7 +529,24 @@ pub(super) fn decide(
                 .collect(),
         })
     });
+    let mut omitted_legs = 0usize;
+    let mut omitted_commands = 0usize;
+    if let Some(jobs) = plan.report["jobs"].as_array() {
+        for job in jobs {
+            if let Some(legs) = job["legs"].as_array() {
+                for leg in legs {
+                    if leg["decision"] == "skip" {
+                        omitted_legs += 1;
+                        omitted_commands += leg["commands"].as_array().map_or(0, Vec::len);
+                    }
+                }
+            }
+        }
+    }
     plan.reach = Some(json!({
+        "legs": {"eligible": eligible_legs_count, "omitted": omitted_legs},
+        "commands": {"eligible": eligible_commands_count, "omitted": omitted_commands},
+        "ms": {"total": started.elapsed().as_millis().min(u64::MAX as u128) as u64},
         "service": {
             "index_requests": source.index_requests.get(),
             "index_pages": source.index_pages.get(),
