@@ -232,7 +232,7 @@ host_tools = ["bash"]
 reason = "node:test over repository files"
 ```
 
-A pass counts when its signature and encryption match the policy, its job environment and command match what CI would run, every file it read is unchanged, and it recorded no environment name the job does not declare (apart from where things live, such as `PATH`, `HOME` and `GITHUB_WORKSPACE`). The branch, event and person do not matter. Forks cannot publish one, since publishing needs push access.
+A pass counts when its signature and encryption match the policy, its job environment and command match what CI would run, every file it read is unchanged, and it recorded no environment name the job does not declare (apart from where things live, such as `PATH`, `HOME` and `GITHUB_WORKSPACE`). The branch, event and person do not matter, and no event forces a full run: scheduled runs reuse passes like any other. Passes count only within your repository; code from a fork cannot publish one, since publishing needs push access. A pass also expires after the policy's `max_age`, which guards commands that read the clock.
 
 A pass from another platform also needs a `[portable]` entry, the listed tool versions, and a recording made under these guards on macOS:
 
