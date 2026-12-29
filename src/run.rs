@@ -9763,6 +9763,8 @@ fn build_priors_with(trace: &Trace, held_absent: &BTreeSet<String>) -> Vec<Input
     trace
         .priors
         .iter()
+        // A file outside the project never counts.
+        .filter(|(path, _)| !Path::new(path.as_str()).is_absolute())
         .filter(|(path, _)| !path.split('/').any(|part| is_git_name(OsStr::new(part))))
         .map(|(path, id)| {
             // Do this before projecting onto Git: an untracked file that
@@ -10151,6 +10153,9 @@ fn build_inputs_with(
     let mut collapsed_protected_read = false;
     #[cfg(not(unix))]
     let collapsed_protected_read = false;
+    // A file outside the project never counts. A project file reached through an outside route is
+    // still here under its physical name.
+    cands.retain(|(_, _, inside, ..)| *inside);
     if let Some(names) = &names {
         cands.retain(|(path, key, inside, listed, physical_key, _)| {
             if !*inside || !crate::input::tracked_listing_applies(root, path) {

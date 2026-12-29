@@ -77,6 +77,52 @@ fn skipped(s: &str) -> bool {
 }
 
 #[test]
+fn an_unignored_untracked_file_counts_and_ignored_or_outside_files_do_not() {
+    let w = Ws::new("untracked-counts");
+    let outside = w
+        .root
+        .with_file_name(format!("stoop-e2e-{}-outside", std::process::id()));
+    fs::write(&outside, "one").unwrap();
+    git(&w.root, &["init", "-q"]);
+    w.write(".gitignore", "ignored.txt\n");
+    w.write("ignored.txt", "one");
+    git(&w.root, &["add", "--", "in.txt", ".gitignore"]);
+    let script = format!(
+        "cat in.txt ignored.txt {}; cat new.txt 2>/dev/null; true",
+        outside.display()
+    );
+    let ran = |why: &str| {
+        let (status, err) = w.sh(&script);
+        assert_eq!(status, 0, "{err}");
+        assert!(!skipped(&err), "{why}: {err}");
+    };
+    let skips = |why: &str| {
+        let (status, err) = w.sh(&script);
+        assert_eq!(status, 0, "{err}");
+        assert!(skipped(&err), "{why}: {err}");
+    };
+
+    ran("first run");
+    skips("unchanged");
+    w.write("new.txt", "added, never git-added");
+    ran("a new file the command reads");
+    skips("unchanged with the new file");
+    w.write("new.txt", "edited by an agent");
+    ran("an edit to the untracked file");
+    // No earlier pass saw this content of in.txt without new.txt.
+    w.write("in.txt", "two");
+    ran("a tracked edit");
+    fs::remove_file(w.root.join("new.txt")).unwrap();
+    ran("deleting the untracked file");
+
+    w.write("ignored.txt", "two");
+    skips("an ignored file is not a candidate");
+    fs::write(&outside, "two").unwrap();
+    skips("a file outside the project never counts");
+    let _ = fs::remove_file(outside);
+}
+
+#[test]
 fn option_miss_also_reports_all_changed_files() {
     let w = Ws::new("mixed-options-and-files");
     let script = "cat in.txt > out.txt";
