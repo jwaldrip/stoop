@@ -251,6 +251,47 @@ fn recorded(
     for_leg(w, plan, id, matrix, scope, setup).ok()?.remove(key)
 }
 
+pub(crate) fn tree_entries(
+    root: &Path,
+    sha: &str,
+    paths: &BTreeSet<String>,
+) -> Option<Vec<TreeEntry>> {
+    let mut entries = Vec::new();
+    for path in paths {
+        if !valid_path(path) {
+            return None;
+        }
+        let bytes = git(root, &["ls-tree", sha, "--", path])?;
+        let text = std::str::from_utf8(&bytes).ok()?.strip_suffix('\n')?;
+        let (header, actual) = text.split_once('\t')?;
+        if actual != path {
+            return None;
+        }
+        let mut parts = header.split_ascii_whitespace();
+        let mode = parts.next()?;
+        let kind = parts.next()?;
+        let oid = parts.next()?;
+        if parts.next().is_some()
+            || !matches!(
+                (mode, kind),
+                ("100644", "blob") | ("100755", "blob") | ("040000", "tree")
+            )
+            || oid.len() != 40
+            || !oid
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
+        entries.push(TreeEntry {
+            path: path.clone(),
+            mode: mode.into(),
+            oid: oid.into(),
+        });
+    }
+    Some(entries)
+}
+
 pub(crate) fn current(root: &Path, key: &str) -> Option<String> {
     let sha = crate::run::env_str("GITHUB_SHA")?;
     if sha.len() != 40
@@ -302,38 +343,11 @@ pub(crate) fn current(root: &Path, key: &str) -> Option<String> {
     } else {
         json!({})
     };
-    let mut entries = Vec::new();
-    if plan.neutral.contains(&id) {
-        for path in paths {
-            let bytes = git(root, &["ls-tree", &sha, "--", &path])?;
-            let text = std::str::from_utf8(&bytes).ok()?.strip_suffix('\n')?;
-            let (header, actual) = text.split_once('\t')?;
-            if actual != path {
-                return None;
-            }
-            let mut parts = header.split_ascii_whitespace();
-            let mode = parts.next()?;
-            let kind = parts.next()?;
-            let oid = parts.next()?;
-            if parts.next().is_some()
-                || !matches!(
-                    (mode, kind),
-                    ("100644", "blob") | ("100755", "blob") | ("040000", "tree")
-                )
-                || oid.len() != 40
-                || !oid
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            {
-                return None;
-            }
-            entries.push(TreeEntry {
-                path,
-                mode: mode.into(),
-                oid: oid.into(),
-            });
-        }
-    }
+    let entries = if plan.neutral.contains(&id) {
+        tree_entries(root, &sha, &paths)?
+    } else {
+        Vec::new()
+    };
     let store = crate::run::env_str("STOOP_STORE").map(std::path::PathBuf::from);
     let scope = store
         .as_deref()

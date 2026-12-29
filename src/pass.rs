@@ -171,9 +171,40 @@ pub(crate) struct Reuse {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Witness {
+    pub run_id: String,
+    pub run_attempt: u64,
+    pub sha: String,
+    pub job_id: String,
+}
+
+#[cfg(unix)]
+impl Witness {
+    pub(crate) fn valid(&self) -> bool {
+        Origin {
+            run_id: self.run_id.clone(),
+            run_attempt: self.run_attempt,
+        }
+        .valid()
+            && self.run_id.bytes().all(|b| b.is_ascii_digit())
+            && self.sha.len() == 40
+            && self
+                .sha
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && !self.job_id.starts_with('0')
+            && self.job_id.bytes().all(|b| b.is_ascii_digit())
+            && self.job_id.parse::<u64>().is_ok_and(|id| id > 0)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Candidate {
     #[serde(flatten)]
     pub pass: Pass,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness: Option<Witness>,
     pub pathset: PathsetRef,
     pub content: String,
     #[serde(
@@ -337,6 +368,7 @@ pub(crate) fn valid_candidate_page(
         && cursor.is_none_or(valid_candidate_cursor)
         && candidates.iter().all(|candidate| {
             candidate.pass.valid()
+                && candidate.witness.as_ref().is_none_or(Witness::valid)
                 && candidate.pr_checkout.as_ref().is_none_or(PrCheckout::valid)
                 && candidate.recorded_checkout.as_ref().is_none_or(|recorded| {
                     recorded.valid()

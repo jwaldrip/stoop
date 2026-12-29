@@ -543,10 +543,6 @@ fn leg_model(context: &JobContext<'_>, value: Value) -> Result<Leg, String> {
                 unresolved = Some("command arguments must be expanded on the runner".to_owned());
                 continue;
             };
-            if context.inventory.planning {
-                unresolved
-                    .get_or_insert_with(|| "ordinary Stoop command has no planning receipt".into());
-            }
             Some(parsed)
         } else {
             None

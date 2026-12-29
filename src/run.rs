@@ -10633,6 +10633,7 @@ mod tests {
             let expected_key = key.to_owned();
             let candidate = crate::pass::Candidate {
                 pass,
+                witness: None,
                 pr_checkout: None,
                 recorded_checkout: None,
                 producers: Vec::new(),
@@ -12929,6 +12930,7 @@ mod discovery_scan_tests {
                         },
                         contested_by: None,
                     },
+                    witness: None,
                     pr_checkout: None,
                     recorded_checkout: None,
                     producers: Vec::new(),
