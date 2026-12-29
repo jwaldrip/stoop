@@ -336,7 +336,6 @@ function exportEnvironment(coreApi, env, state) {
   set('STOOP_LEARN_VOLATILE', '0');
   if (state.role === 'check') set('STOOP_NO_RECORD', '1');
   if (state.mode === 'off') set('STOOP_OFF', '1');
-  if (state.full) set('STOOP_FULL', '1');
   if (state.outputs) set('STOOP_OUTPUTS_STORE', state.outputs.store);
   if (state.relay) set('STOOP_OUTPUTS_RELAY', state.relay.socket);
   if (state.peerRelay) set('STOOP_PEER_RELAY', '1');
@@ -432,7 +431,7 @@ export async function setup(options) {
     trusted = false;
   }
   const role = resolveRole(env);
-  if (trusted) Object.assign(role, {role: 'record', full: env.GITHUB_EVENT_NAME === 'schedule'});
+  if (trusted) role.role = 'record';
   const common = {mode: resolved.mode, ...role, base, binDir, store, storeState: 'none', fingerprint: '',
     managed, managedStarted: false, matrix, identityEnv, postOutputsStore: env.STOOP_OUTPUTS_STORE || '',
     lookupTimeout: /^\d+$/.test(lookupTimeout) && Number(lookupTimeout) >= 1 && Number(lookupTimeout) <= 300 ? lookupTimeout : '300'};

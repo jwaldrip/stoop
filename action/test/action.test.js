@@ -266,8 +266,8 @@ test('both shims consume identity-env values and leave CI planning to run all wo
 
 test('exports the required environment for each mode and role', async () => {
   for (const mode of ['on', 'off', 'shadow', 'test=shadow', 'on,other=shadow']) {
-    for (const [event, cacheMode, expectedRole, full] of [['push', undefined, 'record', false], ['pull_request', undefined, 'record', false],
-      ['pull_request', 'read', 'check', false], ['push', 'none', 'check', false], ['schedule', undefined, 'record', true]]) {
+    for (const [event, cacheMode, expectedRole] of [['push', undefined, 'record'], ['pull_request', undefined, 'record'],
+      ['pull_request', 'read', 'check'], ['push', 'none', 'check'], ['schedule', undefined, 'record']]) {
       const ctx = await context({GITHUB_EVENT_NAME: event, ACTIONS_CACHE_MODE: cacheMode});
       ctx.inputMode = mode;
       const state = await setup(ctx);
@@ -279,7 +279,7 @@ test('exports the required environment for each mode and role', async () => {
       assert.equal(state.mode, off ? 'off' : 'on');
       assert.equal(ctx.coreApi.vars.STOOP_SHADOW, undefined);
       assert.equal(ctx.coreApi.vars.STOOP_OFF, off ? '1' : undefined);
-      assert.equal(ctx.coreApi.vars.STOOP_FULL, full ? '1' : undefined);
+      assert.equal(ctx.coreApi.vars.STOOP_FULL, undefined);
       assert.equal(ctx.coreApi.vars.STOOP_DROP_ON_FAILURE, undefined);
       assert.equal(ctx.coreApi.vars.STOOP_STORE_STATE, off || cacheMode === 'none' ? 'none' : 'cold');
       assert.equal(ctx.coreApi.warnings.some((warning) => warning.includes('invalid mode')), mode.includes('shadow'));
