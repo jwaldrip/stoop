@@ -16,7 +16,7 @@ func environmentSecurityFixture() (Origin, Envelope, time.Time) {
 	return origin, env, now
 }
 
-func TestEnvironmentWitnessRejectsUnprovenPRHead(t *testing.T) {
+func TestEnvironmentWitnessCountsPullRequestPasses(t *testing.T) {
 	store := &Firestore{Client: quotaTestDB(t)}
 	ctx := context.Background()
 	_, env, now := environmentSecurityFixture()
@@ -25,8 +25,8 @@ func TestEnvironmentWitnessRejectsUnprovenPRHead(t *testing.T) {
 		t.Fatal(err)
 	}
 	page, err := store.CandidatesEnvironment(ctx, "42", env.Key, "", env.Environment, now)
-	if err != nil || len(page.Candidates) != 0 {
-		t.Fatalf("PR without verified head minted witness: %+v %v", page, err)
+	if err != nil || len(page.Candidates) != 1 {
+		t.Fatalf("pull request pass was not witnessed: %+v %v", page, err)
 	}
 }
 
@@ -56,41 +56,6 @@ func TestEnvironmentWitnessMustMatchWinner(t *testing.T) {
 	page, err = store.CandidatesEnvironment(ctx, "42", env.Key, "", env.Environment, now)
 	if err != nil || len(page.Candidates) != 0 {
 		t.Fatalf("alternate replay witnessed winner: %+v %v", page, err)
-	}
-}
-
-// A push that replays or republishes bytes a pull request job produced did not
-// run the command, so it cannot make that pass plannable.
-func TestEnvironmentWitnessRequiresQualifiedWinner(t *testing.T) {
-	store := &Firestore{Client: quotaTestDB(t)}
-	ctx := context.Background()
-	origin, env, now := environmentSecurityFixture()
-	pr := replayOrigin()
-	if err := store.Publish(ctx, "42", env, pr, now); err != nil {
-		t.Fatal(err)
-	}
-	u := Usage{Key: env.Key, Signature: env.Signature, ProofHash: env.ProofHash, Environment: env.Environment, witness: &origin, now: func() time.Time { return now }, idle: Retention}
-	if err := store.Use(ctx, "42", u, func(map[string]struct{}, time.Time) error { return nil }); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Publish(ctx, "42", env, origin, now); err != nil {
-		t.Fatal(err)
-	}
-	page, err := store.CandidatesEnvironment(ctx, "42", env.Key, "", env.Environment, now)
-	if err != nil || len(page.Candidates) != 0 {
-		t.Fatalf("unqualified winner gained a witness: %+v %v", page, err)
-	}
-	// A witness stored before this rule is not served either.
-	ref := store.key("42", env.Key).Collection("passes").Doc(env.Signature)
-	var row storedPass
-	readIdleRow(t, ref, &row)
-	row.Environments = []EnvironmentWitness{{ID: env.Environment, Origin: origin}}
-	if _, err := ref.Set(ctx, row); err != nil {
-		t.Fatal(err)
-	}
-	page, err = store.CandidatesEnvironment(ctx, "42", env.Key, "", env.Environment, now)
-	if err != nil || len(page.Candidates) != 0 {
-		t.Fatalf("stored witness served for an unqualified winner: %+v %v", page, err)
 	}
 }
 

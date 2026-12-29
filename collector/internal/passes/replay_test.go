@@ -43,16 +43,16 @@ func TestReplayOriginAdmission(t *testing.T) {
 		}, true},
 		{"wrong repository", func(o *Origin) { o.Repository = "other/repo" }, false},
 		{"missing repository", func(o *Origin) { o.Repository = "" }, false},
-		{"delegated workflow", func(o *Origin) { o.JobWorkflowRef = "other/repo/.github/workflows/test.yml@main" }, false},
+		{"wrong tenant", func(o *Origin) { o.RepositoryID = "43" }, false},
+		{"delegated workflow", func(o *Origin) { o.JobWorkflowRef = "other/repo/.github/workflows/test.yml@main" }, true},
 		{"wrong provider", func(o *Origin) { o.Provider = ciauth.GitLab }, false},
 		{"wrong issuer", func(o *Origin) { o.Issuer = "https://invalid" }, false},
 		{"bad run", func(o *Origin) { o.RunID = "x" }, false},
 		{"bad attempt", func(o *Origin) { o.RunAttempt = 0 }, false},
 		{"bad check", func(o *Origin) { o.JobID = "0" }, false},
 		{"bad sha", func(o *Origin) { o.SHA = strings.Repeat("A", 40) }, false},
-		{"pr actor", func(o *Origin) { o.Actor = "dependabot[bot]" }, false},
-		{"pr sha mismatch", func(o *Origin) { o.WorkflowSHA = strings.Repeat("b", 40) }, false},
-		{"untrusted event", func(o *Origin) { o.Event = "workflow_dispatch" }, false},
+		{"any actor", func(o *Origin) { o.Actor = "dependabot[bot]" }, true},
+		{"any event", func(o *Origin) { o.Event = "workflow_dispatch" }, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o := valid

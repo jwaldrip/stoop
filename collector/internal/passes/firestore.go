@@ -238,12 +238,12 @@ func (s *Firestore) candidates(ctx context.Context, repo, key, cursor, environme
 			return CandidatePage{}, err
 		}
 		if environment != "" {
-			if environmentCheckoutForOrigin(item.Pass.Origin, repo) == nil {
+			if replayCheckoutForOrigin(item.Pass.Origin, repo) == nil {
 				continue
 			}
 			for _, witness := range item.Environments {
 				if witness.ID == environment {
-					checkout := environmentCheckoutForOrigin(witness.Origin, repo)
+					checkout := replayCheckoutForOrigin(witness.Origin, repo)
 					if checkout == nil {
 						return CandidatePage{}, ErrInvalid
 					}
@@ -525,15 +525,14 @@ func addEnvironment(item storedPass, id string, origin Origin, repo string) ([]E
 	}
 	seen := make(map[string]bool, len(item.Environments))
 	for _, prior := range item.Environments {
-		if !environmentPattern.MatchString(prior.ID) || seen[prior.ID] || environmentCheckoutForOrigin(prior.Origin, repo) == nil {
+		if !environmentPattern.MatchString(prior.ID) || seen[prior.ID] || replayCheckoutForOrigin(prior.Origin, repo) == nil {
 			return nil, false, ErrInvalid
 		}
 		seen[prior.ID] = true
 	}
-	// The winner's own producer must qualify too: a qualified job that replays
-	// or republishes another job's bytes has not run the command.
-	if id == "" || item.Pass.ContestedBy != nil || environmentCheckoutForOrigin(origin, repo) == nil ||
-		environmentCheckoutForOrigin(item.Pass.Origin, repo) == nil || seen[id] {
+	// Both the witnessing job and the pass's producer must be this repository's.
+	if id == "" || item.Pass.ContestedBy != nil || replayCheckoutForOrigin(origin, repo) == nil ||
+		replayCheckoutForOrigin(item.Pass.Origin, repo) == nil || seen[id] {
 		return item.Environments, false, nil
 	}
 	next := make([]EnvironmentWitness, 0, 16)

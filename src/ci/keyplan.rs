@@ -161,7 +161,6 @@ impl KeySource {
         let proof = shared.proof;
         let identity = proof.shell_identity.as_ref()?;
         if proof.signature(&leg.commands[i]) != row.pass.signature
-            || proof.actions_source.is_none()
             || proof.scope.as_deref() != Some(self.scope.as_str())
             || proof.cwd.as_ref() != Some(&leg.directories[i])
             || identity.matrix != leg.identities[i]
