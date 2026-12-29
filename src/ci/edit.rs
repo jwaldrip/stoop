@@ -289,7 +289,7 @@ fn plan_block(
     } else {
         String::new()
     };
-    let mut s = format!("  {plan}:{nl}    runs-on: {runner}{nl}    permissions:{nl}      contents: read{nl}      actions: read{nl}{token}    outputs:{nl}      skip: ${{{{ steps.plan.outputs.skip }}}}{nl}");
+    let mut s = format!("  {plan}:{nl}    runs-on: {runner}{nl}    permissions:{nl}      contents: read{nl}{token}    outputs:{nl}      skip: ${{{{ steps.plan.outputs.skip }}}}{nl}");
     for id in matrix_ids {
         s.push_str(&format!(
             "      matrix-{id}: ${{{{ steps.plan.outputs.matrix-{id} }}}}{nl}"
@@ -301,7 +301,7 @@ fn plan_block(
     } else {
         String::new()
     };
-    s.push_str(&format!("    steps:{nl}      - uses: {CHECKOUT}{nl}        with:{nl}          persist-credentials: false{nl}          fetch-depth: 0{nl}      - uses: jwaldrip/stoop@{pin}{comment}{nl}        with:{nl}          scope: stoop-plan{nl}{managed_input}      - id: plan{nl}        shell: bash{nl}        run: stoop plan --ci --format github{nl}        env:{nl}          GH_TOKEN: ${{{{ github.token }}}}{nl}"));
+    s.push_str(&format!("    steps:{nl}      - uses: {CHECKOUT}{nl}        with:{nl}          persist-credentials: false{nl}          fetch-depth: 0{nl}      - uses: jwaldrip/stoop@{pin}{comment}{nl}        with:{nl}          scope: stoop-plan{nl}{managed_input}      - id: plan{nl}        shell: bash{nl}        run: stoop plan --ci --format github{nl}"));
     s
 }
 
@@ -524,12 +524,10 @@ pub(crate) fn render(
             let inherited = root.get("permissions");
             let permissions = own.or(inherited);
             let mut map = match permissions {
-                None | Some(Value::Null) => {
-                    serde_json::json!({"contents":"read", "actions":"read"})
-                        .as_object()
-                        .unwrap()
-                        .clone()
-                }
+                None | Some(Value::Null) => serde_json::json!({"contents":"read"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
                 Some(Value::Object(map)) => map.clone(),
                 _ => {
                     return Err(format!(

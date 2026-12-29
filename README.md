@@ -134,7 +134,7 @@ See [CI recipes](https://stoop.build/docs/ci.html) for planning, trust limits an
 
 ### Proofs across refs
 
-The [managed passes pilot](https://stoop.build/docs/ci.html#managed-passes) is limited to approved GitHub repositories. Your runners encrypt saved outputs, replay logs and job receipts before upload. Stoop's service receives metadata but can't read those objects without your repository's CI key. The managed planner checks receipts in batches instead of downloading old GitHub job logs.
+The [managed passes pilot](https://stoop.build/docs/ci.html#managed-passes) is limited to approved GitHub repositories. Your runners encrypt saved outputs, replay logs and job receipts before upload. Stoop's service receives metadata but can't read those objects without your repository's CI key. The planner looks up each command by key and job environment, then verifies its recorded inputs and checks for a contest. It does not query GitHub run history. Push and merge-group runs can establish environment witnesses; pull-request runners can reuse passes but do not establish witnesses.
 
 With the artifact relay, a merge queue can use the pass a pull request just earned. In a private repository the Action shares a successful command through a GitHub artifact as soon as it records the proof. There is no minimum run time. The same command on another branch can skip if its inputs still match, even in a different job or workflow. A changed source file, relevant environment variable or probe still runs the command.
 

@@ -146,27 +146,6 @@ impl Client {
         }
     }
 
-    /// Imports candidates from one recorded workflow run and runner architecture.
-    pub(crate) fn find_recorded_pass(
-        &self,
-        key: &str,
-        mut more: bool,
-        end: Instant,
-        run_id: u64,
-        arch: &str,
-    ) -> Result<Batch, String> {
-        if run_id == 0 || run_id > 9_007_199_254_740_991 || !matches!(arch, "X64" | "ARM64") {
-            return Err("invalid recorded source".into());
-        }
-        loop {
-            let source = Some(RecordedSource { run_id, arch });
-            match self.request(&PeerRequest::Find { key, more, source }, end)? {
-                Batch::Miss { more: true } if Instant::now() < end => more = true,
-                batch => return Ok(batch),
-            }
-        }
-    }
-
     pub(crate) fn publish_pass(&self, key: &str, proof: &str) -> Result<bool, String> {
         self.request(
             &PeerRequest::Publish { key, proof },

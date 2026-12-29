@@ -30,6 +30,7 @@ pub(crate) struct Key {
     address: [u8; 32],
     encryption: [u8; 32],
     receipt: [u8; 32],
+    environment: [u8; 32],
 }
 
 impl Key {
@@ -45,12 +46,28 @@ impl Key {
             address: blake3::derive_key("stoop managed v1 object address", &bytes),
             encryption: blake3::derive_key("stoop managed v1 object encryption", &bytes),
             receipt: blake3::derive_key("stoop managed v1 job receipt encryption", &bytes),
+            environment: blake3::derive_key("stoop managed v1 job environment index", &bytes),
         })
     }
 
     pub(crate) fn index(&self, command: &str) -> String {
         let id = blake3::keyed_hash(&self.index, command.as_bytes());
         format!("sk1-{}", id.to_hex())
+    }
+
+    pub(crate) fn environment(&self, value: &str) -> Result<String, String> {
+        let hash = value.strip_prefix("je-").ok_or(BAD_OBJECT)?;
+        if hash.len() != 64
+            || !hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(BAD_OBJECT.into());
+        }
+        Ok(format!(
+            "je-{}",
+            blake3::keyed_hash(&self.environment, value.as_bytes()).to_hex()
+        ))
     }
 
     fn object_id(&self, hash: &str) -> Result<blake3::Hash, String> {
@@ -225,6 +242,12 @@ mod tests {
         let hash = blake3::hash(raw).to_hex();
         assert_eq!(writer.index("test"), reader.index("test"));
         assert_ne!(writer.index("test"), stranger.index("test"));
+        let environment = format!("je-{}", "0".repeat(64));
+        let sealed = writer.environment(&environment).unwrap();
+        assert_eq!(sealed, reader.environment(&environment).unwrap());
+        assert_ne!(sealed, environment);
+        assert_ne!(sealed, stranger.environment(&environment).unwrap());
+        assert!(writer.environment("je-invalid").is_err());
         assert_eq!(writer.address(&hash), reader.address(&hash));
         assert_ne!(writer.address(&hash), stranger.address(&hash));
         assert_ne!(writer.address(&hash).unwrap(), hash.as_str());

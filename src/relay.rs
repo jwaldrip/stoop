@@ -736,6 +736,11 @@ impl Service {
     }
 
     fn wire_body(&self, endpoint: &str, mut document: Value) -> Result<String, &'static str> {
+        if self.sealed.is_none() {
+            if let Some(object) = document.as_object_mut() {
+                object.remove("environment");
+            }
+        }
         if let Some(key) = &self.sealed {
             if matches!(
                 endpoint,
@@ -752,6 +757,12 @@ impl Service {
                     .and_then(Value::as_str)
                     .ok_or("invalid request")?;
                 object.insert("key".into(), Value::String(self.wire_key(original)));
+                if let Some(environment) = object.get("environment") {
+                    let digest = key
+                        .environment(environment.as_str().ok_or("invalid request")?)
+                        .map_err(|_| "invalid request")?;
+                    object.insert("environment".into(), Value::String(digest));
+                }
                 if endpoint == "/v1/passes" {
                     let proof = object
                         .get("proof_hash")
@@ -897,12 +908,21 @@ impl Service {
         if tracked {
             body["blobs"] = Value::Array(required_blobs.into_iter().map(Value::String).collect());
         }
-        let (mut status, _) = self.deliver("PUT", "/v1/passes", body, policy, stage)?;
+        let (mut status, _) = self.deliver("PUT", "/v1/passes", body.clone(), policy, stage)?;
+        if status == 400 && envelope.environment.is_some() {
+            body.as_object_mut()
+                .ok_or("invalid request")?
+                .remove("environment");
+            status = self.deliver("PUT", "/v1/passes", body, policy, stage)?.0;
+        }
         if tracked && status == 400 {
-            // An older revision can reject unknown fields during a rolling upgrade.
-            // Retry this publication alone. The next one may reach a newer revision.
+            let mut fallback = encode()?;
+            fallback
+                .as_object_mut()
+                .ok_or("invalid request")?
+                .remove("environment");
             status = self
-                .deliver("PUT", "/v1/passes", encode()?, policy, stage)?
+                .deliver("PUT", "/v1/passes", fallback, policy, stage)?
                 .0;
         }
         stage.acknowledge(status)
@@ -1328,7 +1348,7 @@ struct CachedPathsets {
     next_cursor: Option<String>,
 }
 
-type UseIdentity = (String, String, String, bool);
+type UseIdentity = (String, String, String, bool, Option<String>);
 
 struct Server {
     instance_id: String,
@@ -1472,14 +1492,32 @@ fn use_queue(
     let progress = Arc::clone(progress);
     std::thread::spawn(move || {
         while let Ok(identity) = rx.recv() {
-            let (key, signature, proof_hash, replay) = identity.as_ref();
+            let (key, signature, proof_hash, replay, environment) = identity.as_ref();
             // The fallback shares the original budget and only follows an explicit 400.
             let deadline = Instant::now() + Duration::from_secs(25);
             let mut body = json!({"key":key, "signature":signature, "proof_hash":proof_hash});
             if *replay {
                 body["replay"] = Value::Bool(true);
             }
-            let result = service.api("POST", "/v1/passes:use", body.clone(), deadline);
+            if let Some(environment) = environment {
+                body["environment"] = Value::String(environment.clone());
+            }
+            let mut result = service.api("POST", "/v1/passes:use", body.clone(), deadline);
+            if environment.is_some() {
+                for _ in 0..2 {
+                    if !matches!(result, Ok((429, _))) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                    result = service.api("POST", "/v1/passes:use", body.clone(), deadline);
+                }
+            }
+            if environment.is_some() && matches!(result, Ok((400, _))) {
+                body.as_object_mut()
+                    .expect("use body is an object")
+                    .remove("environment");
+                result = service.api("POST", "/v1/passes:use", body.clone(), deadline);
+            }
             if *replay && matches!(result, Ok((400, _))) {
                 body.as_object_mut()
                     .expect("use body is an object")
@@ -1498,7 +1536,7 @@ fn use_queue(
 }
 
 fn enqueue_use(server: &Server, key: String, signature: String, proof_hash: String) -> Response {
-    enqueue_use_with_replay(server, key, signature, proof_hash, false)
+    enqueue_use_with_replay(server, key, signature, proof_hash, false, None)
 }
 
 fn enqueue_use_with_replay(
@@ -1507,6 +1545,7 @@ fn enqueue_use_with_replay(
     signature: String,
     proof_hash: String,
     replay: bool,
+    environment: Option<String>,
 ) -> Response {
     if key.is_empty()
         || key.len() > 250
@@ -1521,7 +1560,7 @@ fn enqueue_use_with_replay(
     if counts.stopping {
         return failure("unavailable", "relay is stopping");
     }
-    let identity = (key, signature, proof_hash, replay);
+    let identity = (key, signature, proof_hash, replay, environment);
     if !counts.uses_in_flight.contains(&identity) {
         if counts.pending() >= USE_QUEUE_LIMIT as u64 {
             return failure("unavailable", "use queue limit exceeded");
@@ -1862,6 +1901,7 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
             signature,
             proof_hash,
             replay,
+            environment,
         } => {
             if replay
                 && (!managed_origin(&server.service.origin)
@@ -1870,9 +1910,9 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
             {
                 enqueue_use(server, key, signature, proof_hash)
             } else if replay {
-                enqueue_use_with_replay(server, key, signature, proof_hash, true)
+                enqueue_use_with_replay(server, key, signature, proof_hash, true, environment)
             } else {
-                enqueue_use(server, key, signature, proof_hash)
+                enqueue_use_with_replay(server, key, signature, proof_hash, false, environment)
             }
         }
         Request::Contradict { key, signature } => {
@@ -2127,11 +2167,23 @@ fn batch_candidates(
     // sent, including their order, before restoring names for the caller.
     let service = &server.service;
     let mut original = Vec::new();
+    if service.sealed.is_none() && queries.iter().any(|query| query.environment.is_some()) {
+        return failure("invalid", "managed pass service required");
+    }
     if service.sealed.is_some() {
         original.reserve(queries.len());
         for query in &mut queries {
             let wire = service.wire_key(&query.key);
             original.push(std::mem::replace(&mut query.key, wire));
+            if let Some(environment) = &query.environment {
+                let Some(sealed) = service.sealed.as_ref() else {
+                    return failure("invalid", "managed pass service required");
+                };
+                let Ok(wire) = sealed.environment(environment) else {
+                    return failure("invalid", "invalid job environment");
+                };
+                query.environment = Some(wire);
+            }
         }
     }
     let Ok(body) = serde_json::to_string(&BatchRequest { entries: &queries }) else {
@@ -2921,6 +2973,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn managed_wire_hashes_environment_for_publication_and_replay() {
+        let secret = crate::seal::new_key().unwrap();
+        let key = crate::seal::Key::parse(&secret).unwrap();
+        let service = Service {
+            origin: "https://stoop.build".into(),
+            curl: resolve_curl().unwrap(),
+            credentials: None,
+            sealed: Some(key),
+            token: Mutex::new(None),
+        };
+        let environment = format!("je-{}", "0".repeat(64));
+        for endpoint in ["/v1/passes", "/v1/passes:use"] {
+            let mut body = if endpoint == "/v1/passes" {
+                serde_json::to_value(envelope()).unwrap()
+            } else {
+                json!({"key":"key","signature":format!("s-{}", "2".repeat(64)), "proof_hash":"1".repeat(64)})
+            };
+            body["environment"] = json!(environment);
+            let wire: Value =
+                serde_json::from_str(&service.wire_body(endpoint, body).unwrap()).unwrap();
+            assert_eq!(
+                wire["environment"],
+                service
+                    .sealed
+                    .as_ref()
+                    .unwrap()
+                    .environment(&environment)
+                    .unwrap()
+            );
+            assert_ne!(wire["environment"], environment);
+        }
+    }
+
     fn envelope() -> Envelope {
         Envelope {
             key: "key".into(),
@@ -2934,6 +3020,7 @@ mod tests {
             created: 1,
             duration_ms: None,
             repair_logless: false,
+            environment: None,
         }
     }
 
@@ -3191,7 +3278,14 @@ mod tests {
         let server = fixture(format!("http://{}", listener.local_addr().unwrap()));
         let pass = envelope();
         assert!(matches!(
-            enqueue_use_with_replay(&server, pass.key, pass.signature, pass.proof_hash, true),
+            enqueue_use_with_replay(
+                &server,
+                pass.key,
+                pass.signature,
+                pass.proof_hash,
+                true,
+                None
+            ),
             Response::ReplayQueued { .. }
         ));
         let service = std::thread::spawn(move || {
@@ -3403,6 +3497,7 @@ mod tests {
         let queries = vec![pass::CandidateQuery {
             key: "k".into(),
             cursor: None,
+            environment: None,
         }];
         assert_eq!(
             batch_candidates(&server, queries, start),
@@ -3449,6 +3544,7 @@ mod tests {
         let queries = vec![pass::CandidateQuery {
             key: "k".into(),
             cursor: None,
+            environment: None,
         }];
         for (status, body, code) in [
             (404, "", "unsupported"),

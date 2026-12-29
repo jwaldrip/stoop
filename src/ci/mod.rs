@@ -1,9 +1,9 @@
 //! GitHub Actions setup and pre-runner planning share the same workflow inventory.
-#[cfg(unix)]
-mod discovery;
 mod edit;
 #[cfg(unix)]
-mod history;
+mod env_files;
+#[cfg(unix)]
+pub(crate) mod environment;
 mod model;
 #[cfg(unix)]
 pub(crate) mod plan;

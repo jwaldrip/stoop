@@ -13,7 +13,7 @@ use std::path::PathBuf;
 #[cfg(unix)]
 mod receipt;
 #[cfg(unix)]
-pub(crate) use receipt::{append_sources, begin_command, capture_outcome, job_receipt};
+pub(crate) use receipt::{begin_command, capture_outcome, job_receipt};
 
 #[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize)]

@@ -212,20 +212,6 @@ pub(crate) fn capture_outcome(outcome: &Outcome) {
     });
 }
 
-pub(crate) fn append_sources(sources: Vec<(u64, Vec<u64>)>) {
-    if enabled() && !sources.is_empty() {
-        if let Some(name) = journal_name() {
-            let _ = append(
-                &name,
-                &Event::Sources {
-                    scope: scope(),
-                    sources,
-                },
-            );
-        }
-    }
-}
-
 pub(crate) fn job_receipt() -> Result<Option<JobReceipt>, &'static str> {
     if !enabled() {
         return Ok(None);
