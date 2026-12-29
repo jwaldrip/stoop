@@ -717,6 +717,9 @@ fn run_git_inner<T>(
     if secure {
         command.args(["-c", "core.hooksPath=/dev/null"]);
     }
+    if remote.header.is_some() {
+        command.args(["-c", "credential.helper="]);
+    }
     command
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -776,6 +779,13 @@ fn run_git_inner<T>(
                 });
             }
         }
+    }
+    // In the environment, never in argv, and after the protected removals.
+    if let Some(header) = &remote.header {
+        command
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader")
+            .env("GIT_CONFIG_VALUE_0", header);
     }
     #[cfg(unix)]
     command.process_group(0);
@@ -843,6 +853,10 @@ fn run_git_inner<T>(
 #[cfg(unix)]
 #[path = "bounded/checks.rs"]
 mod checks;
+
+#[cfg(unix)]
+#[path = "bounded/signed.rs"]
+pub(crate) mod signed;
 
 #[cfg(all(test, unix))]
 #[path = "bounded_tests.rs"]

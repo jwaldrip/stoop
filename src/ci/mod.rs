@@ -8,6 +8,8 @@ mod model;
 #[cfg(unix)]
 pub(crate) mod plan;
 mod setup;
+#[cfg(unix)]
+mod signed;
 mod verify;
 
 #[cfg(unix)]

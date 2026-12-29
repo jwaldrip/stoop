@@ -1879,6 +1879,29 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
             Ok(_) => failure("unavailable", "flush the publish queue before stopping"),
             Err(_) => failure("unavailable", "publish queue unavailable"),
         },
+        // Neither needs the service: the key is already here.
+        Request::SignedRecipient => match &server.service.sealed {
+            Some(key) => Response::SignedRecipient {
+                recipient: key.signed_recipient(),
+            },
+            None => failure("unsealed", "no pass service key"),
+        },
+        Request::OpenSigned {
+            repository,
+            reference,
+            sealed,
+        } => match &server.service.sealed {
+            Some(key) => match pass::decode_chunk(&sealed)
+                .map_err(|_| "invalid pass record".to_string())
+                .and_then(|bytes| key.open_signed(&repository, &reference, bytes))
+            {
+                Ok(plaintext) => Response::Opened {
+                    plaintext: pass::encode_chunk(&plaintext),
+                },
+                Err(message) => failure("invalid_record", &message),
+            },
+            None => failure("unsealed", "no pass service key"),
+        },
         _ if server.service.credentials.is_none() => {
             failure("unauthenticated", "no OIDC request credentials")
         }

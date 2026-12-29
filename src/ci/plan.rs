@@ -8,10 +8,10 @@ use crate::{
         workflow::{self, Workflow},
     },
     gittree::GitTree,
-    job::{JobRecord, JobStore, RecordStatus, StepHow, StepRecord},
+    job::{JobRecord, JobStore},
     plan::{
-        eval::{self, PlanCtx, Prefilter},
-        spec::{JobSpec, StepSpec, Unverified},
+        eval::{PlanCtx, Prefilter},
+        spec::Unverified,
     },
     proof::{self, Store},
     run,
@@ -80,11 +80,17 @@ pub(crate) fn receipt(outcome: &run::Outcome) {
 }
 
 /// Constructed only after native job success, an identical workflow blob,
-/// successful named steps, verified receipts and matching proof fingerprints.
-pub(crate) struct VerifiedJob(JobRecord, pub(crate) bool);
+/// successful named steps, verified receipts and matching proof fingerprints,
+/// or from signed passes the policy admits.
+pub(crate) struct VerifiedJob {
+    record: JobRecord,
+    pub(crate) restore_safe: bool,
+    /// The platform of a signed pass recorded on another machine.
+    pub(crate) recorded_on: Option<(String, String)>,
+}
 impl VerifiedJob {
     pub(crate) fn record(&self) -> &JobRecord {
-        &self.0
+        &self.record
     }
 }
 
@@ -283,7 +289,9 @@ fn eligible_legs(entries: &[Entry]) -> impl Iterator<Item = (&str, &Leg)> {
 }
 
 struct Proven {
-    url: String,
+    /// The job log of the run that proved it. A signed pass has none.
+    url: Option<String>,
+    signed: Option<super::signed::Signed>,
     managed_source: bool,
     reused: Vec<String>,
     durations: Vec<Option<u64>>,
@@ -346,7 +354,10 @@ fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven,
             };
             let action = if omit { "skip" } else { "run" };
             let reason = result.as_ref().err().map_or("proved", String::as_str);
-            let source = result.as_ref().ok().map(|pass| pass.url.as_str());
+            let source = result.as_ref().ok().and_then(|pass| pass.url.as_deref());
+            let signed = result.as_ref().ok().and_then(|pass| pass.signed.as_ref()).map(|signed| {
+                json!({"signer":signed.signer,"key_id":signed.key_id,"ref":signed.reference,"os":signed.os,"arch":signed.arch,"finished":signed.finished})
+            });
             let measurements = if let Ok(pass) = &result {
                 let total = pass
                     .durations
@@ -357,20 +368,30 @@ fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven,
                 let recorded = total
                     .map(|ms| format!(", recorded {}", crate::metrics::format::fmt_duration(ms)))
                     .unwrap_or_default();
-                if pass.reused.is_empty() {
+                let url = pass.url.as_deref().unwrap_or_default();
+                if let Some(signed) = &pass.signed {
+                    summary.push_str(&format!(
+                        "* `{}` `{}`: skip, signed by {} on {}/{}{recorded}\n",
+                        job.id,
+                        leg.key,
+                        crate::plan::output::escape(&signed.signer),
+                        crate::plan::output::escape(&signed.os),
+                        crate::plan::output::escape(&signed.arch),
+                    ));
+                } else if pass.reused.is_empty() {
                     let label = if pass.managed_source {
                         "original job"
                     } else {
                         "original job log"
                     };
                     summary.push_str(&format!(
-                        "* `{}` `{}`: skip, [{label}]({}){recorded}\n",
-                        job.id, leg.key, pass.url
+                        "* `{}` `{}`: skip, [{label}]({url}){recorded}\n",
+                        job.id, leg.key
                     ));
                 } else {
                     let originals = pass.reused.iter().map(|source| {
                         let (run, attempt) = source.split_once('/').expect("verified origin");
-                        let original = pass.url.split("/actions/runs/").next().unwrap_or("");
+                        let original = url.split("/actions/runs/").next().unwrap_or("");
                         format!("[run {run}, attempt {attempt}]({original}/actions/runs/{run}/attempts/{attempt})")
                     }).collect::<Vec<_>>().join(", ");
                     let label = if pass.managed_source {
@@ -379,8 +400,8 @@ fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven,
                         "replay job log"
                     };
                     summary.push_str(&format!(
-                        "* `{}` `{}`: skip, [{label}]({}); recorded in {originals}{recorded}\n",
-                        job.id, leg.key, pass.url
+                        "* `{}` `{}`: skip, [{label}]({url}); recorded in {originals}{recorded}\n",
+                        job.id, leg.key
                     ));
                 }
                 // The log is evidence for the final report, not an addition
@@ -403,6 +424,10 @@ fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven,
             };
             let mut row = json!({"name":leg.name,"key":leg.key,"digest":leg.digest,"commands":leg.commands,"decision":action,"would_skip":result.is_ok(),"reason":reason,"log":source});
             let mut log = json!({"what_if":false,"entry":{"job":job.id,"name":leg.name,"key":leg.key,"decision":action,"would_skip":result.is_ok(),"reason":reason,"log":source,"commands":measurements,"declared_runner_class":leg.declared_runner_class}});
+            if let Some(signed) = signed {
+                row["signed"] = signed.clone();
+                log["entry"]["signed"] = signed;
+            }
             if let Ok(pass) = &result {
                 if omit && !pass.reused.is_empty() {
                     row["reused"] = json!(pass.reused);
@@ -504,7 +529,6 @@ fn execute(o: &Options) -> Result<Plan, String> {
         if ["STOOP_FULL", "STOOP_OFF", "STOOP_SHADOW"]
             .iter()
             .any(|k| run::env_switch(k, true))
-            || run::env_str("GITHUB_EVENT_NAME").as_deref() == Some("schedule")
         {
             return Ok(run_all("full run"));
         }

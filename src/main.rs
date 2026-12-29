@@ -51,6 +51,8 @@ mod report;
 mod run;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod seal;
+#[cfg_attr(not(unix), allow(dead_code))]
+mod signed;
 mod stepkey;
 mod summary;
 mod sync;

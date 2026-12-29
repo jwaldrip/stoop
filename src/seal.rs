@@ -31,6 +31,7 @@ pub(crate) struct Key {
     encryption: [u8; 32],
     receipt: [u8; 32],
     environment: [u8; 32],
+    recipient: [u8; 32],
 }
 
 impl Key {
@@ -47,7 +48,22 @@ impl Key {
             encryption: blake3::derive_key("stoop managed v1 object encryption", &bytes),
             receipt: blake3::derive_key("stoop managed v1 job receipt encryption", &bytes),
             environment: blake3::derive_key("stoop managed v1 job environment index", &bytes),
+            recipient: crate::signed::recipient_secret(&bytes),
         })
+    }
+
+    /// The public key signed passes are encrypted to.
+    pub(crate) fn signed_recipient(&self) -> String {
+        crate::signed::encode_key("x25519", &crate::signed::recipient_public(&self.recipient))
+    }
+
+    pub(crate) fn open_signed(
+        &self,
+        repository: &str,
+        reference: &str,
+        sealed: Vec<u8>,
+    ) -> Result<Vec<u8>, String> {
+        crate::signed::open(&self.recipient, repository, reference, sealed)
     }
 
     pub(crate) fn index(&self, command: &str) -> String {

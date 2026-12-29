@@ -19,6 +19,7 @@ fn leg(name: &str) -> Leg {
         max_ages: vec![None],
         ignores: vec![Vec::new()],
         restore_safe: true,
+        scripts: vec![None],
     }
 }
 

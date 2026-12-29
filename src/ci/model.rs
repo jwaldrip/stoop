@@ -52,6 +52,17 @@ pub(crate) struct Leg {
     pub ignores: Vec<Vec<String>>,
     #[serde(skip)]
     pub restore_safe: bool,
+    /// What each command runs, for a recorder outside Actions. `None` for a command
+    /// that is not a `stoop sh` step.
+    #[serde(skip)]
+    pub scripts: Vec<Option<Script>>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Script {
+    pub body: String,
+    /// The `stoop sh` options of the step's shell.
+    pub flags: Vec<String>,
 }
 
 pub(crate) fn add_matrix(matrices: &mut BTreeMap<String, Value>, arg: &str) -> Result<(), String> {
@@ -552,6 +563,7 @@ fn leg_model(context: &JobContext<'_>, value: Value) -> Result<Leg, String> {
     let mut directories = Vec::new();
     let mut max_ages = Vec::new();
     let mut ignores = Vec::new();
+    let mut scripts = Vec::new();
     let mut seen = BTreeSet::new();
     let mut restore_safe = true;
     for step in steps {
@@ -725,6 +737,20 @@ fn leg_model(context: &JobContext<'_>, value: Value) -> Result<Leg, String> {
         }
         primary.push(step_name);
         commands.push(key);
+        scripts.push((!ordinary && !shell.is_empty()).then(|| {
+            let words: Vec<_> = shell.split_ascii_whitespace().collect();
+            let start = words
+                .windows(2)
+                .position(|pair| pair == ["stoop", "sh"])
+                .map_or(words.len(), |at| at + 2);
+            Script {
+                body: body.clone(),
+                flags: words[start..words.len().saturating_sub(1).max(start)]
+                    .iter()
+                    .map(|word| (*word).to_owned())
+                    .collect(),
+            }
+        }));
         identities.push(identity);
         directories.push(cwd);
         max_ages.push(shell_options.as_ref().and_then(|o| o.max_age));
@@ -780,6 +806,7 @@ fn leg_model(context: &JobContext<'_>, value: Value) -> Result<Leg, String> {
         max_ages,
         ignores,
         restore_safe,
+        scripts,
     })
 }
 
@@ -1855,6 +1882,7 @@ fn inventory_impl(context: &InventoryContext<'_>) -> Result<Vec<Entry>, String> 
                         max_ages: Vec::new(),
                         ignores: Vec::new(),
                         restore_safe: false,
+                        scripts: Vec::new(),
                     },
                 };
                 entry.legs.push(leg);

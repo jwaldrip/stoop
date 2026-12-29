@@ -596,6 +596,14 @@ pub(crate) enum Request {
     Unwatch {
         key: String,
     },
+    /// The public key signed passes are encrypted to.
+    SignedRecipient,
+    /// Decrypt one signed pass record. The relay holds the only secret.
+    OpenSigned {
+        repository: String,
+        reference: String,
+        sealed: String,
+    },
     /// Milliseconds from receipt, not an absolute wall-clock timestamp.
     Flush {
         deadline_ms: u64,
@@ -644,6 +652,12 @@ pub(crate) enum Response {
     Flushed {
         #[serde(flatten)]
         snapshot: FlushSnapshot,
+    },
+    SignedRecipient {
+        recipient: String,
+    },
+    Opened {
+        plaintext: String,
     },
     Ok,
     Error {
@@ -946,6 +960,31 @@ impl Client {
             candidates,
             next_cursor,
         })
+    }
+
+    pub(crate) fn signed_recipient(&self, deadline: Instant) -> Option<String> {
+        match self.call_until(&Request::SignedRecipient, deadline) {
+            Ok(Response::SignedRecipient { recipient }) => Some(recipient),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn open_signed(
+        &self,
+        repository: &str,
+        reference: &str,
+        sealed: &[u8],
+        deadline: Instant,
+    ) -> Option<Vec<u8>> {
+        let request = Request::OpenSigned {
+            repository: repository.to_owned(),
+            reference: reference.to_owned(),
+            sealed: encode_chunk(sealed),
+        };
+        match self.call_until(&request, deadline) {
+            Ok(Response::Opened { plaintext }) => decode_chunk(&plaintext).ok(),
+            _ => None,
+        }
     }
 
     pub(crate) fn batch_candidates(
