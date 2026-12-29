@@ -2216,9 +2216,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_command_that_read_an_untracked_file_is_held_as_absent_from_git() {
+    fn a_command_that_read_a_git_ignored_file_is_held_as_absent_from_git() {
         use crate::overlay::Host;
         let mut f = Fixture::new();
+        fs::write(f.root.join(".git/info/exclude"), "dir/b\n").unwrap();
         fs::write(f.root.join("dir/b"), b"untracked").unwrap();
         // The host reports physical paths, and macOS /var is /private/var: use the physical root.
         let root = std::fs::canonicalize(&f.root).unwrap();
@@ -2237,6 +2238,7 @@ mod tests {
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
         fs::write(f.root.join("dir/b"), b"changed").unwrap();
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        git(&f.root, &["add", "-f", "dir/b"]);
         commit_paths(&mut f, &["dir/b"]);
         assert_eq!(f.decide(BTreeMap::new()).code, Code::InputChanged);
     }
@@ -3230,6 +3232,8 @@ mod tests {
     #[test]
     fn listing_matches_runtime_tracked_names() {
         let mut f = Fixture::new();
+        // The step's output is git-ignored, so neither the runtime nor the planner lists it.
+        fs::write(f.root.join(".git/info/exclude"), "dir/b\n").unwrap();
         let tracked = |f: &Fixture| {
             crate::input::TrackedNames::read(&f.root)
                 .unwrap()

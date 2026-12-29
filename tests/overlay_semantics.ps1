@@ -23,6 +23,11 @@ function New-Fixture([string] $Name, [bool] $Git = $true) {
     }
 }
 
+# Marks a pattern git-ignored in this fixture only, so its names stay out of Git's listing.
+function Add-GitIgnore([string] $Pattern) {
+    Add-Content -LiteralPath (Join-Path $script:work '.git\info\exclude') -Value $Pattern
+}
+
 function Invoke-Step([string] $Label, [string] $Expected, [string] $Command) {
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $binary
@@ -89,6 +94,7 @@ function Run-Case([string] $Name, [scriptblock] $Body) {
 try {
     Run-Case 'S1' {
         New-Fixture 's1'
+        Add-GitIgnore 'a/b/c'
         $cmd = 'if ([IO.File]::Exists("a/b/c")) { "LOOKUP=present" } else { "LOOKUP=absent" }; "COMMAND_EXECUTED"'
         $first = Invoke-Step 's1-first' 'recorded' $cmd
         if ($first.Out -notmatch '(?m)^LOOKUP=absent\r?$') { throw 'initial lookup was not absent' }
@@ -98,8 +104,8 @@ try {
         $null = Invoke-Step 's1-other-ancestor' 'skip' $cmd
         New-Item -ItemType Directory -Path (Join-Path $script:work 'a\b') -Force | Out-Null
         [IO.File]::WriteAllText((Join-Path $script:work 'a\b\c'), "found`n")
-        $null = Invoke-Step 's1-untracked' 'skip' $cmd
-        & git -C $script:work add -- a/b/c
+        $null = Invoke-Step 's1-ignored' 'skip' $cmd
+        & git -C $script:work add -f -- a/b/c
         if ($LASTEXITCODE -ne 0) { throw 'could not stage a/b/c' }
         $created = Invoke-Step 's1-created' 'recorded' $cmd
         if ($created.Out -notmatch '(?m)^LOOKUP=present\r?$') { throw 'created lookup was not present' }
@@ -186,8 +192,9 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'could not stage beta' }
         $added = Invoke-Step 's5-added' 'recorded' $cmd
         if ($added.Out -notmatch '(?m)^beta\r?$') { throw 'beta missing from listing' }
-        [IO.File]::WriteAllText((Join-Path $dir 'gamma'), "untracked`n")
-        $null = Invoke-Step 's5-untracked' 'skip' $cmd
+        Add-GitIgnore 'files/gamma'
+        [IO.File]::WriteAllText((Join-Path $dir 'gamma'), "ignored`n")
+        $null = Invoke-Step 's5-ignored' 'skip' $cmd
         # An older proof from before beta existed could otherwise match again.
         New-Fixture 's5-remove'
         $dir = Join-Path $script:work 'files'
@@ -245,16 +252,17 @@ try {
 
     Run-Case 'T7-file' {
         New-Fixture 't7-file'
+        Add-GitIgnore 'data'
         $path = Join-Path $script:work 'data'
         [IO.File]::WriteAllText($path, "first`n")
         $cmd = '[IO.File]::ReadAllText("data"); "COMMAND_EXECUTED"'
         $null = Invoke-Step 't7-file-first' 'recorded' $cmd
         $proof = (Get-Content -LiteralPath (Join-Path $script:store 'proofs\semantics.json') -Raw | ConvertFrom-Json).proofs[0]
         $prefix = @($proof.inputs | Where-Object { $_.path -eq 'data' -and $_.id -eq 'a' })
-        if ($prefix.Count -ne 1) { throw 'untracked file prefix was not recorded as absent' }
+        if ($prefix.Count -ne 1) { throw 'ignored file prefix was not recorded as absent' }
         [IO.File]::WriteAllText($path, "untracked edit`n")
-        $null = Invoke-Step 't7-file-untracked' 'skip' $cmd
-        & git -C $script:work add -- data
+        $null = Invoke-Step 't7-file-ignored' 'skip' $cmd
+        & git -C $script:work add -f -- data
         if ($LASTEXITCODE -ne 0) { throw 'could not stage data' }
         $added = Invoke-Step 't7-file-added' 'recorded' $cmd
         if ($added.Out -notmatch '(?m)^untracked edit\r?$') { throw 'staged content was not read' }
@@ -265,6 +273,7 @@ try {
 
     Run-Case 'T7-dir' {
         New-Fixture 't7-dir'
+        Add-GitIgnore 'generated/'
         $dir = Join-Path $script:work 'generated\deep'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         [IO.File]::WriteAllText((Join-Path $dir 'input'), "first`n")
@@ -274,11 +283,11 @@ try {
         $proof = (Get-Content -LiteralPath (Join-Path $script:store 'proofs\semantics.json') -Raw | ConvertFrom-Json).proofs[0]
         $prefix = @($proof.inputs | Where-Object { $_.path -eq 'generated' -or $_.path -like 'generated/*' })
         if ($prefix.Count -ne 1 -or $prefix[0].path -ne 'generated' -or $prefix[0].id -ne 'a') {
-            throw 'top-most untracked directory was not the only prefix input'
+            throw 'top-most ignored directory was not the only prefix input'
         }
         [IO.File]::WriteAllText((Join-Path $dir 'input'), "untracked edit`n")
-        $null = Invoke-Step 't7-dir-untracked' 'skip' $cmd
-        & git -C $script:work add -- generated/deep/other
+        $null = Invoke-Step 't7-dir-ignored' 'skip' $cmd
+        & git -C $script:work add -f -- generated/deep/other
         if ($LASTEXITCODE -ne 0) { throw 'could not stage generated/deep/other' }
         $null = Invoke-Step 't7-dir-added' 'recorded' $cmd
     }
@@ -297,6 +306,7 @@ try {
 
     Run-Case 'T8' {
         New-Fixture 't8'
+        Add-GitIgnore 'counter'
         $path = Join-Path $script:work 'counter'
         [IO.File]::WriteAllText($path, '0')
         $cmd = '$n = [int][IO.File]::ReadAllText("counter"); [IO.File]::WriteAllText("counter", [string]($n + 1)); "COMMAND_EXECUTED"'

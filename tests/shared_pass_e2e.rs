@@ -843,6 +843,11 @@ fn unsupported_protected_directory_is_not_uploaded_as_a_reusable_pass() {
     assert!(relay.state.lock().unwrap().records.is_empty());
 }
 
+/// Marks `patterns` git-ignored in this checkout only, so their names stay out of Git's listing.
+fn git_ignore(root: &Path, patterns: &str) {
+    fs::write(root.join(".git/info/exclude"), format!("{patterns}\n")).unwrap();
+}
+
 fn git_repo(root: &Path) {
     for args in [["init", "-q"], ["add", "input"]] {
         assert!(Command::new("git")
@@ -1053,13 +1058,14 @@ fn a_missing_or_replaced_level_above_a_protected_name_directory_is_never_reused(
 /// proof. Holding the directory by its name would take the key and drop the marker, so it stays as it
 /// was, and the pass is not shared.
 #[test]
-fn an_untracked_child_of_a_protected_name_directory_keeps_the_pass_local() {
+fn a_git_ignored_child_of_a_protected_name_directory_keeps_the_pass_local() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
     let script =
         "test -d credentials-fixture && cat credentials-fixture/child >/dev/null; printf ran";
     let producer = workspace(&temp.0, "producer");
     git_repo(&producer);
+    git_ignore(&producer, "credentials-fixture/child");
     mode_dir(&producer.join("credentials-fixture"), 0o755);
     fs::write(producer.join("credentials-fixture/child"), b"untracked").unwrap();
     let first = output(&producer, &relay.path, script, &[]);
@@ -1099,11 +1105,11 @@ fn an_untracked_child_of_a_protected_name_directory_keeps_the_pass_local() {
     assert!(state.uses.is_empty());
 }
 
-/// A dependency tree no Git tracks holds a directory with a protected name, which the run looks at and
-/// never lists. The tree is held by its topmost untracked name, the directory by its name and bits,
+/// A git-ignored dependency tree holds a directory with a protected name, which the run looks at and
+/// never lists. The tree is held by its topmost ignored name, the directory by its name and bits,
 /// and nothing sits beneath the directory, so the pass is shared and reused.
 #[test]
-fn a_protected_name_directory_inside_an_untracked_tree_is_shared() {
+fn a_protected_name_directory_inside_an_ignored_tree_is_shared() {
     for git in [true, false] {
         let temp = Temp::new();
         let relay = Relay::new(temp.0.join("relay.sock"));
@@ -1111,6 +1117,7 @@ fn a_protected_name_directory_inside_an_untracked_tree_is_shared() {
             let root = workspace(&temp.0, name);
             if git {
                 git_repo(&root);
+                git_ignore(&root, "deps/");
             }
             mode_dir(&root.join("deps/pkg/credentials-dir"), 0o755);
             fs::write(root.join("deps/pkg/index.js"), b"module.exports = 1").unwrap();
@@ -1346,7 +1353,7 @@ fn missing_shared_identity_runs_without_disclosing_the_observation() {
 }
 
 #[test]
-fn fresh_git_checkout_reuses_a_pass_with_untracked_dependencies() {
+fn fresh_git_checkout_reuses_a_pass_with_ignored_dependencies() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
     let git = |root: &Path, args: &[&str]| {
@@ -1363,6 +1370,7 @@ fn fresh_git_checkout_reuses_a_pass_with_untracked_dependencies() {
     let consumer = workspace(&temp.0, "consumer");
     for root in [&producer, &consumer] {
         git(root, &["init", "-q"]);
+        git_ignore(root, "lib/local\ndeps/");
         fs::create_dir(root.join("lib")).unwrap();
         fs::write(root.join("lib/tracked"), b"tracked").unwrap();
         git(root, &["add", "--", "input", "lib"]);
@@ -1375,7 +1383,7 @@ fn fresh_git_checkout_reuses_a_pass_with_untracked_dependencies() {
     let hit = output(&consumer, &relay.path, script, &[]);
     skipped(&hit);
     assert!(stderr(&hit).contains("pass from run 42 attempt 1"));
-    git(&consumer, &["add", "--", "deps/installed"]);
+    git(&consumer, &["add", "-f", "--", "deps/installed"]);
     let changed = output(&consumer, &relay.path, script, &[]);
     recorded(&changed);
     assert!(
@@ -1397,6 +1405,8 @@ fn a_tracked_file_miss_does_not_hide_an_older_git_absence() {
         support::git(&root, &["add", "--", "input"]);
         if tracked {
             support::git(&root, &["add", "--", "optional"]);
+        } else {
+            git_ignore(&root, "optional");
         }
         root
     };
@@ -1986,9 +1996,10 @@ fn what_a_listed_directory_holds_decides_which_rows_are_read() {
     let reads = || relay.state.lock().unwrap().blob_reads.clone();
     relay.state.lock().unwrap().blob_reads.clear();
 
-    // A file Git does not track is not in the listing, so the older row still matches. The row between
+    // A file Git ignores is not in the listing, so the older row still matches. The row between
     // them has a content the directory cannot give, and is not read.
     let untracked = listed_checkout(&temp.0, "untracked", "same bytes");
+    git_ignore(&untracked, "lib/extra");
     fs::write(untracked.join("lib/extra"), b"untracked").unwrap();
     skipped(&output(&untracked, &relay.path, LISTED, &["--no-record"]));
     assert_eq!(

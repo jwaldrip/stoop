@@ -10731,6 +10731,7 @@ mod tests {
                     .status()
                     .unwrap()
                     .success());
+                std::fs::write(root.join(".git/info/exclude"), "optional\n").unwrap();
                 std::fs::write(root.join("optional"), b"local dependency").unwrap();
                 let (set, content) = other.shared_index().unwrap();
                 assert_eq!(set.id, candidates[0].pathset.id);
@@ -12934,6 +12935,12 @@ mod discovery_scan_tests {
                 .unwrap();
             assert!(status.success());
         }
+
+        fn git_ignore(&self, pattern: &str) {
+            let exclude = self.root.join(".git/info/exclude");
+            std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+            std::fs::write(exclude, format!("{pattern}\n")).unwrap();
+        }
     }
 
     impl Drop for Checkout {
@@ -13450,6 +13457,7 @@ mod discovery_scan_tests {
     fn a_paused_scan_checks_untouched_rows_before_deferred_rows_and_confirms_the_winner() {
         let checkout = Checkout::new();
         checkout.git();
+        checkout.git_ignore("loose*");
         let names: Vec<_> = (0..9).map(|n| format!("loose{n}")).collect();
         for name in &names {
             checkout.write(name, "current");
@@ -13887,10 +13895,12 @@ mod discovery_scan_tests {
     fn a_download_can_change_which_files_git_tracks_without_changing_their_bytes() {
         let checkout = Checkout::new();
         checkout.git();
+        // Once the index no longer names `a`, Git ignores it and it is held as absent.
+        checkout.git_ignore("a");
         checkout.write("a", "unchanged");
         assert!(Command::new("git")
             .current_dir(&checkout.root)
-            .args(["add", "--", "a"])
+            .args(["add", "-f", "--", "a"])
             .status()
             .unwrap()
             .success());
@@ -13936,6 +13946,7 @@ mod discovery_scan_tests {
     fn nine_ambiguous_names_put_every_row_but_the_likeliest_off_until_the_rest_are_tried() {
         let checkout = Checkout::new();
         checkout.git();
+        checkout.git_ignore("loose*");
         let names: Vec<String> = (0..9).map(|n| format!("loose{n}")).collect();
         for name in &names {
             checkout.write(name, "x");
@@ -13993,6 +14004,7 @@ mod discovery_scan_tests {
     fn a_protected_file_does_not_disable_ordering_on_a_large_ambiguous_list() {
         let checkout = Checkout::new();
         checkout.git();
+        checkout.git_ignore("loose*");
         let names: Vec<_> = (0..8).map(|n| format!("loose{n}")).collect();
         for name in &names {
             checkout.write(name, "local");
