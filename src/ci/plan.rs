@@ -284,7 +284,6 @@ fn eligible_legs(entries: &[Entry]) -> impl Iterator<Item = (&str, &Leg)> {
 
 struct Proven {
     url: String,
-    source: Option<(u64, u64)>,
     managed_source: bool,
     reused: Vec<String>,
     durations: Vec<Option<u64>>,
@@ -304,7 +303,6 @@ struct Plan {
     summary: String,
     log: Vec<Value>,
     used: BTreeSet<(String, String, String)>,
-    sources: Vec<(u64, Vec<u64>)>,
     // Only a plan that read candidates from the hosted service has one: the
     // same plans that report `pass_lookup`. A plan on the peer relay has no
     // candidate pages or blob downloads, and a line of zeros would read as
@@ -318,7 +316,6 @@ fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven,
     let mut jobs = Vec::new();
     let mut logs = Vec::new();
     let mut used = BTreeSet::new();
-    let mut sources: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
     let mut skip = String::from(",");
     let mut outputs = String::new();
     let mut summary = String::from("### Stoop job plan\n\n");
@@ -335,9 +332,6 @@ fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven,
             };
             let omit = match &mut result {
                 Ok(pass) if job.gated => {
-                    if let Some((run, check)) = pass.source {
-                        sources.entry(run).or_default().insert(check);
-                    }
                     for selected in pass.managed.drain(..) {
                         if selected.reuse.is_none() {
                             used.insert((selected.key, selected.signature, selected.hash));
@@ -457,10 +451,6 @@ fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven,
         summary,
         log: logs,
         used,
-        sources: sources
-            .into_iter()
-            .map(|(run, checks)| (run, checks.into_iter().collect()))
-            .collect(),
         reach: None,
     }
 }
@@ -542,6 +532,7 @@ fn execute(o: &Options) -> Result<Plan, String> {
             return Ok(run_all("checkout differs from workflow revision"));
         }
         let committed = Command::new("git")
+            .env("GIT_NO_LAZY_FETCH", "1")
             .args(["--no-replace-objects", "show", &format!("{sha}:{path}")])
             .output()
             .map_err(|_| "cannot read committed workflow")?;
@@ -692,9 +683,6 @@ pub(crate) fn cmd(args: &[OsString]) -> i32 {
     }
     // Only a committed GitHub omission used a pass. Spend at most the
     // remaining planning budget on best-effort local relay notifications.
-    if o.format == "github" && !plan.sources.is_empty() {
-        crate::ledger::append_sources(plan.sources);
-    }
     if o.format != "github" || plan.used.is_empty() {
         return 0;
     }

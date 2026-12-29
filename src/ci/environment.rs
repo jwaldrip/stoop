@@ -46,22 +46,6 @@ fn hidden_context(value: &Value) -> bool {
     }
 }
 
-fn cleanup_only(step: &Value) -> bool {
-    let Some(mut condition) = step["if"].as_str().map(str::trim) else {
-        return false;
-    };
-    if let Some(inner) = condition
-        .strip_prefix("${{")
-        .and_then(|s| s.strip_suffix("}}"))
-    {
-        condition = inner.trim();
-    }
-    matches!(
-        condition.to_ascii_lowercase().as_str(),
-        "always()" | "failure()" | "cancelled()"
-    )
-}
-
 pub(crate) fn for_leg(
     w: &Workflow,
     plan: &PlanArgs,
@@ -143,7 +127,7 @@ pub(crate) fn for_leg(
             )
         });
         let command = next < leg.steps.len() && name.as_deref() == Some(&leg.steps[next]);
-        if next > 0 && !command && !cleanup_only(step) {
+        if next > 0 && !command && !model::cleanup_only(step) {
             return Err("untraced step after command".into());
         }
         if is_stoop {
@@ -326,15 +310,20 @@ pub(crate) fn current(root: &Path, key: &str) -> Option<String> {
     let job = w.root["jobs"].get(&id)?;
     let is_matrix = job.pointer("/strategy/matrix").is_some();
     let matrix = if is_matrix {
-        let raw = crate::run::env_str("STOOP_MATRIX_CONTEXT").or_else(|| {
-            job["steps"].as_array()?.iter().find(|s| {
-                s["uses"]
-                    .as_str()
-                    .is_some_and(|s| s.starts_with("jwaldrip/stoop@"))
-                    && s.pointer("/with/matrix") == Some(&json!("${{ toJSON(matrix) }}"))
+        let bound_context =
+            job.pointer("/env/STOOP_MATRIX_CONTEXT") == Some(&json!("${{ toJSON(matrix) }}"));
+        let raw = bound_context
+            .then(|| crate::run::env_str("STOOP_MATRIX_CONTEXT"))
+            .flatten()
+            .or_else(|| {
+                job["steps"].as_array()?.iter().find(|s| {
+                    s["uses"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("jwaldrip/stoop@"))
+                        && s.pointer("/with/matrix") == Some(&json!("${{ toJSON(matrix) }}"))
+                })?;
+                crate::run::env_str("STOOP_MATRIX")
             })?;
-            crate::run::env_str("STOOP_MATRIX")
-        })?;
         let value: Value = serde_json::from_str(&raw).ok()?;
         if !value.is_object() {
             return None;
@@ -485,7 +474,7 @@ mod tests {
                 .env_remove("STOOP_MATRIX")
                 .env_remove("STOOP_MATRIX_CONTEXT");
             if value != json!({}) {
-                child.env("STOOP_MATRIX_CONTEXT", value.to_string());
+                child.env("STOOP_MATRIX", value.to_string());
             }
             let status = child.status().unwrap();
             std::fs::remove_dir_all(&root).unwrap();

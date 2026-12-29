@@ -8,6 +8,9 @@ struct KeySource {
     environment: BTreeMap<String, String>,
     candidates: BTreeMap<String, Result<Vec<Candidate>, String>>,
     deadline: Instant,
+    proof_deadline: Instant,
+    discovery_deadline: Instant,
+    order: Vec<String>,
     current: String,
     scope: String,
     root: PathBuf,
@@ -15,40 +18,54 @@ struct KeySource {
 
 impl KeySource {
     fn collect(&mut self) {
-        let mut cursors: BTreeMap<String, Option<String>> = self
-            .environment
-            .keys()
-            .map(|key| (key.clone(), None))
-            .collect();
+        let mut cursors: BTreeMap<String, Option<String>> =
+            self.order.iter().map(|key| (key.clone(), None)).collect();
+        let mut queue: std::collections::VecDeque<String> = self.order.iter().cloned().collect();
         let mut pages: BTreeMap<String, usize> = BTreeMap::new();
-        while !cursors.is_empty() && Instant::now() < self.deadline {
-            let queries: Vec<_> = cursors
-                .iter()
-                .take(crate::pass::MAX_BATCH_KEYS)
-                .map(|(key, cursor)| CandidateQuery {
-                    key: key.clone(),
-                    cursor: cursor.clone(),
-                    environment: self.environment.get(key).cloned(),
-                })
-                .collect();
-            let result = self.client.batch_candidates(&queries, Some(self.deadline));
-            let Ok(results) = result else {
-                for query in queries {
-                    self.candidates.insert(
-                        query.key.clone(),
-                        Err("hosted pass service unavailable".into()),
-                    );
-                    cursors.remove(&query.key);
+        while !queue.is_empty() && Instant::now() < self.discovery_deadline {
+            let mut queries = Vec::new();
+            while queries.len() < crate::pass::MAX_BATCH_KEYS {
+                let Some(key) = queue.pop_front() else { break };
+                queries.push(CandidateQuery {
+                    cursor: cursors.get(&key).cloned().flatten(),
+                    environment: self.environment.get(&key).cloned(),
+                    key,
+                });
+            }
+            let results = match self
+                .client
+                .batch_candidates(&queries, Some(self.discovery_deadline))
+            {
+                Ok(results) => results,
+                Err(error) => {
+                    let reason = match error {
+                        crate::pass::BatchError::Unsupported(reason) => match reason {
+                            crate::pass::Unsupported::LegacyEof
+                            | crate::pass::Unsupported::Relay
+                            | crate::pass::Unsupported::Service => {
+                                "stored pass service does not support environment lookup"
+                            }
+                        },
+                        crate::pass::BatchError::Call(error) if error.code == "rate_limited" => {
+                            "stored pass service rate limited"
+                        }
+                        crate::pass::BatchError::Call(_) => "stored pass service unavailable",
+                    };
+                    for query in queries {
+                        self.candidates
+                            .entry(query.key.clone())
+                            .or_insert_with(|| Err(reason.into()));
+                        cursors.remove(&query.key);
+                    }
+                    continue;
                 }
-                continue;
             };
             for result in results {
                 let key = result.key;
                 let Some(page) = result.page else {
-                    self.candidates.insert(
-                        key.clone(),
-                        Err("hosted pass service refused lookup".into()),
-                    );
+                    self.candidates
+                        .entry(key.clone())
+                        .or_insert_with(|| Err("hosted pass service refused lookup".into()));
                     cursors.remove(&key);
                     continue;
                 };
@@ -63,11 +80,10 @@ impl KeySource {
                 *count += 1;
                 if let Some(cursor) = page.next_cursor {
                     if *count >= crate::pass::MAX_CANDIDATE_PAGES {
-                        self.candidates
-                            .insert(key.clone(), Err("candidate limit exceeded".into()));
                         cursors.remove(&key);
                     } else {
-                        cursors.insert(key, Some(cursor));
+                        cursors.insert(key.clone(), Some(cursor));
+                        queue.push_back(key);
                     }
                 } else {
                     cursors.remove(&key);
@@ -76,14 +92,15 @@ impl KeySource {
         }
         for key in cursors.keys() {
             self.candidates
-                .insert(key.clone(), Err("budget exhausted".into()));
+                .entry(key.clone())
+                .or_insert_with(|| Err("budget exhausted".into()));
         }
     }
 
     fn blob(&self, hash: &str) -> Option<Vec<u8>> {
         let mut bytes = Vec::new();
         self.client
-            .get_blob(hash, &mut bytes, Some(self.deadline))
+            .get_blob(hash, &mut bytes, Some(self.proof_deadline))
             .ok()?;
         Some(bytes)
     }
@@ -220,7 +237,7 @@ impl KeySource {
         if i == leg.commands.len() {
             return true;
         }
-        if Instant::now() >= self.deadline {
+        if Instant::now() >= self.proof_deadline {
             return false;
         }
         let Some(Ok(rows)) = self.candidates.get(&leg.commands[i]) else {
@@ -265,7 +282,7 @@ impl KeySource {
                 {
                     let mut observations = crate::input::Observations::new();
                     if proof::pathset_view(&self.root, &paths, &ignore, &mut observations, &|| {
-                        Instant::now() >= self.deadline
+                        Instant::now() >= self.proof_deadline
                     })
                     .is_some_and(|view| view.admit(&row.content) == proof::Admit::Never)
                     {
@@ -296,7 +313,11 @@ impl KeySource {
             cursor: Some(cursor),
             environment: self.environment.get(key).cloned(),
         };
-        let Ok(mut result) = self.client.batch_candidates(&[query], Some(self.deadline)) else {
+        let result = self.client.batch_candidates(&[query], Some(self.deadline));
+        let Ok(mut result) = result else {
+            if std::env::var("STOOP_CI_DEBUG_INPUTS").as_deref() == Ok("1") {
+                eprintln!("stoop: pass recheck request failed");
+            }
             return false;
         };
         result.pop().and_then(|r| r.page).is_some_and(|page| {
@@ -307,6 +328,25 @@ impl KeySource {
                     && candidate.witness == row.witness
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::before_signature;
+
+    #[test]
+    fn preceding_cursor_handles_hex_borrow_and_rejects_invalid_signatures() {
+        assert_eq!(
+            before_signature(&format!("s-{}10", "0".repeat(62))),
+            Some(format!("s-{}0f", "0".repeat(62)))
+        );
+        assert_eq!(
+            before_signature(&format!("s-{}a0", "0".repeat(62))),
+            Some(format!("s-{}9f", "0".repeat(62)))
+        );
+        assert_eq!(before_signature(&format!("s-{}", "0".repeat(64))), None);
+        assert_eq!(before_signature("s-bad"), None);
     }
 }
 
@@ -351,10 +391,18 @@ pub(super) fn decide(
         setup_inputs: o.setup_inputs.clone(),
     };
     let mut environments = BTreeMap::new();
+    let mut order = Vec::new();
     let mut errors = BTreeMap::new();
     for (id, leg) in eligible_legs(entries) {
         match environment::for_leg(workflow, &args, id, &leg.value, Some(scope), setup) {
-            Ok(map) => environments.extend(map),
+            Ok(map) => {
+                for key in &leg.commands {
+                    if map.contains_key(key) && !environments.contains_key(key) {
+                        order.push(key.clone());
+                    }
+                }
+                environments.extend(map);
+            }
             Err(reason) => {
                 errors.insert(leg.key.clone(), reason);
             }
@@ -365,6 +413,9 @@ pub(super) fn decide(
         environment: environments,
         candidates: BTreeMap::new(),
         deadline,
+        proof_deadline: Instant::now() + deadline.saturating_duration_since(Instant::now()) * 3 / 4,
+        discovery_deadline: Instant::now() + deadline.saturating_duration_since(Instant::now()) / 2,
+        order,
         current: current.to_owned(),
         scope: scope.to_owned(),
         root: root.to_path_buf(),
@@ -402,11 +453,25 @@ pub(super) fn decide(
             .collect();
         Ok(Proven {
             url,
-            source: None,
             managed_source: true,
             reused,
             durations: chosen.iter().map(|(_, p)| p.duration_ms).collect(),
-            managed: Vec::new(),
+            managed: chosen
+                .iter()
+                .zip(&leg.commands)
+                .map(|((row, _), key)| {
+                    let reused = row.witness.as_ref().is_some_and(|w| {
+                        row.pass.origin.run_id != w.run_id
+                            || row.pass.origin.run_attempt != w.run_attempt
+                    });
+                    ManagedSelection {
+                        key: key.clone(),
+                        signature: row.pass.signature.clone(),
+                        hash: row.pass.proof_hash.clone(),
+                        reuse: reused.then_some(()),
+                    }
+                })
+                .collect(),
         })
     })
 }

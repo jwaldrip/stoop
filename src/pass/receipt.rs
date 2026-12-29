@@ -168,6 +168,7 @@ impl Client {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn receipts(
         &self,
         jobs: &[ReceiptId],

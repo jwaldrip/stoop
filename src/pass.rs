@@ -187,7 +187,9 @@ impl Witness {
             run_attempt: self.run_attempt,
         }
         .valid()
+            && !self.run_id.starts_with('0')
             && self.run_id.bytes().all(|b| b.is_ascii_digit())
+            && self.run_id.parse::<u64>().is_ok_and(|id| id > 0)
             && self.sha.len() == 40
             && self
                 .sha
@@ -229,6 +231,7 @@ pub(crate) struct Candidate {
 
 #[cfg(unix)]
 impl Candidate {
+    #[cfg(test)]
     pub(crate) fn evidence_for<'a>(
         &'a self,
         run_id: &'a str,

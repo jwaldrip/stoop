@@ -1,6 +1,9 @@
 //! The Linux runner records real overlay proofs. The Actions API and relay
 //! are fixtures. Refusal cases that need no recording run on any Unix host.
 #![cfg(unix)]
+#[cfg(target_os = "linux")]
+#[path = "ci_plan_e2e/key_planner.rs"]
+mod key_planner;
 #[path = "ci_plan_e2e/managed_receipts.rs"]
 mod managed_receipts;
 mod support;
@@ -47,6 +50,10 @@ struct ManagedFixture {
     receipt_root: PathBuf,
     receipt_reads: Vec<Vec<Value>>,
     receipt_overrides: BTreeMap<String, Value>,
+    key_environments: BTreeMap<String, Vec<String>>,
+    key_queries: Vec<Value>,
+    key_witness: Option<Value>,
+    key_contests: Vec<Value>,
 }
 
 impl ManagedFixture {
@@ -217,6 +224,94 @@ impl ManagedFixture {
     }
 
     fn batch(&mut self, queries: &[Value]) -> Option<Value> {
+        if self.scenario.starts_with("key-plan") {
+            self.key_queries.extend_from_slice(queries);
+            if self.scenario == "key-plan-reject" {
+                return Some(
+                    json!({"type":"error","code":"invalid","message":"environment unsupported"}),
+                );
+            }
+            let results: Vec<_> = queries
+                .iter()
+                .map(|q| {
+                    let environment = q["environment"].as_str().expect("environment query");
+                    assert!(
+                        environment.starts_with("je-") && environment.len() == 67,
+                        "{q}"
+                    );
+                    let key = q["key"].as_str().unwrap();
+                    let matches = self
+                        .key_environments
+                        .get(key)
+                        .is_some_and(|ids| ids.iter().any(|id| id == environment));
+                    let mut page = if matches {
+                        self.page(key, 0)
+                    } else {
+                        json!({"candidates":[],"next_cursor":null})
+                    };
+                    if let Some(candidate) = page["candidates"]
+                        .as_array_mut()
+                        .and_then(|rows| rows.first_mut())
+                    {
+                        candidate["witness"] = self.key_witness.clone().unwrap_or(Value::Null);
+                        candidate.as_object_mut().unwrap().remove("producers");
+                        candidate.as_object_mut().unwrap().remove("reuses");
+                        if self.scenario == "key-plan-contested"
+                            || (self.scenario == "key-plan-sibling-live"
+                                && self.key_contests.iter().any(|c| {
+                                    c["key"] == q["key"] && c["signature"] == candidate["signature"]
+                                }))
+                            || (self.scenario == "key-plan-contest-refresh" && self.proof_read)
+                        {
+                            candidate["contested_by"] = json!({"run_id":"12","run_attempt":1});
+                        }
+                    }
+                    if self.scenario == "key-plan-sibling" {
+                        if let Some(rows) = page["candidates"].as_array_mut() {
+                            if let Some(valid) = rows.first() {
+                                let mut sibling = valid.clone();
+                                sibling["signature"] = json!(format!("s-{}", "0".repeat(64)));
+                                sibling["contested_by"] = json!({"run_id":"12","run_attempt":1});
+                                rows.insert(0, sibling);
+                            }
+                        }
+                    }
+                    if self.scenario == "key-plan-sibling-live" {
+                        if let Some(rows) = page["candidates"].as_array_mut() {
+                            if let Some(valid) = rows.first() {
+                                let mut sibling = valid.clone();
+                                sibling["signature"] = json!(format!("s-{}", "1".repeat(64)));
+                                sibling["contested_by"] = if self.key_contests.iter().any(|c| {
+                                    c["key"] == q["key"] && c["signature"] == sibling["signature"]
+                                }) {
+                                    json!({"run_id":"12","run_attempt":1})
+                                } else {
+                                    Value::Null
+                                };
+                                let mut different = valid.clone();
+                                different["signature"] = json!(format!("s-{}", "2".repeat(64)));
+                                different["content"] = json!(format!("c-{}", "3".repeat(64)));
+                                different["contested_by"] = Value::Null;
+                                rows.push(sibling);
+                                rows.push(different);
+                            }
+                        }
+                    }
+                    if let Some(rows) = page["candidates"].as_array_mut() {
+                        if let Some(cursor) = q["cursor"].as_str() {
+                            rows.retain(|row| {
+                                row["signature"]
+                                    .as_str()
+                                    .is_some_and(|signature| signature > cursor)
+                            });
+                        }
+                        rows.sort_by(|a, b| a["signature"].as_str().cmp(&b["signature"].as_str()));
+                    }
+                    json!({"key":q["key"],"cursor":q["cursor"],"page":page})
+                })
+                .collect();
+            return Some(json!({"type":"batch_candidates","results":results}));
+        }
         self.batches.push(
             queries
                 .iter()
@@ -574,6 +669,16 @@ fn managed_relay(
                     json!({"type":"blob", "hash":request["hash"], "offset":0, "total":total, "data":data})
                 }
                 "publish" => {
+                    if let (Some(key), Some(environment)) = (
+                        request["envelope"]["key"].as_str(),
+                        request["envelope"]["environment"].as_str(),
+                    ) {
+                        state
+                            .key_environments
+                            .entry(key.to_owned())
+                            .or_default()
+                            .push(environment.to_owned());
+                    }
                     if state.scenario == "force-miss" {
                         state.second_envelope = Some(request["envelope"].clone());
                     } else if state.scenario == "pr-record" {
@@ -585,8 +690,21 @@ fn managed_relay(
                     }
                     json!({"type":"queued", "instance_id":"0123456789abcdef0123456789abcdef"})
                 }
+                "contradict" if state.scenario == "key-plan-sibling-live" => {
+                    state.key_contests.push(request);
+                    json!({"type":"ok"})
+                }
                 "use" => {
                     let replay = request["replay"] == true;
+                    if let (Some(key), Some(environment)) =
+                        (request["key"].as_str(), request["environment"].as_str())
+                    {
+                        state
+                            .key_environments
+                            .entry(key.to_owned())
+                            .or_default()
+                            .push(environment.to_owned());
+                    }
                     state.uses.push(request);
                     if state.scenario == "use-unavailable" {
                         json!({"type":"error", "code":"unavailable", "message":"usage refused by fixture"})

@@ -355,6 +355,14 @@ fn literal_run(body: &str) -> Option<(crate::run::Opts, Vec<std::ffi::OsString>)
 fn checkout_cwd(path: &str) -> Result<String, String> {
     use std::path::{Component, Path, PathBuf};
     let cwd = cwd_key(path)?;
+    let root = std::env::var_os("GITHUB_WORKSPACE").map(PathBuf::from);
+    if let Some(root) = &root {
+        let actual = std::env::current_dir().map_err(|_| "working directory unavailable")?;
+        let workspace = std::fs::canonicalize(root).map_err(|_| "workspace unavailable")?;
+        if !actual.starts_with(&workspace) {
+            return Err("working directory outside workspace".into());
+        }
+    }
     let mut prefix = PathBuf::new();
     for c in Path::new(path).components() {
         match c {
@@ -362,8 +370,11 @@ fn checkout_cwd(path: &str) -> Result<String, String> {
             Component::Normal(component) => prefix.push(component),
             _ => return Err("non-local working directory".into()),
         }
+        let candidate = root
+            .as_ref()
+            .map_or_else(|| prefix.clone(), |root| root.join(&prefix));
         let metadata =
-            std::fs::symlink_metadata(&prefix).map_err(|_| "working directory unavailable")?;
+            std::fs::symlink_metadata(&candidate).map_err(|_| "working directory unavailable")?;
         if !metadata.is_dir() || metadata.is_symlink() {
             return Err("working directory is not a physical directory".into());
         }
@@ -389,6 +400,22 @@ struct JobContext<'a> {
     job: &'a Value,
     gated: bool,
     dynamic: bool,
+}
+
+pub(super) fn cleanup_only(step: &Value) -> bool {
+    let Some(mut condition) = step["if"].as_str().map(str::trim) else {
+        return false;
+    };
+    if let Some(inner) = condition
+        .strip_prefix("${{")
+        .and_then(|s| s.strip_suffix("}}"))
+    {
+        condition = inner.trim();
+    }
+    matches!(
+        condition.to_ascii_lowercase().as_str(),
+        "always()" | "failure()" | "cancelled()"
+    )
 }
 
 fn leg_model(context: &JobContext<'_>, value: Value) -> Result<Leg, String> {
@@ -483,6 +510,10 @@ fn leg_model(context: &JobContext<'_>, value: Value) -> Result<Leg, String> {
     let mut seen = BTreeSet::new();
     let mut restore_safe = true;
     for step in steps {
+        if !primary.is_empty() && cleanup_only(step) {
+            restore_safe = false;
+            continue;
+        }
         if step
             .get("uses")
             .and_then(Value::as_str)
@@ -1425,6 +1456,8 @@ fn eligible(context: &JobContext<'_>, legs: &mut [Leg]) -> Result<(), String> {
     if planning
         && dynamic
         && job.pointer("/env/STOOP_MATRIX_CONTEXT") != Some(&json!("${{ toJSON(matrix) }}"))
+        && action(steps).and_then(|step| step.pointer("/with/matrix"))
+            != Some(&json!("${{ toJSON(matrix) }}"))
     {
         return Err("matrix context binding is missing".into());
     }
@@ -1433,6 +1466,9 @@ fn eligible(context: &JobContext<'_>, legs: &mut [Leg]) -> Result<(), String> {
     }
     let (mut checkout, mut stoop, mut runs) = (false, false, 0);
     for step in steps {
+        if runs > 0 && cleanup_only(step) {
+            continue;
+        }
         if step.as_object().ok_or("invalid step")?.keys().any(|k| {
             !matches!(
                 k.as_str(),
@@ -2356,16 +2392,13 @@ jobs:
             &neutral,
         )
         .unwrap();
-        assert_eq!(
-            ordinary_entries
-                .iter()
-                .find(|entry| entry.id == "unit")
-                .unwrap()
-                .legs[0]
-                .unresolved
-                .as_deref(),
-            Some("ordinary Stoop command has no planning receipt")
-        );
+        assert!(ordinary_entries
+            .iter()
+            .find(|entry| entry.id == "unit")
+            .unwrap()
+            .legs[0]
+            .unresolved
+            .is_none());
         assert!(planning_inventory(
             &workflow,
             "planner",
@@ -2422,6 +2455,21 @@ jobs:
         let bad = crate::gha::workflow::parse(".github/workflows/test.yml", &bad_context).unwrap();
         assert!(
             planning_inventory(&bad, "planner", &supplied, None, &runners, &neutral)
+                .unwrap()
+                .iter()
+                .find(|entry| entry.id == "unit")
+                .unwrap()
+                .reason
+                .is_none()
+        );
+        let no_binding = bad_context.replace(
+            "matrix: ${{ toJSON(matrix) }}",
+            "matrix: ${{ toJSON(matrix.leg.id) }}",
+        );
+        let no_binding =
+            crate::gha::workflow::parse(".github/workflows/test.yml", &no_binding).unwrap();
+        assert!(
+            planning_inventory(&no_binding, "planner", &supplied, None, &runners, &neutral)
                 .unwrap()
                 .iter()
                 .find(|entry| entry.id == "unit")
