@@ -205,6 +205,9 @@ func TestBatchSealedProjection(t *testing.T) {
 	if strings.Count(w.Body.String(), `"pr_checkout"`) != 2 || strings.Contains(w.Body.String(), origin.Actor) {
 		t.Fatal("unexpected sealed checkout projection")
 	}
+	withEnvironment := []candidateQuery{{Key: entries[0].Key, Environment: "je-" + idleHash(2)}}
+	w = idleRequest(t, h, "42", "POST", batchCandidatesPath, map[string]any{"entries": withEnvironment}, 200)
+	batchResults(t, w, withEnvironment)
 	idleRequest(t, h, "42", "POST", batchCandidatesPath, map[string]any{"entries": batchEntries(1)}, 400)
 	// A single-unit-only index must never serve two pages for one token.
 	entries = append(entries, candidateQuery{Key: "sk1-" + idleHash(2)})
