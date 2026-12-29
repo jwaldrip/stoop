@@ -355,14 +355,6 @@ fn literal_run(body: &str) -> Option<(crate::run::Opts, Vec<std::ffi::OsString>)
 fn checkout_cwd(path: &str) -> Result<String, String> {
     use std::path::{Component, Path, PathBuf};
     let cwd = cwd_key(path)?;
-    let root = std::env::var_os("GITHUB_WORKSPACE").map(PathBuf::from);
-    if let Some(root) = &root {
-        let actual = std::env::current_dir().map_err(|_| "working directory unavailable")?;
-        let workspace = std::fs::canonicalize(root).map_err(|_| "workspace unavailable")?;
-        if !actual.starts_with(&workspace) {
-            return Err("working directory outside workspace".into());
-        }
-    }
     let mut prefix = PathBuf::new();
     for c in Path::new(path).components() {
         match c {
@@ -370,11 +362,8 @@ fn checkout_cwd(path: &str) -> Result<String, String> {
             Component::Normal(component) => prefix.push(component),
             _ => return Err("non-local working directory".into()),
         }
-        let candidate = root
-            .as_ref()
-            .map_or_else(|| prefix.clone(), |root| root.join(&prefix));
         let metadata =
-            std::fs::symlink_metadata(&candidate).map_err(|_| "working directory unavailable")?;
+            std::fs::symlink_metadata(&prefix).map_err(|_| "working directory unavailable")?;
         if !metadata.is_dir() || metadata.is_symlink() {
             return Err("working directory is not a physical directory".into());
         }
