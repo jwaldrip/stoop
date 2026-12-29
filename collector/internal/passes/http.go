@@ -383,10 +383,13 @@ func (h *Handler) candidatePage(ctx context.Context, repo string, q candidateQue
 }
 
 func (h *Handler) batchCandidates(ctx context.Context, w http.ResponseWriter, repo string, entries []candidateQuery, now time.Time) {
+	// The client refuses unknown fields: echo only the identity, never the
+	// environment the query carried.
 	type result struct {
-		candidateQuery
-		Page    any    `json:"page,omitempty"`
-		Refusal string `json:"refusal,omitempty"`
+		Key     string  `json:"key"`
+		Cursor  *string `json:"cursor"`
+		Page    any     `json:"page,omitempty"`
+		Refusal string  `json:"refusal,omitempty"`
 	}
 	results := make([]result, len(entries))
 	jobs := make(chan int, len(entries))
@@ -402,7 +405,7 @@ func (h *Handler) batchCandidates(ctx context.Context, w http.ResponseWriter, re
 					return
 				}
 				row := &results[i]
-				row.candidateQuery = entries[i]
+				row.Key, row.Cursor = entries[i].Key, entries[i].Cursor
 				page, err := h.candidatePage(ctx, repo, entries[i], now)
 				switch {
 				case err == nil:
