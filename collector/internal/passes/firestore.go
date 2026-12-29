@@ -254,6 +254,10 @@ func (s *Firestore) candidates(ctx context.Context, repo, key, cursor, environme
 			candidate.Producers, candidate.Reuses = nil, nil
 		}
 		page.Candidates = append(page.Candidates, candidate)
+		if environment != "" && len(page.Candidates) == 16 {
+			page.NextCursor = &last
+			return page, nil
+		}
 	}
 }
 

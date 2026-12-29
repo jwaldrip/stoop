@@ -96,4 +96,17 @@ func TestEnvironmentWitnessFirestore(t *testing.T) {
 	if err != nil || len(page.Candidates) != 1 || page.NextCursor != nil {
 		t.Fatalf("second page: %+v %v", page, err)
 	}
+	for n := 1; n <= 17; n++ {
+		if err := store.Publish(ctx, repo, makeEnv("matches", n, environment), origin, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, err = store.CandidatesEnvironment(ctx, repo, "matches", "", environment, now)
+	if err != nil || len(page.Candidates) != 16 || page.NextCursor == nil {
+		t.Fatalf("full page: %+v %v", page, err)
+	}
+	page, err = store.CandidatesEnvironment(ctx, repo, "matches", *page.NextCursor, environment, now)
+	if err != nil || len(page.Candidates) != 1 || page.NextCursor != nil {
+		t.Fatalf("remaining match: %+v %v", page, err)
+	}
 }
