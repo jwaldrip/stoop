@@ -26,16 +26,17 @@ type (
 )
 
 type storedPass struct {
-	Pass        Pass       `firestore:"pass"`
-	Pathset     string     `firestore:"pathset"`
-	Content     string     `firestore:"content"`
-	DurationMS  *int64     `firestore:"duration_ms"`
-	ExpireAt    time.Time  `firestore:"expire_at"`
-	RetainUntil *time.Time `firestore:"retain_until,omitempty"`
-	Manifest    string     `firestore:"manifest,omitempty"`
-	LogVerified *bool      `firestore:"log_verified,omitempty"`
-	Producers   []Producer `firestore:"producers,omitempty"`
-	Reuses      []Reuse    `firestore:"reuses,omitempty"`
+	Pass         Pass                 `firestore:"pass"`
+	Pathset      string               `firestore:"pathset"`
+	Content      string               `firestore:"content"`
+	DurationMS   *int64               `firestore:"duration_ms"`
+	ExpireAt     time.Time            `firestore:"expire_at"`
+	RetainUntil  *time.Time           `firestore:"retain_until,omitempty"`
+	Manifest     string               `firestore:"manifest,omitempty"`
+	LogVerified  *bool                `firestore:"log_verified,omitempty"`
+	Producers    []Producer           `firestore:"producers,omitempty"`
+	Reuses       []Reuse              `firestore:"reuses,omitempty"`
+	Environments []EnvironmentWitness `firestore:"environments,omitempty"`
 }
 
 // A veto occupies the same document as the eventual pass so Firestore retries
@@ -170,9 +171,25 @@ func (s *Firestore) Pathsets(ctx context.Context, repo, key, cursor string, now 
 // Candidates scans by document ID without requiring receiver-derived hashes.
 // Expired records still advance the cursor until Firestore's TTL removes them.
 func (s *Firestore) Candidates(ctx context.Context, repo, key, cursor string, now time.Time) (CandidatePage, error) {
-	const pageSize = 16
-	// Cap reads, not results. A filtered page can be empty and still have a cursor.
-	query := s.key(repo, key).Collection("passes").OrderBy(firestore.DocumentID, firestore.Asc).Limit(pageSize + 1)
+	return s.candidates(ctx, repo, key, cursor, "", now)
+}
+
+func (s *Firestore) CandidatesEnvironment(ctx context.Context, repo, key, cursor, environment string, now time.Time) (CandidatePage, error) {
+	return s.candidates(ctx, repo, key, cursor, environment, now)
+}
+
+func (s *Firestore) candidates(ctx context.Context, repo, key, cursor, environment string, now time.Time) (CandidatePage, error) {
+	pageSize := 16
+	if environment != "" {
+		pageSize = 64
+	}
+	// A filtered page reads at most 64 documents. A full page conservatively
+	// returns a cursor even when the next page happens to be empty.
+	limit := pageSize + 1
+	if environment != "" {
+		limit = pageSize
+	}
+	query := s.key(repo, key).Collection("passes").OrderBy(firestore.DocumentID, firestore.Asc).Limit(limit)
 	if cursor != "" {
 		query = query.StartAfter(cursor)
 	}
@@ -183,6 +200,9 @@ func (s *Firestore) Candidates(ctx context.Context, repo, key, cursor string, no
 	for count := 0; ; count++ {
 		doc, err := it.Next()
 		if err == iterator.Done {
+			if environment != "" && count == pageSize {
+				page.NextCursor = &last
+			}
 			return page, nil
 		}
 		if err != nil {
@@ -216,6 +236,22 @@ func (s *Firestore) Candidates(ctx context.Context, repo, key, cursor string, no
 		candidate, err := candidateFromStored(last, item)
 		if err != nil {
 			return CandidatePage{}, err
+		}
+		if environment != "" {
+			for _, witness := range item.Environments {
+				if witness.ID == environment {
+					checkout := replayCheckoutForOrigin(witness.Origin, repo)
+					if checkout == nil {
+						return CandidatePage{}, ErrInvalid
+					}
+					candidate.Witness = &WitnessResponse{RunID: witness.Origin.RunID, RunAttempt: witness.Origin.RunAttempt, SHA: checkout.SHA, JobID: checkout.JobID}
+					break
+				}
+			}
+			if candidate.Witness == nil {
+				continue
+			}
+			candidate.Producers, candidate.Reuses = nil, nil
 		}
 		page.Candidates = append(page.Candidates, candidate)
 	}
@@ -474,6 +510,32 @@ func keepPathset(tx *firestore.Transaction, key *firestore.DocumentRef, pathset 
 	return tx.Set(ref, storedPathset{Pathset: pathset, ExpireAt: until})
 }
 
+// addEnvironment retains the first witness for an ID without extending its lifetime.
+func addEnvironment(item storedPass, id string, origin Origin, repo string) ([]EnvironmentWitness, bool, error) {
+	if len(item.Environments) > 16 {
+		return nil, false, ErrInvalid
+	}
+	seen := make(map[string]bool, len(item.Environments))
+	for _, prior := range item.Environments {
+		if !environmentPattern.MatchString(prior.ID) || seen[prior.ID] || replayCheckoutForOrigin(prior.Origin, repo) == nil {
+			return nil, false, ErrInvalid
+		}
+		seen[prior.ID] = true
+	}
+	if id == "" || item.Pass.ContestedBy != nil || replayCheckoutForOrigin(origin, repo) == nil || seen[id] {
+		return item.Environments, false, nil
+	}
+	next := make([]EnvironmentWitness, 0, 16)
+	next = append(next, EnvironmentWitness{ID: id, Origin: origin})
+	for _, prior := range item.Environments {
+		if len(next) == 16 {
+			break
+		}
+		next = append(next, prior)
+	}
+	return next, true, nil
+}
+
 func (s *Firestore) Publish(ctx context.Context, repo string, env Envelope, origin Origin, now time.Time) error {
 	var duration *int64
 	if env.DurationMS != nil {
@@ -518,6 +580,15 @@ func (s *Firestore) Publish(ctx context.Context, repo string, env Envelope, orig
 					if err != nil {
 						return err
 					}
+					if old.Pathset == env.Pathset.ID && old.Content == env.Content {
+						next, changed, err := addEnvironment(old, env.Environment, origin, repo)
+						if err != nil {
+							return err
+						}
+						if changed {
+							updates = append(updates, firestore.Update{Path: "environments", Value: next})
+						}
+					}
 					if attach {
 						if err := env.saveManifest(tx, passRef, old); err != nil {
 							return err
@@ -531,6 +602,11 @@ func (s *Firestore) Publish(ctx context.Context, repo string, env Envelope, orig
 			Pass:    Pass{Signature: env.Signature, ProofHash: env.ProofHash, Origin: origin, ContestedBy: contestedBy},
 			Pathset: env.Pathset.ID, Content: env.Content, DurationMS: duration, LogVerified: &env.logConfirmed,
 			ExpireAt: now.Add(idleWindow(env.idle)), RetainUntil: &ceiling, Manifest: env.manifest,
+		}
+		var err error
+		item.Environments, _, err = addEnvironment(item, env.Environment, origin, repo)
+		if err != nil {
+			return err
 		}
 		if contestedBy != nil {
 			item.ExpireAt = ceiling

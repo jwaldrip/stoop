@@ -232,7 +232,7 @@ func (s *Firestore) loadManifests(ctx context.Context, ref *firestore.DocumentRe
 // Use keeps ordinary retention independent of witness registration.
 func (s *Firestore) Use(ctx context.Context, repo string, u Usage, retain func(map[string]struct{}, time.Time) error) error {
 	var original storedPass
-	if u.reuse != nil {
+	if u.reuse != nil || u.witness != nil {
 		ref := s.key(repo, u.Key).Collection("passes").Doc(u.Signature)
 		var err error
 		original, err = readUsagePass(ref.Get(ctx))
@@ -242,6 +242,11 @@ func (s *Firestore) Use(ctx context.Context, repo string, u Usage, retain func(m
 	}
 	if err := s.useRetention(ctx, repo, u, retain); err != nil {
 		return err
+	}
+	if u.witness != nil {
+		if err := s.registerEnvironment(ctx, repo, u, original); err != nil {
+			return err
+		}
 	}
 	if u.reuse == nil || original.Pass.ProofHash != u.ProofHash ||
 		recordedCheckoutForOrigin(original.Pass.Origin, repo, u.reuse.Repository) == nil {
@@ -306,6 +311,30 @@ func (s *Firestore) useRetention(ctx context.Context, repo string, u Usage, reta
 			}
 		}
 		return tx.Update(ref, expiry)
+	})
+}
+
+func (s *Firestore) registerEnvironment(ctx context.Context, repo string, u Usage, original storedPass) error {
+	ref := s.key(repo, u.Key).Collection("passes").Doc(u.Signature)
+	return s.Client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		current, err := readUsagePass(tx.Get(ref))
+		if err != nil {
+			return err
+		}
+		if _, err := u.deadline(current, u.now()); err != nil {
+			return err
+		}
+		if current.Pass != original.Pass || current.Pathset != original.Pathset ||
+			current.Content != original.Content || current.Manifest != original.Manifest ||
+			(current.RetainUntil == nil) != (original.RetainUntil == nil) ||
+			(current.RetainUntil != nil && !current.RetainUntil.Equal(*original.RetainUntil)) {
+			return ErrNotFound
+		}
+		next, changed, err := addEnvironment(current, u.Environment, *u.witness, repo)
+		if err != nil || !changed {
+			return err
+		}
+		return tx.Update(ref, []firestore.Update{{Path: "environments", Value: next}})
 	})
 }
 

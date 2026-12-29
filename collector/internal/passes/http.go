@@ -17,12 +17,13 @@ import (
 )
 
 var (
-	keyPattern       = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,250}$`)
-	sealedKeyPattern = regexp.MustCompile(`^sk1-[0-9a-f]{64}$`)
-	hashPattern      = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	sigPattern       = regexp.MustCompile(`^s-[0-9a-f]{64}$`)
-	pathsetPattern   = regexp.MustCompile(`^ps-[0-9a-f]{64}$`)
-	contentPattern   = regexp.MustCompile(`^c-[0-9a-f]{64}$`)
+	keyPattern         = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,250}$`)
+	sealedKeyPattern   = regexp.MustCompile(`^sk1-[0-9a-f]{64}$`)
+	hashPattern        = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	sigPattern         = regexp.MustCompile(`^s-[0-9a-f]{64}$`)
+	pathsetPattern     = regexp.MustCompile(`^ps-[0-9a-f]{64}$`)
+	contentPattern     = regexp.MustCompile(`^c-[0-9a-f]{64}$`)
+	environmentPattern = regexp.MustCompile(`^je-[0-9a-f]{64}$`)
 )
 
 // Handler exposes only data belonging to the verified token's repository ID.
@@ -322,12 +323,13 @@ const (
 )
 
 type candidateQuery struct {
-	Key    string  `json:"key"`
-	Cursor *string `json:"cursor"`
+	Key         string  `json:"key"`
+	Cursor      *string `json:"cursor"`
+	Environment string  `json:"environment,omitempty"`
 }
 
 func (h *Handler) validQuery(q candidateQuery) bool {
-	return h.validKey(q.Key) && (q.Cursor == nil || sigPattern.MatchString(*q.Cursor))
+	return h.validKey(q.Key) && (q.Cursor == nil || sigPattern.MatchString(*q.Cursor)) && (q.Environment == "" || environmentPattern.MatchString(q.Environment))
 }
 
 func (h *Handler) decodeBatch(w http.ResponseWriter, r *http.Request) ([]candidateQuery, int) {
@@ -358,7 +360,17 @@ func (h *Handler) candidatePage(ctx context.Context, repo string, q candidateQue
 	if q.Cursor != nil {
 		cursor = *q.Cursor
 	}
-	page, err := h.Index.Candidates(ctx, repo, q.Key, cursor, now)
+	var page CandidatePage
+	var err error
+	if q.Environment == "" {
+		page, err = h.Index.Candidates(ctx, repo, q.Key, cursor, now)
+	} else if index, ok := h.Index.(interface {
+		CandidatesEnvironment(context.Context, string, string, string, string, time.Time) (CandidatePage, error)
+	}); ok {
+		page, err = index.CandidatesEnvironment(ctx, repo, q.Key, cursor, q.Environment, now)
+	} else {
+		return nil, ErrInvalid
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -444,6 +456,7 @@ type candidateResponse struct {
 	PRCheckout       *candidateCheckout          `json:"pr_checkout,omitempty"`
 	RecordedCheckout *candidateCheckout          `json:"recorded_checkout,omitempty"`
 	Reuses           []candidateReuseResponse    `json:"reuses,omitempty"`
+	Witness          *WitnessResponse            `json:"witness,omitempty"`
 }
 
 type candidatePageResponse struct {
@@ -484,7 +497,7 @@ func replayCheckoutForOrigin(origin Origin, tenant string) *candidateCheckout {
 	if origin.Provider != ciauth.GitHub || origin.Issuer != "https://token.actions.githubusercontent.com" ||
 		origin.RepositoryID != tenant || !positiveIDPattern.MatchString(origin.RunID) ||
 		origin.RunAttempt <= 0 || !positiveIDPattern.MatchString(origin.JobID) ||
-		!prSHAPattern.MatchString(origin.SHA) {
+		strings.EqualFold(origin.Actor, "dependabot[bot]") || !prSHAPattern.MatchString(origin.SHA) {
 		return nil
 	}
 	if _, err := strconv.ParseUint(origin.RunID, 10, 64); err != nil {
@@ -536,7 +549,7 @@ func sealedCandidatePage(page CandidatePage, tenant string) candidatePageRespons
 	for _, candidate := range page.Candidates {
 		row := candidateResponse{
 			Pass: candidate.Pass, Pathset: candidate.Pathset, Content: candidate.Content,
-			PRCheckout: checkoutForOrigin(candidate.Origin, tenant),
+			PRCheckout: checkoutForOrigin(candidate.Origin, tenant), Witness: candidate.Witness,
 		}
 		for _, producer := range candidate.Producers {
 			row.Producers = append(row.Producers, candidateProducerResponse{
@@ -752,11 +765,14 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		if !decode(w, r, &req) {
 			return
 		}
-		if !h.validKey(req.Key) || !sigPattern.MatchString(req.Signature) || !hashPattern.MatchString(req.ProofHash) {
+		if !h.validKey(req.Key) || !sigPattern.MatchString(req.Signature) || !hashPattern.MatchString(req.ProofHash) || (req.Environment != "" && !environmentPattern.MatchString(req.Environment)) {
 			bad(w)
 			return
 		}
 		req.idle, req.now = idleWindow(h.Idle), h.now
+		if req.Replay && req.Environment != "" && replayCheckoutForOrigin(origin, repo) != nil {
+			req.witness = &origin
+		}
 		if h.Sealed && req.Replay && replayCheckoutForOrigin(origin, repo) != nil {
 			req.reuse = &origin
 		}
@@ -794,7 +810,7 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 				return
 			}
 		}
-		if !h.validKey(env.Key) || !sigPattern.MatchString(env.Signature) || !validPathset(env.Pathset) || !contentPattern.MatchString(env.Content) || !hashPattern.MatchString(env.ProofHash) || env.Created > uint64(now.Unix()+600) || env.Created < uint64(now.Unix()-600) || (env.DurationMS != nil && *env.DurationMS > 1<<63-1) {
+		if !h.validKey(env.Key) || !sigPattern.MatchString(env.Signature) || !validPathset(env.Pathset) || !contentPattern.MatchString(env.Content) || !hashPattern.MatchString(env.ProofHash) || (env.Environment != "" && !environmentPattern.MatchString(env.Environment)) || env.Created > uint64(now.Unix()+600) || env.Created < uint64(now.Unix()-600) || (env.DurationMS != nil && *env.DurationMS > 1<<63-1) {
 			bad(w)
 			return
 		}

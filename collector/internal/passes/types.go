@@ -60,6 +60,7 @@ type Envelope struct {
 	Created       uint64  `json:"created"`
 	DurationMS    *uint64 `json:"duration_ms"`
 	RepairLogless bool    `json:"repair_logless,omitempty"`
+	Environment   string  `json:"environment,omitempty"`
 	logConfirmed  bool
 	sealed        bool
 	idle          time.Duration
@@ -68,13 +69,15 @@ type Envelope struct {
 	blobs         []byte
 }
 type Usage struct {
-	Key       string `json:"key"`
-	Signature string `json:"signature"`
-	ProofHash string `json:"proof_hash"`
-	Replay    bool   `json:"replay,omitempty"`
-	idle      time.Duration
-	now       func() time.Time
-	reuse     *Origin
+	Key         string `json:"key"`
+	Signature   string `json:"signature"`
+	ProofHash   string `json:"proof_hash"`
+	Replay      bool   `json:"replay,omitempty"`
+	Environment string `json:"environment,omitempty"`
+	witness     *Origin
+	idle        time.Duration
+	now         func() time.Time
+	reuse       *Origin
 }
 type Pass struct {
 	Signature   string  `json:"signature" firestore:"signature"`
@@ -94,12 +97,25 @@ type Reuse struct {
 	ProofHash string `firestore:"proof_hash"`
 }
 
+type EnvironmentWitness struct {
+	ID     string `firestore:"id"`
+	Origin Origin `firestore:"origin"`
+}
+
+type WitnessResponse struct {
+	RunID      string `json:"run_id"`
+	RunAttempt int64  `json:"run_attempt"`
+	SHA        string `json:"sha"`
+	JobID      string `json:"job_id"`
+}
+
 type Candidate struct {
 	Pass
-	Pathset   Pathset    `json:"pathset"`
-	Content   string     `json:"content"`
-	Producers []Producer `json:"producers,omitempty"`
-	Reuses    []Reuse    `json:"-"`
+	Pathset   Pathset          `json:"pathset"`
+	Content   string           `json:"content"`
+	Producers []Producer       `json:"producers,omitempty"`
+	Reuses    []Reuse          `json:"-"`
+	Witness   *WitnessResponse `json:"witness,omitempty"`
 }
 
 type CandidatePage struct {
