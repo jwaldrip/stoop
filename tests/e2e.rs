@@ -109,8 +109,9 @@ fn an_unignored_untracked_file_counts_and_ignored_or_outside_files_do_not() {
     skips("unchanged with the new file");
     w.write("new.txt", "edited by an agent");
     ran("an edit to the untracked file");
-    // No earlier pass saw this content of in.txt without new.txt.
-    w.write("in.txt", "two");
+    // No earlier pass saw this content of in.txt without new.txt. The size
+    // changes too: a same-second rewrite of the same size is not recorded.
+    w.write("in.txt", "a tracked edit");
     ran("a tracked edit");
     fs::remove_file(w.root.join("new.txt")).unwrap();
     ran("deleting the untracked file");

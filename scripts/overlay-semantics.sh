@@ -93,10 +93,11 @@ case_s1() {
   mkdir -p "$W/z/b" && printf 'other\n' >"$W/z/b/c" || return 1
   run_step s1-other-ancestor skip "$cmd" || return 1
   mkdir -p "$W/a/b" && printf 'found\n' >"$W/a/b/c" || return 1
-  run_step s1-untracked skip "$cmd" || return 1
-  git -C "$W" add -- a/b/c || return 1
+  # Git lists an untracked file it does not ignore, so it counts before `git add`.
   run_step s1-created recorded "$cmd" || return 1
   grep -qxF LOOKUP=present "$T/s1-created.stdout" || return 1
+  git -C "$W" add -- a/b/c || return 1
+  run_step s1-added skip "$cmd" || return 1
   rm "$W/a/b/c" || return 1
   run_step s1-deleted recorded "$cmd" || return 1
   grep -qxF LOOKUP=absent "$T/s1-deleted.stdout" || return 1
@@ -177,7 +178,8 @@ case_s5() {
   run_step s5-added recorded "$cmd" || return 1
   grep -qxF beta "$T/s5-added.stdout" || return 1
   printf 'untracked\n' >"$W/files/gamma" || return 1
-  run_step s5-untracked skip "$cmd" || return 1
+  run_step s5-untracked recorded "$cmd" || return 1
+  grep -qxF gamma "$T/s5-untracked.stdout" || return 1
   # Use a fresh store: a proof from before beta existed could otherwise match again.
   prepare s5-remove || return 1
   mkdir -p "$W/files" || return 1
@@ -247,14 +249,15 @@ case_s7() {
 
 case_t7_file() {
   prepare t7-file || return 1
+  printf 'data\n' >>"$W/.git/info/exclude" || return 1
   printf 'first\n' >"$W/data" || return 1
   local cmd='cat data; echo COMMAND_EXECUTED'
   run_step t7-file-first recorded "$cmd" || return 1
   jq -e '[.proofs[0].inputs[] | select(.path == "data" and .id == "a")] | length == 1' \
-    "$STORE/proofs/semantics.json" >/dev/null || { echo 'untracked file prefix was not recorded as absent'; return 1; }
+    "$STORE/proofs/semantics.json" >/dev/null || { echo 'ignored file prefix was not recorded as absent'; return 1; }
   printf 'untracked edit\n' >"$W/data" || return 1
   run_step t7-file-untracked skip "$cmd" || return 1
-  git -C "$W" add -- data || return 1
+  git -C "$W" add -f -- data || return 1
   run_step t7-file-added recorded "$cmd" || return 1
   grep -qxF 'untracked edit' "$T/t7-file-added.stdout" || return 1
   printf 'tracked edit\n' >"$W/data" || return 1
@@ -264,6 +267,7 @@ case_t7_file() {
 
 case_t7_dir() {
   prepare t7-dir || return 1
+  printf 'generated/\n' >>"$W/.git/info/exclude" || return 1
   mkdir -p "$W/generated/deep" || return 1
   printf 'first\n' >"$W/generated/deep/input" || return 1
   printf 'other\n' >"$W/generated/deep/other" || return 1
@@ -271,10 +275,10 @@ case_t7_dir() {
   run_step t7-dir-first recorded "$cmd" || return 1
   jq -e '[.proofs[0].inputs[] | select(.path == "generated" or (.path | startswith("generated/")))]
     | length == 1 and .[0].path == "generated" and .[0].id == "a"' \
-    "$STORE/proofs/semantics.json" >/dev/null || { echo 'top-most untracked directory was not the only prefix input'; return 1; }
+    "$STORE/proofs/semantics.json" >/dev/null || { echo 'top-most ignored directory was not the only prefix input'; return 1; }
   printf 'untracked edit\n' >"$W/generated/deep/input" || return 1
   run_step t7-dir-untracked skip "$cmd" || return 1
-  git -C "$W" add -- generated/deep/other || return 1
+  git -C "$W" add -f -- generated/deep/other || return 1
   run_step t7-dir-added recorded "$cmd" || return 1
 }
 
@@ -297,6 +301,7 @@ case_t8_control() {
 
 case_t8() {
   prepare t8 || return 1
+  printf 'counter\n' >>"$W/.git/info/exclude" || return 1
   printf '0\n' >"$W/counter" || return 1
   local cmd='n=$(cat counter); printf "%s\n" "$((n + 1))" > counter; echo COMMAND_EXECUTED'
   run_step t8-first recorded "$cmd" || return 1

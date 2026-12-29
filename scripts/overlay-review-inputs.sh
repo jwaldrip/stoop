@@ -426,9 +426,10 @@ git_checkout() {
   git -C "$T/$1/work" add -- sub/a
 }
 
-# Owner item 1 defect: an untracked file added to a listed directory must not rerun the step.
-case_item1_untracked_add_skips() {
-  local n=item1-untracked-add-skips
+# An untracked file Git does not ignore is one an agent can change, so adding it to a
+# listed directory reruns the step.
+case_item1_untracked_add_executes() {
+  local n=item1-untracked-add-executes
   new_case "$n"
   reset_env "$n"
   git_checkout "$n"
@@ -437,7 +438,7 @@ case_item1_untracked_add_skips() {
   recorded "$n" 1
   printf 'x\n' > "$T/$n/work/sub/extra"
   run_once "$n" 2 "$cmd"
-  skipped "$n" 2 "an untracked file in a listed directory reran the step"
+  executed "$n" 2
   end_case "$n"
 }
 
@@ -455,19 +456,20 @@ case_item1_unchanged_skips() {
   end_case "$n"
 }
 
-# Owner item 1 defect: git add of a name makes the next run execute, after an untracked add skipped.
+# An ignored file is not a name Git lists, until it is added.
 case_item1_git_add_executes() {
   local n=item1-git-add-executes
   new_case "$n"
   reset_env "$n"
   git_checkout "$n"
+  printf 'sub/extra\n' >> "$T/$n/work/.git/info/exclude"
   local cmd='ls -f sub > result'
   run_once "$n" 1 "$cmd"
   recorded "$n" 1
   printf 'x\n' > "$T/$n/work/sub/extra"
   run_once "$n" 2 "$cmd"
-  skipped "$n" 2 "an untracked file in a listed directory reran the step"
-  git -C "$T/$n/work" add -- sub/extra
+  skipped "$n" 2 "an ignored file in a listed directory reran the step"
+  git -C "$T/$n/work" add -f -- sub/extra
   run_once "$n" 3 "$cmd"
   executed "$n" 3
   end_case "$n"
@@ -540,7 +542,7 @@ case_e5_control_path_dump
 case_item8_readlink_records_only_the_link
 case_item8_following_a_link_records_its_target
 case_item8_no_op_records_no_checkout_input
-case_item1_untracked_add_skips
+case_item1_untracked_add_executes
 case_item1_unchanged_skips
 case_item1_git_add_executes
 case_item1_remove_tracked_executes

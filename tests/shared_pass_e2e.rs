@@ -1019,11 +1019,12 @@ fn a_missing_or_replaced_level_above_a_protected_name_directory_is_never_reused(
             stderr(&hit)
         );
 
-        // The first mismatch wins. A recorded directory changes to a link. If the parent was
-        // not observed or only held as absent from Git, the protected leaf refuses that link.
+        // The first mismatch wins. A recorded directory changes to a link. A parent held as
+        // absent now differs, because Git lists the link. If the parent was not observed, the
+        // protected leaf refuses that link.
         let parent_link_reason = match inputs.iter().find(|input| input["path"] == "nest") {
             Some(parent) if parent["id"] == "d" => CHANGED,
-            Some(parent) if parent["id"] == "a" && git => UNVERIFIED,
+            Some(parent) if parent["id"] == "a" && git => CHANGED,
             None => UNVERIFIED,
             Some(parent) => panic!("unexpected parent observation: {parent}"),
         };
