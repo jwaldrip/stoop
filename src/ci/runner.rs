@@ -227,8 +227,10 @@ pub(super) fn reads_runner_only(
         .map(String::as_str)
         .chain(RUNNER_ONLY.iter().copied())
         .filter(|name| {
-            !EMULATED.contains(name)
-                && !HOST_ENV.contains(name)
+            // The recorder supplies its own value for these, so one that setup
+            // overwrites is one it did not reproduce.
+            (!HOST_ENV.contains(name) || environment.written.contains(*name))
+                && !EMULATED.contains(name)
                 && !SHELL_OWN.contains(name)
                 && !name.starts_with("STOOP_")
                 && !name.starts_with("INPUT_")
@@ -324,6 +326,10 @@ fn surely_runs(condition: &Value, leg: &Value) -> bool {
                 .and_then(|s| s.strip_suffix("}}"))
                 .unwrap_or(text)
                 .trim();
+            // Negating one comparison of a joined condition says nothing about the whole.
+            if expr.contains("&&") || expr.contains("||") {
+                return false;
+            }
             // GitHub never finds an object or a list equal to a string.
             if let Some((left, right)) = expr.split_once(" != ") {
                 let compound = left
@@ -331,7 +337,12 @@ fn surely_runs(condition: &Value, leg: &Value) -> bool {
                     .strip_prefix("matrix.")
                     .and_then(|path| path.split('.').try_fold(leg, |value, key| value.get(key)))
                     .is_some_and(|value| value.is_object() || value.is_array());
-                if compound && right.trim().starts_with('\'') && right.trim().ends_with('\'') {
+                let literal = right
+                    .trim()
+                    .strip_prefix('\'')
+                    .and_then(|right| right.strip_suffix('\''))
+                    .is_some_and(|inner| !inner.replace("''", "").contains('\''));
+                if compound && literal {
                     return true;
                 }
             }
@@ -359,8 +370,9 @@ fn input<'a>(step: &'a Value, name: &str) -> Option<&'a Value> {
         .map(|(_, value)| value)
 }
 
-/// `run:<hash>` of a step's script, environment and shell as this leg renders them.
-fn script_pin(step: &Value, script: &str, leg: &Leg) -> Option<String> {
+/// `run:<hash>` of a step's script, environment, shell and directory as this leg
+/// renders them.
+fn script_pin(job: &Value, step: &Value, script: &str, leg: &Leg) -> Option<String> {
     let env: Vec<(&String, Option<String>)> = step["env"]
         .as_object()
         .into_iter()
@@ -370,7 +382,14 @@ fn script_pin(step: &Value, script: &str, leg: &Leg) -> Option<String> {
     if env.iter().any(|(_, value)| value.is_none()) {
         return None;
     }
-    let bytes = serde_json::to_vec(&json!([script, env, step["shell"]])).ok()?;
+    let bytes = serde_json::to_vec(&json!([
+        script,
+        env,
+        step["shell"],
+        step["working-directory"],
+        job["defaults"]["run"],
+    ]))
+    .ok()?;
     Some(format!("run:{}", blake3::hash(&bytes).to_hex()))
 }
 
@@ -424,7 +443,7 @@ pub(super) fn installs(
             if !script.contains(version) {
                 continue;
             }
-            match script_pin(step, &script, leg) {
+            match script_pin(job, step, &script, leg) {
                 Some(pin) if pin == tool.pin => installed = certain,
                 Some(pin) => scripts.push(pin),
                 None => {}
@@ -561,7 +580,7 @@ mod tests {
 
         let script = "curl -o node-v22.24.0.tar.gz https://nodejs.invalid";
         let run = json!({"run": script});
-        let pin = script_pin(&run, script, &leg).unwrap();
+        let pin = script_pin(&job(json!([])), &run, script, &leg).unwrap();
         assert!(installs(json!([run]), &pin).is_ok());
         let comment = json!({"run": "echo 'was 22.24.0'; install node 20"});
         assert!(installs(json!([comment]), &pin).is_err());
@@ -573,6 +592,16 @@ mod tests {
             &matrix
         ));
         assert!(!surely_runs(&json!("matrix.leg.other != 'none'"), &matrix));
+        // One true comparison says nothing about a joined condition.
+        for joined in [
+            "matrix.leg.install != 'none' && matrix.leg.other == 'required'",
+            "matrix.leg.other == 'none' && matrix.leg.other == 'required'",
+        ] {
+            assert!(!surely_runs(&json!(joined), &matrix), "{joined}");
+        }
+        // The same script in another folder is another install.
+        let moved = json!({"run": script, "working-directory": "tools"});
+        assert!(installs(json!([moved]), &pin).is_err());
     }
 
     fn leg() -> Leg {

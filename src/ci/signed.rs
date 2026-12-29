@@ -229,6 +229,12 @@ impl Admission<'_> {
             if statement.tools.get(name) != Some(&tool.expect) {
                 return Err(format!("it used another {name} version"));
             }
+            // A pinned script's hash covers its job's defaults, not the workflow's.
+            if tool.pin.starts_with("run:") && !self.workflow.root["defaults"]["run"].is_null() {
+                return Err(format!(
+                    "workflow run defaults decide where {name} is installed"
+                ));
+            }
             runner::installs(&self.workflow.root["jobs"][job], leg, i, name, tool)?;
         }
         Ok(())
@@ -406,6 +412,10 @@ impl Offers {
                     unreadable.push((id.to_owned(), key.to_owned(), seconds));
                 }
             }
+        }
+        // The last record may be the one that ran out of time.
+        if Instant::now() >= deadline {
+            return Err("planning time exhausted".into());
         }
         for found in records.values_mut() {
             found.sort_by_key(|record| std::cmp::Reverse(record.statement.finished_ns));

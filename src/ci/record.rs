@@ -170,6 +170,17 @@ fn prepare(commands: &[Vec<String>], repo: &Path, scratch: &Path) -> Result<(), 
     Ok(())
 }
 
+fn has_links(dir: &Path) -> std::io::Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() || kind.is_dir() && has_links(&entry.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Code from the branch ran in the clone and could have changed its Git
 /// settings, which Git commands of this unconfined process would obey. Keep the
 /// objects and rebuild the rest, and drop repositories planted above `directory`.
@@ -180,15 +191,27 @@ fn reseal(repo: &Path, sha: &str, origin: &str, directory: &str) -> Result<(), S
         Err(_) => Ok(()),
     };
     let mut nested = PathBuf::new();
+    const REPLACED: &str = "the clone's .git folder was replaced";
     for part in Path::new(directory).components() {
         if let std::path::Component::Normal(part) = part {
             nested.push(part);
+            // Removing through a link would delete another repository's files.
+            if fs::symlink_metadata(repo.join(&nested)).is_ok_and(|found| found.is_symlink()) {
+                return Err("the command's folder is a link".into());
+            }
             remove(&repo.join(&nested).join(".git")).map_err(|e| e.to_string())?;
         }
     }
     let git_dir = repo.join(".git");
     if !fs::symlink_metadata(&git_dir).is_ok_and(|found| found.is_dir()) {
-        return Err("the clone's .git folder was replaced".into());
+        return Err(REPLACED.into());
+    }
+    // The objects are kept, so nothing under them may lead elsewhere.
+    let objects = git_dir.join("objects");
+    if fs::symlink_metadata(&objects).is_ok_and(|found| found.is_dir())
+        && has_links(&objects).map_err(|e| e.to_string())?
+    {
+        return Err(REPLACED.into());
     }
     for entry in fs::read_dir(&git_dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
@@ -758,5 +781,21 @@ mod tests {
             assert_eq!(super::repository_of(url).unwrap(), "owner/repo", "{url}");
         }
         assert!(super::repository_of("repo").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resealing_never_deletes_through_a_link() {
+        use std::{fs, os::unix::fs::symlink};
+        let dir = crate::sys::CheckScratch::new().unwrap();
+        let (repo, other) = (dir.0.join("repo"), dir.0.join("other"));
+        fs::create_dir_all(repo.join(".git/objects")).unwrap();
+        fs::create_dir_all(other.join(".git")).unwrap();
+        fs::write(other.join("alternates"), "kept\n").unwrap();
+        symlink(&other, repo.join(".git/objects/info")).unwrap();
+        assert!(super::reseal(&repo, "HEAD", "origin", "").is_err());
+        symlink(&other, repo.join("sub")).unwrap();
+        assert!(super::reseal(&repo, "HEAD", "origin", "sub").is_err());
+        assert!(other.join("alternates").is_file() && other.join(".git").is_dir());
     }
 }
