@@ -106375,17 +106375,12 @@ var WRITER_EVENTS = /* @__PURE__ */ new Set([
   "deployment",
   "deployment_status"
 ]);
-var COLLABORATORS = /* @__PURE__ */ new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 function ownRun(env, payload) {
   const id = env.GITHUB_REPOSITORY_ID;
   if (!/^[1-9]\d*$/.test(id ?? "")) return false;
   const event = env.GITHUB_EVENT_NAME ?? "";
   if (WRITER_EVENTS.has(event)) return true;
-  if (/^pull_request(?:_target|_review|_review_comment)?$/.test(event)) {
-    return String(payload?.pull_request?.head?.repo?.id ?? "") === id;
-  }
-  if (event === "workflow_run") return String(payload?.workflow_run?.head_repository?.id ?? "") === id;
-  return event === "issue_comment" && COLLABORATORS.has(payload?.comment?.author_association);
+  return /^pull_request(?:_review|_review_comment)?$/.test(event) && String(payload?.pull_request?.head?.repo?.id ?? "") === id;
 }
 
 // src/lib/store.js
@@ -115286,7 +115281,7 @@ async function setup(options) {
     trusted = false;
   }
   const role = resolveRole(env);
-  if (trusted) role.role = "record";
+  if (trusted) Object.assign(role, { role: "record", full: env.GITHUB_EVENT_NAME === "schedule" });
   const common = {
     mode: resolved.mode,
     ...role,

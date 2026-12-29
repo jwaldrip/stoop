@@ -105,16 +105,14 @@ test('every run of the repository shares; runs carrying outside code do not', ()
   for (const event of ['push', 'merge_group', 'workflow_dispatch', 'schedule', 'release', 'repository_dispatch']) {
     assert.equal(allowed(event), true, event);
   }
-  for (const event of ['pull_request', 'pull_request_target', 'pull_request_review']) {
+  for (const event of ['pull_request', 'pull_request_review', 'pull_request_review_comment']) {
     assert.equal(allowed(event, {pull_request: {head: {repo: ours}}}), true, event);
     assert.equal(allowed(event, {pull_request: {head: {repo: fork}}}), false, event);
     assert.equal(allowed(event), false, event);
   }
-  assert.equal(allowed('workflow_run', {workflow_run: {head_repository: ours}}), true);
-  assert.equal(allowed('workflow_run', {workflow_run: {head_repository: fork}}), false);
-  assert.equal(allowed('issue_comment', {comment: {author_association: 'MEMBER'}}), true);
-  assert.equal(allowed('issue_comment', {comment: {author_association: 'NONE'}}), false);
-  assert.equal(allowed('issues'), false);
+  for (const event of ['pull_request_target', 'issue_comment', 'workflow_run', 'issues']) {
+    assert.equal(allowed(event, {pull_request: {head: {repo: ours}}, workflow_run: {head_repository: ours}}), false, event);
+  }
   assert.equal(ownRun({GITHUB_EVENT_NAME: 'push'}, {}), false);
 });
 

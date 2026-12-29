@@ -494,8 +494,8 @@ func checkoutForOrigin(origin Origin, tenant string) *candidateCheckout {
 }
 
 // replayCheckoutForOrigin admits any authenticated GitHub job of this
-// repository. The event, branch, actor and workflow that ran the job do not
-// matter: a pass is matched on its command, inputs and environment.
+// repository. The event, branch and actor that ran the job do not matter: a
+// pass is matched on its command, inputs and environment.
 func replayCheckoutForOrigin(origin Origin, tenant string) *candidateCheckout {
 	if origin.Provider != ciauth.GitHub || origin.Issuer != "https://token.actions.githubusercontent.com" ||
 		origin.RepositoryID != tenant || !positiveIDPattern.MatchString(origin.RunID) ||
@@ -515,6 +515,13 @@ func replayCheckoutForOrigin(origin Origin, tenant string) *candidateCheckout {
 	if !ok || ref != origin.Ref || !prWorkflowPattern.MatchString(workflow) ||
 		!hasPath || origin.Repository == "" || !strings.EqualFold(repository, origin.Repository) {
 		return nil
+	}
+	// A reusable workflow from another repository runs that repository's steps.
+	if origin.JobWorkflowRef != "" {
+		called, _, inWorkflows := strings.Cut(origin.JobWorkflowRef, "/.github/workflows/")
+		if !inWorkflows || !strings.EqualFold(called, repository) {
+			return nil
+		}
 	}
 	return &candidateCheckout{SHA: origin.SHA, JobID: origin.JobID}
 }

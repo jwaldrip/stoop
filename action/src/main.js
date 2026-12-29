@@ -432,7 +432,7 @@ export async function setup(options) {
     trusted = false;
   }
   const role = resolveRole(env);
-  if (trusted) role.role = 'record';
+  if (trusted) Object.assign(role, {role: 'record', full: env.GITHUB_EVENT_NAME === 'schedule'});
   const common = {mode: resolved.mode, ...role, base, binDir, store, storeState: 'none', fingerprint: '',
     managed, managedStarted: false, matrix, identityEnv, postOutputsStore: env.STOOP_OUTPUTS_STORE || '',
     lookupTimeout: /^\d+$/.test(lookupTimeout) && Number(lookupTimeout) >= 1 && Number(lookupTimeout) <= 300 ? lookupTimeout : '300'};
