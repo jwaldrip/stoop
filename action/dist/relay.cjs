@@ -105605,6 +105605,22 @@ function runBinary(file, args, options) {
 var import_node_crypto4 = require("node:crypto");
 var import_promises2 = require("node:fs/promises");
 var import_node_path = __toESM(require("node:path"), 1);
+
+// src/lib/own-run.js
+var WRITER_EVENTS = /* @__PURE__ */ new Set([
+  "push",
+  "merge_group",
+  "workflow_dispatch",
+  "repository_dispatch",
+  "schedule",
+  "release",
+  "create",
+  "delete",
+  "deployment",
+  "deployment_status"
+]);
+
+// src/lib/relay-artifacts.js
 var PASS_PREFIX = "stoop-pass-v1-";
 var PAYLOAD_ENTRIES = /* @__PURE__ */ new Set(["proofs", "bundles", "attest-v1.json"]);
 var RELAY_LIMITS = {
@@ -105632,6 +105648,7 @@ var RELAY_LIMITS = {
 };
 var BUNDLE_CONTENT = /^[0-9a-f]{64}$/;
 var PROOF_DIGEST = /^p-[0-9a-f]{32}$/;
+var AUTHORIZED_PEER_EVENTS = /* @__PURE__ */ new Set([...WRITER_EVENTS, "pull_request"]);
 function keyHash(key) {
   return (0, import_node_crypto4.createHash)("sha256").update(key, "utf8").digest("hex");
 }

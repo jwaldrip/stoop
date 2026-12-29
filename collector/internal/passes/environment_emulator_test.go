@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/jwaldrip/stoop/collector/internal/ciauth"
 )
 
 func TestEnvironmentWitnessFirestore(t *testing.T) {
@@ -23,7 +25,7 @@ func TestEnvironmentWitnessFirestore(t *testing.T) {
 		change func(*Origin)
 		want   bool
 	}{
-		{"pull request", func(o *Origin) { *o = replayOrigin() }, false},
+		{"pull request", func(o *Origin) { *o = replayOrigin() }, true},
 		{"push", func(o *Origin) {
 			o.Event = "push"
 			o.Ref = "refs/heads/main"
@@ -34,9 +36,10 @@ func TestEnvironmentWitnessFirestore(t *testing.T) {
 			o.Ref = "refs/heads/queue"
 			o.ConfigRef = "private-owner/private-repo/.github/workflows/private.yml@" + o.Ref
 		}, true},
-		{"dependabot", func(o *Origin) { o.Actor = "dependabot[bot]" }, false},
-		{"dispatch", func(o *Origin) { o.Event = "workflow_dispatch" }, false},
-		{"schedule", func(o *Origin) { o.Event = "schedule" }, false},
+		{"dependabot", func(o *Origin) { o.Actor = "dependabot[bot]" }, true},
+		{"dispatch", func(o *Origin) { o.Event = "workflow_dispatch" }, true},
+		{"schedule", func(o *Origin) { o.Event = "schedule" }, true},
+		{"gitlab", func(o *Origin) { o.Provider = ciauth.GitLab }, false},
 	} {
 		o := origin
 		tc.change(&o)

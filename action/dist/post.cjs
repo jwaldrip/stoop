@@ -106102,6 +106102,22 @@ var import_node_path3 = __toESM(require("node:path"), 1);
 var import_node_crypto5 = require("node:crypto");
 var import_promises2 = require("node:fs/promises");
 var import_node_path = __toESM(require("node:path"), 1);
+
+// src/lib/own-run.js
+var WRITER_EVENTS = /* @__PURE__ */ new Set([
+  "push",
+  "merge_group",
+  "workflow_dispatch",
+  "repository_dispatch",
+  "schedule",
+  "release",
+  "create",
+  "delete",
+  "deployment",
+  "deployment_status"
+]);
+
+// src/lib/relay-artifacts.js
 var RELAY_LIMITS = {
   /** Proofs and bundles together, before the zip. */
   payloadBytes: 8 * 1024 * 1024,
@@ -106125,6 +106141,7 @@ var RELAY_LIMITS = {
   /** Requests the job token must have left for the lookup to download anything. Every job of a repository spends the same hourly quota. */
   minRateRemaining: 200
 };
+var AUTHORIZED_PEER_EVENTS = /* @__PURE__ */ new Set([...WRITER_EVENTS, "pull_request"]);
 function retentionDays(...values) {
   for (const value of values) {
     const text = String(value ?? "").trim();
