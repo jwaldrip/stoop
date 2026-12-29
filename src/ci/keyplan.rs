@@ -2,6 +2,7 @@
 use super::*;
 use crate::ci::environment::{self, PlanArgs, TreeEntry};
 use crate::pass::{Candidate, CandidateQuery, Client as PassClient};
+use std::cell::Cell;
 
 struct KeySource {
     client: PassClient,
@@ -14,6 +15,10 @@ struct KeySource {
     current: String,
     scope: String,
     root: PathBuf,
+    index_requests: Cell<u64>,
+    index_pages: Cell<u64>,
+    rechecks: Cell<u64>,
+    blob_gets: Cell<u64>,
 }
 
 impl KeySource {
@@ -22,6 +27,7 @@ impl KeySource {
             self.order.iter().map(|key| (key.clone(), None)).collect();
         let mut queue: std::collections::VecDeque<String> = self.order.iter().cloned().collect();
         let mut pages: BTreeMap<String, usize> = BTreeMap::new();
+        let mut retries: BTreeMap<String, u8> = BTreeMap::new();
         while !queue.is_empty() && Instant::now() < self.discovery_deadline {
             let mut queries = Vec::new();
             while queries.len() < crate::pass::MAX_BATCH_KEYS {
@@ -32,12 +38,28 @@ impl KeySource {
                     key,
                 });
             }
+            let started = Instant::now();
+            self.index_requests.set(self.index_requests.get() + 1);
             let results = match self
                 .client
                 .batch_candidates(&queries, Some(self.discovery_deadline))
             {
                 Ok(results) => results,
                 Err(error) => {
+                    let throttled = matches!(&error, crate::pass::BatchError::Call(e)
+                        if matches!(e.code.as_str(), "rate_limited" | "admission_limited"));
+                    let retry = throttled
+                        && queries
+                            .iter()
+                            .all(|q| retries.get(&q.key).copied().unwrap_or(0) < 3)
+                        && crate::pass::pause_for_batch_retry(started, self.discovery_deadline);
+                    if retry {
+                        for query in queries {
+                            *retries.entry(query.key.clone()).or_default() += 1;
+                            queue.push_back(query.key);
+                        }
+                        continue;
+                    }
                     let reason = match error {
                         crate::pass::BatchError::Unsupported(reason) => match reason {
                             crate::pass::Unsupported::LegacyEof
@@ -46,7 +68,12 @@ impl KeySource {
                                 "stored pass service does not support environment lookup"
                             }
                         },
-                        crate::pass::BatchError::Call(error) if error.code == "rate_limited" => {
+                        crate::pass::BatchError::Call(error)
+                            if matches!(
+                                error.code.as_str(),
+                                "rate_limited" | "admission_limited"
+                            ) =>
+                        {
                             "stored pass service rate limited"
                         }
                         crate::pass::BatchError::Call(_) => "stored pass service unavailable",
@@ -69,6 +96,7 @@ impl KeySource {
                     cursors.remove(&key);
                     continue;
                 };
+                self.index_pages.set(self.index_pages.get() + 1);
                 let rows = self
                     .candidates
                     .entry(key.clone())
@@ -98,6 +126,7 @@ impl KeySource {
     }
 
     fn blob(&self, hash: &str) -> Option<Vec<u8>> {
+        self.blob_gets.set(self.blob_gets.get() + 1);
         let mut bytes = Vec::new();
         self.client
             .get_blob(hash, &mut bytes, Some(self.proof_deadline))
@@ -262,44 +291,59 @@ impl KeySource {
             )
         });
         let mut seen = BTreeSet::new();
-        for row in rows {
-            if !seen.insert(&row.pathset.id) {
-                continue;
-            }
-            if seen.len() > 8 {
-                break;
-            }
-            let Some(paths) = self.blob(&row.pathset.blob_hash).and_then(|bytes| {
-                serde_json::from_slice::<Vec<crate::pass::PathEntry>>(&bytes).ok()
-            }) else {
-                continue;
-            };
-            if proof::pathset_id(&paths) != row.pathset.id {
-                continue;
-            }
-            if i == 0 {
-                if let Ok(ignore) = crate::ignore::catalog_ignore(&self.root, &leg.ignores[i], &[])
-                {
-                    let mut observations = crate::input::Observations::new();
-                    if proof::pathset_view(&self.root, &paths, &ignore, &mut observations, &|| {
-                        Instant::now() >= self.proof_deadline
-                    })
-                    .is_some_and(|view| view.admit(&row.content) == proof::Admit::Never)
-                    {
-                        continue;
+        let mut views: BTreeMap<String, Option<proof::PathsetView>> = BTreeMap::new();
+        let ignore = crate::ignore::catalog_ignore(&self.root, &leg.ignores[i], &[]).ok();
+        let mut observations = crate::input::Observations::new();
+        let rounds = if i == 0 { 1 } else { 2 };
+        'choices: for round in 0..rounds {
+            for row in rows.iter().copied() {
+                let view = views.entry(row.pathset.id.clone()).or_insert_with(|| {
+                    let bytes = self.blob(&row.pathset.blob_hash)?;
+                    let paths =
+                        serde_json::from_slice::<Vec<crate::pass::PathEntry>>(&bytes).ok()?;
+                    if proof::pathset_id(&paths) != row.pathset.id {
+                        return None;
                     }
+                    Some(
+                        ignore
+                            .as_ref()
+                            .and_then(|ignore| {
+                                proof::pathset_view(
+                                    &self.root,
+                                    &paths,
+                                    ignore,
+                                    &mut observations,
+                                    &|| Instant::now() >= self.proof_deadline,
+                                )
+                            })
+                            .unwrap_or(proof::PathsetView::Unknown),
+                    )
+                });
+                let Some(view) = view else { continue };
+                let admission = view.admit(&row.content);
+                if i == 0 && admission == proof::Admit::Never {
+                    continue;
                 }
+                if i > 0 && (admission == proof::Admit::Now) != (round == 0) {
+                    continue;
+                }
+                if !seen.insert(&row.pathset.id) {
+                    continue;
+                }
+                if seen.len() > 8 {
+                    break 'choices;
+                }
+                let Some(proof) = self.check_row(ctx, id, leg, i, row) else {
+                    continue;
+                };
+                selected.push((row.clone(), proof));
+                if self.evaluate_prefix(ctx, w, id, leg, selected)
+                    && self.walk(ctx, w, id, leg, i + 1, selected)
+                {
+                    return true;
+                }
+                selected.pop();
             }
-            let Some(proof) = self.check_row(ctx, id, leg, i, row) else {
-                continue;
-            };
-            selected.push((row.clone(), proof));
-            if self.evaluate_prefix(ctx, w, id, leg, selected)
-                && self.walk(ctx, w, id, leg, i + 1, selected)
-            {
-                return true;
-            }
-            selected.pop();
         }
         false
     }
@@ -313,6 +357,7 @@ impl KeySource {
             cursor: Some(cursor),
             environment: self.environment.get(key).cloned(),
         };
+        self.rechecks.set(self.rechecks.get() + 1);
         let result = self.client.batch_candidates(&[query], Some(self.deadline));
         let Ok(mut result) = result else {
             if std::env::var("STOOP_CI_DEBUG_INPUTS").as_deref() == Ok("1") {
@@ -419,11 +464,22 @@ pub(super) fn decide(
         current: current.to_owned(),
         scope: scope.to_owned(),
         root: root.to_path_buf(),
+        index_requests: Cell::new(0),
+        index_pages: Cell::new(0),
+        rechecks: Cell::new(0),
+        blob_gets: Cell::new(0),
     };
     source.collect();
-    select(entries, |id, leg| {
+    let mut plan = select(entries, |id, leg| {
         if let Some(reason) = errors.get(&leg.key) {
             return Err(reason.clone());
+        }
+        for key in &leg.commands {
+            match source.candidates.get(key) {
+                Some(Err(reason)) => return Err(reason.clone()),
+                None => return Err("budget exhausted".into()),
+                Some(Ok(_)) => {}
+            }
         }
         let mut chosen = Vec::new();
         if !source.walk(ctx, workflow, id, leg, 0, &mut chosen) {
@@ -473,5 +529,14 @@ pub(super) fn decide(
                 })
                 .collect(),
         })
-    })
+    });
+    plan.reach = Some(json!({
+        "service": {
+            "index_requests": source.index_requests.get(),
+            "index_pages": source.index_pages.get(),
+            "rechecks": source.rechecks.get(),
+            "blobs": source.blob_gets.get()
+        }
+    }));
+    plan
 }
