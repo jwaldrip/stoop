@@ -1,10 +1,6 @@
 //! Signed passes in CI. The planner and `stoop pass record` share one admission,
 //! so what the recorder says would skip is what the planner accepts.
-use super::{
-    environment::CommandEnvironment,
-    model::{self, Leg},
-    plan::VerifiedJob,
-};
+use super::{environment::CommandEnvironment, model::Leg, plan::VerifiedJob, runner};
 use crate::{
     gha::workflow::Workflow,
     gittree::GitTree,
@@ -29,16 +25,7 @@ const BILLION: u64 = 1_000_000_000;
 /// Records fetched per signer and command. Other branches record the same command.
 const PER_KEY: usize = 4;
 /// Names whose value may differ on the recording machine: where things live, not what is run.
-const HOST_ENV: &[&str] = &[
-    "CI",
-    "DO_NOT_TRACK",
-    "GITHUB_WORKSPACE",
-    "HOME",
-    "LANG",
-    "PATH",
-    "RUNNER_TEMP",
-    "TMPDIR",
-];
+pub(super) const HOST_ENV: &[&str] = &["CI", "HOME", "LANG", "PATH", "RUNNER_TEMP", "TMPDIR"];
 
 /// Whether the planned run gives every declared name the value the proof
 /// recorded. A command's declared environment is literal or comes from its leg.
@@ -94,8 +81,11 @@ pub(super) struct Admission<'a> {
 }
 
 impl Admission<'_> {
+    /// `tree` holds the files the proof read, to search them for runner variables.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn admit(
         &self,
+        tree: &mut GitTree,
         job: &str,
         leg: &Leg,
         i: usize,
@@ -104,6 +94,9 @@ impl Admission<'_> {
         bytes: &[u8],
     ) -> Result<Proof, String> {
         let policy = self.policy;
+        if self.workflow.path != policy.workflow {
+            return Err("the policy covers another workflow".into());
+        }
         let name = leg_ref(job, leg);
         let key = &leg.commands[i];
         let recipient = signed::encode_key("x25519", &policy.recipient()?);
@@ -137,6 +130,12 @@ impl Admission<'_> {
         if statement.environment != environment.digest {
             return Err("the job environment differs".into());
         }
+        runner::within_limits(
+            &self.workflow.root["jobs"][job],
+            leg,
+            i,
+            statement.wall_ns(),
+        )?;
         let shared = Proof::from_shared(bytes).ok_or("unreadable or outdated proof")?;
         let proof = shared.proof;
         let identity = proof.shell_identity.as_ref().ok_or("not a shell command")?;
@@ -170,6 +169,12 @@ impl Admission<'_> {
                 return Err(format!("{variable} was unset there and is set here"));
             }
         }
+        let script = leg
+            .scripts
+            .get(i)
+            .and_then(Option::as_ref)
+            .ok_or("not a shell command")?;
+        runner::reads_runner_only(tree, leg, &script.body, environment, self.set_in_ci, &proof)?;
         if Some(format!("{}/{}", statement.os, statement.arch)) != leg.platform {
             self.portable(job, leg, i, statement, &proof)?;
         }
@@ -216,21 +221,12 @@ impl Admission<'_> {
         {
             return Err("a portable command cannot declare outputs".into());
         }
-        let setup: Vec<String> = self.workflow.root["jobs"][job]["steps"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|step| !model::setup_condition_false(&step["if"], &leg.value))
-            .map(Value::to_string)
-            .collect();
         for name in &entry.tools {
             let tool = self.policy.tools.get(name).ok_or("unknown tool")?;
             if statement.tools.get(name) != Some(&tool.expect) {
                 return Err(format!("it used another {name} version"));
             }
-            if !setup.iter().any(|step| step.contains(&tool.pin)) {
-                return Err(format!("the job does not install the pinned {name}"));
-            }
+            runner::installs(&self.workflow.root["jobs"][job], leg, i, name, tool)?;
         }
         Ok(())
     }
@@ -428,6 +424,7 @@ impl Offers {
             protected_from_git: ctx.protected_from_git,
         };
         let mut proofs = Vec::new();
+        let mut wall_ns = 0_u64;
         let mut chosen: Option<&Record> = None;
         let mut refusal = "no current signed pass".to_string();
         for (i, key) in leg.commands.iter().enumerate() {
@@ -440,8 +437,21 @@ impl Offers {
                     return false;
                 }
                 let proven = admission
-                    .admit(job, leg, i, environment, &record.statement, &record.proof)
+                    .admit(
+                        scratch.tree,
+                        job,
+                        leg,
+                        i,
+                        environment,
+                        &record.statement,
+                        &record.proof,
+                    )
                     .and_then(|proof| {
+                        runner::within_job(
+                            &admission.workflow.root["jobs"][job],
+                            leg,
+                            wall_ns + record.statement.wall_ns(),
+                        )?;
                         proofs.push(proof);
                         let source = (record.statement.os.clone(), record.statement.arch.clone());
                         evaluate(
@@ -463,6 +473,7 @@ impl Offers {
             let Some(record) = found else {
                 return Some(Err(refusal));
             };
+            wall_ns += record.statement.wall_ns();
             chosen = Some(record);
         }
         let record = chosen?;
@@ -670,5 +681,78 @@ mod tests {
             .map(|record| record.reference.as_str())
             .collect();
         assert_eq!(passes, ["a-9", "b-6"]);
+    }
+
+    /// The reason a `seconds` long recording of `unit` is refused under a policy
+    /// for `check.yml`. A statement that passes every check before the proof is
+    /// read is refused as "unreadable or outdated proof".
+    fn refusal(path: &str, seconds: u64) -> String {
+        let workflow = crate::gha::workflow::parse(
+            path,
+            "on: push\njobs:\n  unit:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - name: Test\n        timeout-minutes: 1\n        shell: stoop sh {0}\n        run: cat input\n",
+        )
+        .unwrap();
+        let entries = super::super::model::planning_inventory(
+            &workflow,
+            "plan",
+            &Default::default(),
+            None,
+            &Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        let leg = &entries[0].legs[0];
+        let recipient = signed::encode_key("x25519", &[1; 32]);
+        let key = signed::encode_key("ed25519", &[2; 32]);
+        let policy = Policy::parse(
+            format!(
+                "version=1\nrepository='owner/repo'\nrecipient='{recipient}'\nworkflow='.github/workflows/check.yml'\n[signers.a]\nkey='{key}'\nlegs=['*']\n"
+            )
+            .as_bytes(),
+            "owner/repo",
+        )
+        .unwrap();
+        let signer = policy.trusted().into_keys().next().unwrap();
+        let finished = now_ns();
+        let mut statement = record(&signer, true, finished).statement;
+        statement.recipient = recipient;
+        statement.started_ns = finished - seconds * BILLION;
+        statement.key = leg.commands[0].clone();
+        statement.environment = "je".into();
+        let environment = CommandEnvironment {
+            digest: "je".into(),
+            declared: BTreeMap::new(),
+            written: BTreeSet::new(),
+        };
+        let mut tree = GitTree::load(std::path::Path::new(env!("CARGO_MANIFEST_DIR")), "HEAD")
+            .expect("the source checkout");
+        Admission {
+            policy: &policy,
+            workflow: &workflow,
+            scope: "scope",
+            salt: None,
+            now_ns: finished,
+            set_in_ci: &BTreeSet::new(),
+        }
+        .admit(&mut tree, "unit", leg, 0, &environment, &statement, b"")
+        .unwrap_err()
+    }
+
+    #[test]
+    fn a_pass_counts_only_in_the_policys_workflow() {
+        assert_eq!(
+            refusal(".github/workflows/check.yml", 5),
+            "unreadable or outdated proof"
+        );
+        assert_eq!(
+            refusal(".github/workflows/other.yml", 5),
+            "the policy covers another workflow"
+        );
+    }
+
+    #[test]
+    fn a_recording_near_the_time_limit_is_refused() {
+        let reason = refusal(".github/workflows/check.yml", 31);
+        assert!(reason.contains("step's 1 minute limit"), "{reason}");
     }
 }

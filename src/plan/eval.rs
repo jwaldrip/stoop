@@ -1326,9 +1326,7 @@ fn evaluate(
             ));
         }
         for (name, hash) in &proof.env {
-            // The checkout sits elsewhere on the recording machine. What the command
-            // read below it is compared as inputs.
-            if known_github(name) && !(recorded_on.is_some() && name == "GITHUB_WORKSPACE") {
+            if known_github(name) {
                 let value = if name == "GITHUB_JOB" {
                     Some(spec.job.as_str())
                 } else {

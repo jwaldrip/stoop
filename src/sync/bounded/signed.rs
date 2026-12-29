@@ -12,7 +12,7 @@ const TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) struct PassRemote {
     remote: Remote,
     scratch: crate::sys::CheckScratch,
-    until: Instant,
+    until: Cell<Instant>,
     budget: Duration,
 }
 
@@ -44,7 +44,7 @@ impl PassRemote {
         let pass = Self {
             remote,
             scratch,
-            until: Instant::now() + budget,
+            until: Cell::new(Instant::now() + budget),
             budget,
         };
         pass.run(Operation::UpdateRef, &["init", "--quiet", "--bare", "."])?;
@@ -56,7 +56,7 @@ impl PassRemote {
             GitMode::Protected,
             &self.remote,
             op,
-            (self.until, self.budget),
+            (self.until.get(), self.budget),
             args,
             (false, false),
             |_, _| Ok(()),
@@ -64,7 +64,7 @@ impl PassRemote {
     }
 
     fn read(&self, op: Operation, args: &[&str], max: u64) -> Result<Vec<u8>, String> {
-        output(&self.remote, op, self.until, args, max)
+        output(&self.remote, op, self.until.get(), args, max)
     }
 
     /// A file at the tip of the remote's default branch.
@@ -200,7 +200,7 @@ impl PassRemote {
                 blob_bytes: MAX_SEALED as u64,
                 total_bytes: TOTAL_BYTES,
             },
-            deadline: self.until,
+            deadline: self.until.get(),
             left: Cell::new(TOTAL_BYTES),
             secure: true,
         };
@@ -212,7 +212,15 @@ impl PassRemote {
         Ok(records)
     }
 
+    /// Writing starts its own budget: the command that was recorded may have
+    /// outlived the one this remote opened with, and its failure must still be
+    /// published to cancel earlier passes.
+    fn renew(&self) {
+        self.until.set(Instant::now() + self.budget);
+    }
+
     pub(crate) fn publish(&self, reference: &str, bytes: &[u8]) -> Result<(), String> {
+        self.renew();
         let file = self.scratch.0.join("record");
         std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
         let id = self.read(
@@ -230,6 +238,7 @@ impl PassRemote {
 
     /// Delete this signer's own records that no policy can still accept.
     pub(crate) fn prune(&self, signer: &str, older_than: u64) -> Result<(), String> {
+        self.renew();
         let stale: Vec<String> = self
             .listed(signer)?
             .into_iter()
@@ -256,5 +265,27 @@ impl PassRemote {
         ];
         args.extend(specs.iter().map(String::as_str));
         self.run(Operation::Push, &args)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_result_is_published_after_the_opening_budget_ran_out() {
+        let dir = crate::sys::CheckScratch::new().unwrap();
+        let origin = dir.0.to_str().unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "--quiet", "--bare", origin])
+            .status()
+            .unwrap()
+            .success());
+        let remote = PassRemote::open(origin, None, Duration::from_secs(30)).unwrap();
+        // The recorded command ran past it.
+        remote.until.set(Instant::now());
+        remote
+            .publish("refs/stoop-passes/0123456789abcdef/x", b"failed")
+            .unwrap();
     }
 }

@@ -74,8 +74,25 @@ pub(crate) struct Signer {
 pub(crate) struct Tool {
     pub version: Vec<String>,
     pub expect: String,
-    /// Text that must appear in the leg's job, so CI provably installs the same version.
+    /// How the leg's job installs that version before the command: a setup action
+    /// from [`SETUP_ACTIONS`], or `run:<hash>` of the step that installs it.
     pub pin: String,
+}
+
+/// Setup actions whose version input states what they install: tool, action, input.
+pub(crate) const SETUP_ACTIONS: &[(&str, &str, &str)] = &[
+    ("bun", "oven-sh/setup-bun", "bun-version"),
+    ("go", "actions/setup-go", "go-version"),
+    ("node", "actions/setup-node", "node-version"),
+    ("pnpm", "pnpm/action-setup", "version"),
+    ("python", "actions/setup-python", "python-version"),
+];
+
+fn supported_pin(pin: &str) -> bool {
+    pin.strip_prefix("run:").map_or_else(
+        || SETUP_ACTIONS.iter().any(|(_, action, _)| *action == pin),
+        |hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -177,9 +194,18 @@ impl Policy {
         if policy
             .tools
             .values()
-            .any(|tool| tool.version.is_empty() || tool.expect.is_empty() || tool.pin.is_empty())
+            .any(|tool| tool.version.is_empty() || tool.expect.is_empty())
         {
             return Err("a pass tool needs version, expect and pin".into());
+        }
+        if let Some((tool, _)) = policy
+            .tools
+            .iter()
+            .find(|(_, tool)| !supported_pin(&tool.pin))
+        {
+            return Err(format!(
+                "tool {tool}: pin must name a setup action or be run:<hash> of the installing step"
+            ));
         }
         Ok(policy)
     }
@@ -251,6 +277,11 @@ pub(crate) struct Statement {
 }
 
 impl Statement {
+    /// How long the recording run took on its machine.
+    pub(crate) fn wall_ns(&self) -> u64 {
+        self.finished_ns.saturating_sub(self.started_ns)
+    }
+
     pub(crate) fn schema() -> String {
         SCHEMA.into()
     }

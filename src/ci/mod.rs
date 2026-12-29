@@ -9,6 +9,8 @@ mod model;
 pub(crate) mod plan;
 #[cfg(unix)]
 mod record;
+#[cfg(unix)]
+mod runner;
 mod setup;
 #[cfg(unix)]
 mod signed;

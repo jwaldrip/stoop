@@ -26,7 +26,23 @@ pub(crate) const REFUSED: &str = "portable pass refused: ";
 /// How much of a file says whether it is a native binary.
 pub(crate) const HEAD: usize = 64;
 
-static CONFIG: OnceLock<Option<Result<Vec<PathBuf>, String>>> = OnceLock::new();
+/// The allowed executables, and what the command may read and write when the list confines it.
+struct Config {
+    allowed: Vec<PathBuf>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    confine: Option<Confine>,
+}
+
+#[cfg(unix)]
+type Confine = super::confine::Confine;
+#[cfg(not(unix))]
+#[derive(Default)]
+struct Confine {
+    read: Vec<PathBuf>,
+    write: Vec<PathBuf>,
+}
+
+static CONFIG: OnceLock<Option<Result<Config, String>>> = OnceLock::new();
 
 /// Reads `STOOP_PORTABLE` and removes it, so no command sees it and no proof takes it as an input.
 /// Called before any thread or child exists.
@@ -40,7 +56,9 @@ pub(crate) fn active() -> bool {
     CONFIG.get().is_some_and(Option::is_some)
 }
 
-fn load(list: &Path) -> Result<Vec<PathBuf>, String> {
+/// One absolute executable path per line. `read PATH` and `write PATH` lines also confine the
+/// command's files to the system folders and those paths.
+fn load(list: &Path) -> Result<Config, String> {
     if !cfg!(target_os = "macos") {
         return Err("portable recording is only supported on macOS".into());
     }
@@ -52,17 +70,33 @@ fn load(list: &Path) -> Result<Vec<PathBuf>, String> {
     let text = std::fs::read_to_string(list)
         .map_err(|e| format!("cannot read the allowed list {}: {e}", list.display()))?;
     let mut allowed = Vec::new();
+    let mut confine: Option<Confine> = None;
     for line in text.lines().filter(|line| !line.is_empty()) {
-        let path = Path::new(line);
+        let (kind, text) = if let Some(path) = line.strip_prefix("read ") {
+            (Some(false), path)
+        } else if let Some(path) = line.strip_prefix("write ") {
+            (Some(true), path)
+        } else {
+            (None, line)
+        };
+        let path = Path::new(text);
         if !path.is_absolute() {
             return Err(format!("the allowed list has a relative path: {line}"));
         }
         // The sandbox matches the file a link names. A path that does not exist allows nothing.
-        if let Ok(real) = std::fs::canonicalize(path) {
-            allowed.push(real);
+        let Ok(real) = std::fs::canonicalize(path) else {
+            continue;
+        };
+        match kind {
+            None => allowed.push(real),
+            Some(false) => confine.get_or_insert_with(Default::default).read.push(real),
+            Some(true) => confine
+                .get_or_insert_with(Default::default)
+                .write
+                .push(real),
         }
     }
-    Ok(allowed)
+    Ok(Config { allowed, confine })
 }
 
 /// What a file that starts with `head` is, when it only runs on one platform.
@@ -182,8 +216,8 @@ pub(crate) fn sandbox(
     roots: &[PathBuf],
 ) -> Result<Vec<std::ffi::OsString>, String> {
     const SANDBOX: &str = "/usr/bin/sandbox-exec";
-    let allowed = match CONFIG.get() {
-        Some(Some(Ok(allowed))) => allowed,
+    let config = match CONFIG.get() {
+        Some(Some(Ok(config))) => config,
         Some(Some(Err(reason))) => return Err(reason.clone()),
         _ => return Err(format!("{ENV} was not read")),
     };
@@ -196,10 +230,10 @@ pub(crate) fn sandbox(
     let resolved = resolve(program, cwd)
         .ok_or_else(|| format!("cannot find {}", Path::new(program).display()))?;
     // `sandbox-exec` fails the command when its program is not allowed, so look first.
-    if !allowed.contains(&resolved) && !roots.iter().any(|root| resolved.starts_with(root)) {
+    if !config.allowed.contains(&resolved) && !roots.iter().any(|root| resolved.starts_with(root)) {
         return Err(format!("{} is not in the allowed list", resolved.display()));
     }
-    let profile = profile(allowed, &roots)?;
+    let profile = profile(config, &roots)?;
     // Inside another sandbox this cannot be applied, and the command would fail in its place.
     let applies = std::process::Command::new(SANDBOX)
         .arg("-p")
@@ -238,7 +272,7 @@ fn resolve(program: &std::ffi::OsStr, cwd: &Path) -> Option<PathBuf> {
 /// their own workers there), and no other network. Name lookups go through a local socket that
 /// stays closed; `localhost` resolves without it.
 #[cfg(target_os = "macos")]
-fn profile(allowed: &[PathBuf], roots: &[PathBuf]) -> Result<String, String> {
+fn profile(config: &Config, roots: &[PathBuf]) -> Result<String, String> {
     fn quoted(path: &Path) -> Result<String, String> {
         let text = path
             .to_str()
@@ -254,10 +288,24 @@ fn profile(allowed: &[PathBuf], roots: &[PathBuf]) -> Result<String, String> {
     for root in roots {
         programs.push_str(&format!(" (subpath {})", quoted(root)?));
     }
-    for program in allowed {
+    for program in &config.allowed {
         programs.push_str(&format!(" (literal {})", quoted(program)?));
     }
-    let temporary = [std::env::temp_dir(), PathBuf::from("/private/tmp")];
+    let mut files = String::new();
+    // A confined command talks to sockets only where it may write. The rest of the temporary
+    // folders holds agent sockets that sign with the developer's keys.
+    let temporary = match &config.confine {
+        None => vec![std::env::temp_dir(), PathBuf::from("/private/tmp")],
+        Some(confine) => {
+            let mut confine = super::confine::Confine {
+                read: confine.read.clone(),
+                write: confine.write.clone(),
+            };
+            confine.write.extend_from_slice(roots);
+            files = confine.file_rules()?;
+            confine.write
+        }
+    };
     for folder in roots.iter().cloned().chain(
         temporary
             .iter()
@@ -271,7 +319,7 @@ fn profile(allowed: &[PathBuf], roots: &[PathBuf]) -> Result<String, String> {
         "(version 1)(allow default)(deny network*)\
          (allow network-bind network-inbound (local ip \"localhost:*\"){local})\
          (allow network-outbound (remote ip \"localhost:*\"){remote})\
-         (deny process-exec*)(allow process-exec*{programs})"
+         (deny process-exec*)(allow process-exec*{programs}){files}"
     ))
 }
 

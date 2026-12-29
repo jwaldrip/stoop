@@ -30,6 +30,8 @@ pub(crate) struct CommandEnvironment {
     /// What the workflow declares for the command, as written. A name a setup
     /// script writes holds the script's value instead and is absent.
     pub declared: BTreeMap<String, Value>,
+    /// Names setup steps write to `GITHUB_ENV` before the command.
+    pub written: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
@@ -195,6 +197,7 @@ pub(crate) fn for_leg(
                 CommandEnvironment {
                     digest: format!("je-{}", hash.finalize().to_hex()),
                     declared,
+                    written: written.clone(),
                 },
             );
             next += 1;

@@ -2082,6 +2082,15 @@ mod tests {
         assert!(unit.legs[0].unresolved.is_none());
     }
 
+    /// The planner keeps one job environment per command key, so two jobs may
+    /// never share one: a second job's environment would stand in for the first.
+    #[test]
+    fn jobs_never_share_a_command_key() {
+        let twice = "on: push\njobs:\n  unit:\n    runs-on: ubuntu-24.04\n    env: {MODE: a}\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - name: Run\n        run: cargo test\n  other:\n    runs-on: ubuntu-24.04\n    env: {MODE: b}\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - name: Run\n        run: cargo test\n";
+        let refused = inventory(twice).unwrap_err();
+        assert!(refused.contains("duplicate command key"), "{refused}");
+    }
+
     #[test]
     fn a_name_is_not_work_and_runner_only_settings_are_not_known_at_setup() {
         let a = inventory(TEST).unwrap();

@@ -201,7 +201,9 @@ stoop pass record --all --publish          # every portable leg your key is trus
 stoop pass status
 ```
 
-`record` runs the leg's commands in a clean clone of the committed tree with only the job's declared environment, then applies the planner's own checks and prints whether CI would skip it. A failing command publishes a failure, which cancels your earlier passes for that command. Records are refs under `refs/stoop-passes/`, pushed with your normal Git access, encrypted to the repository's CI and signed with your key.
+`record` runs the leg's commands in a clean clone of the committed tree with only the job's declared environment and the variables every GitHub runner gives the job (`CI`, `GITHUB_ACTIONS`, `GITHUB_REPOSITORY`, `GITHUB_JOB`, `RUNNER_OS` and the like), then applies the planner's own checks and prints whether CI would skip it. A failing command publishes a failure, which cancels your earlier passes for that command. Records are refs under `refs/stoop-passes/`, pushed with your normal Git access, encrypted to the repository's CI and signed with your key.
+
+The inventory, the install and the tool version checks run code from your branch, so they run isolated: with none of your environment, a scratch `HOME`, no reading of your home folder or checkouts, no keychain or agent sockets, and writes only to the clone and its scratch folders (`sandbox-exec` on macOS, Landlock on Linux; recording refuses where neither applies). Tools installed under your home folder are found through `PATH`: put their real `bin` folders there, not version manager shims. A package registry that needs credentials from your home folder cannot be reached. On macOS the recorded command of a portable leg is confined the same way. It is not confined on Linux or for a macOS leg. On macOS any process you run can still read the environment of your other processes, so record only branches you would run.
 
 The repository opts in with `.stoop-passes.toml`. The planner looks for the file in the committed tree and reads its contents from the default branch only, so a pull request cannot add its own signer.
 
@@ -223,7 +225,7 @@ legs = ["test/*"]          # job/leg; a trailing * matches a prefix
 [tools.node]
 version = ["node", "--version"]
 expect = "v22.24.0"
-pin = "node-22.24.0"       # must appear in the leg's job steps
+pin = "actions/setup-node" # how the job installs that version
 
 [portable."test/unit"]     # a machine of another platform may prove this leg
 run = "node --test test/unit.mjs"   # the exact command CI runs
@@ -232,7 +234,14 @@ host_tools = ["bash"]
 reason = "node:test over repository files"
 ```
 
-A pass counts when its signature and encryption match the policy, its job environment and command match what CI would run, every file it read is unchanged, and it recorded no environment name the job does not declare (apart from where things live, such as `PATH`, `HOME` and `GITHUB_WORKSPACE`). The branch, event and person do not matter, and no event forces a full run: scheduled runs reuse passes like any other. Passes count only within your repository; code from a fork cannot publish one, since publishing needs push access. A pass also expires after the policy's `max_age`, which guards commands that read the clock.
+`pin` names how the leg's job installs the tool before the command, and the last such setup must install exactly `expect`. It is a setup action whose version input is that exact version (`actions/setup-node`, `actions/setup-python`, `actions/setup-go`, `oven-sh/setup-bun`, `pnpm/action-setup`), or `run:<hash>` for a script that installs it. The refusal prints the hash of each earlier step that names the version.
+
+A pass counts only in the policy's `workflow`, when its signature and encryption match the policy, its job environment and command match what CI would run, every file it read is unchanged, and it recorded no environment name the job does not declare (apart from where things live, such as `PATH` and `HOME`). It is also refused where the runner may differ:
+
+- The command, or a file it read, names a variable only the runner has: the event, ref, run and commit variables, `GITHUB_WORKSPACE` (except as `$GITHUB_WORKSPACE/path` in the command, which names a checkout file), anything else set where the plan runs or written to `GITHUB_ENV` by setup, or a declared value the recording could not resolve. A command that reads the whole environment is refused too.
+- The recording took more than half of the step's or job's `timeout-minutes`.
+
+The branch, event and person do not matter, and no event forces a full run: scheduled runs reuse passes like any other. Passes count only within your repository; code from a fork cannot publish one, since publishing needs push access. A pass also expires after the policy's `max_age`, which guards commands that read the clock.
 
 A pass from another platform also needs a `[portable]` entry, the listed tool versions, and a recording made under these guards on macOS:
 
@@ -242,7 +251,7 @@ A pass from another platform also needs a `[portable]` entry, the listed tool ve
 
 These guards do not make two platforms the same. They do not see a command that tolerates a denied program (`tool || true`), `uname` or `process.platform` branches, differences between bash versions, or reads outside the repository. Mark a leg portable only when its result cannot depend on the platform, and give it a Linux run somewhere else, such as on the default branch after its inputs change.
 
-`STOOP_PORTABLE` is how the recorder turns these guards on; it names a file listing the allowed executables.
+`STOOP_PORTABLE` is how the recorder turns these guards on; it names a file listing the allowed executables, plus `read` and `write` lines that confine the command's files.
 
 A signature proves who recorded a pass, not that they ran it honestly. Anyone who can read your signing key can publish one in your name, and anyone who can push refs can delete records.
 

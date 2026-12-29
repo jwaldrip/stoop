@@ -3,12 +3,14 @@
 use super::{
     environment::{self, CommandEnvironment},
     model::{self, Entry, Leg},
+    runner,
     signed::{declared_value, leg_ref, now_ns, Admission},
 };
 use crate::{
     gha::workflow::{self, Workflow},
     gittree::GitTree,
     job::JobStore,
+    overlay::confine::{self, Confine},
     plan::{
         eval::{PlanCtx, Prefilter},
         spec::Unverified,
@@ -126,20 +128,81 @@ struct Clean {
     scope: String,
 }
 
-fn prepare(commands: &[Vec<String>], repo: &Path) -> Result<(), String> {
+/// A command that runs code from the branch: the inventory, the install and the
+/// tool version checks. It gets none of the developer's environment, reads only
+/// the system, the toolchains and the recording's folders, and writes only the
+/// clone and `scratch`.
+fn isolated(argv: &[String], repo: &Path, scratch: &Path) -> Result<Command, String> {
+    let (program, rest) = argv.split_first().ok_or("empty prepare command")?;
+    let (home, tmp) = (scratch.join("home"), scratch.join("tmp"));
+    for folder in [&home, &tmp] {
+        fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    }
+    let confinement = Confine {
+        read: confine::toolchains(&which(program, repo).into_iter().collect::<Vec<_>>()),
+        write: vec![repo.to_path_buf(), scratch.to_path_buf()],
+    };
+    let mut command = confinement.command(program)?;
+    command
+        .args(rest)
+        .current_dir(repo)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("TMPDIR", tmp)
+        .env("LANG", "C.UTF-8")
+        .env("CI", "true")
+        .env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0");
+    Ok(command)
+}
+
+fn prepare(commands: &[Vec<String>], repo: &Path, scratch: &Path) -> Result<(), String> {
     for argv in commands {
-        let (program, rest) = argv.split_first().ok_or("empty prepare command")?;
         eprintln!("stoop: preparing: {}", run::safe(&argv.join(" ")));
-        if !Command::new(program)
-            .args(rest)
-            .current_dir(repo)
+        if !isolated(argv, repo, scratch)?
             .status()
-            .map_err(|e| format!("cannot run {program}: {e}"))?
+            .map_err(|e| format!("cannot run {}: {e}", run::safe(&argv[0])))?
             .success()
         {
-            return Err(format!("prepare command failed: {program}"));
+            return Err(format!("prepare command failed: {}", run::safe(&argv[0])));
         }
     }
+    Ok(())
+}
+
+/// Code from the branch ran in the clone and could have changed its Git
+/// settings, which Git commands of this unconfined process would obey. Keep the
+/// objects and rebuild the rest, and drop repositories planted above `directory`.
+fn reseal(repo: &Path, sha: &str, origin: &str, directory: &str) -> Result<(), String> {
+    let remove = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(found) if found.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(_) => Ok(()),
+    };
+    let mut nested = PathBuf::new();
+    for part in Path::new(directory).components() {
+        if let std::path::Component::Normal(part) = part {
+            nested.push(part);
+            remove(&repo.join(&nested).join(".git")).map_err(|e| e.to_string())?;
+        }
+    }
+    let git_dir = repo.join(".git");
+    if !fs::symlink_metadata(&git_dir).is_ok_and(|found| found.is_dir()) {
+        return Err("the clone's .git folder was replaced".into());
+    }
+    for entry in fs::read_dir(&git_dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if entry.file_name() == "shallow" || entry.file_name() == "objects" && folder {
+            continue;
+        }
+        remove(&entry.path()).map_err(|e| e.to_string())?;
+    }
+    remove(&git_dir.join("objects/info/alternates")).map_err(|e| e.to_string())?;
+    git(repo, &["init", "--quiet"])?;
+    git(repo, &["update-ref", "HEAD", sha])?;
+    git(repo, &["read-tree", sha])?;
+    git(repo, &["remote", "add", "origin", origin])?;
     Ok(())
 }
 
@@ -150,8 +213,15 @@ impl Clean {
         }
         let sha = git(&session.root, &["rev-parse", "HEAD"])?;
         let scratch = crate::sys::CheckScratch::new()?;
-        let repo = scratch.0.join("repo");
-        fs::create_dir(&repo).map_err(|e| e.to_string())?;
+        // Actions names the checkout, and its parent, after the repository.
+        let name = session
+            .policy
+            .repository
+            .rsplit('/')
+            .next()
+            .unwrap_or("repo");
+        let repo = scratch.0.join("work").join(name).join(name);
+        fs::create_dir_all(&repo).map_err(|e| e.to_string())?;
         git(&repo, &["init", "--quiet"])?;
         let source = session.root.to_str().ok_or("checkout path is not UTF-8")?;
         git(
@@ -178,7 +248,12 @@ impl Clean {
             environment::plan_args(&workflow).ok_or("the workflow has no readable plan step")?;
         args.root = repo.clone();
         std::env::set_current_dir(&repo).map_err(|e| e.to_string())?;
-        prepare(&session.policy.prepare.inventory, &repo)?;
+        prepare(
+            &session.policy.prepare.inventory,
+            &repo,
+            &scratch.0.join("prepare"),
+        )?;
+        reseal(&repo, &sha, &origin, "")?;
         let mut matrices = BTreeMap::new();
         for matrix in &args.matrices {
             model::add_matrix(&mut matrices, matrix)?;
@@ -242,15 +317,13 @@ fn tool_versions(
     policy: &Policy,
     wanted: &BTreeSet<&String>,
     repo: &Path,
+    scratch: &Path,
 ) -> Result<BTreeMap<String, String>, String> {
     wanted
         .iter()
         .map(|&name| {
             let tool = policy.tools.get(name).ok_or("unknown tool")?;
-            let (program, rest) = tool.version.split_first().ok_or("empty version command")?;
-            let output = Command::new(program)
-                .args(rest)
-                .current_dir(repo)
+            let output = isolated(&tool.version, repo, scratch)?
                 .output()
                 .map_err(|_| format!("{name} is not installed"))?;
             let found = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -275,6 +348,8 @@ struct Recording<'a> {
     index: usize,
     environment: &'a CommandEnvironment,
     versions: &'a BTreeMap<String, String>,
+    /// How long the leg's earlier commands took.
+    earlier_ns: u64,
 }
 
 impl Recording<'_> {
@@ -291,7 +366,7 @@ impl Recording<'_> {
             .get(self.index)
             .and_then(Option::as_ref)
             .ok_or("only `stoop sh` steps can be recorded")?;
-        for name in ["home", "tmp", "runner-temp", "store"] {
+        for name in ["home", "tmp", "runner-temp"] {
             fs::create_dir_all(dir.join(name)).map_err(|e| e.to_string())?;
         }
         let body = dir.join("script.sh");
@@ -307,11 +382,16 @@ impl Recording<'_> {
             .env("HOME", dir.join("home"))
             .env("TMPDIR", dir.join("tmp"))
             .env("LANG", "C.UTF-8")
-            .env("CI", "true")
-            .env("DO_NOT_TRACK", "1")
             .env("GITHUB_WORKSPACE", &self.clone.repo)
             .env("RUNNER_TEMP", dir.join("runner-temp"))
+            .env("STOOP_REPORT", "off")
             .env("STOOP_STORE", dir.join("store"));
+        command.envs(runner::emulated(
+            &self.clone.workflow,
+            self.job,
+            leg,
+            &self.session.policy.repository,
+        ));
         for (name, raw) in &self.environment.declared {
             if !name.starts_with("STOOP_") {
                 if let Some(value) = declared_value(leg, raw) {
@@ -348,11 +428,25 @@ impl Recording<'_> {
             .tools
             .iter()
             .filter_map(|name| policy.tools.get(name)?.version.first());
+        let mut programs = Vec::new();
         for program in entry.host_tools.iter().chain(tools) {
             let path = which(program, &self.clone.repo)
                 .ok_or_else(|| format!("{program} is not on PATH"))?;
             list.push_str(path.to_str().ok_or("a tool path is not UTF-8")?);
             list.push('\n');
+            programs.push(path);
+        }
+        // The command reads what preparation installed, and writes beside its clone only here.
+        let read = confine::toolchains(&programs)
+            .into_iter()
+            .chain([self.clone.scratch.0.join("prepare"), dir.join("script.sh")]);
+        let write = ["home", "tmp", "runner-temp"].map(|name| dir.join(name));
+        for (kind, path) in read
+            .map(|path| ("read", path))
+            .chain(write.into_iter().map(|path| ("write", path)))
+        {
+            let path = path.to_str().ok_or("a tool path is not UTF-8")?;
+            list.push_str(&format!("{kind} {path}\n"));
         }
         let file = dir.join("allowed");
         fs::write(&file, list).map_err(|e| e.to_string())?;
@@ -363,6 +457,7 @@ impl Recording<'_> {
     fn verdict(&self, statement: &Statement, bytes: &[u8], dir: &Path) -> Result<(), String> {
         let set_in_ci = BTreeSet::from(["CI".to_owned()]);
         let salt = run::env_salt();
+        let mut tree = GitTree::load(&self.clone.repo, "HEAD").map_err(|e| e.0)?;
         let proof = Admission {
             policy: &self.session.policy,
             workflow: &self.clone.workflow,
@@ -372,6 +467,7 @@ impl Recording<'_> {
             set_in_ci: &set_in_ci,
         }
         .admit(
+            &mut tree,
             self.job,
             self.leg,
             self.index,
@@ -379,12 +475,16 @@ impl Recording<'_> {
             statement,
             bytes,
         )?;
+        runner::within_job(
+            &self.clone.workflow.root["jobs"][self.job],
+            self.leg,
+            self.earlier_ns + statement.wall_ns(),
+        )?;
         // Only the command at hand: earlier commands of the leg were checked on their own.
         let mut one = self.leg.clone();
         one.commands = vec![self.leg.commands[self.index].clone()];
         one.max_ages = vec![self.leg.max_ages[self.index]];
         one.ignores = vec![self.leg.ignores[self.index].clone()];
-        let mut tree = GitTree::load(&self.clone.repo, "HEAD").map_err(|e| e.0)?;
         let proofs = Store::new(dir.join("verdict"));
         let jobs = JobStore::new(dir.join("verdict"));
         let mut ctx = PlanCtx {
@@ -414,8 +514,8 @@ impl Recording<'_> {
         )
     }
 
-    /// Record one command and report it. `false` when CI would still run it.
-    fn record(&self, dir: &Path, publish: bool) -> Result<bool, String> {
+    /// Record one command and report it: whether CI would skip it, and how long it took.
+    fn record(&self, dir: &Path, publish: bool) -> Result<(bool, u64), String> {
         let name = leg_ref(self.job, self.leg);
         let policy = &self.session.policy;
         let started_ns = now_ns();
@@ -424,7 +524,7 @@ impl Recording<'_> {
             (Some(proof), true) => proof.shared_bytes(&[], None),
             (None, true) => {
                 eprintln!("stoop: {name}: passed, but nothing was recorded; nothing published");
-                return Ok(false);
+                return Ok((false, 0));
             }
             (_, false) => Vec::new(),
         };
@@ -465,7 +565,7 @@ impl Recording<'_> {
             self.session.remote.publish(&reference, &sealed)?;
             eprintln!("stoop: {name}: published {reference}");
         }
-        Ok(verdict.is_ok())
+        Ok((verdict.is_ok(), statement.wall_ns()))
     }
 }
 
@@ -499,11 +599,14 @@ fn record(wanted: &BTreeSet<String>, all: bool, publish: bool) -> Result<bool, S
             .filter_map(|(job, leg)| session.policy.portable.get(&leg_ref(job, leg)))
             .flat_map(|entry| &entry.tools)
             .collect();
-        let versions = tool_versions(&session.policy, &tools, &clone.repo)?;
-        prepare(&session.policy.prepare.setup, &clone.repo)?;
+        let preparation = clone.scratch.0.join("prepare");
+        let versions = tool_versions(&session.policy, &tools, &clone.repo, &preparation)?;
+        prepare(&session.policy.prepare.setup, &clone.repo, &preparation)?;
+        let origin = format!("https://github.com/{}", session.policy.repository);
+        reseal(&clone.repo, &clone.sha, &origin, "")?;
         let mut skipped = 0;
         let mut commands = 0;
-        for (n, (job, leg)) in legs.iter().enumerate() {
+        for (job, leg) in &legs {
             let environments = environment::for_leg(
                 &clone.workflow,
                 &clone.args,
@@ -512,6 +615,7 @@ fn record(wanted: &BTreeSet<String>, all: bool, publish: bool) -> Result<bool, S
                 Some(&clone.scope),
                 &clone.setup,
             )?;
+            let mut earlier_ns = 0;
             for index in 0..leg.commands.len() {
                 commands += 1;
                 let recording = Recording {
@@ -524,12 +628,18 @@ fn record(wanted: &BTreeSet<String>, all: bool, publish: bool) -> Result<bool, S
                         .get(&leg.commands[index])
                         .ok_or("no job environment")?,
                     versions: &versions,
+                    earlier_ns,
                 };
-                match recording.record(&clone.scratch.0.join(format!("{n}-{index}")), publish) {
-                    Ok(true) => skipped += 1,
-                    Ok(false) => {}
+                // A fresh folder no earlier command could write or plant links in.
+                let dir = crate::sys::CheckScratch::new()?;
+                match recording.record(&dir.0, publish) {
+                    Ok((skips, wall_ns)) => {
+                        skipped += usize::from(skips);
+                        earlier_ns += wall_ns;
+                    }
                     Err(error) => eprintln!("stoop: {}: {}", leg_ref(job, leg), run::safe(&error)),
                 }
+                reseal(&clone.repo, &clone.sha, &origin, &leg.directories[index])?;
             }
         }
         eprintln!("stoop: CI would skip {skipped} of {commands} recorded commands");
