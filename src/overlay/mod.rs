@@ -22,6 +22,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+#[cfg(unix)]
+pub(crate) mod confine;
+
 /// Whether this platform can run the overlay. Mount availability is checked at launch.
 pub fn available() -> bool {
     unavailable_reason().is_none()
@@ -295,6 +298,7 @@ pub(crate) mod launch_unix;
 #[cfg(windows)]
 pub(crate) mod launch_windows;
 pub(crate) mod nfs;
+pub(crate) mod portable;
 mod recorder;
 mod smb;
 #[cfg(target_os = "linux")]

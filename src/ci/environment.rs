@@ -18,6 +18,8 @@ pub(crate) struct PlanArgs {
     pub runners: BTreeMap<String, String>,
     pub neutral: BTreeSet<String>,
     pub setup_inputs: BTreeSet<String>,
+    /// The plan step's `--matrix` values, as written.
+    pub matrices: Vec<String>,
     /// The checkout that working directories resolve against.
     pub root: std::path::PathBuf,
 }
@@ -28,6 +30,8 @@ pub(crate) struct CommandEnvironment {
     /// What the workflow declares for the command, as written. A name a setup
     /// script writes holds the script's value instead and is absent.
     pub declared: BTreeMap<String, Value>,
+    /// Names setup steps write to `GITHUB_ENV` before the command.
+    pub written: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
@@ -193,6 +197,7 @@ pub(crate) fn for_leg(
                 CommandEnvironment {
                     digest: format!("je-{}", hash.finalize().to_hex()),
                     declared,
+                    written: written.clone(),
                 },
             );
             next += 1;
@@ -236,7 +241,7 @@ fn valid_path(path: &str) -> bool {
         })
 }
 
-fn plan_args(w: &Workflow) -> Option<(PlanArgs, BTreeSet<String>)> {
+pub(super) fn plan_args(w: &Workflow) -> Option<(PlanArgs, BTreeSet<String>)> {
     let jobs = w.root["jobs"].as_object()?;
     let mut found = None;
     for (id, job) in jobs {
@@ -266,7 +271,10 @@ fn plan_args(w: &Workflow) -> Option<(PlanArgs, BTreeSet<String>)> {
                     "--matrix"
                         if value
                             .split_once('=')
-                            .is_some_and(|(id, path)| model::valid_id(id) && valid_path(path)) => {}
+                            .is_some_and(|(id, path)| model::valid_id(id) && valid_path(path)) =>
+                    {
+                        args.matrices.push(value.into())
+                    }
                     "--format" | "--budget" | "--max-age" | "--output" => {}
                     "--plan-job" if value == id => {}
                     _ => return None,

@@ -46,6 +46,61 @@ pub(crate) fn reused(value: Option<&Value>) -> Result<Option<Vec<String>>, &'sta
     Ok(Some(result))
 }
 
+/// The evidence of a leg skipped by signed passes, which has no job log: one
+/// entry per command, only the named fields, and the ref that holds the record,
+/// which names its signer, command and time.
+pub(crate) fn signed(value: &Value) -> Option<Value> {
+    let entries = value.as_array().filter(|entries| !entries.is_empty())?;
+    entries
+        .iter()
+        .map(signed_command)
+        .collect::<Option<Vec<_>>>()
+        .map(Value::Array)
+}
+
+/// The command key a signed entry's ref names.
+pub(crate) fn signed_key(entry: &Value) -> Option<&str> {
+    entry["ref"].as_str()?.split('/').nth(3)
+}
+
+fn signed_command(value: &Value) -> Option<Value> {
+    let text = |name: &str| {
+        value[name]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+    };
+    let (signer, key_id, reference, os, arch) = (
+        text("signer")?,
+        text("key_id")?,
+        text("ref")?,
+        text("os")?,
+        text("arch")?,
+    );
+    let finished = value["finished"].as_u64()?;
+    let hex = |part: &str| {
+        part.len() == 16
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    let (signed_by, rest) = reference
+        .strip_prefix("refs/stoop-passes/")?
+        .split_once('/')?;
+    let (command, leaf) = rest.split_once('/')?;
+    let (time, unique) = leaf.split_once('-')?;
+    let canonical = hex(signed_by)
+        && signed_by == key_id
+        && !command.is_empty()
+        && command
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && time == finished.to_string()
+        && hex(unique);
+    canonical.then(|| {
+        serde_json::json!({"signer":signer,"key_id":key_id,"ref":reference,"os":os,"arch":arch,"finished":finished})
+    })
+}
+
 pub(crate) fn reuse_label(log: &str, reused: &[String]) -> String {
     let run = log
         .split_once("/actions/runs/")

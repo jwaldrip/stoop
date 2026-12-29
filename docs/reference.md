@@ -192,6 +192,75 @@ Other integrations can use the same commands:
 
 Bundles are read through the proof store they were recorded with: the outputs store belongs to one proof store, and a packed copy is another. Every digest is verified when a bundle is written and again when the Action's outputs relay hands it to the CLI.
 
+## Signed local passes
+
+A developer can record a CI leg on their own machine and publish it, so `stoop plan --ci` omits that leg:
+
+```sh
+stoop pass keygen                          # once; prints your public key
+stoop pass record test/unit --publish      # records HEAD in a clean clone
+stoop pass record --all --publish          # every portable leg your key is trusted for
+stoop pass status
+```
+
+`record` runs the leg's commands in a clean clone of the committed tree with only the job's declared environment and the variables every GitHub runner gives the job (`CI`, `GITHUB_ACTIONS`, `GITHUB_REPOSITORY`, `GITHUB_JOB`, `RUNNER_OS` and the like), then applies the planner's own checks and prints whether CI would skip it. A failing command publishes a failure, which cancels your earlier passes for that command. Records are refs under `refs/stoop-passes/`, pushed with your normal Git access, encrypted to the repository's CI and signed with your key.
+
+The inventory, the install and the tool version checks run code from your branch, so they run isolated: with none of your environment, a scratch `HOME`, no reading of your home folder or checkouts, no keychain or agent sockets, and writes only to the clone and its scratch folders (`sandbox-exec` on macOS, Landlock on Linux; recording refuses where neither applies). Tools installed under your home folder are found through `PATH`: put their real `bin` folders there, not version manager shims. A package registry that needs credentials from your home folder cannot be reached. On macOS the recorded command of a portable leg is confined the same way. It is not confined on Linux or for a macOS leg. On macOS any process you run can still read the environment of your other processes, so record only branches you would run.
+
+The repository opts in with `.stoop-passes.toml`. The planner looks for the file in the committed tree and reads its contents from the default branch only, so a pull request cannot add its own signer.
+
+```toml
+version = 1
+repository = "owner/name"
+recipient = "x25519:..."   # printed by the plan step as "stoop: signed pass recipient ..."
+workflow = ".github/workflows/ci.yml"
+max_age = "3d"             # 1h to 7d
+
+[prepare]                  # run by the recorder in its clean clone
+inventory = [["node", "scripts/legs.mjs", "--out", "ci-plan"]]
+setup = [["pnpm", "install", "--frozen-lockfile"]]
+
+[signers.ana]
+key = "ed25519:..."
+legs = ["test/*"]          # job/leg; a trailing * matches a prefix
+
+[tools.node]
+version = ["node", "--version"]
+expect = "v22.24.0"
+pin = "actions/setup-node" # how the job installs that version
+
+[portable."test/unit"]     # a machine of another platform may prove this leg
+run = "node --test test/unit.mjs"   # the exact command CI runs
+tools = ["node"]
+host_tools = ["bash"]
+reason = "node:test over repository files"
+```
+
+`pin` names how the leg's job installs the tool before the command, and the last such setup must install exactly `expect`. It is a setup action whose version input is that exact version (`actions/setup-node`, `actions/setup-python`, `actions/setup-go`, `oven-sh/setup-bun`, `pnpm/action-setup`), or `run:<hash>` for a script that installs it. The refusal prints the hash of each earlier step that names the version.
+
+A pass counts only in the policy's `workflow`, when its signature and encryption match the policy, its job environment and command match what CI would run, every file it read is unchanged, and it recorded no environment name the job does not declare (apart from where things live, such as `PATH` and `HOME`). It is also refused where the runner may differ:
+
+- The command, or a file it read, names a variable only the runner has: the event, ref, run and commit variables, `GITHUB_WORKSPACE` (except as `$GITHUB_WORKSPACE/path` in the command, which names a checkout file), anything else set where the plan runs or written to `GITHUB_ENV` by setup, or a declared value the recording could not resolve. A command that reads the whole environment is refused too.
+- The recording took more than half of the step's or job's `timeout-minutes`.
+
+The plan step reads the policy and the records with its own token, so a private repository needs `env: GH_TOKEN: ${{ github.token }}` on it (`stoop ci setup` writes this). Records are opened by the managed pass relay, which is not started for forks, `pull_request_target` or `workflow_run`: an outsider can start those jobs, and the relay holds the key. Plans for them run every leg and say so.
+
+The branch, event and person do not matter, and no event forces a full run: scheduled runs reuse passes like any other. Passes count only within your repository; code from a fork cannot publish one, since publishing needs push access. A pass also expires after the policy's `max_age`, which guards commands that read the clock.
+
+A pass from another platform also needs a `[portable]` entry, the listed tool versions, and a recording made under these guards on macOS:
+
+- A file name must match byte for byte, as on Linux; a wrong-case lookup finds nothing.
+- Reading or writing a native binary inside the repository records nothing.
+- The command runs under `sandbox-exec`: no network beyond loopback, and no program outside `tools`, `host_tools` and the repository.
+
+These guards do not make two platforms the same. They do not see a command that tolerates a denied program (`tool || true`), `uname` or `process.platform` branches, differences between bash versions, or reads outside the repository. Mark a leg portable only when its result cannot depend on the platform, and give it a Linux run somewhere else, such as on the default branch after its inputs change.
+
+`STOOP_PORTABLE` is how the recorder turns these guards on; it names a file listing the allowed executables, plus `read` and `write` lines that confine the command's files.
+
+A signature proves who recorded a pass, not that they ran it honestly. Anyone who can read your signing key can publish one in your name, and anyone who can push refs can delete records.
+
+`stoop ci verify` accepts a skipped leg with exactly one of a prior job's log or a signed pass.
+
 ## Building and running on Windows
 
 Windows source builds use a built-in SMB server and need build 26100 or later. There is no Windows release binary yet; [issue #320](https://github.com/jwaldrip/stoop/issues/320) tracks native paths that can bypass the mapped drive. On an older build, or when a mount refuses cleanly before the command starts, the command runs once without a proof and returns its own exit status. If a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof. Run `stoop doctor` to check the host.

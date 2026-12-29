@@ -282,6 +282,15 @@ const SHELL_DUMP: &str = concat!(
     r")",
 );
 
+/// Whether shell text holds a form that prints the whole environment.
+#[cfg(unix)]
+pub(crate) fn shell_dumps(text: &[u8]) -> bool {
+    static PATTERN: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
+        regex::bytes::Regex::new(SHELL_DUMP).expect("constant shell dump pattern")
+    });
+    PATTERN.is_match(text)
+}
+
 struct Scan {
     reasons: BTreeMap<String, String>,
     complete: bool,

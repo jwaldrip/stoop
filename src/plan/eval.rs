@@ -540,9 +540,14 @@ fn declared_platform(runs_on: &serde_json::Value) -> Option<(&'static str, &'sta
     }
 }
 
-fn proof_platform(proof: &Proof, spec: &JobSpec, record: &JobRecord) -> Result<(), &'static str> {
+fn proof_platform(
+    proof: &Proof,
+    spec: &JobSpec,
+    record: &JobRecord,
+    recorded_on: Option<&(String, String)>,
+) -> Result<(), &'static str> {
     let p = proof.provenance.as_ref().ok_or("proof lacks provenance")?;
-    if p.os != "linux"
+    if recorded_on.map_or(p.os != "linux", |(os, arch)| p.os != *os || p.arch != *arch)
         || !p.tracer.starts_with("overlay-")
         || p.contract != Some(2)
         || !matches!(p.arch.as_str(), "x86_64" | "aarch64")
@@ -551,6 +556,10 @@ fn proof_platform(proof: &Proof, spec: &JobSpec, record: &JobRecord) -> Result<(
     }
     if p.version < MIN_PLANNABLE_OVERLAY_VERSION {
         return Err("recorder too old: re-record");
+    }
+    // A portable signed pass was admitted for this platform by the policy.
+    if recorded_on.is_some() {
+        return Ok(());
     }
     if let Some((os, arch)) = declared_platform(&spec.runs_on) {
         if p.os != os || p.arch != arch {
@@ -747,7 +756,7 @@ fn run(spec: &JobSpec, ctx: &mut PlanCtx<'_>, record: &JobRecord, shortcut: bool
         shortcut,
         &mut counts,
         &mut notes,
-        (false, false),
+        (false, false, None),
     );
     counts.blob_reads = ctx.tree.blob_reads() - before;
     if result.skip {
@@ -815,7 +824,7 @@ pub(crate) fn with_verified_job(
         true,
         &mut evidence,
         &mut Vec::new(),
-        (true, job.1),
+        (true, job.restore_safe, job.recorded_on.as_ref()),
     )
 }
 
@@ -967,7 +976,7 @@ fn evaluate(
     shortcut: bool,
     evidence: &mut Evidence,
     notes: &mut Vec<String>,
-    (verified_job, restore_safe): (bool, bool),
+    (verified_job, restore_safe, recorded_on): (bool, bool, Option<&(String, String)>),
 ) -> Decision {
     if record
         .event_path
@@ -1014,7 +1023,7 @@ fn evaluate(
             return decision(Code::ProofMissing, format!("step {index}: proof missing"));
         };
         let proof = &loaded[proof_index];
-        if let Err(reason) = proof_platform(proof, spec, record) {
+        if let Err(reason) = proof_platform(proof, spec, record, recorded_on) {
             return decision(Code::ProofPlatform, format!("step {index}: {reason}"));
         }
         if proof.ignore.is_none() || proof.allow_network.is_none() {
@@ -3942,7 +3951,7 @@ mod tests {
                     true,
                     &mut evidence,
                     &mut Vec::new(),
-                    (true, safe)
+                    (true, safe, None)
                 )
                 .code,
                 code

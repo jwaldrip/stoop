@@ -19,6 +19,7 @@ fn leg(name: &str) -> Leg {
         max_ages: vec![None],
         ignores: vec![Vec::new()],
         restore_safe: true,
+        scripts: vec![None],
     }
 }
 
@@ -37,7 +38,8 @@ fn partial_matrix_plan_keeps_only_unproven_legs() {
             return Err("missing witness".into());
         }
         Ok(Proven {
-            url: "https://github.com/example/project/actions/runs/10/job/20".into(),
+            url: Some("https://github.com/example/project/actions/runs/10/job/20".into()),
+            signed: None,
             managed_source: true,
             reused: Vec::new(),
             durations: vec![Some(100)],

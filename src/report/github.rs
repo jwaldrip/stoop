@@ -577,6 +577,12 @@ fn plan_entry(v: &Value, repo: &str, shadow: bool) -> Option<Value> {
     let declared = field(v, "declared_runner_class")
         .filter(|s| super::price::info(s, Some("private")).is_some());
     let mut entry = json!({"job":job,"name":name,"key":k,"decision":decision,"would_skip":would_skip,"reason":why,"log":log,"commands":commands,"declared_runner_class":declared});
+    // A signed pass has no job log; its signer and ref are its evidence.
+    if let Some(signed) = v.get("signed").and_then(super::signed) {
+        if log.is_none() {
+            entry["signed"] = signed;
+        }
+    }
     if let Some(reused) = reused {
         entry["reused"] = json!(reused);
     }

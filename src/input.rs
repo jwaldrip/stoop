@@ -395,7 +395,7 @@ pub fn identify_post(
     oids: bool,
     need_names: bool,
 ) -> (Option<(String, Option<String>)>, Post) {
-    let metadata = match fs::symlink_metadata(path) {
+    let metadata = match crate::overlay::portable::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) => {
             let (id, post) = match error.kind() {
@@ -623,7 +623,9 @@ impl TrackedNames {
             files,
             // APFS and HFS+ compare names after Unicode normalisation, so a name absent under its exact
             // spelling can still be tracked. A macOS volume therefore always takes the identity check.
-            folds: cfg!(target_os = "macos") || root.join(".GIT").symlink_metadata().is_ok(),
+            // A portable recording answers names as a case-sensitive volume does.
+            folds: !crate::overlay::portable::active()
+                && (cfg!(target_os = "macos") || root.join(".GIT").symlink_metadata().is_ok()),
             #[cfg(unix)]
             file_ids: std::sync::OnceLock::new(),
             #[cfg(unix)]
@@ -763,7 +765,7 @@ impl TrackedNames {
 /// A name that is absent counts when its directory holds tracked
 /// files, and is then compared with git (T3).
 pub(crate) fn counts_as_tracked(names: &TrackedNames, rel: &str, abs: &Path, listed: bool) -> bool {
-    match fs::symlink_metadata(abs) {
+    match crate::overlay::portable::symlink_metadata(abs) {
         Ok(_) => tracks_path(names, rel, abs),
         Err(_) if listed => names.tracks_dir(rel, abs),
         Err(_) => {

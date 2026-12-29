@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 mod bounded;
+#[cfg(unix)]
+pub(crate) use bounded::signed::PassRemote;
 #[allow(unused_imports)]
 pub use bounded::{Failure, Limits, Operation, Snapshot};
 
@@ -26,6 +28,8 @@ pub struct Remote {
     /// Writing needs an explicit yes: only trusted runs (the default branch) should
     /// publish proofs, because a proof is a claim that lets later runs skip checks.
     pub write: bool,
+    /// An HTTP authorization header for github.com, given to Git through its environment.
+    header: Option<String>,
 }
 
 /// `refs/stoop/<key>`. Dots become underscores so the name is always a valid ref.
@@ -61,6 +65,7 @@ impl Remote {
                 .to_string(),
             repo: repo.to_path_buf(),
             write,
+            header: None,
         })
     }
 

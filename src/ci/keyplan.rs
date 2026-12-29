@@ -1,6 +1,7 @@
-//! Plan from managed pass witnesses, never from Actions run history.
+//! Plan from managed pass witnesses and signed passes, never from Actions run history.
 use super::*;
 use crate::ci::environment::{self, CommandEnvironment, PlanArgs, TreeEntry};
+use crate::ci::signed::{self, declared_values_match};
 use crate::pass::{Candidate, CandidateQuery, Client as PassClient};
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -284,73 +285,21 @@ impl KeySource {
         leg: &Leg,
         selected: &[(Candidate, proof::Proof)],
     ) -> bool {
-        let mut steps = Vec::new();
-        for (i, (_, proof)) in selected.iter().enumerate() {
-            if ctx
-                .proofs
-                .import_verified(&leg.commands[i], proof.clone())
-                .is_err()
-            {
-                return false;
-            }
-            steps.push(StepRecord {
-                key: leg.commands[i].clone(),
-                proof: proof.digest(),
-                how: StepHow::Ran,
-            });
-        }
-        let Some((first, _)) = selected.first() else {
+        let Some(witness) = selected.first().and_then(|(row, _)| row.witness.as_ref()) else {
             return false;
         };
-        let Some(witness) = first.witness.as_ref() else {
-            return false;
-        };
-        let spec = JobSpec {
-            workflow: w.name.clone(),
-            path: w.path.clone(),
-            job: id.to_owned(),
-            leg: leg.dimension.clone(),
-            key: Some(leg.key.clone()),
-            runs_on: json!(match leg.platform.as_deref() {
-                Some("linux/aarch64") => "ubuntu-24.04-arm",
-                Some("linux/x86_64") => "ubuntu-latest",
-                _ => &leg.runner,
-            }),
-            needs: Vec::new(),
-            if_text: None,
-            steps: selected
-                .iter()
-                .enumerate()
-                .map(|(i, _)| StepSpec::Traced {
-                    index: i + 1,
-                    key: leg.commands[i].clone(),
-                    max_age: leg.max_ages[i],
-                    ignore: leg.ignores[i].clone(),
-                })
-                .collect(),
-            blocked: None,
-            actions: Vec::new(),
-            images: Vec::new(),
-        };
-        let source = VerifiedJob(
-            JobRecord {
-                created: selected.iter().map(|(_, p)| p.created).min().unwrap_or(0),
-                started: 0,
-                status: Some(RecordStatus::Passed),
-                failed: None,
-                actions: BTreeMap::new(),
-                commit: Some(witness.sha.clone()),
-                host: BTreeMap::new(),
-                event_path: ctx.event_path.clone(),
-                run: Some(format!("{}/{}", witness.run_id, witness.run_attempt)),
-                steps,
-                attest: None,
-                workflow_ref: None,
-                job_workflow_ref: None,
-            },
-            leg.restore_safe,
-        );
-        eval::with_verified_job(&spec, ctx, &source).skip
+        let proofs: Vec<_> = selected.iter().map(|(_, proof)| proof.clone()).collect();
+        signed::evaluate(
+            ctx,
+            w,
+            id,
+            leg,
+            &proofs,
+            &witness.sha,
+            Some(format!("{}/{}", witness.run_id, witness.run_attempt)),
+            None,
+        )
+        .is_ok()
     }
 
     fn walk(
@@ -474,29 +423,6 @@ impl KeySource {
 const MAX_PROOFS_PER_COMMAND: usize = 8;
 const MAX_PASSES_PER_PATHSET: usize = 3;
 
-/// Whether the planned run gives every declared name the value the proof
-/// recorded. A command's declared environment is literal or comes from its leg.
-fn declared_values_match(
-    salt: Option<&[u8]>,
-    leg: &Leg,
-    declared: &BTreeMap<String, Value>,
-    proof: &proof::Proof,
-) -> bool {
-    declared.iter().all(|(name, raw)| {
-        let Some(recorded) = proof.env.get(name) else {
-            return true;
-        };
-        let value = match raw {
-            Value::String(text) => crate::gha::matrix::render(text, &leg.value).ok(),
-            Value::Bool(_) | Value::Number(_) => Some(raw.to_string()),
-            _ => None,
-        };
-        value.is_some_and(|value| {
-            recorded != run::ENV_UNSET && run::env_hash(name, &value, salt) == *recorded
-        })
-    })
-}
-
 fn before_signature(signature: &str) -> Option<String> {
     let mut bytes = signature.strip_prefix("s-")?.as_bytes().to_vec();
     if bytes.len() != 64 {
@@ -529,6 +455,12 @@ pub(super) struct Inputs<'a> {
     pub setup: &'a [TreeEntry],
 }
 
+/// How long reading signed passes may take: 20 seconds, and no more than half of
+/// what is left, so checking them keeps the rest.
+fn signed_fetch_deadline(now: Instant, signed_deadline: Instant) -> Instant {
+    (now + signed_deadline.saturating_duration_since(now) / 2).min(now + Duration::from_secs(20))
+}
+
 pub(super) fn decide(
     input: Inputs<'_>,
     ctx: &mut PlanCtx<'_>,
@@ -554,6 +486,7 @@ pub(super) fn decide(
         runners: o.runners.clone(),
         neutral: o.neutral.clone(),
         setup_inputs: o.setup_inputs.clone(),
+        matrices: Vec::new(),
         root: root.to_path_buf(),
     };
     let mut environments = BTreeMap::new();
@@ -594,71 +527,122 @@ pub(super) fn decide(
     };
     source.collect();
     source.prefetch();
+    let signed_deadline = started + deadline.saturating_duration_since(started) * 7 / 8;
+    // Signed passes come from developers' machines. Only a committed policy opts in,
+    // and the policy itself is read from the default branch. Managed passes are
+    // collected first, so signed ones never spend their budget.
+    let fetch_deadline = signed_fetch_deadline(Instant::now(), signed_deadline);
+    let signed = signed::Planner::open(
+        ctx.tree,
+        &source.client,
+        &source.order.iter().cloned().collect(),
+        fetch_deadline,
+    );
+    let set_in_ci = signed::set_in_ci(workflow, &o.plan);
+    let mut signed_offered = 0usize;
     let mut plan = select(entries, |id, leg| {
         if let Some(reason) = errors.get(&leg.key) {
             return Err(reason.clone());
         }
-        for key in &leg.commands {
-            match source.candidates.get(key) {
-                Some(Err(reason)) => return Err(reason.clone()),
-                None => return Err("budget exhausted".into()),
-                Some(Ok(_)) => {}
+        let managed = (|| -> Result<Proven, String> {
+            for key in &leg.commands {
+                match source.candidates.get(key) {
+                    Some(Err(reason)) => return Err(reason.clone()),
+                    None => return Err("budget exhausted".into()),
+                    Some(Ok(_)) => {}
+                }
             }
-        }
-        let mut chosen = Vec::new();
-        source.cut_short.set(false);
-        if !source.walk(ctx, workflow, id, leg, 0, &mut chosen) {
-            return Err(if source.cut_short.get() {
-                "budget exhausted"
-            } else {
-                "no matching pass"
+            let mut chosen = Vec::new();
+            source.cut_short.set(false);
+            if !source.walk(ctx, workflow, id, leg, 0, &mut chosen) {
+                return Err(if source.cut_short.get() {
+                    "budget exhausted"
+                } else {
+                    "no matching pass"
+                }
+                .into());
             }
-            .into());
-        }
-        if chosen
-            .iter()
-            .zip(&leg.commands)
-            .any(|((row, _), key)| !source.recheck(key, row))
-        {
-            return Err("pass changed during planning".into());
-        }
-        let witness = chosen[0].0.witness.as_ref().ok_or("missing witness")?;
-        let url = format!(
-            "https://github.com/{}/actions/runs/{}/job/{}",
-            run::env_str("GITHUB_REPOSITORY").unwrap_or_default(),
-            witness.run_id,
-            witness.job_id
-        );
-        let reused = chosen
-            .iter()
-            .filter_map(|(row, _)| {
-                let w = row.witness.as_ref()?;
-                (row.pass.origin.run_id != w.run_id || row.pass.origin.run_attempt != w.run_attempt)
-                    .then(|| format!("{}/{}", row.pass.origin.run_id, row.pass.origin.run_attempt))
-            })
-            .collect();
-        Ok(Proven {
-            url,
-            managed_source: true,
-            reused,
-            durations: chosen.iter().map(|(_, p)| p.duration_ms).collect(),
-            managed: chosen
+            if chosen
                 .iter()
                 .zip(&leg.commands)
-                .map(|((row, _), key)| {
-                    let reused = row.witness.as_ref().is_some_and(|w| {
-                        row.pass.origin.run_id != w.run_id
-                            || row.pass.origin.run_attempt != w.run_attempt
-                    });
-                    ManagedSelection {
-                        key: key.clone(),
-                        signature: row.pass.signature.clone(),
-                        hash: row.pass.proof_hash.clone(),
-                        reuse: reused.then_some(()),
-                    }
+                .any(|((row, _), key)| !source.recheck(key, row))
+            {
+                return Err("pass changed during planning".into());
+            }
+            let witness = chosen[0].0.witness.as_ref().ok_or("missing witness")?;
+            let url = format!(
+                "https://github.com/{}/actions/runs/{}/job/{}",
+                run::env_str("GITHUB_REPOSITORY").unwrap_or_default(),
+                witness.run_id,
+                witness.job_id
+            );
+            let reused = chosen
+                .iter()
+                .filter_map(|(row, _)| {
+                    let w = row.witness.as_ref()?;
+                    (row.pass.origin.run_id != w.run_id
+                        || row.pass.origin.run_attempt != w.run_attempt)
+                        .then(|| {
+                            format!("{}/{}", row.pass.origin.run_id, row.pass.origin.run_attempt)
+                        })
                 })
-                .collect(),
-        })
+                .collect();
+            Ok(Proven {
+                url: Some(url),
+                signed: None,
+                managed_source: true,
+                reused,
+                durations: chosen.iter().map(|(_, p)| p.duration_ms).collect(),
+                managed: chosen
+                    .iter()
+                    .zip(&leg.commands)
+                    .map(|((row, _), key)| {
+                        let reused = row.witness.as_ref().is_some_and(|w| {
+                            row.pass.origin.run_id != w.run_id
+                                || row.pass.origin.run_attempt != w.run_attempt
+                        });
+                        ManagedSelection {
+                            key: key.clone(),
+                            signature: row.pass.signature.clone(),
+                            hash: row.pass.proof_hash.clone(),
+                            reuse: reused.then_some(()),
+                        }
+                    })
+                    .collect(),
+            })
+        })();
+        let Err(reason) = managed else {
+            return managed;
+        };
+        match signed.as_ref().and_then(|signed| {
+            signed.prove(
+                workflow,
+                scope,
+                &set_in_ci,
+                ctx,
+                id,
+                leg,
+                &source.environment,
+                signed_deadline,
+            )
+        }) {
+            None => Err(reason),
+            Some(Err(refusal)) => {
+                signed_offered += 1;
+                Err(format!("{reason}; signed pass refused: {refusal}"))
+            }
+            Some(Ok(proven)) => {
+                signed_offered += 1;
+                Ok(Proven {
+                    url: None,
+                    durations: proven.durations.clone(),
+                    signed: Some(proven),
+                    managed_source: false,
+                    reused: Vec::new(),
+                    managed: Vec::new(),
+                })
+            }
+        }
     });
     let mut omitted_legs = 0usize;
     let mut omitted_commands = 0usize;
@@ -675,6 +659,7 @@ pub(super) fn decide(
         }
     }
     plan.reach = Some(json!({
+        "signed": {"offered": signed_offered},
         "legs": {"eligible": eligible_legs_count, "omitted": omitted_legs},
         "commands": {"eligible": eligible_commands_count, "omitted": omitted_commands},
         "ms": {"total": started.elapsed().as_millis().min(u64::MAX as u128) as u64},
@@ -690,7 +675,18 @@ pub(super) fn decide(
 
 #[cfg(test)]
 mod tests {
-    use super::before_signature;
+    use super::{before_signature, signed_fetch_deadline};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn reading_signed_passes_keeps_half_of_the_remaining_budget() {
+        let now = Instant::now();
+        let at = |seconds| now + Duration::from_secs(seconds);
+        assert_eq!(signed_fetch_deadline(now, at(8)), at(4));
+        assert_eq!(signed_fetch_deadline(now, at(600)), at(20));
+        // Collection that used the whole budget leaves none to read with.
+        assert_eq!(signed_fetch_deadline(at(9), at(8)), at(9));
+    }
 
     #[test]
     fn preceding_cursor_handles_hex_borrow_and_rejects_invalid_signatures() {

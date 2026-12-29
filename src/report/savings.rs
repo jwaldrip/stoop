@@ -878,6 +878,7 @@ fn reconcile(run: &Value, repo: &str) -> Result<Reconciled, String> {
                 || e["would_skip"] != first["would_skip"]
                 || e["commands"] != first["commands"]
                 || e["log"] != first["log"]
+                || e["signed"] != first["signed"]
                 || e["reused"] != first["reused"]
         }) {
             conflicts += 1;
@@ -913,7 +914,8 @@ fn reconcile(run: &Value, repo: &str) -> Result<Reconciled, String> {
         let link = first["log"]
             .as_str()
             .filter(|s| super::github::valid_log(repo, s));
-        if link.is_none() {
+        if link.is_none() && !(first["log"].is_null() && super::signed(&first["signed"]).is_some())
+        {
             unverified += 1;
             continue;
         }

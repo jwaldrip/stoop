@@ -21,7 +21,7 @@ pub(crate) struct Entry {
     pub matrix: Option<Value>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct Leg {
     pub key: String,
@@ -52,6 +52,19 @@ pub(crate) struct Leg {
     pub ignores: Vec<Vec<String>>,
     #[serde(skip)]
     pub restore_safe: bool,
+    /// What each command runs, for a recorder outside Actions. `None` for a command
+    /// that is not a `stoop sh` step.
+    #[serde(skip)]
+    pub scripts: Vec<Option<Script>>,
+}
+
+/// Only the unix recorder and planner read these.
+#[derive(Clone, Debug)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) struct Script {
+    pub body: String,
+    /// The `stoop sh` options of the step's shell.
+    pub flags: Vec<String>,
 }
 
 pub(crate) fn add_matrix(matrices: &mut BTreeMap<String, Value>, arg: &str) -> Result<(), String> {
@@ -552,6 +565,7 @@ fn leg_model(context: &JobContext<'_>, value: Value) -> Result<Leg, String> {
     let mut directories = Vec::new();
     let mut max_ages = Vec::new();
     let mut ignores = Vec::new();
+    let mut scripts = Vec::new();
     let mut seen = BTreeSet::new();
     let mut restore_safe = true;
     for step in steps {
@@ -725,6 +739,20 @@ fn leg_model(context: &JobContext<'_>, value: Value) -> Result<Leg, String> {
         }
         primary.push(step_name);
         commands.push(key);
+        scripts.push((!ordinary && !shell.is_empty()).then(|| {
+            let words: Vec<_> = shell.split_ascii_whitespace().collect();
+            let start = words
+                .windows(2)
+                .position(|pair| pair == ["stoop", "sh"])
+                .map_or(words.len(), |at| at + 2);
+            Script {
+                body: body.clone(),
+                flags: words[start..words.len().saturating_sub(1).max(start)]
+                    .iter()
+                    .map(|word| (*word).to_owned())
+                    .collect(),
+            }
+        }));
         identities.push(identity);
         directories.push(cwd);
         max_ages.push(shell_options.as_ref().and_then(|o| o.max_age));
@@ -780,6 +808,7 @@ fn leg_model(context: &JobContext<'_>, value: Value) -> Result<Leg, String> {
         max_ages,
         ignores,
         restore_safe,
+        scripts,
     })
 }
 
@@ -1855,6 +1884,7 @@ fn inventory_impl(context: &InventoryContext<'_>) -> Result<Vec<Entry>, String> 
                         max_ages: Vec::new(),
                         ignores: Vec::new(),
                         restore_safe: false,
+                        scripts: Vec::new(),
                     },
                 };
                 entry.legs.push(leg);
@@ -2052,6 +2082,15 @@ mod tests {
         let unit = entries.iter().find(|entry| entry.id == "unit").unwrap();
         assert!(unit.reason.is_none(), "{:?}", unit.reason);
         assert!(unit.legs[0].unresolved.is_none());
+    }
+
+    /// The planner keeps one job environment per command key, so two jobs may
+    /// never share one: a second job's environment would stand in for the first.
+    #[test]
+    fn jobs_never_share_a_command_key() {
+        let twice = "on: push\njobs:\n  unit:\n    runs-on: ubuntu-24.04\n    env: {MODE: a}\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - name: Run\n        run: cargo test\n  other:\n    runs-on: ubuntu-24.04\n    env: {MODE: b}\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - name: Run\n        run: cargo test\n";
+        let refused = inventory(twice).unwrap_err();
+        assert!(refused.contains("duplicate command key"), "{refused}");
     }
 
     #[test]

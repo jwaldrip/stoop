@@ -28,7 +28,7 @@ fn component(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
-fn oid(s: &str) -> bool {
+pub(super) fn oid(s: &str) -> bool {
     matches!(s.len(), 40 | 64)
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -65,7 +65,7 @@ fn check_prefix(tree: &str, name: &str) -> Result<String, String> {
     Ok(format!("refs/stoop-checks/{tree}/{name}/"))
 }
 
-fn output(
+pub(super) fn output(
     remote: &Remote,
     op: Operation,
     until: Instant,

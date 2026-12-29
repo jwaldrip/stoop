@@ -2,6 +2,7 @@
 //! and workflow receipts never confer trust on a developer's machine.
 mod engine;
 mod evidence;
+pub(crate) use evidence::{keygen, signing_key};
 mod outputs;
 mod policy;
 
