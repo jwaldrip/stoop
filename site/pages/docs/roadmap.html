@@ -16,7 +16,10 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.23.1</h2>
+<h2 id="shipped">Released in 0.23.2</h2>
+<p>The CI planner keeps successful source runs visible when newer runs were cancelled without a usable source. A newer failure can still prevent its own job from being reused, and failed runs still count toward the history window.</p>
+
+<h2 id="release-0-23-1">Released in 0.23.1</h2>
 <p>CI operators can opt in to diagnostics identifying the candidate run and first mismatched tracked input. Protected and untracked paths remain redacted.</p>
 
 <h2 id="release-0-23-0">Released in 0.23.0</h2>
