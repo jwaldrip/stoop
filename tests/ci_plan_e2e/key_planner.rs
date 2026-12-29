@@ -1,6 +1,384 @@
 //! Real recorded Linux proofs, with a pass-service fixture and no Actions API.
 use super::*;
 
+/// One job of a wired workflow: extra job keys, and steps around the command.
+#[derive(Default)]
+struct Job<'a> {
+    id: &'a str,
+    keys: &'a str,
+    before: &'a str,
+    command_keys: &'a str,
+    after: &'a str,
+}
+
+struct Wired {
+    dir: Scratch,
+    root: std::path::PathBuf,
+    socket: std::path::PathBuf,
+    state: std::sync::Arc<std::sync::Mutex<ManagedFixture>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+const RUNNER: &str = if cfg!(target_arch = "aarch64") {
+    "ubuntu-24.04-arm"
+} else {
+    "ubuntu-24.04"
+};
+
+impl Wired {
+    fn new(name: &str) -> Self {
+        let dir =
+            Scratch(std::env::temp_dir().join(format!("stoop-gap-{name}-{}", std::process::id())));
+        let root = dir.0.join("checkout");
+        fs::create_dir_all(root.join(".github/workflows")).unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let input = "test:\n\t@printf 'checked\\n'\n";
+        fs::write(root.join("input"), input).unwrap();
+        fs::write(root.join("sub/input"), input).unwrap();
+        fs::write(root.join("setup.sh"), "echo setup\n").unwrap();
+        fs::write(dir.0.join("event"), "{}").unwrap();
+        let socket = dir.0.join("managed.sock");
+        let (state, worker) = managed_relay(&socket);
+        let wired = Self {
+            dir,
+            root,
+            socket,
+            state,
+            worker: Some(worker),
+        };
+        wired.git(&["init", "-q"]);
+        wired.git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/project",
+        ]);
+        wired
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(&self.root)
+            .env_clear()
+            .env("HOME", &self.dir.0)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "core.hooksPath=/dev/null", "-c", "user.name=test"])
+            .args(["-c", "user.email=test@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn workflow(&self, run: &str, jobs: &[Job<'_>]) -> String {
+        let flags: String = jobs
+            .iter()
+            .map(|job| format!(" --neutral-setup {}", job.id))
+            .collect();
+        let checkout = "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n";
+        let mut text = format!("name: Check\non: push\njobs:\n  stoop-plan:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n    outputs:\n      skip: ${{{{ steps.plan.outputs.skip }}}}\n    steps:\n{checkout}        with:\n          persist-credentials: false\n          fetch-depth: 0\n      - uses: jwaldrip/stoop@v0\n        with:\n          scope: stoop-plan\n      - id: plan\n        shell: bash\n        run: stoop plan --ci --format github{flags} --setup-input setup.sh\n");
+        for Job {
+            id,
+            keys,
+            before,
+            command_keys,
+            after,
+        } in jobs
+        {
+            text.push_str(&format!("  {id}:\n    needs: [stoop-plan]\n    if: ${{{{ !cancelled() && (needs.stoop-plan.result != 'success' || !contains(needs.stoop-plan.outputs.skip, ',{id},')) }}}}\n    runs-on: {RUNNER}\n{keys}    steps:\n{checkout}      - uses: jwaldrip/stoop@v0\n        with:\n          scope: {id}\n{before}      - name: Check input\n        run: {run}\n        shell: stoop sh {{0}}\n{command_keys}{after}"));
+        }
+        fs::write(self.root.join(".github/workflows/check.yml"), text).unwrap();
+        self.git(&["add", "."]);
+        self.git(&["commit", "-qm", "workflow", "--allow-empty"]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+
+    fn stoop(&self, sha: &str, job: &str, run: &str) -> Command {
+        let mut c = support::stoop();
+        c.clear_stoop_env()
+            .current_dir(&self.root)
+            .env("HOME", &self.dir.0)
+            .env("STOOP_LEARN_VOLATILE", "0")
+            .env("STOOP_REPORT", "off")
+            .env("STOOP_PASS_SEALED", "1")
+            .env("STOOP_PASS_MODE", "on")
+            .env("STOOP_PASS", &self.socket)
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("GITHUB_WORKSPACE", &self.root)
+            .env("GITHUB_ACTIONS", "true")
+            .env("GITHUB_REPOSITORY", "example/project")
+            .env("GITHUB_EVENT_NAME", "push")
+            .env("GITHUB_REF_NAME", "main")
+            .env("GITHUB_EVENT_PATH", self.dir.0.join("event"))
+            .env("GITHUB_SERVER_URL", "https://github.com")
+            .env(
+                "GITHUB_WORKFLOW_REF",
+                "example/project/.github/workflows/check.yml@refs/heads/main",
+            )
+            .env("GITHUB_SHA", sha)
+            .env("GITHUB_WORKFLOW_SHA", sha)
+            .env("GITHUB_JOB", job)
+            .env("GITHUB_RUN_ID", run)
+            .env("GITHUB_RUN_ATTEMPT", "1");
+        c
+    }
+
+    /// Run the command as `job` does, from `directory`, and witness it.
+    fn record(&self, sha: &str, job: &str, directory: &str, script: &str, env: &[(&str, &str)]) {
+        let file = self.dir.0.join("script");
+        fs::write(&file, script).unwrap();
+        // A fresh store, so the command runs and publishes for this workflow.
+        let out = self
+            .stoop(sha, job, "10")
+            .current_dir(self.root.join(directory))
+            .env("STOOP_STORE", self.dir.0.join(format!("store-{sha}")))
+            .envs(env.iter().copied())
+            .arg("sh")
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut state = self.state.lock().unwrap();
+        assert!(!state.envelopes.is_empty(), "no recorded proof");
+        state.key_witness = Some(json!({"run_id":"10","run_attempt":1,"sha":sha,"job_id":"20"}));
+    }
+
+    /// Whether the planner refuses the workflow outright.
+    fn plan_refusal(&self, sha: &str, jobs: &[&str]) -> String {
+        let mut command = self.stoop(sha, "stoop-plan", "99");
+        command
+            .env("STOOP_STORE", self.dir.0.join("plan-store"))
+            .env("GITHUB_OUTPUT", self.dir.0.join("output"))
+            .env("GITHUB_STEP_SUMMARY", self.dir.0.join("summary"))
+            .args(["plan", "--ci", "--format", "github"]);
+        for job in jobs {
+            command.args(["--neutral-setup", job]);
+        }
+        let result = command
+            .args(["--setup-input", "setup.sh"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "planner accepted the workflow");
+        String::from_utf8_lossy(&result.stderr).into_owned()
+    }
+
+    /// The jobs a plan omits, as its `skip` output.
+    fn plan(&self, sha: &str, jobs: &[&str], env: &[(&str, &str)]) -> String {
+        let out = self.dir.0.join("output");
+        fs::write(&out, "").unwrap();
+        let scenario = self.state.lock().unwrap().scenario.clone();
+        self.state.lock().unwrap().begin_plan(&scenario);
+        let mut command = self.stoop(sha, "stoop-plan", "99");
+        command
+            .env("STOOP_STORE", self.dir.0.join("plan-store"))
+            .env("GITHUB_OUTPUT", &out)
+            .env("GITHUB_STEP_SUMMARY", self.dir.0.join("summary"))
+            .envs(env.iter().copied())
+            .args(["plan", "--ci", "--format", "github"]);
+        for job in jobs {
+            command.args(["--neutral-setup", job]);
+        }
+        let result = command
+            .args(["--setup-input", "setup.sh"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let output = fs::read_to_string(out).unwrap();
+        let report = output
+            .lines()
+            .find_map(|l| l.strip_prefix("report="))
+            .expect("report output");
+        serde_json::from_str::<Value>(report).unwrap()["skip"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+}
+
+impl Drop for Wired {
+    fn drop(&mut self) {
+        let _ = UnixStream::connect(&self.socket);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+const RUN: &str = "make test -rR -f input";
+
+fn test_job() -> Job<'static> {
+    Job {
+        id: "test",
+        ..Job::default()
+    }
+}
+
+/// The planner looks passes up by command key and one environment, which is
+/// only sound while no two legs can share a key.
+#[test]
+fn two_legs_cannot_share_a_command_key() {
+    let wired = Wired::new("shared-key");
+    let other = Job {
+        id: "zz",
+        keys: "    env:\n      MODE: other\n",
+        ..Job::default()
+    };
+    let sha = wired.workflow(RUN, &[test_job(), other]);
+    let refusal = wired.plan_refusal(&sha, &["test", "zz"]);
+    assert!(refusal.contains("duplicate command key"), "{refusal}");
+}
+
+#[test]
+fn setup_that_exports_run_context_keeps_the_runner() {
+    let wired = Wired::new("exports");
+    let sha = wired.workflow(
+        RUN,
+        &[Job {
+            before: "      - shell: bash\n        run: echo \"MODE=$GITHUB_EVENT_NAME\" >> \"$GITHUB_ENV\"\n",
+            ..test_job()
+        }],
+    );
+    wired.record(&sha, "test", "", RUN, &[("MODE", "push")]);
+    assert_eq!(wired.plan(&sha, &["test"], &[]), ",");
+
+    let sha = wired.workflow(
+        RUN,
+        &[Job {
+            before:
+                "      - shell: bash\n        run: echo \"$RUNNER_TEMP/bin\" >> \"$GITHUB_PATH\"\n",
+            ..test_job()
+        }],
+    );
+    wired.record(&sha, "test", "", RUN, &[]);
+    assert_eq!(wired.plan(&sha, &["test"], &[]), ",test,");
+}
+
+#[test]
+fn a_declared_value_must_equal_the_recorded_one() {
+    let wired = Wired::new("declared");
+    let run = "test -n \"$MODE\" && make test -rR -f input";
+    let job = || Job {
+        keys: "    env:\n      MODE: declared\n",
+        ..test_job()
+    };
+    let sha = wired.workflow(run, &[job()]);
+    wired.record(&sha, "test", "", run, &[("MODE", "declared")]);
+    assert_eq!(wired.plan(&sha, &["test"], &[]), ",test,");
+    // The pass was recorded under a value something else supplied.
+    let sha = wired.workflow(run, &[job()]);
+    wired.record(&sha, "test", "", run, &[("MODE", "supplied")]);
+    assert_eq!(wired.plan(&sha, &["test"], &[]), ",");
+}
+
+#[test]
+fn a_later_step_that_can_fail_the_job_keeps_the_runner() {
+    let wired = Wired::new("trailing");
+    let failing = "      - shell: bash\n        run: exit 1\n        if: always()\n";
+    let sha = wired.workflow(
+        RUN,
+        &[Job {
+            after: failing,
+            ..test_job()
+        }],
+    );
+    wired.record(&sha, "test", "", RUN, &[]);
+    assert_eq!(wired.plan(&sha, &["test"], &[]), ",");
+
+    let tolerated = format!("{failing}        continue-on-error: true\n");
+    let sha = wired.workflow(
+        RUN,
+        &[Job {
+            after: &tolerated,
+            ..test_job()
+        }],
+    );
+    wired.record(&sha, "test", "", RUN, &[]);
+    assert_eq!(wired.plan(&sha, &["test"], &[]), ",test,");
+}
+
+#[test]
+fn a_tightened_timeout_keeps_the_runner() {
+    let wired = Wired::new("timeout");
+    let job = |minutes| Job {
+        keys: minutes,
+        ..test_job()
+    };
+    let sha = wired.workflow(RUN, &[job("    timeout-minutes: 30\n")]);
+    wired.record(&sha, "test", "", RUN, &[]);
+    assert_eq!(wired.plan(&sha, &["test"], &[]), ",test,");
+    let sha = wired.workflow(RUN, &[job("    timeout-minutes: 1\n")]);
+    assert_eq!(wired.plan(&sha, &["test"], &[]), ",");
+}
+
+#[test]
+fn a_command_in_a_working_directory_is_witnessed() {
+    let wired = Wired::new("directory");
+    let sha = wired.workflow(
+        RUN,
+        &[Job {
+            command_keys: "        working-directory: sub\n",
+            ..test_job()
+        }],
+    );
+    wired.record(&sha, "test", "sub", RUN, &[]);
+    assert_eq!(wired.plan(&sha, &["test"], &[]), ",test,");
+}
+
+#[test]
+fn an_early_failure_contests_the_pass_it_refutes() {
+    let wired = Wired::new("early-failure");
+    let run = "test \"${EARLY:-0}\" != 1 && make test -rR -f input";
+    let sha = wired.workflow(run, &[test_job()]);
+    wired.record(&sha, "test", "", run, &[]);
+    let recorded = wired
+        .state
+        .lock()
+        .unwrap()
+        .envelopes
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    // It fails before reading `input`, so its own trace shares no path list.
+    let failed = wired
+        .stoop(&sha, "test", "12")
+        .env("STOOP_STORE", wired.dir.0.join("failed-store"))
+        .env("EARLY", "1")
+        .arg("sh")
+        .arg(wired.dir.0.join("script"))
+        .output()
+        .unwrap();
+    assert!(!failed.status.success(), "failure control succeeded");
+    let state = wired.state.lock().unwrap();
+    assert!(
+        state.contested(&recorded["key"], &recorded["signature"]),
+        "{:?}",
+        state.key_contests
+    );
+}
+
+#[test]
+fn a_newer_unusable_pass_does_not_hide_an_older_one() {
+    let wired = Wired::new("variant");
+    let sha = wired.workflow(RUN, &[test_job()]);
+    wired.record(&sha, "test", "", RUN, &[]);
+    wired.state.lock().unwrap().scenario = "key-plan-variant".into();
+    assert_eq!(wired.plan(&sha, &["test"], &[]), ",test,");
+}
+
 #[test]
 fn witness_and_environment_gate_runner_omission() {
     let dir = Scratch(std::env::temp_dir().join(format!("stoop-key-plan-{}", std::process::id())));

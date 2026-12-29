@@ -216,6 +216,18 @@ impl ManagedFixture {
                             different["content"] = json!(format!("c-{}", "3".repeat(64)));
                             rows.extend([sibling, different]);
                         }
+                        // A newer pass on the same path list whose proof
+                        // cannot verify.
+                        "key-plan-variant" => {
+                            let hash = valid["proof_hash"].as_str().unwrap();
+                            let mut spaced = self.blobs[hash].clone();
+                            spaced.push(b' ');
+                            let mut row = valid.clone();
+                            row["proof_hash"] = json!(self.store(spaced));
+                            row["signature"] = json!(format!("s-{}", "1".repeat(64)));
+                            row["witness"]["run_id"] = json!("50");
+                            rows.push(row);
+                        }
                         // Eight newer passes, each on its own path list and
                         // proof, none of which can verify.
                         "key-plan-download-cap" => {

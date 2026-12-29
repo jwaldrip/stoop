@@ -1,5 +1,5 @@
 //! Shared job-environment identity for planning and recording.
-use super::model;
+use super::{env_files, model};
 use crate::gha::{
     matrix,
     workflow::{self, Workflow},
@@ -18,6 +18,16 @@ pub(crate) struct PlanArgs {
     pub runners: BTreeMap<String, String>,
     pub neutral: BTreeSet<String>,
     pub setup_inputs: BTreeSet<String>,
+    /// The checkout that working directories resolve against.
+    pub root: std::path::PathBuf,
+}
+
+/// The environment one command runs under.
+pub(crate) struct CommandEnvironment {
+    pub digest: String,
+    /// What the workflow declares for the command, as written. A name a setup
+    /// script writes holds the script's value instead and is absent.
+    pub declared: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
@@ -53,18 +63,10 @@ pub(crate) fn for_leg(
     value: &Value,
     scope: Option<&str>,
     setup: &[TreeEntry],
-) -> Result<BTreeMap<String, String>, String> {
+) -> Result<BTreeMap<String, CommandEnvironment>, String> {
     let job = w.root["jobs"].get(id).ok_or("missing job")?;
     let steps = job["steps"].as_array().ok_or("missing steps")?;
-    let (leg, runner) = model::environment_leg(
-        w,
-        &plan.plan,
-        id,
-        value.clone(),
-        scope,
-        &plan.runners,
-        &plan.neutral,
-    )?;
+    let (leg, runner) = model::environment_leg(w, plan, id, value.clone(), scope)?;
     if leg.unresolved.is_some() || leg.commands.is_empty() {
         return Err("unresolved command".into());
     }
@@ -98,9 +100,15 @@ pub(crate) fn for_leg(
     if entries.windows(2).any(|pair| pair[0].path == pair[1].path) {
         return Err("duplicate setup input".into());
     }
+    for env in [&w.root["env"], &job["env"]] {
+        if !env.is_null() && !env.is_object() {
+            return Err("environment is computed at run time".into());
+        }
+    }
     let mut prefix = Vec::new();
     let mut result = BTreeMap::new();
     let mut next = 0;
+    let mut written = BTreeSet::new();
     for step in steps {
         if model::setup_condition_false(&step["if"], value) {
             continue;
@@ -115,41 +123,77 @@ pub(crate) fn for_leg(
             return Err("setup depends on an unavailable value".into());
         }
         let body = step["run"].as_str();
-        let name = body.and_then(|body| {
-            let rendered = matrix::render(body, value).ok()?;
-            Some(
-                step.get("name")
-                    .and_then(Value::as_str)
-                    .and_then(|name| matrix::render(name, value).ok())
-                    .unwrap_or_else(|| {
-                        format!("Run {}", rendered.lines().next().unwrap_or_default().trim())
-                    }),
-            )
-        });
-        let command = next < leg.steps.len() && name.as_deref() == Some(&leg.steps[next]);
+        let command = next < leg.steps.len()
+            && model::step_name(step, value).as_deref() == Some(&leg.steps[next]);
         if next > 0 && !command && !model::cleanup_only(step) {
             return Err("untraced step after command".into());
         }
-        if is_stoop {
-            prefix.push(json!({"stoop": true}));
-        } else {
-            let mut normalized = step.clone();
-            let object = normalized.as_object_mut().ok_or("invalid step")?;
-            object.remove("name");
-            object.remove("timeout-minutes");
-            prefix.push(normalized);
+        // What runs while commands are still ahead must leave an environment
+        // the planner can establish.
+        let runs_on_success = step["continue-on-error"] == true || !model::cleanup_only(step);
+        if next < leg.commands.len() && runs_on_success && !is_stoop {
+            const UNKNOWN: &str = "setup can change the environment before launch";
+            if let Some(uses) = step["uses"].as_str() {
+                let exports = env_files::action(uses).map_err(|()| UNKNOWN)?;
+                if exports.is_some()
+                    && !(env_files::fixed(&step["if"]) && env_files::fixed(&step["with"]))
+                {
+                    return Err(UNKNOWN.into());
+                }
+            } else if let Some(body) = body {
+                let body = matrix::render(body, value).map_err(|_| "unresolved command")?;
+                if env_files::mentions(&body) {
+                    // A command that is skipped writes nothing, so a later one
+                    // cannot rely on what it wrote.
+                    if command && next + 1 < leg.commands.len() {
+                        return Err(UNKNOWN.into());
+                    }
+                    if !command {
+                        if !env_files::fixed(&step["if"]) {
+                            return Err(UNKNOWN.into());
+                        }
+                        written.extend(
+                            env_files::run_writes(&body, &step["env"]).map_err(|()| UNKNOWN)?,
+                        );
+                    }
+                }
+            }
         }
+        let mut normalized = step.clone();
+        let object = normalized.as_object_mut().ok_or("invalid step")?;
+        object.remove("name");
+        if is_stoop {
+            // Only the lookup credential may differ: the step that mints it is optional.
+            if let Some(with) = object.get_mut("with").and_then(Value::as_object_mut) {
+                with.remove("github-token");
+            }
+        }
+        prefix.push(normalized);
         if command {
             let contract = json!({"runner": runner, "permissions": job.get("permissions").unwrap_or(&w.root["permissions"]),
                 "workflow_env": w.root["env"], "workflow_defaults": w.root["defaults"],
-                "job_env": job["env"], "job_defaults": job["defaults"],
+                "job_env": job["env"], "job_defaults": job["defaults"], "job_timeout": job["timeout-minutes"],
                 "leg": model::leg_digest(value), "setup": if plan.neutral.contains(id) { &entries[..] } else { &[] }, "steps": prefix});
+            let mut declared = BTreeMap::new();
+            for env in [&w.root["env"], &job["env"]] {
+                for (name, raw) in env.as_object().into_iter().flatten() {
+                    if !written.contains(name) {
+                        declared.insert(name.clone(), raw.clone());
+                    }
+                }
+            }
+            for (name, raw) in step["env"].as_object().into_iter().flatten() {
+                declared.insert(name.clone(), raw.clone());
+            }
             let mut hash = blake3::Hasher::new();
             hash.update(b"stoop-job-environment-v1\0");
             serde_json::to_writer(&mut hash, &contract).map_err(|_| "cannot encode environment")?;
             result.insert(
                 leg.commands[next].clone(),
-                format!("je-{}", hash.finalize().to_hex()),
+                CommandEnvironment {
+                    digest: format!("je-{}", hash.finalize().to_hex()),
+                    declared,
+                },
             );
             next += 1;
         }
@@ -244,7 +288,12 @@ fn recorded(
     scope: Option<&str>,
     setup: &[TreeEntry],
 ) -> Option<String> {
-    for_leg(w, plan, id, matrix, scope, setup).ok()?.remove(key)
+    Some(
+        for_leg(w, plan, id, matrix, scope, setup)
+            .ok()?
+            .remove(key)?
+            .digest,
+    )
 }
 
 pub(crate) fn tree_entries(
@@ -320,7 +369,8 @@ pub(crate) fn current(root: &Path, key: &str) -> Option<String> {
     let spec = format!("{sha}:{path}");
     let bytes = git(root, &["show", &spec])?;
     let w = workflow::parse(path, std::str::from_utf8(&bytes).ok()?).ok()?;
-    let (plan, paths) = plan_args(&w)?;
+    let (mut plan, paths) = plan_args(&w)?;
+    plan.root = root.to_path_buf();
     let id = crate::run::env_str("GITHUB_JOB")?;
     let job = w.root["jobs"].get(&id)?;
     let is_matrix = job.pointer("/strategy/matrix").is_some();
@@ -384,22 +434,103 @@ mod tests {
 
     fn parity(w: Workflow, value: Value) {
         let (plan, _) = plan_args(&w).unwrap();
-        let planned = for_leg(&w, &plan, "unit", &value, None, &[]).unwrap();
-        assert_eq!(planned.len(), 1);
-        let (key, digest) = planned.iter().next().unwrap();
+        let (key, digest) = digest(&w, &plan, &value);
         assert_eq!(
-            recorded(&w, &plan, "unit", &value, key, None, &[]).as_deref(),
+            recorded(&w, &plan, "unit", &value, &key, None, &[]).as_deref(),
             Some(digest.as_str())
         );
         assert!(digest.starts_with("je-") && digest.len() == 67);
         let mut changed = w.clone();
         changed.root["jobs"]["unit"]["env"] = json!({"MODE":"changed"});
-        assert_ne!(
-            for_leg(&changed, &plan, "unit", &value, None, &[])
+        assert_ne!(self::digest(&changed, &plan, &value).1, digest);
+    }
+
+    fn digest(w: &Workflow, plan: &PlanArgs, value: &Value) -> (String, String) {
+        let planned = for_leg(w, plan, "unit", value, None, &[]).unwrap();
+        assert_eq!(planned.len(), 1);
+        let (key, command) = planned.into_iter().next().unwrap();
+        (key, command.digest)
+    }
+
+    /// The fixture with `step` inserted before the command.
+    fn with_setup(step: Value) -> Workflow {
+        let mut w = fixture("", "");
+        w.root["jobs"]["unit"]["steps"]
+            .as_array_mut()
+            .unwrap()
+            .insert(2, step);
+        w
+    }
+
+    fn refused(w: &Workflow) -> bool {
+        let (plan, _) = plan_args(&fixture("", "")).unwrap();
+        for_leg(w, &plan, "unit", &json!({}), None, &[]).is_err()
+    }
+
+    #[test]
+    fn setup_that_exports_run_context_keeps_the_runner() {
+        for step in [
+            json!({"run":"echo \"MODE=$GITHUB_EVENT_NAME\" >> \"$GITHUB_ENV\""}),
+            json!({"run":"echo MODE=a >> \"$GITHUB_ENV\"", "if":"env.WHEN == '1'"}),
+            json!({"uses":"someone/export-context@11bd71901bbe5b1630ceea73d27597364c9af683"}),
+            json!({"uses":"actions/setup-node@11bd71901bbe5b1630ceea73d27597364c9af683",
+                "with":{"node-version":"${{ steps.pick.outputs.version }}"}}),
+        ] {
+            assert!(refused(&with_setup(step.clone())), "{step}");
+        }
+        for step in [
+            json!({"run":"echo \"$RUNNER_TEMP/bin\" >> \"$GITHUB_PATH\""}),
+            json!({"uses":"actions/setup-node@11bd71901bbe5b1630ceea73d27597364c9af683",
+                "with":{"node-version":"22"}}),
+        ] {
+            assert!(!refused(&with_setup(step.clone())), "{step}");
+        }
+        // A name the script writes is the script's value, not the declared one.
+        let mut w = with_setup(json!({"run":"echo MODE=fixed >> \"$GITHUB_ENV\""}));
+        w.root["jobs"]["unit"]["env"] = json!({"MODE":"declared", "OTHER":"kept"});
+        let (plan, _) = plan_args(&w).unwrap();
+        let planned = for_leg(&w, &plan, "unit", &json!({}), None, &[]).unwrap();
+        let declared = &planned.values().next().unwrap().declared;
+        assert_eq!(declared.keys().collect::<Vec<_>>(), ["OTHER"]);
+    }
+
+    #[test]
+    fn only_steps_that_cannot_fail_the_job_may_follow_the_command() {
+        let after = |step: Value| {
+            let mut w = fixture("", "");
+            w.root["jobs"]["unit"]["steps"]
+                .as_array_mut()
                 .unwrap()
-                .get(key),
-            Some(digest)
-        );
+                .push(step);
+            refused(&w)
+        };
+        assert!(after(json!({"run":"exit 1", "if":"always()"})));
+        assert!(after(json!({"run":"exit 1", "if":"${{ always() }}"})));
+        assert!(!after(
+            json!({"run":"exit 1", "if":"always()", "continue-on-error":true})
+        ));
+        assert!(!after(json!({"run":"exit 1", "if":"failure()"})));
+        assert!(!after(json!({"run":"exit 1", "if":"cancelled()"})));
+    }
+
+    #[test]
+    fn action_pins_and_timeouts_change_the_environment() {
+        let w = fixture("", "");
+        let (plan, _) = plan_args(&w).unwrap();
+        let before = digest(&w, &plan, &json!({})).1;
+        let changes: [fn(&mut Value); 3] = [
+            |job| {
+                job["steps"][1]["uses"] =
+                    json!("jwaldrip/stoop@11bd71901bbe5b1630ceea73d27597364c9af683")
+            },
+            |job| job["timeout-minutes"] = json!(1),
+            |job| job["steps"][0]["timeout-minutes"] = json!(1),
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let mut changed = w.clone();
+            change(&mut changed.root["jobs"]["unit"]);
+            assert_ne!(digest(&changed, &plan, &json!({})).1, before, "{index}");
+        }
     }
 
     #[test]
@@ -418,26 +549,31 @@ mod tests {
     #[test]
     fn recorder_and_planner_agree_on_plain_and_matrix_jobs() {
         let cases = [
-            ("", "", json!({})),
-            ("    strategy:\n      matrix:\n        version: [one, two]\n", "          matrix: ${{ toJSON(matrix) }}\n", json!({"version":"one"})),
-            ("    strategy:\n      matrix: ${{ fromJSON(needs.stoop-plan.outputs.matrix-unit) }}\n", "          matrix: ${{ toJSON(matrix) }}\n", json!({"leg":{"id":"one","run":"cargo test"}})),
+            ("", "", json!({}), ""),
+            ("    strategy:\n      matrix:\n        version: [one, two]\n", "          matrix: ${{ toJSON(matrix) }}\n", json!({"version":"one"}), ""),
+            ("    strategy:\n      matrix: ${{ fromJSON(needs.stoop-plan.outputs.matrix-unit) }}\n", "          matrix: ${{ toJSON(matrix) }}\n", json!({"leg":{"id":"one","run":"cargo test"}}), ""),
+            // The recorder runs inside the command's working directory.
+            ("", "", json!({}), "packages/unit"),
         ];
-        for (index, (matrix, input, value)) in cases.into_iter().enumerate() {
-            let w = fixture(matrix, input);
-            parity(w.clone(), value.clone());
-            let (plan, _) = plan_args(&w).unwrap();
-            let planned = for_leg(&w, &plan, "unit", &value, None, &[]).unwrap();
-            let (key, digest) = planned.iter().next().unwrap();
+        for (index, (matrix, input, value, directory)) in cases.into_iter().enumerate() {
+            let mut text = fixture_text(matrix, input);
+            if !directory.is_empty() {
+                text.push_str(&format!("        working-directory: {directory}\n"));
+            }
+            let w = workflow::parse(".github/workflows/check.yml", &text).unwrap();
             let root = std::env::temp_dir().join(format!(
                 "stoop-environment-parity-{}-{index}",
                 std::process::id()
             ));
             std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
-            std::fs::write(
-                root.join(".github/workflows/check.yml"),
-                fixture_text(matrix, input),
-            )
-            .unwrap();
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+            std::fs::write(root.join(".github/workflows/check.yml"), &text).unwrap();
+            let (mut plan, _) = plan_args(&w).unwrap();
+            plan.root = root.clone();
+            if directory.is_empty() {
+                parity(w.clone(), value.clone());
+            }
+            let (key, digest) = digest(&w, &plan, &value);
             let git = |args: &[&str]| {
                 let output = Command::new("git")
                     .current_dir(&root)
@@ -473,10 +609,10 @@ mod tests {
                     "ci::environment::tests::recorder_child",
                     "--nocapture",
                 ])
-                .current_dir(&root)
+                .current_dir(root.join(directory))
                 .env("STOOP_PARITY_ROOT", &root)
-                .env("STOOP_PARITY_KEY", key)
-                .env("STOOP_PARITY_DIGEST", digest)
+                .env("STOOP_PARITY_KEY", &key)
+                .env("STOOP_PARITY_DIGEST", &digest)
                 .env("GITHUB_SHA", &sha)
                 .env("GITHUB_WORKFLOW_SHA", &sha)
                 .env("GITHUB_REPOSITORY", "owner/repo")

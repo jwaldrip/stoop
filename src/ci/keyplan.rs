@@ -1,12 +1,14 @@
 //! Plan from managed pass witnesses, never from Actions run history.
 use super::*;
-use crate::ci::environment::{self, PlanArgs, TreeEntry};
+use crate::ci::environment::{self, CommandEnvironment, PlanArgs, TreeEntry};
 use crate::pass::{Candidate, CandidateQuery, Client as PassClient};
 use std::cell::Cell;
 
 struct KeySource {
     client: PassClient,
-    environment: BTreeMap<String, String>,
+    // The inventory refuses a command key two legs share, so one environment
+    // per key is enough.
+    environment: BTreeMap<String, CommandEnvironment>,
     candidates: BTreeMap<String, Result<Vec<Candidate>, String>>,
     deadline: Instant,
     proof_deadline: Instant,
@@ -34,7 +36,7 @@ impl KeySource {
                 let Some(key) = queue.pop_front() else { break };
                 queries.push(CandidateQuery {
                     cursor: cursors.get(&key).cloned().flatten(),
-                    environment: self.environment.get(&key).cloned(),
+                    environment: self.digest(&key),
                     key,
                 });
             }
@@ -125,6 +127,12 @@ impl KeySource {
         }
     }
 
+    fn digest(&self, key: &str) -> Option<String> {
+        self.environment
+            .get(key)
+            .map(|command| command.digest.clone())
+    }
+
     fn blob(&self, hash: &str) -> Option<Vec<u8>> {
         self.blob_gets.set(self.blob_gets.get() + 1);
         let mut bytes = Vec::new();
@@ -137,7 +145,6 @@ impl KeySource {
     fn check_row(
         &self,
         ctx: &mut PlanCtx<'_>,
-        id: &str,
         leg: &Leg,
         i: usize,
         row: &Candidate,
@@ -170,10 +177,15 @@ impl KeySource {
                 .shared_index()
                 .is_none_or(|(paths, content)| paths.id != row.pathset.id || content != row.content)
             || ctx.proofs.is_refused(&leg.commands[i]).unwrap_or(true)
+            || !declared_values_match(
+                ctx.salt.as_deref(),
+                leg,
+                &self.environment.get(&leg.commands[i])?.declared,
+                &proof,
+            )
         {
             return None;
         }
-        let _ = id;
         Some(proof)
     }
 
@@ -290,7 +302,10 @@ impl KeySource {
                     .unwrap_or(0),
             )
         });
-        let mut seen = BTreeSet::new();
+        // Passes that share a path list can still differ in proof, so a failed
+        // one does not rule out the next.
+        let mut tried: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut downloads = 0;
         let mut views: BTreeMap<String, Option<proof::PathsetView>> = BTreeMap::new();
         let ignore = crate::ignore::catalog_ignore(&self.root, &leg.ignores[i], &[]).ok();
         let mut observations = crate::input::Observations::new();
@@ -327,13 +342,16 @@ impl KeySource {
                 if i > 0 && (admission == proof::Admit::Now) != (round == 0) {
                     continue;
                 }
-                if !seen.insert(&row.pathset.id) {
+                let attempts = tried.entry(row.pathset.id.as_str()).or_default();
+                if *attempts >= MAX_PASSES_PER_PATHSET {
                     continue;
                 }
-                if seen.len() > 8 {
+                if downloads >= MAX_PROOFS_PER_COMMAND {
                     break 'choices;
                 }
-                let Some(proof) = self.check_row(ctx, id, leg, i, row) else {
+                *attempts += 1;
+                downloads += 1;
+                let Some(proof) = self.check_row(ctx, leg, i, row) else {
                     continue;
                 };
                 selected.push((row.clone(), proof));
@@ -355,7 +373,7 @@ impl KeySource {
         let query = CandidateQuery {
             key: key.to_owned(),
             cursor: Some(cursor),
-            environment: self.environment.get(key).cloned(),
+            environment: self.digest(key),
         };
         self.rechecks.set(self.rechecks.get() + 1);
         let result = self.client.batch_candidates(&[query], Some(self.deadline));
@@ -374,6 +392,32 @@ impl KeySource {
             })
         })
     }
+}
+
+const MAX_PROOFS_PER_COMMAND: usize = 8;
+const MAX_PASSES_PER_PATHSET: usize = 3;
+
+/// Whether the planned run gives every declared name the value the proof
+/// recorded. A command's declared environment is literal or comes from its leg.
+fn declared_values_match(
+    salt: Option<&[u8]>,
+    leg: &Leg,
+    declared: &BTreeMap<String, Value>,
+    proof: &proof::Proof,
+) -> bool {
+    declared.iter().all(|(name, raw)| {
+        let Some(recorded) = proof.env.get(name) else {
+            return true;
+        };
+        let value = match raw {
+            Value::String(text) => crate::gha::matrix::render(text, &leg.value).ok(),
+            Value::Bool(_) | Value::Number(_) => Some(raw.to_string()),
+            _ => None,
+        };
+        value.is_some_and(|value| {
+            recorded != run::ENV_UNSET && run::env_hash(name, &value, salt) == *recorded
+        })
+    })
 }
 
 fn before_signature(signature: &str) -> Option<String> {
@@ -433,6 +477,7 @@ pub(super) fn decide(
         runners: o.runners.clone(),
         neutral: o.neutral.clone(),
         setup_inputs: o.setup_inputs.clone(),
+        root: root.to_path_buf(),
     };
     let mut environments = BTreeMap::new();
     let mut order = Vec::new();

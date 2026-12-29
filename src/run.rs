@@ -2555,6 +2555,91 @@ fn invalidate_failure_locked(
     }
 }
 
+/// A command that just failed refutes every pass the planner could still use
+/// for this job: one whose own inputs match this checkout, even when the failed
+/// run read fewer files than the run that passed.
+#[cfg(unix)]
+fn contest_refuted_passes(
+    client: &crate::pass::Client,
+    key: &str,
+    ignored: &[String],
+    probe: Option<&crate::pass::Probe>,
+    signature: Option<&str>,
+) {
+    let Some(root) = env_str("GITHUB_WORKSPACE").map(PathBuf::from) else {
+        return;
+    };
+    // Only a job the planner can identify has passes it could be skipped by.
+    let Some(environment) = crate::ci::environment::current(&root, key) else {
+        return;
+    };
+    let ignore = crate::ignore::catalog_ignore(&root, ignored, &[]).ok();
+    let mut observations = crate::input::Observations::new();
+    let mut views: BTreeMap<String, Option<crate::proof::PathsetView>> = BTreeMap::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut cursor = None;
+    for _ in 0..crate::pass::MAX_CANDIDATE_PAGES {
+        let query = crate::pass::CandidateQuery {
+            key: key.to_owned(),
+            cursor,
+            environment: Some(environment.clone()),
+        };
+        let page = client
+            .batch_candidates(&[query], Some(deadline))
+            .ok()
+            .and_then(|mut results| results.pop())
+            .and_then(|result| result.page);
+        let Some(page) = page else {
+            eprintln!("stoop: could not list matching passes to contest");
+            return;
+        };
+        for candidate in page.candidates {
+            if candidate.pass.contested_by.is_some()
+                || signature == Some(candidate.pass.signature.as_str())
+            {
+                continue;
+            }
+            let same_trace = probe.is_some_and(|probe| {
+                candidate.pathset.id == probe.pathset && candidate.content == probe.content
+            });
+            let matches = same_trace || {
+                let view = views
+                    .entry(candidate.pathset.id.clone())
+                    .or_insert_with(|| {
+                        let mut bytes = Vec::new();
+                        client
+                            .get_blob(&candidate.pathset.blob_hash, &mut bytes, Some(deadline))
+                            .ok()?;
+                        let paths =
+                            serde_json::from_slice::<Vec<crate::pass::PathEntry>>(&bytes).ok()?;
+                        (crate::proof::pathset_id(&paths) == candidate.pathset.id).then_some(())?;
+                        crate::proof::pathset_view(
+                            &root,
+                            &paths,
+                            ignore.as_ref()?,
+                            &mut observations,
+                            &|| Instant::now() >= deadline,
+                        )
+                    });
+                view.as_ref()
+                    .is_some_and(|view| view.admit(&candidate.content) == crate::proof::Admit::Now)
+            };
+            if matches {
+                if let Err(error) = client.contradict(key, &candidate.pass.signature) {
+                    eprintln!(
+                        "stoop: could not contest matching pass: {}",
+                        safe(&error.to_string())
+                    );
+                }
+            }
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return;
+        }
+    }
+}
+
 fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     o.no_record |= env_switch("STOOP_NO_RECORD", true) || o.identity_error.is_some();
     let off = env_switch("STOOP_OFF", true) && !explain;
@@ -2572,6 +2657,13 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     initialize_runtime(&o, record, full);
     #[cfg(unix)]
     let quiet = o.quiet;
+    // Only a failure reads these, to test older passes against this checkout.
+    #[cfg(unix)]
+    let ignored = if env_str("GITHUB_WORKSPACE").is_some() {
+        o.ignore.clone()
+    } else {
+        Vec::new()
+    };
     let mut outcome = run_core(o, explain, enable_hooks);
     let mut runtime = RUNTIME.with(|runtime| std::mem::take(&mut *runtime.borrow_mut()));
     // All store locks, including those protecting newly captured logs and
@@ -2599,10 +2691,9 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
             eprintln!("::warning title=stoop would-skip-failed::{message}");
         }
     }
-    let failure_signature = if runtime.launched
-        && outcome.status != 0
-        && runtime.exit_kind == trace::ExitKind::Exited
-    {
+    let failed =
+        runtime.launched && outcome.status != 0 && runtime.exit_kind == trace::ExitKind::Exited;
+    let failure_signature = if failed {
         runtime
             .matched_signature
             .as_deref()
@@ -2611,8 +2702,36 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
         None
     };
     #[cfg(unix)]
-    if may_record && !runtime.pass_unauthenticated && shareable_key && (!runtime.hook_mode || full)
+    if failed
+        && may_record
+        && !runtime.pass_unauthenticated
+        && shareable_key
+        && (!runtime.hook_mode || full)
     {
+        let client = crate::pass::Client::configured();
+        if let Some(client) = &client {
+            let probe = runtime.failure_probe.clone().or_else(|| {
+                let signature = failure_signature?;
+                let store = Store::new(runtime.store.as_ref()?.to_path_buf());
+                let proof = store
+                    .load_checked(&outcome.key)
+                    .ok()?
+                    .into_iter()
+                    .find(|proof| proof.signature(&outcome.key) == signature)?;
+                let (pathset, content) = proof.shared_index()?;
+                Some(crate::pass::Probe {
+                    pathset: pathset.id,
+                    content,
+                })
+            });
+            contest_refuted_passes(
+                client,
+                &outcome.key,
+                &ignored,
+                probe.as_ref(),
+                failure_signature,
+            );
+        }
         if let Some(signature) = failure_signature {
             // Only generated shell keys may be exposed in a CI receipt.
             if env_switch("GITHUB_ACTIONS", true)
@@ -2629,63 +2748,7 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
                 );
                 runtime.report.receipt_failure = Some(signature.to_owned());
             }
-            if let Some(client) = crate::pass::Client::configured() {
-                let probe = runtime.failure_probe.clone().or_else(|| {
-                    let store = Store::new(runtime.store.as_ref()?.to_path_buf());
-                    let proof = store
-                        .load_checked(&outcome.key)
-                        .ok()?
-                        .into_iter()
-                        .find(|proof| proof.signature(&outcome.key) == signature)?;
-                    let (pathset, content) = proof.shared_index()?;
-                    Some(crate::pass::Probe {
-                        pathset: pathset.id,
-                        content,
-                    })
-                });
-                let environment = env_str("GITHUB_WORKSPACE").and_then(|root| {
-                    crate::ci::environment::current(Path::new(&root), &outcome.key)
-                });
-                if let (Some(probe), Some(environment)) = (probe, environment) {
-                    let mut cursor = None;
-                    let deadline = Instant::now() + Duration::from_secs(5);
-                    for _ in 0..crate::pass::MAX_CANDIDATE_PAGES {
-                        let query = crate::pass::CandidateQuery {
-                            key: outcome.key.clone(),
-                            cursor,
-                            environment: Some(environment.clone()),
-                        };
-                        let Ok(mut results) = client.batch_candidates(&[query], Some(deadline))
-                        else {
-                            eprintln!("stoop: could not list matching passes to contest");
-                            break;
-                        };
-                        let Some(page) = results.pop().and_then(|result| result.page) else {
-                            eprintln!("stoop: could not list matching passes to contest");
-                            break;
-                        };
-                        for candidate in page.candidates {
-                            if candidate.pathset.id == probe.pathset
-                                && candidate.content == probe.content
-                                && candidate.pass.signature != signature
-                                && candidate.pass.contested_by.is_none()
-                            {
-                                if let Err(error) =
-                                    client.contradict(&outcome.key, &candidate.pass.signature)
-                                {
-                                    eprintln!(
-                                        "stoop: could not contest matching pass: {}",
-                                        safe(&error.to_string())
-                                    );
-                                }
-                            }
-                        }
-                        cursor = page.next_cursor;
-                        if cursor.is_none() {
-                            break;
-                        }
-                    }
-                }
+            if let Some(client) = &client {
                 if let Err(error) = client.contradict(&outcome.key, signature) {
                     eprintln!(
                         "stoop: could not publish contradiction: {}; continuing",

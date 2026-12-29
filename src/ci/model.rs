@@ -352,10 +352,11 @@ fn literal_run(body: &str) -> Option<(crate::run::Opts, Vec<std::ffi::OsString>)
 
 // GitHub changes to the working directory before invoking a shell. A path
 // through a symlink cannot be fingerprinted from its lexical spelling.
-fn checkout_cwd(path: &str) -> Result<String, String> {
-    use std::path::{Component, Path, PathBuf};
+fn checkout_cwd(root: &std::path::Path, path: &str) -> Result<String, String> {
+    use std::path::{Component, Path};
     let cwd = cwd_key(path)?;
-    let mut prefix = PathBuf::new();
+    // The recorder runs inside the step's directory, so resolve from the root.
+    let mut prefix = root.to_path_buf();
     for c in Path::new(path).components() {
         match c {
             Component::CurDir => continue,
@@ -381,6 +382,8 @@ struct InventoryContext<'a> {
     runners: &'a BTreeMap<String, String>,
     neutral: &'a BTreeSet<String>,
     planning: bool,
+    /// Where working directories resolve. Empty means the process directory.
+    root: &'a std::path::Path,
 }
 
 struct JobContext<'a> {
@@ -391,7 +394,22 @@ struct JobContext<'a> {
     dynamic: bool,
 }
 
+/// The name GitHub shows for a run step, as the inventory records commands.
+pub(super) fn step_name(step: &Value, leg: &Value) -> Option<String> {
+    let body = matrix::render(step["run"].as_str()?, leg).ok()?;
+    Some(
+        step.get("name")
+            .and_then(Value::as_str)
+            .and_then(|name| matrix::render(name, leg).ok())
+            .unwrap_or_else(|| format!("Run {}", body.lines().next().unwrap_or_default().trim())),
+    )
+}
+
+/// A step that cannot turn a job whose commands succeeded into a failed one.
 pub(super) fn cleanup_only(step: &Value) -> bool {
+    if step["continue-on-error"] == true {
+        return true;
+    }
     let Some(mut condition) = step["if"].as_str().map(str::trim) else {
         return false;
     };
@@ -403,7 +421,7 @@ pub(super) fn cleanup_only(step: &Value) -> bool {
     }
     matches!(
         condition.to_ascii_lowercase().as_str(),
-        "always()" | "failure()" | "cancelled()"
+        "failure()" | "cancelled()"
     )
 }
 
@@ -571,7 +589,7 @@ fn leg_model(context: &JobContext<'_>, value: Value) -> Result<Leg, String> {
             .map(|s| scalar(s, &value))
             .transpose()?
             .unwrap_or_default();
-        let cwd = checkout_cwd(&wd)?;
+        let cwd = checkout_cwd(context.inventory.root, &wd)?;
         let mut shell_options = None;
         if !ordinary && !shell.is_empty() {
             let words: Vec<_> = shell.split_ascii_whitespace().collect();
@@ -1147,9 +1165,16 @@ fn neutral_steps(
     let gated = context.gated;
     let mut checkout = false;
     let mut stoop = false;
+    let mut after_command = false;
     for step in steps {
         let fields = step.as_object().ok_or("invalid step")?;
         let optional_lookup = optional_lookup_step(job, step);
+        let traced = legs
+            .iter()
+            .any(|leg| step_name(step, &leg.value).is_some_and(|name| leg.steps.contains(&name)));
+        let tolerated =
+            optional_lookup || (after_command && !traced && step["continue-on-error"] == true);
+        after_command |= traced;
         if fields.keys().any(|k| {
             !matches!(
                 k.as_str(),
@@ -1163,7 +1188,7 @@ fn neutral_steps(
                     | "shell"
                     | "timeout-minutes"
                     | "if"
-            ) && !(k == "continue-on-error" && optional_lookup)
+            ) && !(k == "continue-on-error" && tolerated)
         }) {
             return Err("conditional or non-blocking step".into());
         }
@@ -1578,12 +1603,10 @@ fn eligible(context: &JobContext<'_>, legs: &mut [Leg]) -> Result<(), String> {
 #[cfg(unix)]
 pub(super) fn environment_leg(
     w: &Workflow,
-    plan: &str,
+    args: &super::environment::PlanArgs,
     id: &str,
     value: Value,
     scope: Option<&str>,
-    runners: &BTreeMap<String, String>,
-    neutral: &BTreeSet<String>,
 ) -> Result<(Leg, String), String> {
     let job = w.root["jobs"].get(id).ok_or("missing job")?;
     let dynamic = job
@@ -1593,20 +1616,21 @@ pub(super) fn environment_leg(
     let optional_matrices = BTreeSet::new();
     let inventory = InventoryContext {
         w,
-        plan,
+        plan: &args.plan,
         identity_env: &[],
         supplied: &supplied,
         scope,
         optional_matrices: &optional_matrices,
-        runners,
-        neutral,
+        runners: &args.runners,
+        neutral: &args.neutral,
         planning: true,
+        root: &args.root,
     };
     let context = JobContext {
         inventory: &inventory,
         id,
         job,
-        gated: gated(job, plan, id),
+        gated: gated(job, &args.plan, id),
         dynamic,
     };
     let leg = leg_model(&context, value.clone())?;
@@ -1644,6 +1668,7 @@ pub(crate) fn inventory_with(
         runners: &BTreeMap::new(),
         neutral: &BTreeSet::new(),
         planning: false,
+        root: std::path::Path::new(""),
     })
 }
 
@@ -1665,6 +1690,7 @@ pub(crate) fn planning_inventory(
         runners,
         neutral,
         planning: true,
+        root: std::path::Path::new(""),
     })
 }
 
@@ -1965,6 +1991,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_tolerated_step_may_follow_a_command_whose_shell_comes_from_the_matrix() {
+        let source = "on: push\njobs:\n  unit:\n    name: ${{ matrix.leg.id }}\n    needs: [planner]\n    if: ${{ !cancelled() && needs.planner.result == 'success' && !contains(needs.planner.outputs.skip, ',unit,') }}\n    runs-on: ubuntu-24.04\n    strategy:\n      matrix: ${{ fromJSON(needs.planner.outputs.matrix-unit) }}\n    defaults:\n      run:\n        shell: ${{ matrix.leg.shell }}\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - uses: jwaldrip/stoop@v0\n        with:\n          scope: unit\n          matrix: ${{ toJSON(matrix) }}\n      - name: Run\n        run: ${{ matrix.leg.run }}\n      - name: Report\n        if: always()\n        continue-on-error: true\n        shell: bash\n        run: node report.mjs\n  planner:\n    runs-on: ubuntu-24.04\n    steps: []\n";
+        let supplied = BTreeMap::from([(
+            "unit".to_owned(),
+            json!({"include":[{"leg":{"id":"one","run":"cargo test","shell":"stoop sh {0}"}}]}),
+        )]);
+        let neutral = BTreeSet::from(["unit".to_owned()]);
+        let workflow = crate::gha::workflow::parse(".github/workflows/test.yml", source).unwrap();
+        let entries = planning_inventory(
+            &workflow,
+            "planner",
+            &supplied,
+            None,
+            &BTreeMap::new(),
+            &neutral,
+        )
+        .unwrap();
+        let unit = entries.iter().find(|entry| entry.id == "unit").unwrap();
+        assert!(unit.reason.is_none(), "{:?}", unit.reason);
+        assert!(unit.legs[0].unresolved.is_none());
     }
 
     #[test]
