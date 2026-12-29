@@ -78,7 +78,7 @@ jobs:
       - run: stoop check run test --trust main
 ```
 
-Keep the planner required. Do not gate unrelated steps, a matrix, deployments or jobs with other side effects on this result. `--format github` requires the checked-out commit to match `GITHUB_SHA`. `run --trust main` also checks for reuse. On a miss it runs the **protected** definition against the candidate tree. If the protected definition itself is unavailable, this command fails rather than substituting a candidate's definition. `run` without `--trust` always executes the local committed definition. `STOOP_FULL=1`, `STOOP_OFF=1` and shadow mode disable skipping. No event does: the maximum age bounds what a file trace cannot see, such as the clock. `--publish` and `--trust` are mutually exclusive.
+Keep the planner required. Do not gate unrelated steps, a matrix, deployments or jobs with other side effects on this result. `--format github` requires the checked-out commit to match `GITHUB_SHA`. `run --trust main` also checks for reuse. On a miss it runs the **protected** definition against the candidate tree. If the protected definition itself is unavailable, this command fails rather than substituting a candidate's definition. `run` without `--trust` always executes the local committed definition. `STOOP_FULL=1`, `STOOP_OFF=1` and shadow mode disable skipping. No Actions event does: a scheduled run reuses a pass like any other, and the pass's maximum age is the guard for what a file trace cannot see, such as the clock. `--publish` and `--trust` are mutually exclusive.
 
 ### Evidence and outputs
 

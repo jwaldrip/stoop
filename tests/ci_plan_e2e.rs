@@ -971,6 +971,11 @@ fn only_a_committed_github_omission_reports_pass_use() {
         );
         assert!(listener.accept().is_err(), "{mode}: peer consulted");
     }
+
+    // A scheduled run reuses passes like any other event.
+    let mut scheduled = m.planner("key-plan", &m.legs, "github");
+    scheduled.env("GITHUB_EVENT_NAME", "schedule");
+    assert_eq!(m.run(scheduled).report()["jobs"], control["jobs"]);
     m.finish();
 }
 
