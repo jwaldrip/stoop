@@ -436,11 +436,14 @@ fn cannot_fail(step: &Value) -> bool {
         && !ENDS_SHELL.contains(&program)
 }
 
-/// Builtins and keywords that can end the shell before `||` is reached,
-/// including the POSIX special builtins, whose errors exit `sh`.
+/// First words that can fail the step despite `|| true`: builtins that end the
+/// shell (POSIX special builtins exit `sh` on error) and reserved words, which
+/// turn the line into a syntax error or a compound command.
 const ENDS_SHELL: &[&str] = &[
-    ".", ":", "break", "builtin", "command", "continue", "eval", "exec", "exit", "export",
-    "logout", "readonly", "return", "set", "shift", "source", "time", "times", "trap", "unset",
+    ".", ":", "break", "builtin", "case", "command", "continue", "coproc", "do", "done", "elif",
+    "else", "esac", "eval", "exec", "exit", "export", "fi", "for", "function", "if", "in",
+    "logout", "readonly", "return", "select", "set", "shift", "source", "then", "time", "times",
+    "trap", "unset", "until", "while",
 ];
 
 /// A step that runs only when the job has already failed or been cancelled.
