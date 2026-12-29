@@ -535,9 +535,10 @@ impl IndexFile {
     }
 }
 
-/// The git-tracked names of a checkout, from one reading of its index. A listed directory is
-/// identified by its tracked names (see `listing_id`), and every decision whether a path counts as
-/// tracked comes from this reading too.
+/// The project's files as Git lists them now: tracked, plus untracked files it does not ignore,
+/// because an agent can change either. "Tracked" below means in this list. A listed directory is
+/// identified by these names (see `listing_id`), and every decision whether a path counts comes
+/// from this one reading.
 pub(crate) struct TrackedNames {
     #[cfg(unix)]
     root: PathBuf,
@@ -575,29 +576,35 @@ fn bytes_path(bytes: &[u8]) -> &Path {
 }
 
 impl TrackedNames {
-    /// Reads the index once, through the bounded probe. An unreadable index is an error, and the
-    /// caller neither records nor reuses a decision made from it.
+    /// Reads the index and the unignored untracked files once, through the bounded probe. An
+    /// unreadable listing is an error, and the caller neither records nor reuses a decision made
+    /// from it.
     pub(crate) fn read(root: &Path) -> Result<Self, String> {
-        let listing = crate::gitprobe::output_with_reason(
-            root,
-            &["ls-files", "--stage", "-z"],
-            &[],
-            INDEX_LISTING_BYTES,
-        )
-        .map_err(|reason| format!("cannot list the Git index: {reason}"))?;
+        let list = |args: &[&str]| {
+            crate::gitprobe::output_with_reason(root, args, &[], INDEX_LISTING_BYTES)
+                .map_err(|reason| format!("cannot list the Git index: {reason}"))
+        };
+        let listing = list(&["ls-files", "--stage", "-z"])?;
+        let untracked = list(&["ls-files", "--others", "--exclude-standard", "-z"])?;
         let mut dirs: std::collections::BTreeMap<Vec<u8>, std::collections::BTreeSet<Vec<u8>>> =
             std::collections::BTreeMap::new();
         let mut files = std::collections::BTreeMap::new();
-        for record in listing.split(|byte| *byte == 0) {
-            // Each record is `<mode> <object> <stage>`, a tab, then the path.
-            let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
-                continue;
-            };
-            let path = &record[tab + 1..];
+        // Each index record is `<mode> <object> <stage>`, a tab, then the path. An untracked record
+        // is a path alone, ending in `/` for a nested repository.
+        let staged = listing.split(|byte| *byte == 0).filter_map(|record| {
+            let tab = record.iter().position(|byte| *byte == b'\t')?;
+            Some((&record[tab + 1..], Some(&record[..tab])))
+        });
+        let others = untracked
+            .split(|byte| *byte == 0)
+            .map(|path| path.strip_suffix(b"/").unwrap_or(path))
+            .filter(|path| !path.is_empty())
+            .map(|path| (path, None));
+        for (path, header) in staged.chain(others) {
             files
                 .entry(path.to_vec())
                 .and_modify(|entry| *entry = None)
-                .or_insert_with(|| IndexFile::parse(&record[..tab]));
+                .or_insert_with(|| header.and_then(IndexFile::parse));
             let mut parent: Vec<u8> = Vec::new();
             for component in path.split(|byte| *byte == b'/') {
                 dirs.entry(parent.clone())
@@ -2674,9 +2681,10 @@ mod protected_directory_tests {
     /// and is refused, as before.
     #[cfg(unix)]
     #[test]
-    fn an_untracked_child_keeps_its_git_marker_so_the_directory_stays_raw() {
+    fn an_ignored_child_keeps_its_git_marker_so_the_directory_stays_raw() {
         let root = tmp("recorder-marker");
         git(&root, &["init", "-q"]);
+        fs::write(root.join(".git/info/exclude"), "credentials-fixture/\n").unwrap();
         dir(&root, "credentials-fixture", 0o755);
         fs::write(root.join("credentials-fixture/child"), b"untracked").unwrap();
 
@@ -2703,7 +2711,7 @@ mod protected_directory_tests {
         );
 
         // A tracked child is its own input beneath the directory, and the proof is refused for it.
-        git(&root, &["add", "--", "credentials-fixture/child"]);
+        git(&root, &["add", "-f", "--", "credentials-fixture/child"]);
         let trace = trace_of(
             &root,
             &[
@@ -2738,11 +2746,11 @@ mod protected_directory_tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// A protected-named directory inside an untracked tree is held by name, and the untracked names
+    /// A protected-named directory inside an ignored tree is held by name, and the ignored names
     /// around it are held by the topmost untracked prefix. Nothing is recorded beneath the directory.
     #[cfg(unix)]
     #[test]
-    fn a_protected_directory_in_an_untracked_tree_is_kept_beside_the_marker_of_the_tree() {
+    fn a_protected_directory_in_an_ignored_tree_is_kept_beside_the_marker_of_the_tree() {
         let touched = [
             ("deps", false),
             ("deps/pkg", false),
@@ -2751,6 +2759,7 @@ mod protected_directory_tests {
         ];
         let root = tmp("recorder-tree-git");
         git(&root, &["init", "-q"]);
+        fs::write(root.join(".git/info/exclude"), "deps/\n").unwrap();
         dir(&root, "deps/pkg/credentials-dir", 0o755);
         fs::write(root.join("deps/pkg/index.js"), b"module.exports = 1").unwrap();
         let inputs = record(&root, &trace_of(&root, &touched));

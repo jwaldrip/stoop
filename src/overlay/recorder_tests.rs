@@ -810,9 +810,9 @@ fn control_item8_a_run_that_touches_nothing_records_no_inputs() {
 }
 
 #[test]
-fn control_e1_a_read_of_an_observed_event_payload_is_an_absolute_input() {
-    // Production gets the payload input from event_payload_input, outside the ignore list. This
-    // control covers a file read through a second observed root only.
+fn control_e1_a_file_outside_the_project_is_not_an_input() {
+    // Production gets the payload input from event_payload_input, not from the overlay. A file
+    // read through a second observed root never counts.
     let fixture = Fixture::new();
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
     std::fs::create_dir_all(&base).unwrap();
@@ -830,16 +830,7 @@ fn control_e1_a_read_of_an_observed_event_payload_is_an_absolute_input() {
     let mut bytes = [0; 64];
     host.read(node, 0, &mut bytes).unwrap();
     let proof = assemble(&fixture, &host.finish());
-    let path = crate::pathutil::to_key(&fixture.0, &payload);
-    let id = crate::input::identify(&payload, true, false).unwrap();
-    assert!(
-        proof
-            .inputs
-            .iter()
-            .any(|input| input.path == path && input.id == id),
-        "{:?}",
-        input_paths(&proof.inputs)
-    );
+    assert!(proof.inputs.is_empty(), "{:?}", input_paths(&proof.inputs));
 }
 
 // Overlay review, owner item 1: a listed directory's identity counts only names git tracks in the
@@ -912,6 +903,13 @@ fn recorded_listing(fixture: &Fixture, ignore: &Ignore) -> Option<String> {
         .map(|input| input.id.clone())
 }
 
+/// Marks `patterns` git-ignored in this checkout only, so their names stay out of Git's listing.
+#[cfg(unix)]
+fn git_ignore(root: &Path, patterns: &str) {
+    std::fs::create_dir_all(root.join(".git/info")).unwrap();
+    std::fs::write(root.join(".git/info/exclude"), format!("{patterns}\n")).unwrap();
+}
+
 /// A checkout with an empty directory `d` and an index, and no commit.
 #[cfg(unix)]
 fn checkout_with_listed_dir() -> Fixture {
@@ -923,8 +921,9 @@ fn checkout_with_listed_dir() -> Fixture {
 
 #[cfg(unix)]
 #[test]
-fn review_item1_untracked_file_is_not_part_of_a_listed_directory() {
+fn review_item1_git_ignored_file_is_not_part_of_a_listed_directory() {
     let fixture = checkout_with_listed_dir();
+    git_ignore(&fixture.0, "d/b");
     std::fs::write(fixture.0.join("d/a"), b"tracked").unwrap();
     std::fs::write(fixture.0.join("d/b"), b"untracked").unwrap();
     git_ok(&fixture.0, &["add", "--", "d/a"]);
@@ -984,8 +983,9 @@ fn control_item1_subdirectory_with_a_tracked_path_is_a_name() {
 
 #[cfg(unix)]
 #[test]
-fn review_item1_untracked_subdirectory_is_not_a_name() {
+fn review_item1_git_ignored_subdirectory_is_not_a_name() {
     let fixture = checkout_with_listed_dir();
+    git_ignore(&fixture.0, "d/other/");
     std::fs::create_dir_all(fixture.0.join("d/sub")).unwrap();
     std::fs::write(fixture.0.join("d/sub/x"), b"x").unwrap();
     std::fs::create_dir_all(fixture.0.join("d/other")).unwrap();
@@ -1030,11 +1030,13 @@ fn control_item1_listing_outside_a_repository_keeps_every_name() {
 }
 
 // Overlay review, R1: the identity recording stores for a listed directory must be the identity verify
-// computes for the same directory. An untracked name never changes it; a tracked name does.
+// computes for the same directory. A git-ignored name never changes it; a tracked name and an
+// untracked one that Git does not ignore do.
 #[cfg(unix)]
 #[test]
-fn review_r1_round_trip_untracked_name_keeps_the_listing_and_tracked_name_changes_it() {
+fn review_r1_round_trip_ignored_name_keeps_the_listing_and_counted_names_change_it() {
     let fixture = checkout_with_listed_dir();
+    git_ignore(&fixture.0, "d/b");
     std::fs::write(fixture.0.join("d/a"), b"tracked").unwrap();
     git_ok(&fixture.0, &["add", "--", "d/a"]);
     let ignore = Ignore::new(&[], None, &[]);
@@ -1045,16 +1047,22 @@ fn review_r1_round_trip_untracked_name_keeps_the_listing_and_tracked_name_change
         oid: None,
         oid_basis: None,
     }];
-    std::fs::write(fixture.0.join("d/b"), b"untracked").unwrap();
-    let after_untracked: Vec<_> = crate::input::verify(&fixture.0, &inputs, true)
+    std::fs::write(fixture.0.join("d/b"), b"ignored").unwrap();
+    let after_ignored: Vec<_> = crate::input::verify(&fixture.0, &inputs, true)
         .iter()
         .map(|m| (m.path.clone(), m.why))
         .collect();
     assert!(
-        after_untracked.is_empty(),
-        "an untracked name changed the listing: {after_untracked:?}"
+        after_ignored.is_empty(),
+        "an ignored name changed the listing: {after_ignored:?}"
     );
-    git_ok(&fixture.0, &["add", "--", "d/b"]);
+    std::fs::write(fixture.0.join("d/c"), b"untracked").unwrap();
+    assert!(
+        !crate::input::verify(&fixture.0, &inputs, true).is_empty(),
+        "an untracked name that is not ignored must change the listing"
+    );
+    std::fs::remove_file(fixture.0.join("d/c")).unwrap();
+    git_ok(&fixture.0, &["add", "-f", "--", "d/b"]);
     let after_tracked: Vec<_> = crate::input::verify(&fixture.0, &inputs, true)
         .iter()
         .map(|m| (m.path.clone(), m.why))
@@ -1186,13 +1194,22 @@ fn metadata_candidates_preserve_dirty_empty_untracked_and_protected_guards() {
             ("d/empty", b""),
             ("d/.env", b"secret"),
             ("d/untracked", b"local"),
+            ("d/ignored", b"local"),
         ],
         &["d/clean", "d/dirty", "d/empty"],
     );
+    git_ignore(&fixture.0, "d/ignored");
     git_ok(&fixture.0, &["add", "-f", "--", "d/.env"]);
     std::fs::write(fixture.0.join("d/dirty"), b"modified").unwrap();
     let recorded = record_with(&fixture, |host| {
-        for path in ["d/clean", "d/dirty", "d/empty", "d/.env", "d/untracked"] {
+        for path in [
+            "d/clean",
+            "d/dirty",
+            "d/empty",
+            "d/.env",
+            "d/untracked",
+            "d/ignored",
+        ] {
             host.getattr(walk(host, path)).unwrap();
         }
     })
@@ -1210,7 +1227,8 @@ fn metadata_candidates_preserve_dirty_empty_untracked_and_protected_guards() {
     assert!(id("d/dirty").starts_with("f:"));
     assert!(id("d/empty").starts_with("f:"));
     assert!(id("d/.env").starts_with("pf:"));
-    assert_eq!(id("d/untracked"), "a");
+    assert!(id("d/untracked").starts_with("f:"));
+    assert_eq!(id("d/ignored"), "a");
 }
 
 #[cfg(unix)]
@@ -1297,8 +1315,9 @@ fn under(path: &str, dir: &str) -> bool {
 
 #[cfg(unix)]
 #[test]
-fn review_e1_1_untracked_file_read_is_held_as_absent_from_git() {
+fn review_e1_1_git_ignored_file_read_is_held_as_absent_from_git() {
     let fixture = git_checkout(&[("d/a", b"tracked"), ("d/b", b"untracked")], &["d/a"]);
+    git_ignore(&fixture.0, "d/b");
     let recorded = record_with(&fixture, |host| read_path(host, "d/b")).unwrap();
     let held = recorded.inputs.iter().find(|input| input.path == "d/b");
     assert_eq!(
@@ -1327,7 +1346,7 @@ fn control_e1_1_tracked_file_read_is_an_input_and_its_change_runs() {
 
 #[cfg(unix)]
 #[test]
-fn review_e1_2_untracked_directory_is_held_as_absent_from_git() {
+fn review_e1_2_git_ignored_directory_is_held_as_absent_from_git() {
     let fixture = git_checkout(
         &[
             ("d/a", b"tracked"),
@@ -1336,6 +1355,7 @@ fn review_e1_2_untracked_directory_is_held_as_absent_from_git() {
         ],
         &["d/a"],
     );
+    git_ignore(&fixture.0, "gen/");
     let recorded = record_with(&fixture, |host| {
         list_path(host, "gen");
         read_path(host, "gen/x");
@@ -1452,8 +1472,9 @@ fn protected_lookups_distinguish_real_reads_from_missing_files() {
 
 #[cfg(unix)]
 #[test]
-fn review_e1_3_absent_name_created_untracked_still_skips() {
+fn review_e1_3_absent_name_created_git_ignored_still_skips() {
     let fixture = git_checkout(&[("d/a", b"tracked")], &["d/a"]);
+    git_ignore(&fixture.0, "d/missing");
     let recorded = record_with(&fixture, |host| lookup_absent(host, "d/missing")).unwrap();
     assert!(
         input_has(&recorded.inputs, "d/missing"),
@@ -1557,8 +1578,9 @@ fn control_e1_4_writing_outside_git_is_an_output() {
 
 #[cfg(unix)]
 #[test]
-fn review_e1_6_attribute_listing_holds_untracked_entries_as_absent_from_git() {
+fn review_e1_6_attribute_listing_holds_git_ignored_entries_as_absent_from_git() {
     let fixture = git_checkout(&[("d/a", b"tracked"), ("d/b", b"untracked")], &["d/a"]);
+    git_ignore(&fixture.0, "d/b");
     let recorded = record_with(&fixture, |host| {
         host.list(walk(host, "d"), true).unwrap();
     })
@@ -1666,8 +1688,9 @@ fn control_e1_8_a_tracked_file_opened_under_another_case_stays_an_input() {
 
 #[cfg(unix)]
 #[test]
-fn review_e1_9_absent_input_still_matches_when_the_name_exists_untracked() {
+fn review_e1_9_absent_input_still_matches_when_the_name_exists_git_ignored() {
     let fixture = git_checkout(&[("d/a", b"tracked")], &["d/a"]);
+    git_ignore(&fixture.0, "d/missing");
     let absent = crate::input::Input {
         path: "d/missing".to_owned(),
         id: "a".to_owned(),
@@ -1705,7 +1728,7 @@ fn held_as_absent(inputs: &[crate::input::Input], path: &str) -> bool {
 
 #[cfg(unix)]
 #[test]
-fn review_t7_untracked_directory_is_one_input_for_all_its_touches() {
+fn review_t7_git_ignored_directory_is_one_input_for_all_its_touches() {
     let fixture = git_checkout(
         &[
             ("src/a.rs", b"tracked"),
@@ -1714,6 +1737,7 @@ fn review_t7_untracked_directory_is_one_input_for_all_its_touches() {
         ],
         &["src/a.rs"],
     );
+    git_ignore(&fixture.0, "node_modules/");
     let recorded = record_with(&fixture, |host| {
         list_path(host, "node_modules/x");
         read_path(host, "node_modules/x/index.js");
@@ -1734,17 +1758,18 @@ fn review_t7_untracked_directory_is_one_input_for_all_its_touches() {
     );
     assert!(held_as_absent(&recorded.inputs, "node_modules"));
     assert!(crate::input::verify(&fixture.0, &recorded.inputs, true).is_empty());
-    git_ok(&fixture.0, &["add", "--", "node_modules/x/index.js"]);
+    git_ok(&fixture.0, &["add", "-f", "--", "node_modules/x/index.js"]);
     assert!(!crate::input::verify(&fixture.0, &recorded.inputs, true).is_empty());
 }
 
 #[cfg(unix)]
 #[test]
-fn review_t7_absent_name_under_an_untracked_directory_is_held_by_that_directory() {
+fn review_t7_absent_name_under_a_git_ignored_directory_is_held_by_that_directory() {
     let fixture = git_checkout(
         &[("src/a.rs", b"tracked"), (".cargo/notes", b"untracked")],
         &["src/a.rs"],
     );
+    git_ignore(&fixture.0, ".cargo/");
     let recorded = record_with(&fixture, |host| {
         lookup_absent(host, ".cargo/config.toml");
     })
@@ -1756,7 +1781,7 @@ fn review_t7_absent_name_under_an_untracked_directory_is_held_by_that_directory(
     );
     assert!(crate::input::verify(&fixture.0, &recorded.inputs, true).is_empty());
     std::fs::write(fixture.0.join(".cargo/config.toml"), b"[build]\n").unwrap();
-    git_ok(&fixture.0, &["add", "--", ".cargo/config.toml"]);
+    git_ok(&fixture.0, &["add", "-f", "--", ".cargo/config.toml"]);
     assert!(!crate::input::verify(&fixture.0, &recorded.inputs, true).is_empty());
 }
 
@@ -1785,6 +1810,7 @@ fn review_t7_a_held_path_that_disappears_from_disk_still_proves() {
         &[("src/a.rs", b"tracked"), (".cargo/notes", b"untracked")],
         &["src/a.rs"],
     );
+    git_ignore(&fixture.0, ".cargo/");
     let recorded = record_with(&fixture, |host| read_path(host, ".cargo/notes")).unwrap();
     assert!(
         held_as_absent(&recorded.inputs, ".cargo"),
@@ -1868,15 +1894,16 @@ fn protected_rewrite_keeps_the_original_fingerprint_even_when_untracked() {
     }
 }
 
-// Overlay decision T8: an ordinary untracked output binds no prior.
+// Overlay decision T8: an ordinary git-ignored output binds no prior.
 
 #[cfg(unix)]
 #[test]
-fn review_t8_untracked_output_records_its_prior_as_absent_and_binds_nothing() {
+fn review_t8_git_ignored_output_records_its_prior_as_absent_and_binds_nothing() {
     let fixture = git_checkout(
         &[("src/a.rs", b"tracked"), ("cache/out", b"stale")],
         &["src/a.rs"],
     );
+    git_ignore(&fixture.0, "cache/");
     let recorded = record_with(&fixture, |host| {
         read_path(host, "cache/out");
         host.write(walk(host, "cache/out"), 0, b"fresh").unwrap();

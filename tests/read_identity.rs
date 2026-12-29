@@ -291,16 +291,18 @@ fn a_stat_is_not_a_read_but_a_new_glob_member_counts() {
 
     case.file("src/b.rs", b"second");
     let untracked = check();
-    assert!(untracked.status.success(), "{}", stderr(&untracked));
-    assert!(
-        stderr(&untracked).contains("stoop: skip "),
-        "{}",
-        stderr(&untracked)
-    );
+    assert_recorded(&untracked, &case, key);
+    assert_eq!(untracked.stdout, b"changedsecond");
+
+    // Adding it to Git changes neither the names nor the bytes.
     commit_inputs(&case, &["src/b.rs"]);
     let added = check();
-    assert_recorded(&added, &case, key);
-    assert_eq!(added.stdout, b"changedsecond");
+    assert!(added.status.success(), "{}", stderr(&added));
+    assert!(
+        stderr(&added).contains("stoop: skip "),
+        "{}",
+        stderr(&added)
+    );
 
     fs::remove_file(root.join("CLAUDE.md")).unwrap();
     commit_inputs(&case, &["CLAUDE.md"]);

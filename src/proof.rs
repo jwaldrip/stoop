@@ -2726,6 +2726,7 @@ mod tests {
                 .success());
         };
         git(&["init", "-q"]);
+        fs::write(root.join(".git/info/exclude"), "/lib/generated\n/a/file\n").unwrap();
         fs::write(dir.join("tracked"), b"one").unwrap();
         fs::write(dir.join("excluded"), b"two").unwrap();
         git(&["add", "--", "lib"]);
@@ -2751,11 +2752,11 @@ mod tests {
         assert_eq!(pathset_content(&root, &pass).unwrap(), content);
 
         fs::write(root.join("a/file"), b"now tracked").unwrap();
-        git(&["add", "--", "a/file"]);
+        git(&["add", "-f", "--", "a/file"]);
         assert_ne!(pathset_content(&root, &pass).unwrap(), content);
         git(&["rm", "--cached", "-q", "--", "a/file"]);
         assert_eq!(pathset_content(&root, &pass).unwrap(), content);
-        git(&["add", "--", "lib/generated"]);
+        git(&["add", "-f", "--", "lib/generated"]);
         assert_ne!(pathset_content(&root, &pass).unwrap(), content);
         fs::remove_dir_all(root).unwrap();
     }
@@ -2802,6 +2803,12 @@ mod tests {
         fs::write(root.join("a"), b"third").unwrap();
         git(&["add", "--", "a"]);
         git(&["rm", "--cached", "-q", "--", "a"]);
+        // Untracked and not ignored, it is still listed, with no index entry to witness it.
+        assert_eq!(
+            pathset_content(&root, &original),
+            Err(PathsetError::PresenceIdentity)
+        );
+        fs::write(root.join(".git/info/exclude"), "/a\n").unwrap();
         assert_ne!(pathset_content(&root, &original).unwrap(), content);
         fs::remove_file(root.join("a")).unwrap();
         assert_ne!(pathset_content(&root, &original).unwrap(), content);
@@ -3378,6 +3385,12 @@ mod tests {
             }
             fs::create_dir_all(&fixture.outside).unwrap();
             fixture.git(&["init", "-q"]);
+            // The names these tests call ambiguous are the ones Git ignores, so it does not list them.
+            fs::write(
+                fixture.root.join(".git/info/exclude"),
+                "/untracked.txt\n/lib/local.txt\n/bare/\n/link\n/.npmrc\n/loose*\n",
+            )
+            .unwrap();
             for (path, bytes) in [
                 ("tracked.txt", "tracked"),
                 ("clean.txt", "clean"),

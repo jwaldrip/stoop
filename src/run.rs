@@ -9809,6 +9809,8 @@ fn build_priors_with(trace: &Trace, held_absent: &BTreeSet<String>) -> Vec<Input
     trace
         .priors
         .iter()
+        // A file outside the project never counts.
+        .filter(|(path, _)| !Path::new(path.as_str()).is_absolute())
         .filter(|(path, _)| !path.split('/').any(|part| is_git_name(OsStr::new(part))))
         .map(|(path, id)| {
             // Do this before projecting onto Git: an untracked file that
@@ -10210,6 +10212,9 @@ fn build_inputs_with(
     let mut collapsed_protected_read = false;
     #[cfg(not(unix))]
     let collapsed_protected_read = false;
+    // A file outside the project never counts. A project file reached through an outside route is
+    // still here under its physical name.
+    cands.retain(|(_, _, inside, ..)| *inside);
     if let Some(names) = &names {
         cands.retain(|(path, key, inside, listed, physical_key, _)| {
             if !*inside || !crate::input::tracked_listing_applies(root, path) {
@@ -10785,6 +10790,7 @@ mod tests {
                     .status()
                     .unwrap()
                     .success());
+                std::fs::write(root.join(".git/info/exclude"), "optional\n").unwrap();
                 std::fs::write(root.join("optional"), b"local dependency").unwrap();
                 let (set, content) = other.shared_index().unwrap();
                 assert_eq!(set.id, candidates[0].pathset.id);
@@ -12988,6 +12994,12 @@ mod discovery_scan_tests {
                 .unwrap();
             assert!(status.success());
         }
+
+        fn git_ignore(&self, pattern: &str) {
+            let exclude = self.root.join(".git/info/exclude");
+            std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+            std::fs::write(exclude, format!("{pattern}\n")).unwrap();
+        }
     }
 
     impl Drop for Checkout {
@@ -13504,6 +13516,7 @@ mod discovery_scan_tests {
     fn a_paused_scan_checks_untouched_rows_before_deferred_rows_and_confirms_the_winner() {
         let checkout = Checkout::new();
         checkout.git();
+        checkout.git_ignore("loose*");
         let names: Vec<_> = (0..9).map(|n| format!("loose{n}")).collect();
         for name in &names {
             checkout.write(name, "current");
@@ -13941,10 +13954,12 @@ mod discovery_scan_tests {
     fn a_download_can_change_which_files_git_tracks_without_changing_their_bytes() {
         let checkout = Checkout::new();
         checkout.git();
+        // Once the index no longer names `a`, Git ignores it and it is held as absent.
+        checkout.git_ignore("a");
         checkout.write("a", "unchanged");
         assert!(Command::new("git")
             .current_dir(&checkout.root)
-            .args(["add", "--", "a"])
+            .args(["add", "-f", "--", "a"])
             .status()
             .unwrap()
             .success());
@@ -13990,6 +14005,7 @@ mod discovery_scan_tests {
     fn nine_ambiguous_names_put_every_row_but_the_likeliest_off_until_the_rest_are_tried() {
         let checkout = Checkout::new();
         checkout.git();
+        checkout.git_ignore("loose*");
         let names: Vec<String> = (0..9).map(|n| format!("loose{n}")).collect();
         for name in &names {
             checkout.write(name, "x");
@@ -14047,6 +14063,7 @@ mod discovery_scan_tests {
     fn a_protected_file_does_not_disable_ordering_on_a_large_ambiguous_list() {
         let checkout = Checkout::new();
         checkout.git();
+        checkout.git_ignore("loose*");
         let names: Vec<_> = (0..8).map(|n| format!("loose{n}")).collect();
         for name in &names {
             checkout.write(name, "local");
