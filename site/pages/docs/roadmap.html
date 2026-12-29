@@ -16,7 +16,11 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.23.2</h2>
+<h2 id="shipped">Released in 0.24.0</h2>
+<p>Passes now count from any run of the repository: any branch or actor, including bots, on pushes, merge groups, same-repository pull requests, schedules, dispatches and releases. The <code>.github/stoop-*-senders</code> files are no longer needed. Pull requests from forks, <code>pull_request_target</code>, <code>issue_comment</code>, <code>workflow_run</code> and reusable workflows from other repositories do not share.</p>
+<p>The CI planner decides from stored passes matched to each command's inputs and job environment, instead of searching GitHub Actions run history. A job is left out only after a run has recorded that environment, so the first runs after upgrading still start runners. A step after the commands must not be able to fail the job: add <code>continue-on-error: true</code>, or write one plain command followed by <code>|| true</code> under <code>shell: bash</code>.</p>
+
+<h2 id="release-0-23-2">Released in 0.23.2</h2>
 <p>The CI planner keeps successful source runs visible when newer runs were cancelled without a usable source. A newer failure can still prevent its own job from being reused, and failed runs still count toward the history window.</p>
 
 <h2 id="release-0-23-1">Released in 0.23.1</h2>
