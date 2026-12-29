@@ -25,24 +25,24 @@ test('mode table, overrides and malformed entries', () => {
 
 test('role follows cache write access, not the ref, the event or the attempt', () => {
   const cases = [
-    [undefined, 'push', 'record', false],
-    [undefined, 'pull_request', 'record', false],
-    ['write', 'merge_group', 'record', false],
-    ['write-only', 'pull_request', 'record', false],
-    ['write', 'pull_request_target', 'record', false],
-    [undefined, 'schedule', 'record', true],
-    ['write', 'workflow_dispatch', 'record', false],
-    ['read', 'pull_request', 'check', false],
-    ['read', 'push', 'check', false],
-    ['read', 'schedule', 'check', false],
-    ['none', 'push', 'check', false],
-    [' NONE ', 'workflow_dispatch', 'check', false],
+    [undefined, 'push', 'record'],
+    [undefined, 'pull_request', 'record'],
+    ['write', 'merge_group', 'record'],
+    ['write-only', 'pull_request', 'record'],
+    ['write', 'pull_request_target', 'record'],
+    [undefined, 'schedule', 'record'],
+    ['write', 'workflow_dispatch', 'record'],
+    ['read', 'pull_request', 'check'],
+    ['read', 'push', 'check'],
+    ['read', 'schedule', 'check'],
+    ['none', 'push', 'check'],
+    [' NONE ', 'workflow_dispatch', 'check'],
   ];
-  for (const [cacheMode, event, role, full] of cases) {
+  for (const [cacheMode, event, role] of cases) {
     // The ref and the attempt are varied on purpose: neither may change the answer.
     for (const [ref, attempt] of [['refs/heads/main', '1'], ['refs/heads/feature', '1'], ['refs/pull/7/merge', '3'], ['refs/tags/v1', '2']]) {
       const actual = resolveRole({ACTIONS_CACHE_MODE: cacheMode, GITHUB_EVENT_NAME: event, GITHUB_REF: ref, GITHUB_RUN_ATTEMPT: attempt});
-      assert.deepEqual(actual, {role, full}, `${cacheMode} ${event} ${ref} attempt ${attempt}`);
+      assert.deepEqual(actual, {role}, `${cacheMode} ${event} ${ref} attempt ${attempt}`);
     }
   }
 });

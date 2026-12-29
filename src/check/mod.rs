@@ -287,12 +287,6 @@ fn accept(
             return Err(format!("{flag} is set"));
         }
     }
-    if matches!(
-        env::var("GITHUB_EVENT_NAME").as_deref(),
-        Ok("schedule" | "pull_request_target")
-    ) {
-        return Err("this event requires a fresh run".into());
-    }
     if (o.format == "github" || run::env_switch("GITHUB_ACTIONS", true))
         && env::var("GITHUB_SHA").as_deref() != Ok(candidate.commit.as_str())
     {
