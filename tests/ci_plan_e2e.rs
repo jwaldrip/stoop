@@ -283,6 +283,11 @@ impl ManagedFixture {
                 );
                 json!({"type":"ok"})
             }
+            // Outlast the planner's two-second budget, then drop the read.
+            "blob_get" if self.scenario == "key-plan-stall" => {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                return None;
+            }
             "blob_get" => {
                 assert_eq!(request["offset"], 0);
                 self.blob_reads += 1;
@@ -414,6 +419,9 @@ impl Planned {
 
 #[cfg(target_os = "linux")]
 const WORKFLOW: &str = ".github/workflows/ci.yml";
+/// The planner's time budget, short enough for a stalled service to use up.
+#[cfg(target_os = "linux")]
+const BUDGET: &str = "2";
 
 #[cfg(target_os = "linux")]
 impl Matrix {
@@ -440,7 +448,7 @@ jobs:
     steps:
       - id: plan
         shell: bash
-        run: stoop plan --ci --format github --matrix test=matrix.json --budget 180 --neutral-setup test --setup-input setup.sh
+        run: stoop plan --ci --format github --matrix test=matrix.json --budget {BUDGET} --neutral-setup test --setup-input setup.sh
   test:
     name: Part ${{{{ matrix.leg.id }}}}
     needs: [stoop-plan]
@@ -624,7 +632,7 @@ jobs:
             .env("GITHUB_OUTPUT", self.dir.0.join("outputs"))
             .env("GITHUB_STEP_SUMMARY", self.dir.0.join("summary"))
             .args(["plan", "--ci", "--format", format])
-            .args(["--matrix", "test=matrix.json", "--budget", "180"])
+            .args(["--matrix", "test=matrix.json", "--budget", BUDGET])
             .args(["--neutral-setup", "test", "--setup-input", "setup.sh"]);
         c
     }
@@ -827,6 +835,7 @@ fn a_pass_that_changes_or_cannot_be_read_before_use_keeps_the_runner() {
         assert!(m.state.lock().unwrap().proof_reads > 0, "{scenario}");
     }
     m.expect("tampered proof", "key-plan-tampered", &m.legs, [false; 3]);
+    m.expect("exhausted budget", "key-plan-stall", &m.legs, [false; 3]);
     m.finish();
 }
 
