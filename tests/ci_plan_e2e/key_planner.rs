@@ -44,7 +44,7 @@ fn witness_and_environment_gate_runner_omission() {
         "ubuntu-24.04"
     };
     let text = format!("name: Check\non: push\njobs:\n  test:\n    runs-on: {runner}\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - name: Check input\n        run: make test -rR -f input\n");
-    fs::write(root.join(workflow), text).unwrap();
+    fs::write(root.join(workflow), &text).unwrap();
     fs::write(
         root.join("input"),
         "test:\n\t@if [ \"$$TEST_FAIL\" = 1 ]; then exit 1; fi; printf 'checked\\n'\n",
@@ -353,16 +353,33 @@ fn witness_and_environment_gate_runner_omission() {
     fs::write(root.join(workflow), &original_workflow).unwrap();
     let restored = commit("restore workflow");
     skipped(plan("key-plan", &restored));
-    let matrix_workflow = original_workflow.replace(
-        &format!("runs-on: {runner}"),
-        &format!("runs-on: {runner}\n    strategy:\n      matrix:\n        version: [alpha]\n    env:\n      STOOP_MATRIX_CONTEXT: ${{{{ toJSON(matrix) }}}}"),
-    ).replace(
-        "          scope: test",
-        "          scope: test\n          matrix: ${{ toJSON(matrix) }}",
-    );
-    assert_ne!(matrix_workflow, original_workflow);
-    assert!(matrix_workflow.contains("matrix: ${{ toJSON(matrix) }}"));
-    fs::write(root.join(workflow), &matrix_workflow).unwrap();
+    // Setup generates the planner for a literal matrix from the unplanned job.
+    let wire = |version: &str| {
+        let matrix = text.replace(
+            &format!("runs-on: {runner}"),
+            &format!("runs-on: {runner}\n    strategy:\n      matrix:\n        version: [{version}]\n    env:\n      STOOP_MATRIX_CONTEXT: ${{{{ toJSON(matrix) }}}}"),
+        );
+        assert_ne!(matrix, text);
+        fs::write(root.join(workflow), matrix).unwrap();
+        let output = stoop()
+            .args(["ci", "setup", "--write", "--action-ref", "v0"])
+            .args(["--optional-matrix", "test"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let wired = fs::read_to_string(root.join(workflow)).unwrap();
+        let command = "stoop plan --ci --format github";
+        assert!(wired.contains(command), "{wired}");
+        assert!(wired.contains("matrix: ${{ toJSON(matrix) }}"), "{wired}");
+        let flags = " --neutral-setup test --setup-input setup.sh";
+        let wired = wired.replace(command, &format!("{command}{flags}"));
+        fs::write(root.join(workflow), wired).unwrap();
+    };
+    wire("alpha");
     let matrix_alpha = commit("matrix alpha");
     state.lock().unwrap().scenario = "matrix-record".into();
     let matrix_value = json!({"version":"alpha"}).to_string();
@@ -390,9 +407,7 @@ fn witness_and_environment_gate_runner_omission() {
     state.lock().unwrap().key_witness =
         Some(json!({"run_id":"13","run_attempt":1,"sha":matrix_alpha,"job_id":"23"}));
     skipped(plan("key-plan", &matrix_alpha));
-    let matrix_beta_text = matrix_workflow.replace("version: [alpha]", "version: [beta]");
-    assert_ne!(matrix_beta_text, matrix_workflow);
-    fs::write(root.join(workflow), matrix_beta_text).unwrap();
+    wire("beta");
     let matrix_beta = commit("matrix beta");
     kept(plan("key-plan", &matrix_beta));
     fs::write(root.join(workflow), &original_workflow).unwrap();
