@@ -3761,7 +3761,10 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
             how: How::Untraced,
         };
     }
-    let full_reason = if env_switch("STOOP_FULL", true) {
+    // A replayed proof may not have been recorded portably, so this mode always runs the command.
+    let full_reason = if crate::overlay::portable::active() && !explain {
+        Some("STOOP_PORTABLE is set".to_string())
+    } else if env_switch("STOOP_FULL", true) {
         Some("STOOP_FULL is set".to_string())
     } else if env_switch("STOOP_SHADOW", true) && !explain {
         Some("STOOP_SHADOW is set".to_string())
@@ -8059,8 +8062,10 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             };
         }
         Err(why) => {
-            if !o.quiet {
-                let reason = why.to_string();
+            let reason = why.to_string();
+            if reason.starts_with(crate::overlay::portable::REFUSED) {
+                eprintln!("stoop: {}", safe(&reason));
+            } else if !o.quiet {
                 let (display, paths) = match reason.split_once('\0') {
                     Some((display, paths)) if display == crate::overlay::launch::CHECKOUT_BUSY => {
                         (display, Some(paths))
@@ -9079,14 +9084,36 @@ fn launch_overlay(
     let socket = directory.join("nfs");
     let mut hidden = view.hidden.clone();
     hidden.push(directory);
+    #[cfg(target_os = "macos")]
+    let portable = crate::overlay::portable::active();
+    #[cfg(target_os = "macos")]
+    let mut refused = None;
+    #[cfg(target_os = "macos")]
+    let wrapped;
+    #[cfg(target_os = "macos")]
+    let argv = if portable {
+        match crate::overlay::portable::sandbox(argv, cx.cwd, &view.roots) {
+            Ok(sandboxed) => {
+                wrapped = sandboxed;
+                &wrapped
+            }
+            Err(reason) => {
+                refused = Some(reason);
+                argv
+            }
+        }
+    } else {
+        argv
+    };
     // The write probe the Linux launcher runs in the checkout is not the command's.
     #[cfg(target_os = "linux")]
     let probe_ignore = ignore.with_transient(crate::overlay::launch_linux::WRITE_PROBE_PATTERN);
     #[cfg(target_os = "linux")]
     let ignore = &probe_ignore;
-    let host = Arc::new(
-        crate::overlay::host_unix::UnixHost::new(&view.roots, hidden)?.with_ignore(ignore),
-    );
+    let host = crate::overlay::host_unix::UnixHost::new(&view.roots, hidden)?.with_ignore(ignore);
+    #[cfg(target_os = "macos")]
+    let host = if portable { host.portable() } else { host };
+    let host = Arc::new(host);
     let host_for_server: Arc<dyn Host> = host.clone();
     #[cfg(target_os = "linux")]
     let _ = socket;
@@ -9152,6 +9179,12 @@ fn launch_overlay(
     #[cfg(target_os = "linux")]
     {
         trace.overlay_frontend = overlay_frontend;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(reason) = refused {
+        trace
+            .unsound
+            .push(format!("{}{reason}", crate::overlay::portable::REFUSED));
     }
     if let Some(reason) = refusal {
         // A refusal the launcher chose keeps its own wording; a teardown or observation failure
@@ -9931,7 +9964,20 @@ fn build_inputs_with(
     ignore: &Ignore,
     written: &BTreeSet<String>,
 ) -> Result<BuiltInputs, NotRecorded> {
-    if let Some(u) = trace.unsound.first() {
+    #[cfg(not(target_os = "macos"))]
+    if crate::overlay::portable::active() {
+        return Err(format!(
+            "{}portable recording is only supported on macOS",
+            crate::overlay::portable::REFUSED
+        )
+        .into());
+    }
+    // A portable refusal is reported under its own name, whatever else was also unsound.
+    let refused = trace
+        .unsound
+        .iter()
+        .find(|reason| reason.starts_with(crate::overlay::portable::REFUSED));
+    if let Some(u) = refused.or_else(|| trace.unsound.first()) {
         return Err(u.clone().into());
     }
     let paths = trace

@@ -514,6 +514,10 @@ fn main() {
     install_panic_hook();
     run::capture_id_token_env();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // The MCP server runs commands through further stoop processes, which read it themselves.
+    if args.first().is_none_or(|command| command != "mcp") {
+        overlay::portable::capture_env();
+    }
     #[cfg(feature = "fault-injection")]
     inject_before();
     std::process::exit(real_main(args, started));

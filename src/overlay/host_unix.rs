@@ -326,6 +326,11 @@ pub(crate) struct UnixHost {
     recorder: Recorder,
     /// Set by a frontend that sends no opens: its by-name data paths may use the owner override.
     owner_override: AtomicBool,
+    /// A portable recording: see `overlay::portable`.
+    portable: bool,
+    /// Set by the first portable refusal. No proof can follow, so names then answer as the volume
+    /// does: a client that was told a name is absent and then cannot create it would ask forever.
+    refused: AtomicBool,
     hidden: HashSet<PathBuf>,
     #[cfg(target_os = "linux")]
     root_0: Node,
@@ -494,6 +499,8 @@ impl UnixHost {
             table: Mutex::new(table),
             recorder: Recorder::new(root),
             owner_override: AtomicBool::new(false),
+            portable: false,
+            refused: AtomicBool::new(false),
             hidden,
             #[cfg(target_os = "linux")]
             root_0,
@@ -506,6 +513,13 @@ impl UnixHost {
     /// A FUSE host never does: its opens arrive, and a truncate by path must fail as it does natively.
     pub(crate) fn with_owner_override(self) -> Self {
         self.owner_override.store(true, Ordering::Relaxed);
+        self
+    }
+
+    /// Answers names byte for byte and refuses a proof that would not hold on Linux.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn portable(mut self) -> Self {
+        self.portable = true;
         self
     }
 
@@ -1186,6 +1200,17 @@ impl Host for UnixHost {
     }
 
     fn lookup(&self, dir: Node, name: &OsStr) -> io::Result<(Node, Attr)> {
+        #[cfg(target_os = "macos")]
+        if self.portable
+            && !self.refused.load(Ordering::Relaxed)
+            && self.spelled_otherwise(dir, name)?
+        {
+            let table = self.table.lock().unwrap();
+            let (parent, path) = table.directory(dir)?;
+            let alias = Self::alias(parent, path, name)?;
+            self.recorder.touch(&alias.path, Seen::Absent, false);
+            return Err(errno(libc::ENOENT));
+        }
         self.lookup_entry(dir, name, true)
     }
 
@@ -1249,6 +1274,14 @@ impl Host for UnixHost {
             },
         };
         let stat = stat_fd(&fd)?;
+        if self.portable && !entry.content_read {
+            use std::os::unix::fs::FileExt;
+            let mut head = [0; super::portable::HEAD];
+            let length = fd.read_at(&mut head, 0)?;
+            if let Some(alias) = entry.aliases.first() {
+                self.refuse_native("read", &alias.path, &head[..length]);
+            }
+        }
         entry.content_read = true;
         if !entry.original.is_empty()
             && !entry
@@ -1401,6 +1434,12 @@ impl Host for UnixHost {
             }
             self.commit_once(&mut changes);
             pos += n as usize;
+        }
+        // A binary the command made and then runs may be read from the client's cache alone.
+        if self.portable && offset == 0 {
+            if let Some(alias) = entry.aliases.first() {
+                self.refuse_native("wrote", &alias.path, data);
+            }
         }
         // Completed pwrite calls are visible to host reads; crash durability is not required.
         attrs(&stat_fd(&file)?)
@@ -1769,6 +1808,10 @@ impl Host for UnixHost {
             Err(err) if err.raw_os_error() == Some(libc::ENOENT) => None,
             Err(err) => return Err(err),
         };
+        #[cfg(target_os = "macos")]
+        if target_stat.is_some() {
+            self.refuse_collision(&target)?;
+        }
         let is_probe = permit.is_probe()
             && flags == 0
             && target_stat.is_none()
@@ -1902,6 +1945,10 @@ impl Host for UnixHost {
         let target = Self::alias(parent, path, name)?;
         if self.is_hidden(&target.path) {
             return Err(errno(libc::EACCES));
+        }
+        #[cfg(target_os = "macos")]
+        if stat_at(&target.parent, &target.name).is_ok() {
+            self.refuse_collision(&target)?;
         }
         let mut changes: Vec<_> = entry
             .aliases
@@ -3488,6 +3535,12 @@ impl UnixHost {
             Err(err) if err.raw_os_error() == Some(libc::ENOENT) => None,
             Err(err) => return Err(err),
         };
+        // The client skips truncation or appending on a file it believes it made. Told the name
+        // exists, it looks again, now finds the file, and opens it as it would without this mode.
+        #[cfg(target_os = "macos")]
+        if old.is_some() && self.refuse_collision(&alias)? {
+            return Err(errno(libc::EEXIST));
+        }
         if matches!(&kind, NewKind::File { .. })
             && old
                 .as_ref()
@@ -3657,6 +3710,76 @@ impl UnixHost {
             self.record(table.get(node)?, &stat, false);
         }
         Ok((node, attrs(&stat)?))
+    }
+
+    fn refuse(&self, reason: impl std::fmt::Display) {
+        self.refused.store(true, Ordering::Relaxed);
+        self.recorder
+            .veto(format!("{}{reason}", super::portable::REFUSED));
+    }
+
+    fn refuse_native(&self, used: &str, path: &Path, head: &[u8]) {
+        if let Some(reason) = super::portable::native_reason(used, path, head) {
+            self.refuse(reason);
+        }
+    }
+
+    /// The stored name of the entry `alias` reaches, when it is not the name asked for.
+    #[cfg(target_os = "macos")]
+    fn other_spelling(&self, alias: &Alias) -> io::Result<Option<OsString>> {
+        let name = alias.name.to_bytes();
+        if matches!(name, b"." | b"..")
+            || super::portable::stored_as(alias.parent.as_raw_fd(), &alias.name, name)?
+        {
+            return Ok(None);
+        }
+        // The held descriptor, not a new open of `.`: a root's folder is covered by the mount.
+        // Every caller holds the table lock, which serializes these reads.
+        let listed = directory_names(&alias.parent)?;
+        if listed.iter().any(|entry| entry.as_bytes() == name) {
+            return Ok(None);
+        }
+        // Spellings the volume takes for one another: by case, or by Unicode form.
+        let asked = stat_at(&alias.parent, &alias.name)?;
+        for entry in listed {
+            let stored = CString::new(entry.as_bytes())?;
+            if stat_at(&alias.parent, &stored)
+                .is_ok_and(|s| (s.st_dev, s.st_ino) == (asked.st_dev, asked.st_ino))
+            {
+                return Ok(Some(entry));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether `dir` holds `name` only under another spelling.
+    #[cfg(target_os = "macos")]
+    fn spelled_otherwise(&self, dir: Node, name: &OsStr) -> io::Result<bool> {
+        let table = self.table.lock().unwrap();
+        let (parent, path) = table.directory(dir)?;
+        let alias = Self::alias(parent, path, name)?;
+        if self.is_hidden(&alias.path) || stat_at(&alias.parent, &alias.name).is_err() {
+            return Ok(false);
+        }
+        Ok(self.other_spelling(&alias)?.is_some())
+    }
+
+    /// Making `alias` where the volume already holds another spelling of it would make a second
+    /// file on Linux.
+    #[cfg(target_os = "macos")]
+    fn refuse_collision(&self, alias: &Alias) -> io::Result<bool> {
+        if !self.portable {
+            return Ok(false);
+        }
+        let Some(stored) = self.other_spelling(alias)? else {
+            return Ok(false);
+        };
+        self.refuse(format_args!(
+            "it made {} while {} exists, and only their spelling differs",
+            alias.path.display(),
+            Path::new(&stored).display()
+        ));
+        Ok(true)
     }
 
     /// The original names a lookup gives an inode as the host first sees it: its own name, unless the run wrote that

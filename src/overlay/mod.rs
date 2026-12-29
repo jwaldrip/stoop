@@ -295,6 +295,7 @@ pub(crate) mod launch_unix;
 #[cfg(windows)]
 pub(crate) mod launch_windows;
 pub(crate) mod nfs;
+pub(crate) mod portable;
 mod recorder;
 mod smb;
 #[cfg(target_os = "linux")]
