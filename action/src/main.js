@@ -9,8 +9,8 @@ import {exitAfterDrain} from './lib/exit.js';
 import {describe, echo, safe, warn} from './lib/log.js';
 import {cacheKeys, matchesCacheKey, validScope} from './lib/key.js';
 import {install, installShim, runBinary} from './lib/install.js';
-import {pinnedManagedSender} from './lib/merge-group-senders.js';
 import {resolveMode} from './lib/mode.js';
+import {ownRun} from './lib/own-run.js';
 import {resolveRole} from './lib/role.js';
 import {
   fetchShared, mayPublish, mayPublishPass, proofsDigest, relayName, resolveShare, retentionDays,
@@ -228,49 +228,6 @@ async function eventPayload(env) {
   }
 }
 
-/** A custom queue sender needs repository consent in addition to the runner identity. */
-function managedAdmission(env, payload) {
-  const event = env.GITHUB_EVENT_NAME;
-  if (!['push', 'pull_request', 'merge_group'].includes(event)) return;
-  const actor = env.GITHUB_ACTOR;
-  if (typeof actor !== 'string' || !actor || /^dependabot(?:\[bot\])?$/i.test(actor) ||
-      /^dependabot(?:\[bot\])?$/i.test(env.GITHUB_TRIGGERING_ACTOR ?? '') ||
-      payload?.sender?.login !== actor) return;
-  const repo = payload.repository;
-  const id = env.GITHUB_REPOSITORY_ID;
-  if (!id || !/^[1-9]\d*$/.test(id) || String(repo?.id ?? '') !== id ||
-      !env.GITHUB_REPOSITORY || repo?.full_name !== env.GITHUB_REPOSITORY) return;
-  if (event === 'push' && actor === 'github-merge-queue[bot]') {
-    // The queue also pushes the merged commit. Never admit unrelated bot pushes.
-    const branch = repo.default_branch;
-    return env.GITHUB_SERVER_URL === 'https://github.com' &&
-      payload.sender.type === 'Bot' && payload.sender.id === 118344674 &&
-      env.GITHUB_ACTOR_ID === String(payload.sender.id) &&
-      typeof branch === 'string' && branch.length > 0 &&
-      env.GITHUB_REF === `refs/heads/${branch}` && payload.ref === env.GITHUB_REF &&
-      /^[0-9a-f]{40}$/.test(env.GITHUB_SHA) && payload.after === env.GITHUB_SHA && !payload.deleted ? 'trusted' : undefined;
-  }
-  if (payload.sender.type === 'Bot') {
-    if (/^(?:github-actions|github-merge-queue)\[bot\]$/i.test(actor)) {
-      return event === 'merge_group' ? 'trusted' : undefined;
-    }
-    return event === 'merge_group' || event === 'pull_request' ? 'check-policy' : undefined;
-  }
-  if (payload.sender.type !== 'User' || /\[bot\]/i.test(actor)) return;
-  if (event === 'pull_request') {
-    const head = payload.pull_request?.head?.repo;
-    const base = payload.pull_request?.base?.repo;
-    if (!head || String(head.id ?? '') !== id || head.full_name !== repo.full_name ||
-        String(base?.id ?? '') !== id || base?.full_name !== repo.full_name) return;
-  }
-  return 'trusted';
-}
-
-/** Jobs trusted on the runner evidence alone. Custom bots always need a separate policy read. */
-export function trustedManagedJob(env, payload) {
-  return managedAdmission(env, payload) === 'trusted';
-}
-
 function validManagedKey(key) {
   if (typeof key !== 'string' || !/^stoopsk1_[A-Za-z0-9_-]{43}$/.test(key)) return false;
   const encoded = key.slice(9);
@@ -395,7 +352,7 @@ function exportEnvironment(coreApi, env, state) {
  *          inputScope: string, inputLookupTimeout?: string, inputDtrace?: string, binary: string,
  *          manifest?: object, testBaseUrl?: string, limits?: object, outputsRelay?: boolean, outputsPublish?: boolean,
  *          startRelay?: Function, relayScript?: string, unpackArchive?: Function,
- *          inputSharedPasses?: string, inputToken?: string, fetcher?: typeof fetch}} options
+ *          inputSharedPasses?: string, inputToken?: string}} options
  */
 export async function setup(options) {
   const {env, coreApi, cacheApi, actionDir, inputMode, binary} = options;
@@ -463,20 +420,19 @@ export async function setup(options) {
   }
   const active = managed && supported && resolved.mode !== 'off';
   const payload = active ? (options.payload ?? await eventPayload(env)) : undefined;
-  const admission = active && managedAdmission(env, payload);
-  let trusted = admission === 'trusted';
+  let trusted = active && ownRun(env, payload);
   if (trusted && !validManagedKey(key)) {
-    const error = new Error('managed shared passes require a valid STOOP_SECRET_KEY');
-    error.managedConfiguration = true;
-    throw error;
-  }
-  if (admission === 'check-policy' && validScope(scope) && validManagedKey(key)) {
-    // Cover the request and the streamed body. Never print a provider error or the pins.
-    trusted = await bounded((signal) => pinnedManagedSender(env, payload, options.inputToken, signal, options.fetcher),
-      10000).catch(() => false);
+    // Dependabot runs receive Dependabot secrets, not Actions secrets.
+    if (key || !/^dependabot(\[bot\])?$/i.test(env.GITHUB_ACTOR ?? '')) {
+      const error = new Error('managed shared passes require a valid STOOP_SECRET_KEY');
+      error.managedConfiguration = true;
+      throw error;
+    }
+    coreApi.notice('stoop: no STOOP_SECRET_KEY for Dependabot; add it to Dependabot secrets to share passes');
+    trusted = false;
   }
   const role = resolveRole(env);
-  if (trusted) role.role = 'record';
+  if (trusted) Object.assign(role, {role: 'record', full: env.GITHUB_EVENT_NAME === 'schedule'});
   const common = {mode: resolved.mode, ...role, base, binDir, store, storeState: 'none', fingerprint: '',
     managed, managedStarted: false, matrix, identityEnv, postOutputsStore: env.STOOP_OUTPUTS_STORE || '',
     lookupTimeout: /^\d+$/.test(lookupTimeout) && Number(lookupTimeout) >= 1 && Number(lookupTimeout) <= 300 ? lookupTimeout : '300'};

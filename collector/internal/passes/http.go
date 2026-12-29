@@ -493,13 +493,14 @@ func checkoutForOrigin(origin Origin, tenant string) *candidateCheckout {
 	return &candidateCheckout{SHA: origin.SHA, JobID: origin.JobID}
 }
 
-// replayCheckoutForOrigin only projects authenticated, same-repository GitHub
-// jobs. Pull requests retain their stricter actor, ref and SHA checks.
+// replayCheckoutForOrigin admits any authenticated GitHub job of this
+// repository. The event, branch and actor that ran the job do not matter: a
+// pass is matched on its command, inputs and environment.
 func replayCheckoutForOrigin(origin Origin, tenant string) *candidateCheckout {
 	if origin.Provider != ciauth.GitHub || origin.Issuer != "https://token.actions.githubusercontent.com" ||
 		origin.RepositoryID != tenant || !positiveIDPattern.MatchString(origin.RunID) ||
 		origin.RunAttempt <= 0 || !positiveIDPattern.MatchString(origin.JobID) ||
-		strings.EqualFold(origin.Actor, "dependabot[bot]") || !prSHAPattern.MatchString(origin.SHA) {
+		!prSHAPattern.MatchString(origin.SHA) {
 		return nil
 	}
 	if _, err := strconv.ParseUint(origin.RunID, 10, 64); err != nil {
@@ -508,37 +509,21 @@ func replayCheckoutForOrigin(origin Origin, tenant string) *candidateCheckout {
 	if _, err := strconv.ParseUint(origin.JobID, 10, 64); err != nil {
 		return nil
 	}
+	// The token's repository claim and workflow ref must agree.
 	workflow, ref, ok := strings.Cut(origin.ConfigRef, "@")
 	repository, _, hasPath := strings.Cut(workflow, "/.github/workflows/")
 	if !ok || ref != origin.Ref || !prWorkflowPattern.MatchString(workflow) ||
-		!hasPath || origin.Repository == "" || !strings.EqualFold(repository, origin.Repository) ||
-		(origin.JobWorkflowRef != "" && origin.JobWorkflowRef != origin.ConfigRef) {
+		!hasPath || origin.Repository == "" || !strings.EqualFold(repository, origin.Repository) {
 		return nil
 	}
-	switch origin.Event {
-	case "pull_request":
-		return checkoutForOrigin(origin, tenant)
-	case "push":
-		if !(strings.HasPrefix(origin.Ref, "refs/heads/") && len(origin.Ref) > len("refs/heads/")) &&
-			!(strings.HasPrefix(origin.Ref, "refs/tags/") && len(origin.Ref) > len("refs/tags/")) {
+	// A reusable workflow from another repository runs that repository's steps.
+	if origin.JobWorkflowRef != "" {
+		called, _, inWorkflows := strings.Cut(origin.JobWorkflowRef, "/.github/workflows/")
+		if !inWorkflows || !strings.EqualFold(called, repository) {
 			return nil
 		}
-	case "merge_group":
-		if !strings.HasPrefix(origin.Ref, "refs/heads/") || len(origin.Ref) == len("refs/heads/") {
-			return nil
-		}
-	default:
-		return nil
 	}
 	return &candidateCheckout{SHA: origin.SHA, JobID: origin.JobID}
-}
-
-// OIDC does not establish the head repository of a pull request.
-func environmentCheckoutForOrigin(origin Origin, tenant string) *candidateCheckout {
-	if origin.Event != "push" && origin.Event != "merge_group" {
-		return nil
-	}
-	return replayCheckoutForOrigin(origin, tenant)
 }
 
 // Legacy stored origins lack the repository name, but preserve the signed
@@ -780,7 +765,7 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			return
 		}
 		req.idle, req.now = idleWindow(h.Idle), h.now
-		if h.Sealed && req.Replay && req.Environment != "" && environmentCheckoutForOrigin(origin, repo) != nil {
+		if h.Sealed && req.Replay && req.Environment != "" && replayCheckoutForOrigin(origin, repo) != nil {
 			req.witness = &origin
 		}
 		if h.Sealed && req.Replay && replayCheckoutForOrigin(origin, repo) != nil {

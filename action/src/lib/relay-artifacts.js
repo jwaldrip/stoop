@@ -2,6 +2,7 @@ import {createHash} from 'node:crypto';
 import {cp, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm} from 'node:fs/promises';
 import path from 'node:path';
 import {describe, safe} from './log.js';
+import {WRITER_EVENTS} from './own-run.js';
 
 /**
  * Proofs and their outputs travel between refs as workflow artifacts. A cache entry written on one
@@ -38,7 +39,7 @@ export const RELAY_LIMITS = {
 };
 const BUNDLE_CONTENT = /^[0-9a-f]{64}$/;
 const PROOF_DIGEST = /^p-[0-9a-f]{32}$/;
-const AUTHORIZED_PEER_EVENTS = new Set(['push', 'pull_request', 'merge_group', 'workflow_dispatch', 'schedule']);
+const AUTHORIZED_PEER_EVENTS = new Set([...WRITER_EVENTS, 'pull_request']);
 
 /** The artifact that holds one scope's shared proofs for one stoop version, system and architecture. */
 export function relayName(version, env, scope) {
