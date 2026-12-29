@@ -16,7 +16,10 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.24.1</h2>
+<h2 id="shipped">Released in 0.24.2</h2>
+<p>A scheduled run now reuses stored passes like any other run. The Action no longer sets <code>STOOP_FULL</code> on schedules, <code>stoop plan --ci</code> no longer runs every leg on a schedule, and <code>stoop check --trust</code> no longer refuses <code>schedule</code> or <code>pull_request_target</code> events. A pass's maximum age still covers what a file trace cannot see, such as the clock. A workflow that must run everything sets <code>STOOP_FULL=1</code>.</p>
+
+<h2 id="release-0-24-1">Released in 0.24.1</h2>
 <p>The CI planner reads stored passes several at a time, so a large workflow is planned within its time budget instead of running out partway through. A job it could not finish checking now reports <code>budget exhausted</code> rather than <code>no matching pass</code>.</p>
 
 <h2 id="release-0-24-0">Released in 0.24.0</h2>
