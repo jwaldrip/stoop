@@ -357,8 +357,8 @@ fn witness_and_environment_gate_runner_omission() {
         &format!("runs-on: {runner}"),
         &format!("runs-on: {runner}\n    strategy:\n      matrix:\n        version: [alpha]\n    env:\n      STOOP_MATRIX_CONTEXT: ${{{{ toJSON(matrix) }}}}"),
     ).replace(
-        "          shared-passes: managed",
-        "          shared-passes: managed\n          matrix: ${{ toJSON(matrix) }}",
+        "          scope: test",
+        "          scope: test\n          matrix: ${{ toJSON(matrix) }}",
     );
     assert_ne!(matrix_workflow, original_workflow);
     assert!(matrix_workflow.contains("matrix: ${{ toJSON(matrix) }}"));
