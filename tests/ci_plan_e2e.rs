@@ -295,11 +295,7 @@ impl ManagedFixture {
                 );
                 json!({"type":"ok"})
             }
-            // Outlast the planner's two-second budget, then drop the read.
-            "blob_get" if self.scenario == "key-plan-stall" => {
-                std::thread::sleep(std::time::Duration::from_secs(3));
-                return None;
-            }
+            "blob_get" if self.scenario == "key-plan-stall" => json!({"type":"stall"}),
             "blob_get" => {
                 assert_eq!(request["offset"], 0);
                 self.blob_reads += 1;
@@ -378,6 +374,15 @@ fn managed_relay(
             let Some(response) = worker_state.lock().unwrap().answer(request) else {
                 continue;
             };
+            // Outlast the planner's two-second budget, then drop the read,
+            // without holding up the reads made beside it.
+            if response["type"] == "stall" {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    drop(stream);
+                });
+                continue;
+            }
             let body = serde_json::to_vec(&response).unwrap();
             stream
                 .write_all(&(body.len() as u32).to_be_bytes())
@@ -847,7 +852,10 @@ fn a_pass_that_changes_or_cannot_be_read_before_use_keeps_the_runner() {
         assert!(m.state.lock().unwrap().proof_reads > 0, "{scenario}");
     }
     m.expect("tampered proof", "key-plan-tampered", &m.legs, [false; 3]);
-    m.expect("exhausted budget", "key-plan-stall", &m.legs, [false; 3]);
+    let report = m.expect("exhausted budget", "key-plan-stall", &m.legs, [false; 3]);
+    for row in report["jobs"][0]["legs"].as_array().unwrap() {
+        assert_eq!(row["reason"], "budget exhausted");
+    }
     m.finish();
 }
 
