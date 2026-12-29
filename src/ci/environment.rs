@@ -164,10 +164,22 @@ fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let output = Command::new("git")
         .current_dir(root)
         .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .args(args)
         .output()
         .ok()?;
     output.status.success().then_some(output.stdout)
+}
+
+pub(super) fn valid_repository(repo: &str) -> bool {
+    let mut parts = repo.split('/');
+    let valid = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    parts.next().is_some_and(valid) && parts.next().is_some_and(valid) && parts.next().is_none()
 }
 
 fn valid_path(path: &str) -> bool {
@@ -294,6 +306,9 @@ pub(crate) fn current(root: &Path, key: &str) -> Option<String> {
         return None;
     }
     let repo = crate::run::env_str("GITHUB_REPOSITORY")?;
+    if !valid_repository(&repo) {
+        return None;
+    }
     let reference = crate::run::env_str("GITHUB_WORKFLOW_REF")?;
     let (path, _) = reference
         .strip_prefix(&repo)?

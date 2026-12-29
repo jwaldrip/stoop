@@ -376,25 +376,6 @@ impl KeySource {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::before_signature;
-
-    #[test]
-    fn preceding_cursor_handles_hex_borrow_and_rejects_invalid_signatures() {
-        assert_eq!(
-            before_signature(&format!("s-{}10", "0".repeat(62))),
-            Some(format!("s-{}0f", "0".repeat(62)))
-        );
-        assert_eq!(
-            before_signature(&format!("s-{}a0", "0".repeat(62))),
-            Some(format!("s-{}9f", "0".repeat(62)))
-        );
-        assert_eq!(before_signature(&format!("s-{}", "0".repeat(64))), None);
-        assert_eq!(before_signature("s-bad"), None);
-    }
-}
-
 fn before_signature(signature: &str) -> Option<String> {
     let mut bytes = signature.strip_prefix("s-")?.as_bytes().to_vec();
     if bytes.len() != 64 {
@@ -417,18 +398,31 @@ fn before_signature(signature: &str) -> Option<String> {
     None
 }
 
+pub(super) struct Inputs<'a> {
+    pub o: &'a Options,
+    pub workflow: &'a Workflow,
+    pub entries: &'a [Entry],
+    pub root: &'a std::path::Path,
+    pub scope: &'a str,
+    pub current: &'a str,
+    pub setup: &'a [TreeEntry],
+}
+
 pub(super) fn decide(
-    o: &Options,
-    workflow: &Workflow,
-    entries: &[Entry],
-    root: &std::path::Path,
-    scope: &str,
+    input: Inputs<'_>,
     ctx: &mut PlanCtx<'_>,
     client: PassClient,
-    current: &str,
-    setup: &[TreeEntry],
     deadline: Instant,
 ) -> Plan {
+    let Inputs {
+        o,
+        workflow,
+        entries,
+        root,
+        scope,
+        current,
+        setup,
+    } = input;
     let args = PlanArgs {
         plan: o.plan.clone(),
         runners: o.runners.clone(),
@@ -539,4 +533,23 @@ pub(super) fn decide(
         }
     }));
     plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::before_signature;
+
+    #[test]
+    fn preceding_cursor_handles_hex_borrow_and_rejects_invalid_signatures() {
+        assert_eq!(
+            before_signature(&format!("s-{}10", "0".repeat(62))),
+            Some(format!("s-{}0f", "0".repeat(62)))
+        );
+        assert_eq!(
+            before_signature(&format!("s-{}a0", "0".repeat(62))),
+            Some(format!("s-{}9f", "0".repeat(62)))
+        );
+        assert_eq!(before_signature(&format!("s-{}", "0".repeat(64))), None);
+        assert_eq!(before_signature("s-bad"), None);
+    }
 }

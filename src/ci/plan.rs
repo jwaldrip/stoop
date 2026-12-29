@@ -508,7 +508,8 @@ fn execute(o: &Options) -> Result<Plan, String> {
         {
             return Ok(run_all("full run"));
         }
-        if !run::env_switch("GITHUB_ACTIONS", true)
+        if !super::environment::valid_repository(&repo)
+            || !run::env_switch("GITHUB_ACTIONS", true)
             || running.as_ref() != Some(path)
             || run::env_str("GITHUB_JOB").as_deref() != Some(&o.plan)
             || run::env_str("GITHUB_SERVER_URL").as_deref() != Some("https://github.com")
@@ -571,18 +572,20 @@ fn execute(o: &Options) -> Result<Plan, String> {
             protected_from_git: std::env::var("STOOP_PLAN_PROTECTED_FROM_GIT").as_deref()
                 == Ok("1"),
         };
-        return Ok(keyplan::decide(
-            o,
-            &workflow,
-            &entries,
-            &root,
-            &scope,
+        Ok(keyplan::decide(
+            keyplan::Inputs {
+                o,
+                workflow: &workflow,
+                entries: &entries,
+                root: &root,
+                scope: &scope,
+                current: &current.to_string(),
+                setup: &setup,
+            },
             &mut ctx,
             managed,
-            &current.to_string(),
-            &setup,
             Instant::now() + Duration::from_secs(o.budget),
-        ));
+        ))
     })();
     let mut plan = result.unwrap_or_else(|reason| run_all(&reason));
     plan.report["repository"] = json!(repo);
@@ -696,3 +699,7 @@ pub(crate) fn cmd(args: &[OsString]) -> i32 {
     }
     0
 }
+
+#[cfg(test)]
+#[path = "plan_tests.rs"]
+mod tests;

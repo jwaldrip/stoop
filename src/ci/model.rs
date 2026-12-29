@@ -1586,6 +1586,7 @@ fn eligible(context: &JobContext<'_>, legs: &mut [Leg]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
 pub(super) fn environment_leg(
     w: &Workflow,
     plan: &str,

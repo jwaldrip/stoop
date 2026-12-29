@@ -295,6 +295,7 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
             let candidates = records
                 .into_iter()
                 .map(|record| wire::Candidate {
+                    witness: None,
                     pr_checkout: None,
                     recorded_checkout: None,
                     producers: Vec::new(),
@@ -731,6 +732,7 @@ fn pass_reused_across_workspaces_and_byte_change_runs() {
                 signature: published.signature.clone(),
                 proof_hash: published.proof_hash.clone(),
                 replay: false,
+                environment: None,
             }]
         );
         assert!(!state.find_probes.is_empty());

@@ -2835,9 +2835,16 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
                             .bytes()
                             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                 });
+            let environment = env_str("GITHUB_WORKSPACE")
+                .and_then(|root| crate::ci::environment::current(Path::new(&root), &outcome.key));
             if eligible {
                 if matches!(
-                    client.record_replay(&outcome.key, signature, hash),
+                    client.record_replay_with_environment(
+                        &outcome.key,
+                        signature,
+                        hash,
+                        environment
+                    ),
                     Ok(true)
                 ) {
                     if let How::Skipped { proof, .. } = &outcome.how {
@@ -2845,7 +2852,8 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
                     }
                 }
             } else {
-                let _ = client.record_use(&outcome.key, signature, hash);
+                let _ =
+                    client.record_use_with_environment(&outcome.key, signature, hash, environment);
             }
         }
     }

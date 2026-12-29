@@ -1202,18 +1202,40 @@ impl Client {
         signature: &str,
         proof_hash: &str,
     ) -> Result<(), CallError> {
-        self.notify_use(key, signature, proof_hash, false)
+        self.notify_use(key, signature, proof_hash, false, None)
+            .map(|_| ())
+    }
+
+    pub(crate) fn record_use_with_environment(
+        &self,
+        key: &str,
+        signature: &str,
+        proof_hash: &str,
+        environment: Option<String>,
+    ) -> Result<(), CallError> {
+        self.notify_use(key, signature, proof_hash, false, environment)
             .map(|_| ())
     }
 
     /// True only when the relay explicitly accepted a replay notification.
+    #[cfg(test)]
     pub(crate) fn record_replay(
         &self,
         key: &str,
         signature: &str,
         proof_hash: &str,
     ) -> Result<bool, CallError> {
-        self.notify_use(key, signature, proof_hash, true)
+        self.notify_use(key, signature, proof_hash, true, None)
+    }
+
+    pub(crate) fn record_replay_with_environment(
+        &self,
+        key: &str,
+        signature: &str,
+        proof_hash: &str,
+        environment: Option<String>,
+    ) -> Result<bool, CallError> {
+        self.notify_use(key, signature, proof_hash, true, environment)
     }
 
     fn notify_use(
@@ -1222,6 +1244,7 @@ impl Client {
         signature: &str,
         proof_hash: &str,
         replay: bool,
+        environment: Option<String>,
     ) -> Result<bool, CallError> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
         match self.call(
@@ -1230,9 +1253,7 @@ impl Client {
                 signature: signature.into(),
                 proof_hash: proof_hash.into(),
                 replay,
-                environment: crate::run::env_str("GITHUB_WORKSPACE").and_then(|root| {
-                    crate::ci::environment::current(std::path::Path::new(&root), key)
-                }),
+                environment,
             },
             Some(deadline),
         )? {
