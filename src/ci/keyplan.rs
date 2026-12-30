@@ -550,7 +550,7 @@ pub(super) fn decide(
         current: current.to_owned(),
         scope: scope.to_owned(),
         root: root.to_path_buf(),
-        observations: RefCell::new(crate::input::Observations::new()),
+        observations: RefCell::new(crate::input::Observations::frozen()),
         listings: RefCell::default(),
         index_requests: Cell::new(0),
         index_pages: Cell::new(0),

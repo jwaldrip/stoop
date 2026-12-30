@@ -1183,9 +1183,9 @@ pub fn verify_with(
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct Observations {
     names: std::sync::OnceLock<Result<TrackedNames, String>>,
-    /// Entry ids already read, by ignore rules and then entry. Path lists share most
-    /// of their entries, and whoever holds this drops it when the disk can change.
-    seen: std::collections::HashMap<String, std::collections::HashMap<EntryKey, EntryIds>>,
+    /// Entry ids already read, by ignore rules and then entry, when the disk cannot
+    /// change while this is held.
+    seen: Option<std::collections::HashMap<String, std::collections::HashMap<EntryKey, EntryIds>>>,
 }
 
 /// A path list entry's path and its `listed` and `presence` flags.
@@ -1197,11 +1197,20 @@ impl Observations {
     pub(crate) fn new() -> Self {
         Self {
             names: std::sync::OnceLock::new(),
-            seen: std::collections::HashMap::new(),
+            seen: None,
         }
     }
 
-    /// `entry_ids` under `rules`, the patterns of `ignore`, reading each entry once.
+    /// Also reads each entry only once. Path lists share most of their entries, and
+    /// planning changes nothing on disk.
+    pub(crate) fn frozen() -> Self {
+        Self {
+            seen: Some(Default::default()),
+            ..Self::new()
+        }
+    }
+
+    /// `entry_ids` under `rules`, the patterns of `ignore`.
     pub(crate) fn ids(
         &mut self,
         root: &Path,
@@ -1210,14 +1219,17 @@ impl Observations {
         rules: &str,
     ) -> EntryIds {
         let key = (entry.path.clone(), entry.listed, entry.presence);
-        if let Some(ids) = self.seen.get(rules).and_then(|seen| seen.get(&key)) {
-            return ids.clone();
+        if let Some(seen) = &self.seen {
+            if let Some(ids) = seen.get(rules).and_then(|seen| seen.get(&key)) {
+                return ids.clone();
+            }
         }
         let ids = entry_ids(root, entry, ignore, self);
-        self.seen
-            .entry(rules.to_owned())
-            .or_default()
-            .insert(key, ids.clone());
+        if let Some(seen) = &mut self.seen {
+            seen.entry(rules.to_owned())
+                .or_default()
+                .insert(key, ids.clone());
+        }
         ids
     }
 
