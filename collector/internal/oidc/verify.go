@@ -12,6 +12,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -32,7 +33,8 @@ var (
 )
 
 type Verifier struct {
-	audience, url        string
+	audiences            []string
+	url                  string
 	client               *http.Client
 	now                  func() time.Time
 	mu                   sync.Mutex
@@ -42,12 +44,22 @@ type Verifier struct {
 	fetching             chan struct{}
 }
 
-func New(audience string) *Verifier { return newVerifier(audience, jwksURL, &http.Client{}, time.Now) }
+// New accepts tokens for audience and for any further non-empty one.
+func New(audience string, more ...string) *Verifier {
+	v := newVerifier(audience, jwksURL, &http.Client{}, time.Now)
+	for _, extra := range more {
+		if extra != "" {
+			v.audiences = append(v.audiences, extra)
+		}
+	}
+	return v
+}
+
 func newVerifier(audience, url string, client *http.Client, now func() time.Time) *Verifier {
 	copy := *client
 	copy.Timeout = 1500 * time.Millisecond
 	copy.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &Verifier{audience: audience, url: url, client: &copy, now: now}
+	return &Verifier{audiences: []string{audience}, url: url, client: &copy, now: now}
 }
 
 func object(data []byte) (map[string]json.RawMessage, error) {
@@ -154,7 +166,7 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		return zero, ErrInvalid
 	}
 	aud, err := stringClaim(fields, "aud")
-	if err != nil || aud != v.audience {
+	if err != nil || !slices.Contains(v.audiences, aud) {
 		return zero, ErrInvalid
 	}
 	repo, err := stringClaim(fields, "repository")

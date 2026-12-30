@@ -96,7 +96,7 @@ func checkQueuedRequests(t *testing.T, db *firestore.Client, clock time.Time) {
 	key := map[string]string{"key": "queued"}
 	veto := map[string]string{"key": "queued", "signature": "s-" + idleHash(3)}
 	const vetoRoute = "/v1/contradictions"
-	id := ciauth.Identity{Tenant: repo, RunID: "11", RunAttempt: 1, ExpiresAt: clock.Add(time.Hour).Unix()}
+	id := ciauth.Identity{Trusted: true, Tenant: repo, RunID: "11", RunAttempt: 1, ExpiresAt: clock.Add(time.Hour).Unix()}
 	h := &Handler{Enabled: true, Verifier: verifierFunc(func(context.Context, string) (ciauth.Identity, error) {
 		return id, nil
 	}), Index: store, Blobs: &GCS{}, Allowlist: map[string]*int64{repo: nil}, Now: func() time.Time { return clock }}

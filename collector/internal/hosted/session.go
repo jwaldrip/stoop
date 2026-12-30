@@ -12,8 +12,14 @@ import (
 	"time"
 )
 
+// sessionData is a login state or a session. An empty Provider means GitHub,
+// which keeps sessions sealed before other providers existed. A token is only
+// ever sent to the provider and host it names.
 type sessionData struct {
 	Kind     string `json:"kind"`
+	Provider string `json:"provider,omitempty"`
+	Host     string `json:"host,omitempty"`
+	Subject  string `json:"subject,omitempty"`
 	Nonce    string `json:"nonce,omitempty"`
 	Verifier string `json:"verifier,omitempty"`
 	Return   string `json:"return,omitempty"`
@@ -84,6 +90,15 @@ func (s *sessions) set(w http.ResponseWriter, v sessionData) error {
 	}
 	http.SetCookie(w, &http.Cookie{Name: "__session", Value: value, Path: "/", Expires: time.Unix(v.Expiry, 0), Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode})
 	return nil
+}
+
+// github reads a GitHub session. Another provider's session is not one.
+func (s *sessions) github(r *http.Request) (sessionData, error) {
+	v, err := s.read(r, "session")
+	if err == nil && v.Provider != "" {
+		return sessionData{}, errDenied
+	}
+	return v, err
 }
 
 func clearSession(w http.ResponseWriter) {

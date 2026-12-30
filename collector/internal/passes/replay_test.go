@@ -87,7 +87,7 @@ func (i *replayUseIndex) Use(_ context.Context, _ string, u Usage, _ func(map[st
 func TestReplayUseRequiresExplicitSealedAuthenticatedIdentity(t *testing.T) {
 	now := time.Now()
 	o := replayOrigin()
-	id := ciauth.Identity{Provider: o.Provider, Tenant: o.RepositoryID, Repository: o.Repository, RunID: o.RunID, RunAttempt: o.RunAttempt, Issuer: o.Issuer, Config: o.ConfigRef, JobWorkflowRef: o.JobWorkflowRef, Ref: o.Ref, SHA: o.SHA, WorkflowSHA: o.WorkflowSHA, Event: o.Event, Actor: o.Actor, JobID: o.JobID, ExpiresAt: now.Add(time.Hour).Unix()}
+	id := ciauth.Identity{Trusted: true, Provider: o.Provider, Tenant: o.RepositoryID, Repository: o.Repository, RunID: o.RunID, RunAttempt: o.RunAttempt, Issuer: o.Issuer, Config: o.ConfigRef, JobWorkflowRef: o.JobWorkflowRef, Ref: o.Ref, SHA: o.SHA, WorkflowSHA: o.WorkflowSHA, Event: o.Event, Actor: o.Actor, JobID: o.JobID, ExpiresAt: now.Add(time.Hour).Unix()}
 	for _, tc := range []struct {
 		name                  string
 		sealed, replay, valid bool
@@ -178,7 +178,7 @@ func TestReplaySealedSingleAndBatchCandidates(t *testing.T) {
 	witness.RunID, witness.JobID = "13", "456"
 	proof := strings.Repeat("c", 64)
 	page := CandidatePage{Candidates: []Candidate{{Pass: Pass{ProofHash: proof, Origin: original}, Reuses: []Reuse{{Origin: witness, ProofHash: proof}}}}}
-	id := ciauth.Identity{Tenant: "42", RunID: "1", RunAttempt: 1, ExpiresAt: now.Add(time.Hour).Unix()}
+	id := ciauth.Identity{Trusted: true, Tenant: "42", RunID: "1", RunAttempt: 1, ExpiresAt: now.Add(time.Hour).Unix()}
 	h := Handler{Enabled: true, Sealed: true, Verifier: tenantVerifier{"token": id}, Index: checkoutIndex{page: page}, Blobs: tenantBlobs{}, Allowlist: map[string]*int64{"42": nil}, Now: func() time.Time { return now }}
 	key := "sk1-" + strings.Repeat("a", 64)
 	for _, tc := range []struct{ path, body string }{
