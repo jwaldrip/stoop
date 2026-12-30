@@ -14,6 +14,7 @@ import (
 
 	"github.com/jwaldrip/stoop/collector/internal/ciauth"
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
+	"github.com/jwaldrip/stoop/collector/internal/publicrepo"
 )
 
 var (
@@ -26,20 +27,39 @@ var (
 	environmentPattern = regexp.MustCompile(`^je-[0-9a-f]{64}$`)
 )
 
-// Handler exposes only data belonging to the verified token's repository ID.
+// Handler exposes only data belonging to the verified token's tenant.
 type Handler struct {
-	Enabled    bool
-	Sealed     bool
-	Idle       time.Duration
-	Verifier   Verifier
-	Index      Index
-	Blobs      Blobs
-	Allowlist  map[string]*int64 // A present tenant with a nil limit has no byte quota.
+	Enabled   bool
+	Sealed    bool
+	Idle      time.Duration
+	Verifier  Verifier
+	Index     Index
+	Blobs     Blobs
+	Allowlist map[string]*int64 // A present tenant with a nil limit has no byte quota.
+	Open      bool              // Admit unlisted tenants on the open terms.
+	OpenQuota int64             // Upload bytes each may reserve over ten dates; 0 keeps the default.
+	// Release names the providers whose public projects may be given a
+	// hosted key. Public answers for the providers that sign no visibility.
+	Release map[ciauth.Provider]bool
+	Public  publicrepo.Check
+	// Reports checks that a token is the reports service's own, which may pin
+	// sources. Nil serves no pins.
+	Reports    func(context.Context, string) error
+	settled    sync.Map        // Tenants whose custody is known to be settled.
+	Deny       map[string]bool // Tenants refused even when listed.
+	Tenants    Tenants         // Serves /v1/session and pins sources when set.
+	Meter      *Meter          // Counts each tenant's use and enforces its limits when set.
 	Now        func() time.Time
 	pause      func(context.Context, time.Duration) error
 	mu         sync.Mutex
 	waiters    int
 	proofSlots chan struct{}
+}
+
+// readRoutes are all that a read-only job may call.
+var readRoutes = map[string]bool{
+	sessionPath: true, "/v1/pathsets": true, "/v1/passes:candidates": true, batchCandidatesPath: true,
+	"/v1/passes:find": true, "/v1/blobs:get": true, receiptBatchPath: true,
 }
 
 func (h *Handler) now() time.Time {
@@ -63,6 +83,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
+	if r.URL.Path == PinPath {
+		h.pin(w, r)
+		return
+	}
 	if blobs, ok := h.Blobs.(*GCS); ok && blobs.Sealed != h.Sealed {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -80,11 +104,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
+	if errors.Is(err, ciauth.ErrUntrusted) {
+		refuse(w, http.StatusForbidden, "untrusted")
+		return
+	}
 	if err != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	quota, ok := h.Allowlist[id.Tenant]
+	quota, ok := h.terms(id.Tenant)
 	if !ok {
 		refuse(w, http.StatusNotFound, "tenant")
 		return
@@ -96,6 +124,30 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if id.RunAttempt <= 0 || id.RunID == "" {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
+	}
+	if !id.Trusted && !readRoutes[r.URL.Path] {
+		refuse(w, http.StatusForbidden, "untrusted")
+		return
+	}
+	if h.Meter != nil {
+		_, listed := h.Allowlist[id.Tenant]
+		admitted, limits, ok, err := h.Meter.Admit(ctx, id.Tenant, !listed, Owner{string(id.Provider), id.Issuer, id.OwnerID}, r.URL.Path == "/v1/contradictions")
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		defer h.Meter.FlushDue()
+		if !ok {
+			refuse(w, http.StatusTooManyRequests, "quota")
+			return
+		}
+		ctx = admitted
+		if limits.QuotaBytes > 0 {
+			quota = &limits.QuotaBytes
+		}
+		counted := &meteredWriter{ResponseWriter: w}
+		w = counted
+		defer func() { charge(ctx, Tally{DownloadBytes: counted.size}) }()
 	}
 	// Decode before admission only where the body determines its cost or
 	// queue. Invalid requests still spend one ordinary unit.
@@ -155,6 +207,23 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(status)
 		return
 	}
+	if h.Tenants != nil && r.URL.Path == sessionPath {
+		h.session(ctx, w, r, id, now)
+		return
+	}
+	// Buildkite signs no repository and names a fork only by its branch, so
+	// the hosted service takes its writes after a session has settled custody.
+	if h.Tenants != nil && id.Provider == ciauth.Buildkite && !readRoutes[r.URL.Path] {
+		ok, err := h.enrolled(ctx, id.Tenant)
+		if err != nil {
+			replyError(w, err)
+			return
+		}
+		if !ok {
+			refuse(w, http.StatusForbidden, "custody")
+			return
+		}
+	}
 	if isBatch {
 		h.batchCandidates(ctx, w, id.Tenant, entries, now)
 		return
@@ -198,7 +267,7 @@ func queueLimit(r *http.Request) time.Duration {
 		switch r.URL.Path {
 		case "/v1/contradictions":
 			return vetoWait
-		case "/v1/pathsets", "/v1/passes:candidates", batchCandidatesPath, "/v1/passes:find",
+		case sessionPath, "/v1/pathsets", "/v1/passes:candidates", batchCandidatesPath, "/v1/passes:find",
 			receiptPath, receiptBatchPath, "/v1/blobs:missing", "/v1/blobs:finalize", "/v1/blobs:get":
 			return ordinaryWait
 		}
@@ -927,6 +996,10 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			return
 		}
 		result, err := h.Blobs.Get(ctx, repo, req.Hash)
+		if errors.Is(err, ErrQuota) {
+			refuse(w, http.StatusTooManyRequests, "quota")
+			return
+		}
 		respond(w, result, err)
 	default:
 		w.WriteHeader(http.StatusNotFound)

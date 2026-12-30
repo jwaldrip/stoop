@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -22,7 +24,9 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/ciauth"
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
 	"github.com/jwaldrip/stoop/collector/internal/passes"
+	"github.com/jwaldrip/stoop/collector/internal/publicrepo"
 	"google.golang.org/api/iamcredentials/v1"
+	"google.golang.org/api/idtoken"
 )
 
 type config struct {
@@ -32,6 +36,155 @@ type config struct {
 	requestsPerSecond                                int
 	repositories                                     map[string]*int64
 	providers                                        ciauth.Config
+	open                                             bool
+	openDailyBytes, openQuotaBytes                   int64
+	openRequestsPerSecond                            int
+	openTenant, openPool                             passes.Limits
+	release                                          map[ciauth.Provider]bool
+	deny                                             map[string]bool
+	reportsAccount                                   string
+}
+
+// reportsCaller accepts Google identity tokens of the reports service's
+// account, minted for the pin path, or nothing while no account is set.
+func reportsCaller(c config) func(context.Context, string) error {
+	if c.reportsAccount == "" {
+		return nil
+	}
+	return func(ctx context.Context, token string) error {
+		payload, err := idtoken.Validate(ctx, token, c.origin+passes.PinPath)
+		if err != nil {
+			return err
+		}
+		if payload.Claims["email"] != c.reportsAccount || payload.Claims["email_verified"] != true {
+			return errors.New("not the reports account")
+		}
+		return nil
+	}
+}
+
+// Providers whose public projects may be given a hosted key, unless
+// PASSES_KEY_RELEASE_PROVIDERS names fewer.
+const releaseProviders = "github,gitlab,circleci,buildkite"
+
+// readRelease reads the hosted key release switch. Keys reach only hosted,
+// sealed clients, so both must be on.
+func readRelease(c *config) error {
+	raw, ok := os.LookupEnv("PASSES_KEY_RELEASE")
+	if !ok {
+		return nil
+	}
+	on, err := strconv.ParseBool(raw)
+	if err != nil {
+		return errors.New("invalid key release switch")
+	}
+	if !on {
+		return nil
+	}
+	if c.providers.JobAudience == "" || !c.sealed {
+		return errors.New("key release requires job sessions and sealing")
+	}
+	list, ok := os.LookupEnv("PASSES_KEY_RELEASE_PROVIDERS")
+	if !ok {
+		list = releaseProviders
+	}
+	c.release = map[ciauth.Provider]bool{}
+	for name := range strings.SplitSeq(list, ",") {
+		if !slices.Contains(strings.Split(releaseProviders, ","), name) {
+			return errors.New("invalid key release providers")
+		}
+		c.release[ciauth.Provider(name)] = true
+	}
+	return nil
+}
+
+const uuidPattern = `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`
+
+// A deny entry is checked for shape alone, so it survives its provider being
+// turned off.
+var tenantPattern = regexp.MustCompile(`^([1-9][0-9]{0,19}|gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|buildkite:` + uuidPattern + `:` + uuidPattern +
+	`|circleci:` + uuidPattern + `:` + uuidPattern + `(:[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+)?)$`)
+
+func validAudience(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == ""
+}
+
+func readAdmission(c *config) error {
+	switch os.Getenv("PASSES_ADMISSION") {
+	case "", "allowlist":
+	case "open":
+		c.open = true
+	default:
+		return errors.New("invalid pass admission")
+	}
+	if raw := os.Getenv("PASSES_OPEN_DAILY_BYTES"); raw != "" {
+		var err error
+		c.openDailyBytes, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil || c.openDailyBytes <= 0 {
+			return errors.New("invalid open daily byte ceiling")
+		}
+	}
+	if c.open && c.openDailyBytes == 0 {
+		return errors.New("open admission requires a daily byte ceiling")
+	}
+	if raw := os.Getenv("PASSES_OPEN_QUOTA_BYTES"); raw != "" {
+		var err error
+		c.openQuotaBytes, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil || c.openQuotaBytes <= 0 {
+			return errors.New("invalid open project quota")
+		}
+	}
+	if raw := os.Getenv("PASSES_OPEN_REQUESTS_PER_SECOND"); raw != "" {
+		var err error
+		c.openRequestsPerSecond, err = strconv.Atoi(raw)
+		if err != nil || c.openRequestsPerSecond < 1 || c.openRequestsPerSecond > 30 {
+			return errors.New("invalid open request rate")
+		}
+	}
+	if err := readCeilings(c); err != nil {
+		return err
+	}
+	if raw := os.Getenv("PASSES_DENY"); raw != "" {
+		c.deny = map[string]bool{}
+		for tenant := range strings.SplitSeq(raw, ",") {
+			if !tenantPattern.MatchString(tenant) {
+				return errors.New("invalid pass deny list")
+			}
+			c.deny[tenant] = true
+		}
+	}
+	return nil
+}
+
+// readCeilings reads the daily limits of unlisted tenants without a plan. The
+// defaults keep the service's cost bounded; OPERATIONS.md states the sums.
+func readCeilings(c *config) error {
+	c.openTenant = passes.Limits{DailyOperations: 900_000, DailyDownloadBytes: 256 << 20, MaxAgeDays: int(passes.Retention / (24 * time.Hour))}
+	c.openPool = passes.Limits{DailyOperations: 9_000_000, DailyDownloadBytes: 2 << 30}
+	maxAge := int64(c.openTenant.MaxAgeDays)
+	for name, to := range map[string]*int64{
+		"PASSES_OPEN_TENANT_DAILY_OPERATIONS":     &c.openTenant.DailyOperations,
+		"PASSES_OPEN_TENANT_DAILY_DOWNLOAD_BYTES": &c.openTenant.DailyDownloadBytes,
+		"PASSES_OPEN_DAILY_OPERATIONS":            &c.openPool.DailyOperations,
+		"PASSES_OPEN_DAILY_DOWNLOAD_BYTES":        &c.openPool.DailyDownloadBytes,
+		"PASSES_OPEN_MAX_AGE_DAYS":                &maxAge,
+	} {
+		raw := os.Getenv(name)
+		if raw == "" {
+			continue
+		}
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n <= 0 {
+			return errors.New("invalid open ceiling")
+		}
+		*to = n
+	}
+	if maxAge > int64(passes.Retention/(24*time.Hour)) {
+		return errors.New("invalid open maximum age")
+	}
+	c.openTenant.MaxAgeDays = int(maxAge)
+	return nil
 }
 
 // A null quota admits the tenant without an upload limit. A missing tenant
@@ -119,8 +272,7 @@ func readConfig() (config, error) {
 		}
 		c.idle = time.Duration(days) * 24 * time.Hour
 	}
-	parsed, err := url.Parse(c.origin)
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+	if !validAudience(c.origin) {
 		return config{}, errors.New("invalid pass origin")
 	}
 	port, err := strconv.Atoi(c.port)
@@ -131,7 +283,11 @@ func readConfig() (config, error) {
 	if err != nil {
 		return config{}, err
 	}
-	verifier, err := ciauth.New(c.providers, oidc.New(c.origin))
+	c.providers.JobAudience = os.Getenv("PASSES_JOB_AUDIENCE")
+	if c.providers.JobAudience != "" && !validAudience(c.providers.JobAudience) {
+		return config{}, errors.New("invalid job audience")
+	}
+	verifier, err := newVerifier(c.providers)
 	if err != nil {
 		return config{}, err
 	}
@@ -139,7 +295,21 @@ func readConfig() (config, error) {
 	if err != nil {
 		return config{}, err
 	}
+	if err := readAdmission(&c); err != nil {
+		return config{}, err
+	}
+	if err := readRelease(&c); err != nil {
+		return config{}, err
+	}
+	c.reportsAccount = os.Getenv("PASSES_REPORTS_ACCOUNT")
+	if c.reportsAccount != "" && (c.providers.JobAudience == "" || !strings.HasSuffix(c.reportsAccount, ".iam.gserviceaccount.com")) {
+		return config{}, errors.New("pins require job sessions and a service account")
+	}
 	return c, nil
+}
+
+func newVerifier(providers ciauth.Config) (*ciauth.Verifier, error) {
+	return ciauth.New(providers, oidc.New(providers.Audience, providers.JobAudience))
 }
 
 func run() error {
@@ -149,7 +319,7 @@ func run() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	db, err := firestore.NewClientWithDatabase(ctx, cfg.project, cfg.database)
+	db, err := firestore.NewClientWithDatabase(ctx, cfg.project, cfg.database, passes.ClientOptions()...)
 	if err != nil {
 		return errors.New("cannot initialize datastore")
 	}
@@ -163,14 +333,24 @@ func run() error {
 	if err != nil {
 		return errors.New("cannot initialize signer")
 	}
-	verifier, err := ciauth.New(cfg.providers, oidc.New(cfg.origin))
+	verifier, err := newVerifier(cfg.providers)
 	if err != nil {
 		return err
 	}
+	index := &passes.Firestore{Client: db, RequestsPerSecond: cfg.requestsPerSecond}
+	if cfg.open {
+		index.Open = &passes.OpenTerms{Listed: cfg.repositories, DailyBytes: cfg.openDailyBytes, RequestsPerSecond: cfg.openRequestsPerSecond}
+	}
 	handler := &passes.Handler{
 		Enabled: cfg.enabled, Sealed: cfg.sealed, Idle: cfg.idle, Verifier: verifier,
-		Index: &passes.Firestore{Client: db, RequestsPerSecond: cfg.requestsPerSecond}, Allowlist: cfg.repositories,
+		Index: index, Allowlist: cfg.repositories, Open: cfg.open, OpenQuota: cfg.openQuotaBytes, Deny: cfg.deny,
+		Meter:   &passes.Meter{Client: db, Open: cfg.openTenant, Pool: cfg.openPool},
+		Release: cfg.release, Public: publicrepo.New(http.DefaultTransport), Reports: reportsCaller(cfg),
 		Blobs: &passes.GCS{Client: objects, Bucket: cfg.bucket, ServiceAccount: cfg.account, IAM: iam, Sealed: cfg.sealed, Idle: cfg.idle},
+	}
+	// Hosted clients, which carry the job audience, start a session.
+	if cfg.providers.JobAudience != "" {
+		handler.Tenants = index
 	}
 	server := &http.Server{Addr: net.JoinHostPort("", cfg.port), Handler: handler, ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10, ErrorLog: log.New(io.Discard, "", 0), DisableGeneralOptionsHandler: true}
 	done := make(chan error, 1)
@@ -181,6 +361,11 @@ func run() error {
 		defer cancel()
 		if server.Shutdown(shutdown) != nil {
 			return errors.New("server shutdown failed")
+		}
+		last, stopWrite := context.WithTimeout(context.Background(), 3*time.Second)
+		defer stopWrite()
+		if handler.Meter.Flush(last) != nil {
+			return errors.New("usage write failed")
 		}
 		return nil
 	case err := <-done:

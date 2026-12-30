@@ -95,7 +95,7 @@ func TestCheckoutCandidatesSealedOnly(t *testing.T) {
 		}},
 		{Pass: Pass{Signature: "legacy", ProofHash: "legacy-primary", Origin: legacy}, Producers: []Producer{{Origin: alternate, ProofHash: "alternate-proof"}}},
 	}}
-	id := ciauth.Identity{Tenant: "42", RunID: "1", RunAttempt: 1, ExpiresAt: now.Add(time.Hour).Unix()}
+	id := ciauth.Identity{Trusted: true, Tenant: "42", RunID: "1", RunAttempt: 1, ExpiresAt: now.Add(time.Hour).Unix()}
 	call := func(sealed bool, path string) *httptest.ResponseRecorder {
 		key := "legacy-key"
 		if sealed {
