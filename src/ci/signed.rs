@@ -859,6 +859,8 @@ mod tests {
         statement.key = leg.commands[0].clone();
         statement.environment = "je".into();
         let environment = CommandEnvironment {
+            sparse: None,
+            installs_bound: false,
             digest: "je".into(),
             declared: BTreeMap::new(),
             written: BTreeSet::new(),

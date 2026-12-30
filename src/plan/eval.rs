@@ -128,6 +128,35 @@ enum State {
     Link(Identity),
 }
 
+/// The id a sparse checkout gives one entry of a path list, where this disk would
+/// answer for the whole tree: the listing of what it writes, or `a` for a tracked
+/// file it leaves out. `None` reads the disk.
+pub(crate) fn sparse_entry_id(
+    tree: &mut GitTree,
+    ignore: &crate::ignore::Ignore,
+    entry: &crate::pass::PathEntry,
+) -> Option<String> {
+    if Path::new(&entry.path).is_absolute() || entry.presence {
+        return None;
+    }
+    if !entry.listed {
+        return tree.hidden(&entry.path).then(|| "a".into());
+    }
+    let mut view = VirtualTree {
+        tree,
+        overlay: BTreeMap::new(),
+        erased: BTreeSet::new(),
+        ignore: Some(ignore.clone()),
+    };
+    let listing = Input {
+        path: entry.path.clone(),
+        id: "dl:".into(),
+        oid: None,
+        oid_basis: None,
+    };
+    view.compare(&listing, false).ok().map(|answer| answer.id)
+}
+
 struct VirtualTree<'a> {
     tree: &'a mut GitTree,
     overlay: BTreeMap<String, Option<String>>,
@@ -191,6 +220,9 @@ impl VirtualTree<'_> {
         }
         if p == "." || p == ".git" {
             return Ok(State::Dir);
+        }
+        if self.tree.hidden(p) {
+            return Ok(State::Absent);
         }
         match self.tree.entry(p).cloned() {
             Some(Entry::Tree | Entry::Gitlink) => Ok(State::Dir),
@@ -354,6 +386,9 @@ impl VirtualTree<'_> {
                 // Where the listing is the tracked names, an untracked name is not in it (see
                 // `input::TrackedNames`); elsewhere every name on disk is.
                 if !crate::input::tracked_listing_applies(self.tree.root(), &dir) {
+                    if p == "." {
+                        names.insert(b".git".to_vec());
+                    }
                     let overlay_prefix = String::from_utf8(prefix.clone()).expect("UTF-8 path");
                     for (path, _) in self
                         .overlay
@@ -367,9 +402,6 @@ impl VirtualTree<'_> {
                             names.insert(name.to_vec());
                         }
                     }
-                }
-                if p == "." {
-                    names.insert(b".git".to_vec());
                 }
                 let mut hash = blake3::Hasher::new();
                 for name in names {
@@ -871,6 +903,16 @@ fn compare_protected(
     {
         return None;
     }
+    // A certificate or key a package ships is installed, not committed. Where the
+    // environment binds the lockfile that installs it, it is taken on trust, as
+    // every other installed file is.
+    if tree.tree.installs_bound()
+        && (input.id.starts_with("pf:") || input.id.starts_with("px:"))
+        && crate::capture_guard::installed_key_material(&input.path)
+        && tree.tree.entry(&input.path).is_none()
+    {
+        return None;
+    }
     let changed = |cause| {
         decision(
             Code::InputChanged,
@@ -955,15 +997,33 @@ fn protected_cause(input: &Input) -> Option<Cause> {
 
 /// Whether every captured root is a tool's own cache inside an installed package tree.
 fn only_tool_caches(restore: &crate::outputs::Restore) -> bool {
-    !restore.roots.is_empty()
-        && restore.roots.iter().all(|root| {
-            let mut parts = root.split('/').skip_while(|part| *part != "node_modules");
-            parts.next().is_some()
-                && matches!(
-                    parts.next(),
-                    Some(".cache" | ".vite" | ".vite-temp" | ".vitest")
-                )
-        })
+    !restore.roots.is_empty() && restore.roots.iter().all(|root| in_tool_cache(root))
+}
+
+/// Whether `path` is, or is inside, a tool's own cache in an installed package tree.
+/// Nothing reads what a job that never starts would have left there.
+fn in_tool_cache(path: &str) -> bool {
+    let mut parts = path.split('/').skip_while(|part| *part != "node_modules");
+    parts.next().is_some()
+        && matches!(
+            parts.next(),
+            Some(".cache" | ".vite" | ".vite-temp" | ".vitest")
+        )
+}
+
+/// Whether a recorder's reason only concerns directories moved or removed within tool
+/// caches, such as a test runner swapping in the dependencies it rebuilt.
+fn about_tool_caches(reason: &str) -> bool {
+    if let Some(moved) = reason.strip_prefix("it renamed the directory ") {
+        // A path holding " to " would split in the wrong place.
+        return moved
+            .split_once(" to ")
+            .filter(|_| moved.matches(" to ").count() == 1)
+            .is_some_and(|(from, to)| in_tool_cache(from) && in_tool_cache(to));
+    }
+    reason
+        .strip_prefix("it removed the non-empty directory ")
+        .is_some_and(in_tool_cache)
 }
 
 /// Whether a verified proof names a protected prior or input that needs a checkout comparison.
@@ -1392,6 +1452,7 @@ fn evaluate(
         if let Some(reason) = proof.unplannable.iter().find(|reason| {
             (!verified_job || reason.as_str() != crate::log::LOG_UNPLANNABLE)
                 && (!restore_safe || reason.as_str() != crate::run::RESTORE_UNPLANNABLE)
+                && !about_tool_caches(reason)
         }) {
             stop!(decision(
                 Code::Unplannable,
@@ -1454,7 +1515,11 @@ fn evaluate(
                     ));
                 }
             }
+            // A planner installs nothing, so a tool's cache has no state here to compare.
             for prior in priors {
+                if in_tool_cache(&prior.path) && tree.tree.entry(&prior.path).is_none() {
+                    continue;
+                }
                 if prior.id == "a" && changed_paths.contains(prior.path.as_str()) {
                     let parent = prior.path.rsplit_once('/').map_or(".", |(p, _)| p);
                     let parent_named = if output_paths.contains(prior.path.as_str()) {
@@ -2338,6 +2403,26 @@ mod tests {
                 f.decide_protected(BTreeMap::new(), true).code,
                 code,
                 "{path} {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_installed_packages_shipped_key_needs_no_runner() {
+        let fingerprint = format!("pf:{}", "a".repeat(64));
+        for (path, code) in [
+            ("node_modules/sdk/certificates/root.pem", Code::Proved),
+            // A key outside an install, and a credential file inside one, still need one.
+            ("certificates/root.pem", Code::Unplannable),
+            ("node_modules/sdk/.npmrc", Code::Unplannable),
+        ] {
+            let mut f = Fixture::new();
+            f.tree.set_installs_bound(true);
+            f.install(vec![proof(vec![input(path, &fingerprint)])]);
+            assert_eq!(
+                f.decide_protected(BTreeMap::new(), true).code,
+                code,
+                "{path}"
             );
         }
     }
@@ -3987,6 +4072,34 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_cache_the_planner_lacks_does_not_keep_a_runner() {
+        let cache = "node_modules/.vite";
+        for (reason, code) in [
+            (
+                "it renamed the directory node_modules/.vite/deps_temp to node_modules/.vite/deps",
+                Code::Proved,
+            ),
+            (
+                "it renamed the directory node_modules/.vite/deps to dist",
+                Code::Unplannable,
+            ),
+            (
+                "it removed the non-empty directory test/tmp",
+                Code::Unplannable,
+            ),
+        ] {
+            let mut f = Fixture::new();
+            // The run made the cache under a `node_modules` no planner has.
+            let mut p = proof(vec![]);
+            p.priors = Some(vec![input(cache, "a")]);
+            p.outputs = vec![input(cache, "d")];
+            p.unplannable.push(reason.into());
+            f.install(vec![p]);
+            assert_eq!(f.decide(BTreeMap::new()).code, code, "{reason}");
+        }
+    }
+
+    #[test]
     fn verified_job_restore_only_skips_when_no_later_consumer() {
         let mut f = Fixture::new();
         let mut p = proof(vec![]);
@@ -4840,9 +4953,16 @@ mod tests {
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
     }
     #[test]
-    fn k_m23_root_listing_has_git() {
+    fn k_m23_root_listing_is_what_the_recorder_lists() {
         let mut f = Fixture::new();
-        let id = crate::input::identify(&f.root, true, true).unwrap();
+        let id = crate::input::TrackedNames::read(&f.root)
+            .unwrap()
+            .listing_id(
+                &f.root,
+                &f.root,
+                &crate::ignore::Ignore::new(&[], None, &[]),
+            )
+            .unwrap();
         f.install(vec![proof(vec![input(".", &id)])]);
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
     }

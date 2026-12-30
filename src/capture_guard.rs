@@ -176,6 +176,12 @@ impl PathCategory {
     }
 }
 
+/// Whether `path` names a certificate or key file inside an installed package tree.
+pub(crate) fn installed_key_material(path: &str) -> bool {
+    path.split('/').any(|part| part == "node_modules")
+        && matches!(path_category(path, false), Some(PathCategory::KeyMaterial))
+}
+
 /// The class of rule that refuses a file name, or `None`. Directories only match the rules that
 /// name one.
 pub(crate) fn path_category(path: &str, is_dir: bool) -> Option<PathCategory> {
