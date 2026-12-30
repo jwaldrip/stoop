@@ -127,13 +127,13 @@ The service trusts the job. It cannot tell stoop from other code running as the 
 
 Listed repositories have no request or upload quota. The plan guard pins the same repository IDs, each with a `null` allowance, and requires the rate setting to be absent. Every upload still needs a signed reservation for a unique staging key. Each object must fit in 64 MiB.
 
-Hosted settings are Terraform variable defaults in `collector/terraform/runtime/variables.tf`, so each change is a reviewed pull request that deploys through the same path. All are off by default.
+Hosted settings are Terraform variable defaults in `collector/terraform/runtime/variables.tf`, so each change is a reviewed pull request that deploys through the same path. Sessions, GitLab.com, CircleCI, Buildkite and key release are on for the proof projects listed there; admission stays `allowlist`, so no other project is admitted by them.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `passes_session_accepted` | `false` | Accepts the `https://passes.stoop.build` audience and serves `/v1/session` |
-| `passes_ci_issuers` | `{}` | Accepts GitLab, CircleCI or Buildkite jobs. The guard requires the session with it |
-| `passes_repositories` | the pilot | Admits listed keys. Changing the set needs the new digest in `check-plan.py` |
+| `passes_session_accepted` | `true` | Accepts the `https://passes.stoop.build` audience and serves `/v1/session` |
+| `passes_ci_issuers` | GitLab.com, CircleCI, Buildkite | Accepts jobs from these providers. The guard requires the session with it, and each listed key's provider to be on |
+| `passes_repositories` | the pilot and proof projects | Admits listed keys. Changing the set needs the new digest in `check-plan.py` and `collector-deploy.yml` |
 | `passes_deny` | `[]` | Refuses keys |
 | `passes_admission` | `allowlist` | `open` also admits any verified project. It needs a daily ceiling |
 | `passes_open_daily_bytes` | `0` | Upload bytes all unlisted projects share per UTC date. Guard maximum 10 GiB |
@@ -141,7 +141,7 @@ Hosted settings are Terraform variable defaults in `collector/terraform/runtime/
 | `passes_open_quota_bytes` | 1 GiB | Each unlisted project's allowance over ten UTC dates. Guard maximum 10 GiB |
 | `passes_open_requests_per_second` | `10` | Each unlisted project's request rate, 1 to 30 |
 | `passes_max_instances` | `1` | Cloud Run instance cap, 1 to 3, and 1 while admission is open |
-| `passes_key_release` | `false` | Gives public projects without their own key a hosted key |
+| `passes_key_release` | `true` | Gives listed public projects without their own key a hosted key |
 | `passes_key_release_providers` | all four | Providers whose public projects may get one |
 
 Open admission is opened by setting `passes_admission` and `passes_open_daily_bytes` after the live provider tests. See the open admission cost under Spending and containment.
@@ -206,7 +206,7 @@ To stop new uploads, remove `publish` from the reporter. To withdraw access, uni
 
 Jobs on these providers post their own totals to `https://reports.stoop.build/v1/jobs`, described by `collector/schema/report-job-v1.json`, with an identity token whose audience is that URL. No pass key is involved, and publishing and signing in work the same whether or not the job has `STOOP_SECRET_KEY`. GitHub repositories keep using the reporter workflow and are refused at this route.
 
-Each provider is off until its variable is set, and a provider that is on still admits only the listed projects. Both acceptance switches apply to these routes too. Change the defaults in `collector/terraform/runtime/variables.tf` in a reviewed pull request.
+Each provider is off until its variable is set, and a provider that is on still admits only the listed projects. GitLab.com, CircleCI and Buildkite are set for the proof projects. Both acceptance switches apply to these routes too. Change the defaults in `collector/terraform/runtime/variables.tf` in a reviewed pull request.
 
 | Variable | Value | Project key to list in `reports_projects` |
 |---|---|---|

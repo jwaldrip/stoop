@@ -173,8 +173,9 @@ run "passes_off_by_default_when_provisioned" {
     condition = sort(keys(module.passes[0].environment)) == sort([
       "GOOGLE_CLOUD_PROJECT", "FIRESTORE_DATABASE", "PASSES_BUCKET", "PASSES_ORIGIN", "PASSES_ACCOUNT",
       "PASSES_REPOSITORIES", "PASSES_IDLE_DAYS", "PASSES_ENABLED", "PASSES_SEALED",
+      "PASSES_JOB_AUDIENCE", "PASSES_PROVIDERS", "PASSES_KEY_RELEASE", "PASSES_KEY_RELEASE_PROVIDERS",
     ])
-    error_message = "Default settings must leave the pass service environment as it was."
+    error_message = "Default settings must add the proof providers and nothing that admits unlisted projects."
   }
 }
 
@@ -294,7 +295,7 @@ run "hosted_passes_without_usage_limits" {
     error_message = "The enabled passes service must publish its expected origin."
   }
   assert {
-    condition     = length(var.passes_repositories) == 48 && sha256(module.passes[0].repositories_env) == "e33ed8cf32375b41c604ca458068e5732f7ed1688696ca329ee5604b15738fd3"
+    condition     = length(var.passes_repositories) == 56 && sha256(module.passes[0].repositories_env) == "2823b77621accd0c361b991b6c3a3c44a761fc2df7d7aec8738fa20eaea75794"
     error_message = "Only the approved repositories may share hosted passes, all without byte quotas."
   }
   assert {

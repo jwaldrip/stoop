@@ -244,7 +244,7 @@ def check_pass_run(after, change, project, plan):
     hosted, providers = pass_settings(plan, enabled, project)
     if enabled:
         require(hashlib.sha256(encoded_quotas.encode("utf-8")).hexdigest()
-                == "e33ed8cf32375b41c604ca458068e5732f7ed1688696ca329ee5604b15738fd3",
+                == "2823b77621accd0c361b991b6c3a3c44a761fc2df7d7aec8738fa20eaea75794",
                 "enabled passes require the approved repository allowlist and quotas")
     require(after.get("project") == project and after.get("name") == "stoop-passes"
             and after.get("location") == "us-central1", "unexpected passes service")
