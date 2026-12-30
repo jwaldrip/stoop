@@ -103,22 +103,32 @@ func blobCustomTime(until time.Time) time.Time {
 
 // Retain advances the verified object's lifecycle date without touching its
 // contents. A new generation or another pass's renewal invalidates the patch.
+// A tenant with a maximum age keeps no object past it, whatever until asks.
 func (g *GCS) Retain(ctx context.Context, repo, hash string, until time.Time) (bool, error) {
 	obj := g.object(g.blobName(repo, hash))
-	target := blobCustomTime(until)
-	day := target.Truncate(24 * time.Hour)
 	for attempt := 0; ; attempt++ {
 		attrs, err := obj.Attrs(ctx)
-		if err == nil && attrs.CustomTime.Before(day) {
+		charge(ctx, Tally{Operations: objectReadUnits})
+		var target time.Time
+		if err == nil {
+			target = blobCustomTime(keptUntil(ctx, attrs.Created, until))
+		}
+		if err == nil && attrs.CustomTime.Before(target.Truncate(24*time.Hour)) {
 			// A zero value would silently omit the corresponding precondition.
 			if attrs.Generation == 0 || attrs.Metageneration == 0 {
 				return false, errors.New("missing verified object generation")
 			}
 			pinned := obj.If(storage.Conditions{GenerationMatch: attrs.Generation, MetagenerationMatch: attrs.Metageneration})
 			_, err = pinned.Update(ctx, storage.ObjectAttrsToUpdate{CustomTime: target})
+			charge(ctx, Tally{Operations: objectChangeUnits})
 			var apiErr *googleapi.Error
 			if attempt < 2 && errors.As(err, &apiErr) && apiErr.Code == http.StatusPreconditionFailed {
 				continue // Re-read the winner before deciding whether to patch again.
+			}
+			if err == nil {
+				moved := map[string]int64{deleteDate(attrs.CustomTime): -attrs.Size}
+				moved[deleteDate(target)] += attrs.Size
+				charge(ctx, Tally{Stored: moved})
 			}
 		}
 		if errors.Is(err, storage.ErrObjectNotExist) {
@@ -126,6 +136,23 @@ func (g *GCS) Retain(ctx context.Context, repo, hash string, until time.Time) (b
 		}
 		return err == nil, err
 	}
+}
+
+// keptUntil is until, or the end of the tenant's maximum age for an object
+// created at created.
+func keptUntil(ctx context.Context, created, until time.Time) time.Time {
+	if t := termsFrom(ctx); t != nil && t.limits.MaxAgeDays > 0 && !created.IsZero() {
+		if last := created.AddDate(0, 0, t.limits.MaxAgeDays); last.Before(until) {
+			return last
+		}
+	}
+	return until
+}
+
+// deleteDate is the last date the bucket surely keeps a verified object with
+// this custom time.
+func deleteDate(customTime time.Time) string {
+	return customTime.UTC().Add(Retention + 24*time.Hour).Format(time.DateOnly)
 }
 
 func (g *GCS) Missing(ctx context.Context, repo, hash string, reservation UploadReservation) (SignedURL, error) {
@@ -136,6 +163,7 @@ func (g *GCS) Missing(ctx context.Context, repo, hash string, reservation Upload
 	if exists {
 		return SignedURL{Exists: true, Headers: map[string]string{}}, nil
 	}
+	charge(ctx, Tally{Operations: objectChangeUnits}) // The caller's upload.
 	return g.signed(ctx, http.MethodPut, g.stageName(repo, hash, reservation.UploadID), reservation.Size, reservation.SignedUntil)
 }
 
@@ -195,6 +223,7 @@ func (g *GCS) finalize(ctx context.Context, repo, hash, digest string, reservati
 	}
 	stage := g.object(g.stageName(repo, hash, reservation.UploadID))
 	attrs, err := stage.Attrs(ctx)
+	charge(ctx, Tally{Operations: objectReadUnits})
 	if errors.Is(err, storage.ErrObjectNotExist) {
 		return afterRace(ErrNotFound)
 	}
@@ -209,6 +238,7 @@ func (g *GCS) finalize(ctx context.Context, repo, hash, digest string, reservati
 	}
 	pinned := stage.If(storage.Conditions{GenerationMatch: attrs.Generation}).ReadCompressed(true)
 	reader, err := pinned.NewReader(ctx)
+	charge(ctx, Tally{Operations: objectReadUnits})
 	if err != nil {
 		return afterRace(err)
 	}
@@ -225,29 +255,47 @@ func (g *GCS) finalize(ctx context.Context, repo, hash, digest string, reservati
 	}
 	final := g.object(g.blobName(repo, hash))
 	copyOp := final.If(storage.Conditions{DoesNotExist: true}).CopierFrom(pinned)
-	copyOp.CustomTime = blobCustomTime(now.Add(idleWindow(g.Idle)))
+	copyOp.CustomTime = blobCustomTime(keptUntil(ctx, now, now.Add(idleWindow(g.Idle))))
 	copyOp.ContentType = "application/octet-stream"
 	copyOp.ContentDisposition = "attachment"
 	copyOp.CacheControl = "private, no-store, no-transform"
 	_, err = copyOp.Run(ctx)
+	charge(ctx, Tally{Operations: objectChangeUnits})
 	if err != nil {
 		return afterRace(err)
 	}
 	// Keep the staging generation occupied until lifecycle deletion: deleting
-	// it while the signed URL is valid would permit a replayed create.
+	// it while the signed URL is valid would permit a replayed create. The
+	// bucket deletes it a day after its creation.
+	stored := map[string]int64{deleteDate(copyOp.CustomTime): reservation.Size}
+	stored[now.UTC().AddDate(0, 0, 1).Format(time.DateOnly)] += reservation.Size
+	charge(ctx, Tally{Stored: stored})
 	return nil
 }
 
+// pooledReadLife bounds how long a pooled tenant may replay one signed read,
+// which is charged once.
+const pooledReadLife = time.Minute
+
 func (g *GCS) Get(ctx context.Context, repo, hash string) (SignedURL, error) {
 	name := g.blobName(repo, hash)
-	_, err := g.object(name).Attrs(ctx)
+	attrs, err := g.object(name).Attrs(ctx)
+	charge(ctx, Tally{Operations: objectReadUnits})
 	if errors.Is(err, storage.ErrObjectNotExist) {
 		return SignedURL{}, ErrNotFound
 	}
 	if err != nil {
 		return SignedURL{}, err
 	}
-	return g.signed(ctx, http.MethodGet, name, 0, g.clock().Add(5*time.Minute))
+	if !chargeDownload(ctx, attrs.Size) {
+		return SignedURL{}, ErrQuota
+	}
+	charge(ctx, Tally{Operations: objectReadUnits}) // The caller's read.
+	life := 5 * time.Minute
+	if t := termsFrom(ctx); t != nil && t.pooled {
+		life = pooledReadLife
+	}
+	return g.signed(ctx, http.MethodGet, name, 0, g.clock().Add(life))
 }
 
 func (g *GCS) Read(ctx context.Context, repo, hash string, max int64) ([]byte, error) {
@@ -255,6 +303,7 @@ func (g *GCS) Read(ctx context.Context, repo, hash string, max int64) ([]byte, e
 		return nil, ErrInvalid
 	}
 	reader, err := g.object(g.blobName(repo, hash)).ReadCompressed(true).NewReader(ctx)
+	charge(ctx, Tally{Operations: objectReadUnits})
 	if errors.Is(err, storage.ErrObjectNotExist) {
 		return nil, ErrNotFound
 	}

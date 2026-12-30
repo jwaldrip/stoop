@@ -7,6 +7,7 @@ import (
 
 	"github.com/jwaldrip/stoop/collector/internal/ciauth"
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
+	"github.com/jwaldrip/stoop/collector/internal/passes"
 )
 
 func TestRepositoryQuotas(t *testing.T) {
@@ -108,8 +109,22 @@ func TestReadConfigLoadsRepositoryAllowances(t *testing.T) {
 
 	// Hosted settings are all off unless set.
 	t.Setenv("PASSES_REPOSITORIES", `{"42":null}`)
-	if cfg, err := readConfig(); err != nil || cfg.open || cfg.openDailyBytes != 0 || cfg.deny != nil || cfg.providers.JobAudience != "" || cfg.release != nil {
+	if cfg, err := readConfig(); err != nil || cfg.open || cfg.openDailyBytes != 0 || cfg.deny != nil || cfg.providers.JobAudience != "" || cfg.release != nil ||
+		cfg.openTenant != (passes.Limits{DailyOperations: 900_000, DailyDownloadBytes: 256 << 20, MaxAgeDays: 7}) ||
+		cfg.openPool != (passes.Limits{DailyOperations: 9_000_000, DailyDownloadBytes: 2 << 30}) {
 		t.Fatalf("hosted defaults: %+v err=%v", cfg, err)
+	}
+	for name, value := range map[string]string{
+		"PASSES_OPEN_DAILY_OPERATIONS": "0", "PASSES_OPEN_DAILY_DOWNLOAD_BYTES": "x",
+		"PASSES_OPEN_TENANT_DAILY_OPERATIONS": "-1", "PASSES_OPEN_TENANT_DAILY_DOWNLOAD_BYTES": "1.5",
+		"PASSES_OPEN_MAX_AGE_DAYS": "8",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, value)
+			if _, err := readConfig(); err == nil {
+				t.Errorf("accepted %s=%q", name, value)
+			}
+		})
 	}
 	for name, values := range map[string][]string{
 		"PASSES_ADMISSION":        {"closed", "open"}, // Open needs a ceiling.

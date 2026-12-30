@@ -307,8 +307,21 @@ variable "passes_open_requests_per_second" {
   nullable    = false
 }
 
+variable "passes_open_ceilings" {
+  description = "Daily limits of unlisted projects; an unset field keeps the server's default, which the plan guard also caps at."
+  type = object({
+    daily_operations            = optional(number)
+    daily_download_bytes        = optional(number)
+    tenant_daily_operations     = optional(number)
+    tenant_daily_download_bytes = optional(number)
+    max_age_days                = optional(number)
+  })
+  default  = {}
+  nullable = false
+}
+
 variable "passes_max_instances" {
-  description = "Cloud Run instance cap for the pass service. The plan guard allows 1 through 3."
+  description = "Cloud Run instance cap for the pass service. The plan guard allows 1 through 3, and 1 while admission is open."
   type        = number
   default     = 1
   nullable    = false

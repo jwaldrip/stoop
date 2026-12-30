@@ -63,6 +63,7 @@ Set `STOOP_PASS_URL` in CI to the exact `pass_origin` output. Cloud Run accepts 
 These settings are off unless you set them.
 
 - `admission = "open"` (`PASSES_ADMISSION`) also admits any project whose token verifies, without listing it. Each gets 1 GiB of uploads over the current and previous nine UTC dates. Listed keys keep their own terms. `open_daily_bytes` (`PASSES_OPEN_DAILY_BYTES`) is required with it and caps the uploads of all unlisted projects together per UTC date.
+- Unlisted projects also have daily ceilings, for each project and for all of them together; see [Usage and limits](#usage-and-limits). A request past one gets 429 `{"refusal":"quota"}`, and the client runs without shared passes.
 - An unlisted project has two request limits, each 10 per second with a burst of 60: one for skip notices (`/v1/passes:use`), which can write to Firestore and extend how long files are kept, and one for everything else. Budget it as up to 20 requests per second.
 - `open_daily_bytes` counts upload reservations on the date they are made, not bytes received. A signed upload stays valid for five minutes, so authorizations made just before midnight UTC can upload after it, on top of the next date's ceiling. Each upload's exact size is still signed, so reserved bytes bound stored bytes.
 - `deny` (`PASSES_DENY`, comma-separated keys) refuses a project even when it is listed, with the same 404 as an unlisted one. A `circleci:<organization ID>:<project ID>` entry refuses every source that project builds.
@@ -71,6 +72,31 @@ These settings are off unless you set them.
 - `key_release` (`PASSES_KEY_RELEASE`, with the job audience and sealing) gives a public project without its own key a random key per tenant, stored in `tenants/<key>` and returned only by the session. `key_release_providers` (`PASSES_KEY_RELEASE_PROVIDERS`) narrows the providers, `github,gitlab,circleci,buildkite` by default. GitHub and GitLab are public when the token says so. CircleCI and Buildkite are public only when `https://<host>/<path>.git/info/refs` answers anonymously on github.com, gitlab.com or bitbucket.org. A read-only job never gets a key. A private project needs its own `STOOP_SECRET_KEY`.
 - While sessions are on, a Buildkite job writes only after a session settled its tenant's custody, since Buildkite signs neither a repository nor a fork flag.
 - `open_quota_bytes`, `open_requests_per_second` and `max_instances` set each unlisted project's upload allowance (1 GiB over ten UTC dates), its request rate (10) and the Cloud Run instance cap (1).
+
+### Usage and limits
+
+The service counts every admitted tenant's use per UTC date in Firestore:
+
+| Document | Fields |
+|---|---|
+| `tenants/<key>/usage/<date>` | `requests`, `operations` (work units, one being about one document read), `upload_bytes` (reserved), `download_bytes` (signed reads and response bodies) |
+| `tenants/<key>/usage/stored` | `days`: bytes by the last date the bucket surely keeps them. The sum of today and later is what the tenant stores now |
+| `tenants/<key>` | `provider`, `issuer` and `owner_id`: the GitHub owner, GitLab namespace or organization that the tenant's tokens name |
+| `admission/open/usage/<date>` | The same counts for all unlisted tenants without a plan, together |
+
+Counts are written every five seconds while the service serves and when it stops, so a crash loses at most that much. With more than one instance, each sees the others' counts up to a minute late.
+
+To give one tenant its own limits, set a `plan` map on `tenants/<key>` with any of `quota_bytes` (uploads over ten dates), `requests_per_second`, `burst`, `daily_operations`, `daily_download_bytes` and `max_age_days`. An unset field keeps the tenant's default. A tenant with a plan is outside the shared ceilings. A plan does not admit a tenant: it must still be listed or covered by open admission. It takes effect within a minute. Deleting the document to pin a source again also deletes its plan.
+
+| Unlisted tenant without a plan | Default | Setting (`open_ceilings` field) |
+|---|---|---|
+| Work units per date | 900,000 | `PASSES_OPEN_TENANT_DAILY_OPERATIONS` (`tenant_daily_operations`) |
+| Download bytes per date | 256 MiB | `PASSES_OPEN_TENANT_DAILY_DOWNLOAD_BYTES` (`tenant_daily_download_bytes`) |
+| Work units per date, all together | 9,000,000 | `PASSES_OPEN_DAILY_OPERATIONS` (`daily_operations`) |
+| Download bytes per date, all together | 2 GiB | `PASSES_OPEN_DAILY_DOWNLOAD_BYTES` (`daily_download_bytes`) |
+| Days an object is kept at most | 7 | `PASSES_OPEN_MAX_AGE_DAYS` (`max_age_days`) |
+
+A contradiction is still accepted up to a tenth past a work or download ceiling. Listed tenants have no daily ceiling and no maximum age unless their plan sets one.
 
 ## Stoop-hosted operations only
 
@@ -109,10 +135,11 @@ Hosted settings are Terraform variable defaults in `collector/terraform/runtime/
 | `passes_repositories` | the pilot | Admits listed keys. Changing the set needs the new digest in `check-plan.py` |
 | `passes_deny` | `[]` | Refuses keys |
 | `passes_admission` | `allowlist` | `open` also admits any verified project. It needs a daily ceiling |
-| `passes_open_daily_bytes` | `0` | Upload bytes all unlisted projects share per UTC date. Guard maximum 100 GiB |
+| `passes_open_daily_bytes` | `0` | Upload bytes all unlisted projects share per UTC date. Guard maximum 10 GiB |
+| `passes_open_ceilings` | `{}` | The daily ceilings and maximum age under [Usage and limits](#usage-and-limits). The guard allows lowering them, not raising them |
 | `passes_open_quota_bytes` | 1 GiB | Each unlisted project's allowance over ten UTC dates. Guard maximum 10 GiB |
 | `passes_open_requests_per_second` | `10` | Each unlisted project's request rate, 1 to 30 |
-| `passes_max_instances` | `1` | Cloud Run instance cap, 1 to 3 |
+| `passes_max_instances` | `1` | Cloud Run instance cap, 1 to 3, and 1 while admission is open |
 | `passes_key_release` | `false` | Gives public projects without their own key a hosted key |
 | `passes_key_release_providers` | all four | Providers whose public projects may get one |
 
@@ -656,17 +683,29 @@ The request-log exclusion applies only to the project's `_Default` sink. It does
 
 ### Open admission cost
 
-The limits bound uploads and compute, not every charge. Figures use us-central1 list prices: [Cloud Storage](https://cloud.google.com/storage/pricing) Standard $0.020 per GiB-month, $0.005 per 1,000 writes, $0.0004 per 1,000 reads and $0.12 per GiB of internet egress; [Cloud Run](https://cloud.google.com/run/pricing) $0.000024 per vCPU-second, $0.0000025 per GiB-second and $0.40 per million requests; [Firestore](https://cloud.google.com/firestore/pricing) $0.03 per 100,000 reads and $0.09 per 100,000 writes. With a 5 GiB daily ceiling and one instance, a month flat out costs about:
+Open use is approved up to $200 a month. Figures use us-central1 list prices: [Cloud Storage](https://cloud.google.com/storage/pricing) Standard $0.020 per GiB-month, $0.005 per 1,000 writes, $0.0004 per 1,000 reads and $0.12 per GiB of internet egress; [Cloud Run](https://cloud.google.com/run/pricing) $0.000024 per vCPU-second, $0.0000025 per GiB-second and $0.40 per million requests; [Firestore](https://cloud.google.com/firestore/pricing) $0.03 per 100,000 reads, $0.09 per 100,000 writes and $0.18 per GiB stored. A work unit is priced at one read, $0.0000003: a write is 3 units and 1 more per KiB committed, an object read 2, an object change 17, and each request 6. With the default ceilings, a 5 GiB daily upload ceiling and one instance, a month flat out costs at most about:
 
 | Charge | Bound | Month |
 |---|---|---|
 | Cloud Run compute | one instance, always busy | $65 |
-| Cloud Run requests and Firestore | about 259 million requests, assuming 100 ms each at 10 concurrent, 3 reads and 2 writes each (an estimate, not measured) | $800 |
-| Storage operations | at most 82,000 objects a day, since each upload is charged at least 64 KiB | $30 |
-| Stored bytes | about 40 GiB when files expire unused | $1 |
-| Downloads | not bounded: a signed URL can be fetched repeatedly until it expires | $0.12 per GiB |
+| Cloud Run requests, Firestore and object operations | 9,000,000 units a day, a tenth more with contradictions | $90 |
+| Downloads | 2 GiB a day | $7 |
+| Stored objects | 5 GiB a day, each kept at most nine days | $2 |
+| Stored documents | what those writes can leave behind until they expire | $35 |
 
-Two costs have no configured bound. A project that keeps asking `blobs:missing` for files it already uploaded keeps them alive, so stored bytes can grow by the daily ceiling each day, about $3 more per month for every month it continues at 5 GiB a day; a lifecycle rule on `verified/` by object age would cap it. Downloads are billed per byte served. Neither Cloud Run nor the budget alert stops spending, so a hard cap needs a billing action, such as turning `passes_enabled` off, when the alert fires.
+These are estimates from list prices, not a measured bill. The ceilings do not bound:
+
+- A signed URL fetched more than once. A read is charged once, and its URL works for 60 seconds. A replayed upload fails its precondition but is still a billed operation.
+- Requests the service refuses, including those without a valid token: $0.40 per million, beyond the instance time counted above.
+- Listed tenants and tenants with a plan, which are outside the shared ceilings.
+
+Neither Cloud Run nor a budget alert stops spending, so a hard cap needs a billing action, such as turning `passes_enabled` off, when an alert fires. The repository has no budget resource. Create the alert once, as a principal with `roles/billing.costsManager` on the billing account:
+
+```sh
+gcloud billing budgets create --billing-account=BILLING_ACCOUNT_ID --display-name="stoop passes" --budget-amount=200USD --filter-projects=projects/PROJECT_NUMBER --threshold-rule=percent=0.5 --threshold-rule=percent=0.8 --threshold-rule=percent=1.0
+```
+
+Billing data reaches a budget hours after the use.
 
 ## Registry retention and rollback
 

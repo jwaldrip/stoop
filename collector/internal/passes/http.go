@@ -44,6 +44,7 @@ type Handler struct {
 	settled    sync.Map        // Tenants whose custody is known to be settled.
 	Deny       map[string]bool // Tenants refused even when listed.
 	Tenants    Tenants         // Serves /v1/session and pins sources when set.
+	Meter      *Meter          // Counts each tenant's use and enforces its limits when set.
 	Now        func() time.Time
 	pause      func(context.Context, time.Duration) error
 	mu         sync.Mutex
@@ -119,6 +120,26 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !id.Trusted && !readRoutes[r.URL.Path] {
 		refuse(w, http.StatusForbidden, "untrusted")
 		return
+	}
+	if h.Meter != nil {
+		_, listed := h.Allowlist[id.Tenant]
+		admitted, limits, ok, err := h.Meter.Admit(ctx, id.Tenant, !listed, Owner{string(id.Provider), id.Issuer, id.OwnerID}, r.URL.Path == "/v1/contradictions")
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		defer h.Meter.FlushDue()
+		if !ok {
+			refuse(w, http.StatusTooManyRequests, "quota")
+			return
+		}
+		ctx = admitted
+		if limits.QuotaBytes > 0 {
+			quota = &limits.QuotaBytes
+		}
+		counted := &meteredWriter{ResponseWriter: w}
+		w = counted
+		defer func() { charge(ctx, Tally{DownloadBytes: counted.size}) }()
 	}
 	// Decode before admission only where the body determines its cost or
 	// queue. Invalid requests still spend one ordinary unit.
@@ -967,6 +988,10 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			return
 		}
 		result, err := h.Blobs.Get(ctx, repo, req.Hash)
+		if errors.Is(err, ErrQuota) {
+			refuse(w, http.StatusTooManyRequests, "quota")
+			return
+		}
 		respond(w, result, err)
 	default:
 		w.WriteHeader(http.StatusNotFound)

@@ -81,6 +81,9 @@ type Identity struct {
 	// Source is the signed code location as host/path, and Visibility the
 	// signed project visibility. Either is empty when the token names none.
 	Source, Visibility string
+	// OwnerID is the provider's stable id of the account that holds the
+	// project: a GitHub owner, a GitLab namespace or an organization.
+	OwnerID string
 	// Trusted reports whether the job may write.
 	Trusted bool
 }
@@ -308,7 +311,7 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		}
 		return Identity{
 			Provider: GitHub, Tenant: g.RepositoryID, Repository: g.Repository, RunID: g.RunID, RunAttempt: attempt, Issuer: iss, Subject: subject, Config: g.WorkflowRef, Ref: g.Ref, SHA: g.SHA, Actor: g.Actor, JobID: g.CheckRunID, JobWorkflowRef: g.JobWorkflowRef, WorkflowSHA: g.WorkflowSHA, Event: g.EventName, ExpiresAt: g.ExpiresAt,
-			Source: "github.com/" + g.Repository, Visibility: g.Visibility, Trusted: writerEvents[g.EventName],
+			Source: "github.com/" + g.Repository, Visibility: g.Visibility, OwnerID: g.OwnerID, Trusted: writerEvents[g.EventName],
 		}, nil
 	}
 	var provider Provider
@@ -393,6 +396,9 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		if id.Visibility, e = optional(f, "project_visibility"); e != nil {
 			return zero, e
 		}
+		if id.OwnerID, e = optional(f, "namespace_id"); e != nil {
+			return zero, e
+		}
 	case CircleCI:
 		org, e := str(f, "oidc.circleci.com/org-id")
 		if e != nil || !uuid.MatchString(org) || (v.cfg.CircleCI.OrgID != "" && org != v.cfg.CircleCI.OrgID) {
@@ -402,6 +408,7 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		if e != nil {
 			return zero, e
 		}
+		id.OwnerID = org
 		id.Source, _ = Source(checkout)
 		project, e := str(f, "oidc.circleci.com/project-id")
 		if e != nil {
@@ -422,6 +429,7 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		if e != nil || !uuid.MatchString(org) {
 			return zero, oidc.ErrInvalid
 		}
+		id.OwnerID = org
 		project, e := str(f, "pipeline_id")
 		if e != nil || !uuid.MatchString(project) {
 			return zero, oidc.ErrInvalid

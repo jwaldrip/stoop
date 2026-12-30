@@ -143,6 +143,12 @@ type tenantRecord struct {
 	// Key is the hosted key. No route but the session returns it, and nothing
 	// logs it.
 	Key string `firestore:"key,omitempty"`
+	// Plan holds the tenant's own limits, set by an operator.
+	Plan *Limits `firestore:"plan,omitempty"`
+	// The meter writes the provider account that the tenant's tokens name.
+	Provider string `firestore:"provider,omitempty"`
+	Issuer   string `firestore:"issuer,omitempty"`
+	OwnerID  string `firestore:"owner_id,omitempty"`
 }
 
 // newPassKey makes a key in the form the client reads as STOOP_SECRET_KEY.

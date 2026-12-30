@@ -95,6 +95,22 @@ variable "open_daily_bytes" {
     error_message = "The open daily byte ceiling must be a positive, integral 64-bit byte count."
   }
 }
+variable "open_ceilings" {
+  description = "Daily limits of unlisted projects; an unset field keeps the server's default."
+  type = object({
+    daily_operations            = optional(number)
+    daily_download_bytes        = optional(number)
+    tenant_daily_operations     = optional(number)
+    tenant_daily_download_bytes = optional(number)
+    max_age_days                = optional(number)
+  })
+  default  = {}
+  nullable = false
+  validation {
+    condition     = alltrue([for value in values(var.open_ceilings) : value == null ? true : value >= 1 && floor(value) == value])
+    error_message = "Open ceilings must be positive whole numbers."
+  }
+}
 variable "deny" {
   description = "Tenant keys refused even when listed."
   type        = list(string)
@@ -168,6 +184,13 @@ locals {
     length(var.deny) == 0 ? {} : { PASSES_DENY = join(",", var.deny) },
     var.open_quota_bytes == 1073741824 ? {} : { PASSES_OPEN_QUOTA_BYTES = format("%.0f", var.open_quota_bytes) },
     var.open_requests_per_second == 10 ? {} : { PASSES_OPEN_REQUESTS_PER_SECOND = tostring(var.open_requests_per_second) },
+    { for name, value in {
+      PASSES_OPEN_DAILY_OPERATIONS            = var.open_ceilings.daily_operations
+      PASSES_OPEN_DAILY_DOWNLOAD_BYTES        = var.open_ceilings.daily_download_bytes
+      PASSES_OPEN_TENANT_DAILY_OPERATIONS     = var.open_ceilings.tenant_daily_operations
+      PASSES_OPEN_TENANT_DAILY_DOWNLOAD_BYTES = var.open_ceilings.tenant_daily_download_bytes
+      PASSES_OPEN_MAX_AGE_DAYS                = var.open_ceilings.max_age_days
+    } : name => format("%.0f", value) if value != null },
     var.key_release ? { PASSES_KEY_RELEASE = "true", PASSES_KEY_RELEASE_PROVIDERS = join(",", var.key_release_providers) } : {},
   )
 }

@@ -37,6 +37,7 @@ type config struct {
 	open                                             bool
 	openDailyBytes, openQuotaBytes                   int64
 	openRequestsPerSecond                            int
+	openTenant, openPool                             passes.Limits
 	release                                          map[ciauth.Provider]bool
 	deny                                             map[string]bool
 }
@@ -120,6 +121,9 @@ func readAdmission(c *config) error {
 			return errors.New("invalid open request rate")
 		}
 	}
+	if err := readCeilings(c); err != nil {
+		return err
+	}
 	if raw := os.Getenv("PASSES_DENY"); raw != "" {
 		c.deny = map[string]bool{}
 		for tenant := range strings.SplitSeq(raw, ",") {
@@ -129,6 +133,36 @@ func readAdmission(c *config) error {
 			c.deny[tenant] = true
 		}
 	}
+	return nil
+}
+
+// readCeilings reads the daily limits of unlisted tenants without a plan. The
+// defaults keep the service's cost bounded; OPERATIONS.md states the sums.
+func readCeilings(c *config) error {
+	c.openTenant = passes.Limits{DailyOperations: 900_000, DailyDownloadBytes: 256 << 20, MaxAgeDays: int(passes.Retention / (24 * time.Hour))}
+	c.openPool = passes.Limits{DailyOperations: 9_000_000, DailyDownloadBytes: 2 << 30}
+	maxAge := int64(c.openTenant.MaxAgeDays)
+	for name, to := range map[string]*int64{
+		"PASSES_OPEN_TENANT_DAILY_OPERATIONS":     &c.openTenant.DailyOperations,
+		"PASSES_OPEN_TENANT_DAILY_DOWNLOAD_BYTES": &c.openTenant.DailyDownloadBytes,
+		"PASSES_OPEN_DAILY_OPERATIONS":            &c.openPool.DailyOperations,
+		"PASSES_OPEN_DAILY_DOWNLOAD_BYTES":        &c.openPool.DailyDownloadBytes,
+		"PASSES_OPEN_MAX_AGE_DAYS":                &maxAge,
+	} {
+		raw := os.Getenv(name)
+		if raw == "" {
+			continue
+		}
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n <= 0 {
+			return errors.New("invalid open ceiling")
+		}
+		*to = n
+	}
+	if maxAge > int64(passes.Retention/(24*time.Hour)) {
+		return errors.New("invalid open maximum age")
+	}
+	c.openTenant.MaxAgeDays = int(maxAge)
 	return nil
 }
 
@@ -260,7 +294,7 @@ func run() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	db, err := firestore.NewClientWithDatabase(ctx, cfg.project, cfg.database)
+	db, err := firestore.NewClientWithDatabase(ctx, cfg.project, cfg.database, passes.ClientOptions()...)
 	if err != nil {
 		return errors.New("cannot initialize datastore")
 	}
@@ -285,6 +319,7 @@ func run() error {
 	handler := &passes.Handler{
 		Enabled: cfg.enabled, Sealed: cfg.sealed, Idle: cfg.idle, Verifier: verifier,
 		Index: index, Allowlist: cfg.repositories, Open: cfg.open, OpenQuota: cfg.openQuotaBytes, Deny: cfg.deny,
+		Meter:   &passes.Meter{Client: db, Open: cfg.openTenant, Pool: cfg.openPool},
 		Release: cfg.release, Public: passes.NewPublicProbe(http.DefaultTransport),
 		Blobs: &passes.GCS{Client: objects, Bucket: cfg.bucket, ServiceAccount: cfg.account, IAM: iam, Sealed: cfg.sealed, Idle: cfg.idle},
 	}
@@ -301,6 +336,11 @@ func run() error {
 		defer cancel()
 		if server.Shutdown(shutdown) != nil {
 			return errors.New("server shutdown failed")
+		}
+		last, stopWrite := context.WithTimeout(context.Background(), 3*time.Second)
+		defer stopWrite()
+		if handler.Meter.Flush(last) != nil {
+			return errors.New("usage write failed")
 		}
 		return nil
 	case err := <-done:

@@ -334,6 +334,16 @@ def check_providers(providers, tenants):
         require(served, "passes repository names a provider that is off")
 
 
+# Each open ceiling's environment name and the most a variable may set it to.
+OPEN_CEILINGS = {
+    "daily_operations": ("PASSES_OPEN_DAILY_OPERATIONS", 9_000_000),
+    "daily_download_bytes": ("PASSES_OPEN_DAILY_DOWNLOAD_BYTES", 2 << 30),
+    "tenant_daily_operations": ("PASSES_OPEN_TENANT_DAILY_OPERATIONS", 9_000_000),
+    "tenant_daily_download_bytes": ("PASSES_OPEN_TENANT_DAILY_DOWNLOAD_BYTES", 2 << 30),
+    "max_age_days": ("PASSES_OPEN_MAX_AGE_DAYS", 7),
+}
+
+
 def pass_settings(plan, enabled):
     """Return the environment the hosted pass settings add, and the providers apart."""
     session = variable(plan, "passes_session_accepted")
@@ -342,7 +352,15 @@ def pass_settings(plan, enabled):
     require(admission in ("allowlist", "open"), "invalid passes admission")
     # These bounds cap what a configuration change alone can spend.
     ceiling = variable(plan, "passes_open_daily_bytes")
-    require(type(ceiling) is int and 0 <= ceiling <= 100 << 30, "invalid passes daily byte ceiling")
+    require(type(ceiling) is int and 0 <= ceiling <= 10 << 30, "invalid passes daily byte ceiling")
+    # One instance and the server's own defaults keep open use within the
+    # approved monthly cost; OPERATIONS.md states the sums.
+    require(admission == "allowlist" or variable(plan, "passes_max_instances") == 1,
+            "open admission allows one instance")
+    ceilings = variable(plan, "passes_open_ceilings")
+    require(isinstance(ceilings, dict) and set(ceilings) <= set(OPEN_CEILINGS)
+            and all(value is None or (type(value) is int and 1 <= value <= OPEN_CEILINGS[name][1])
+                    for name, value in ceilings.items()), "invalid passes open ceilings")
     require(admission == "allowlist" or ceiling > 0, "open admission requires a daily byte ceiling")
     quota = variable(plan, "passes_open_quota_bytes")
     require(type(quota) is int and 0 < quota <= 10 << 30, "invalid passes open project quota")
@@ -380,6 +398,9 @@ def pass_settings(plan, enabled):
         env["PASSES_OPEN_QUOTA_BYTES"] = str(quota)
     if rate != 10:
         env["PASSES_OPEN_REQUESTS_PER_SECOND"] = str(rate)
+    for name, value in ceilings.items():
+        if value is not None:
+            env[OPEN_CEILINGS[name][0]] = str(value)
     if release:
         env["PASSES_KEY_RELEASE"] = "true"
         env["PASSES_KEY_RELEASE_PROVIDERS"] = ",".join(released)

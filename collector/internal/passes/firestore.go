@@ -85,13 +85,21 @@ func (s *Firestore) take(ctx context.Context, repo, bucketID string, now time.Ti
 			rate = s.Open.RequestsPerSecond
 		}
 	}
+	if bucketID == "use_rate" && !open && rate != 0 {
+		rate = 10
+	}
+	burst := 60.0
+	if t := termsFrom(ctx); t != nil {
+		if t.limits.RequestsPerSecond > 0 {
+			rate = t.limits.RequestsPerSecond
+		}
+		if t.limits.Burst > 0 {
+			burst = float64(t.limits.Burst)
+		}
+	}
 	if rate == 0 {
 		return now, true, nil
 	}
-	if bucketID == "use_rate" && !open {
-		rate = 10
-	}
-	const burst = 60
 	cost := float64(units)
 	// Keep fractional nanoseconds until scheduling. Truncating the
 	// interval for rates such as 30/s would grant the next token early.
@@ -115,9 +123,10 @@ func (s *Firestore) take(ctx context.Context, repo, bucketID string, now time.Ti
 			if err := snap.DataTo(&b); err != nil {
 				return err
 			}
-			if !(b.Tokens >= 0 && b.Tokens <= burst) || b.Last.IsZero() {
+			if !(b.Tokens >= 0) || b.Last.IsZero() {
 				return ErrInvalid
 			}
+			b.Tokens = min(burst, b.Tokens) // A lowered plan burst.
 			if elapsed := now.Sub(b.Last); elapsed > 0 {
 				b.Tokens = min(burst, b.Tokens+float64(elapsed)/interval)
 				b.Last = now
@@ -756,7 +765,7 @@ func (s *Firestore) Reserve(ctx context.Context, repo, hash string, size int64, 
 				return err
 			}
 		}
-		if s.Open.covers(repo) {
+		if t := termsFrom(ctx); s.Open.covers(repo) && (t == nil || t.pooled) {
 			if err := charge(s.Client.Collection("admission").Doc("open"), s.Open.DailyBytes, 1); err != nil {
 				return err
 			}
@@ -769,6 +778,9 @@ func (s *Firestore) Reserve(ctx context.Context, repo, hash string, size int64, 
 		result = created
 		return tx.Set(reservationRef, created)
 	})
+	if err == nil && result.UploadID == created.UploadID {
+		charge(ctx, Tally{UploadBytes: size})
+	}
 	return result, err
 }
 

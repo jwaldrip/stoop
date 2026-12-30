@@ -211,13 +211,18 @@ run "passes_open_limits_and_key_release" {
     passes_open_daily_bytes         = 5368709120
     passes_open_quota_bytes         = 2147483648
     passes_open_requests_per_second = 5
-    passes_max_instances            = 2
+    passes_open_ceilings            = { daily_operations = 1000000, max_age_days = 3 }
+    passes_max_instances            = 1
     passes_key_release              = true
     passes_key_release_providers    = ["github", "gitlab"]
   }
   assert {
     condition     = module.passes[0].environment["PASSES_OPEN_QUOTA_BYTES"] == "2147483648" && module.passes[0].environment["PASSES_OPEN_REQUESTS_PER_SECOND"] == "5" && module.passes[0].environment["PASSES_KEY_RELEASE"] == "true" && module.passes[0].environment["PASSES_KEY_RELEASE_PROVIDERS"] == "github,gitlab"
     error_message = "Open limits and key release must reach the pass service."
+  }
+  assert {
+    condition     = module.passes[0].environment["PASSES_OPEN_DAILY_OPERATIONS"] == "1000000" && module.passes[0].environment["PASSES_OPEN_MAX_AGE_DAYS"] == "3" && !contains(keys(module.passes[0].environment), "PASSES_OPEN_DAILY_DOWNLOAD_BYTES")
+    error_message = "Set open ceilings must reach the pass service, and unset ones must not."
   }
 }
 

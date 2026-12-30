@@ -633,6 +633,7 @@ class PassesPlanGuardTest(unittest.TestCase):
                                       passes_open_daily_bytes={"value": 0}, passes_deny={"value": []},
                                       passes_open_quota_bytes={"value": 1 << 30},
                                       passes_open_requests_per_second={"value": 10},
+                                      passes_open_ceilings={"value": {}},
                                       passes_max_instances={"value": 1}, passes_key_release={"value": False},
                                       passes_key_release_providers={"value": ["github", "gitlab", "circleci", "buildkite"]},
                                       passes_ci_issuers={"value": {"buildkite": None, "circleci": None, "gitlab": None}})
@@ -790,6 +791,8 @@ class PassesPlanGuardTest(unittest.TestCase):
             (lambda c: c["variables"]["passes_open_quota_bytes"].update(value=11 << 30), "open project quota"),
             (lambda c: c["variables"]["passes_open_requests_per_second"].update(value=31), "open request rate"),
             (lambda c: c["variables"]["passes_max_instances"].update(value=4), "instance cap"),
+            (lambda c: c["variables"]["passes_open_ceilings"].update(value={"daily_operations": 9_000_001}), "open ceilings"),
+            (lambda c: c["variables"]["passes_open_ceilings"].update(value={"max_age_days": 8}), "open ceilings"),
             (lambda c: c["variables"]["passes_key_release_providers"].update(value=["bitbucket"]), "key release providers"),
             (lambda c: c["variables"]["passes_deny"].update(value=["x"]), "deny list"),
             (lambda c: c["variables"]["passes_ci_issuers"]["value"].update(bitbucket={}), "CI issuers"),
@@ -808,15 +811,19 @@ class PassesPlanGuardTest(unittest.TestCase):
         opened["variables"].update(
             passes_admission={"value": "open"}, passes_open_daily_bytes={"value": 5 << 30},
             passes_open_quota_bytes={"value": 2 << 30}, passes_open_requests_per_second={"value": 5},
-            passes_max_instances={"value": 2}, passes_key_release={"value": True},
+            passes_open_ceilings={"value": {"daily_operations": 1_000_000, "max_age_days": None}},
+            passes_max_instances={"value": 1}, passes_key_release={"value": True},
             passes_key_release_providers={"value": ["github", "gitlab"]})
-        opened["resource_changes"][-1]["change"]["after"]["template"][0]["scaling"][0]["max_instance_count"] = 2
         self.env(opened).extend({"name": k, "value": v} for k, v in {
             "PASSES_ADMISSION": "open", "PASSES_OPEN_DAILY_BYTES": str(5 << 30),
+            "PASSES_OPEN_DAILY_OPERATIONS": "1000000",
             "PASSES_OPEN_QUOTA_BYTES": str(2 << 30), "PASSES_OPEN_REQUESTS_PER_SECOND": "5",
             "PASSES_KEY_RELEASE": "true", "PASSES_KEY_RELEASE_PROVIDERS": "github,gitlab"}.items())
         result = check("runtime", opened)
         self.assertEqual(result.returncode, 0, result.stderr)
+        crowded = copy.deepcopy(opened)
+        crowded["variables"]["passes_max_instances"]["value"] = 2
+        self.assertIn("open admission allows one instance", check("runtime", crowded).stderr)
         # An environment setting that no variable asked for is refused.
         for name, value in (("PASSES_ADMISSION", "open"), ("PASSES_OPEN_DAILY_BYTES", "1"),
                             ("PASSES_JOB_AUDIENCE", "https://passes.stoop.build"), ("PASSES_PROVIDERS", "{}")):
