@@ -182,17 +182,6 @@ fn prints_environment(command: &str) -> bool {
             })
 }
 
-/// Whether a recording already accounts for `name`: it sets the runner's value
-/// or its own, or refuses every command that names it.
-pub(super) fn accounted_for(name: &str) -> bool {
-    HOST_ENV.contains(&name)
-        || EMULATED.contains(&name)
-        || SHELL_OWN.contains(&name)
-        || RUNNER_ONLY.contains(&name)
-        || name.starts_with("STOOP_")
-        || name.starts_with("INPUT_")
-}
-
 /// Whether `text` holds `name` as a whole word.
 fn names_word(names: &[String]) -> Result<regex::bytes::RegexSet, String> {
     regex::bytes::RegexSet::new(names.iter().map(|name| {
@@ -324,7 +313,11 @@ fn shell_script(path: &str, bytes: &[u8]) -> bool {
 }
 
 /// The job's steps and the position of the one that runs command `i`.
-fn command_step<'a>(job: &'a Value, leg: &Leg, i: usize) -> Option<(&'a [Value], usize)> {
+pub(super) fn command_step<'a>(
+    job: &'a Value,
+    leg: &Leg,
+    i: usize,
+) -> Option<(&'a [Value], usize)> {
     let steps = job["steps"].as_array()?;
     let mut next = 0;
     for (at, step) in steps.iter().enumerate() {

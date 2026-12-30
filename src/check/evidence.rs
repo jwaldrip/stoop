@@ -65,7 +65,25 @@ fn key_path(root: &Path, create: bool) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn keygen(root: &Path) -> Result<(), String> {
+    println!("{}", create_key(&key_path(root, true)?)?);
+    Ok(())
+}
+
+/// This machine's key, created when it has none. A key that exists and cannot be
+/// used is an error, never replaced.
+pub(crate) fn signing_key_or_new(root: &Path) -> Result<Ed25519KeyPair, String> {
     let path = key_path(root, true)?;
+    if path
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        eprintln!("stoop: created your signing key {}", create_key(&path)?);
+    }
+    signing_key(root)
+}
+
+/// Writes a new key at `path` and returns its public key.
+fn create_key(path: &Path) -> Result<String, String> {
     let der = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
         .map_err(|_| "cannot generate signing key")?;
     let pair = Ed25519KeyPair::from_pkcs8(der.as_ref()).map_err(|_| "cannot load new key")?;
@@ -78,8 +96,10 @@ pub(crate) fn keygen(root: &Path) -> Result<(), String> {
     file.write_all(der.as_ref())
         .and_then(|()| file.sync_all())
         .map_err(|e| e.to_string())?;
-    println!("ed25519:{}", pass::encode_chunk(pair.public_key().as_ref()));
-    Ok(())
+    Ok(format!(
+        "ed25519:{}",
+        pass::encode_chunk(pair.public_key().as_ref())
+    ))
 }
 
 pub(crate) fn signing_key(root: &Path) -> Result<Ed25519KeyPair, String> {

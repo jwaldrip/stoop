@@ -884,11 +884,26 @@ mod tests {
         use ring::signature::{Ed25519KeyPair, KeyPair};
         let origin = crate::sys::CheckScratch::new().unwrap();
         let url = origin.0.to_str().unwrap();
-        assert!(std::process::Command::new("git")
-            .args(["init", "--quiet", "--bare", url])
-            .status()
-            .unwrap()
-            .success());
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(["-c", "commit.gpgsign=false", "-C", url])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "--quiet", "--bare", "-b", "main"]);
+        // The policy is read from the default branch, here one with no file.
+        let tree = git(&["mktree"]);
+        let commit = git(&["commit-tree", &tree, "-m", "empty"]);
+        git(&["update-ref", "refs/heads/main", &commit]);
         let der = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
         let pair = Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap();
         let id = signed::key_id(pair.public_key().as_ref());

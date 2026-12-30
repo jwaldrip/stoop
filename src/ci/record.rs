@@ -1,13 +1,15 @@
 //! `stoop pass`: run a CI leg's commands in a clean clone of the current commit,
 //! sign what they observed and publish it for the planner.
+mod derive;
+
 use super::{
     environment::{self, CommandEnvironment},
     model::{self, Entry, Leg},
-    runner,
+    portable, runner,
     signed::{declared_value, leg_ref, now_ns, Admission},
 };
 use crate::{
-    gha::workflow::{self, Workflow},
+    gha::workflow::Workflow,
     gittree::GitTree,
     job::JobStore,
     overlay::confine::{self, Confine},
@@ -22,7 +24,7 @@ use crate::{
 };
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
@@ -30,10 +32,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-const HELP: &str = "stoop pass keygen\nstoop pass record JOB/LEG... [--all] [--publish] [--limit 5m]\nstoop pass status\n\n`record` runs the leg's commands in a clean clone of HEAD and prints whether CI would skip them.\n`--limit` stops a leg that runs longer, and publishes nothing for it.\nThe default branch's .stoop-passes.toml names the trusted keys and the platform independent legs.";
+const HELP: &str = "stoop pass record JOB/LEG... [--all] [--publish] [--limit 5m] [--workflow PATH]\nstoop pass status\nstoop pass keygen\n\n`record` runs the leg's commands in a clean clone of HEAD and prints whether CI would skip them.\n`--limit` stops a leg that runs longer, and publishes nothing for it.\nNothing needs setting up: your key is made on first use, and anyone who can push may publish a pass.\nA .stoop-passes.toml on the default branch only narrows or adds to that.";
 /// How long a command has to stop after SIGTERM, which `stoop sh` passes on.
 const STOP_GRACE: Duration = Duration::from_secs(10);
 const REMOTE_BUDGET: Duration = Duration::from_secs(120);
+/// In a command's recording folder: the native packages the overlay let it read.
+const NATIVE_REPORT: &str = "native";
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
@@ -110,11 +114,11 @@ impl Session {
         let url = git(&root, &["remote", "get-url", "origin"])?;
         let repository = repository_of(&url)?;
         let remote = PassRemote::open(&url, None, REMOTE_BUDGET)?;
-        let policy = Policy::parse(
-            &remote.default_branch_file(signed::POLICY_PATH)?,
+        let policy = Policy::load(
+            remote.default_branch_file(signed::POLICY_PATH)?.as_deref(),
             &repository,
         )?;
-        let key = crate::check::signing_key(&root)?;
+        let key = crate::check::signing_key_or_new(&root)?;
         Ok(Self {
             root,
             remote,
@@ -127,18 +131,24 @@ impl Session {
         signed::key_id(self.key.public_key().as_ref())
     }
 
-    /// The leg patterns the policy trusts this key for.
-    fn patterns(&self) -> Result<Vec<String>, String> {
-        let id = self.key_id();
-        self.policy
-            .trusted()
-            .get(&id)
-            .map(|(_, _, legs)| legs.to_vec())
+    fn public_key(&self) -> String {
+        signed::encode_key("ed25519", self.key.public_key().as_ref())
+    }
+
+    /// The leg patterns the default branch limits this key to; `None` when it
+    /// lists no signers. An error when it lists others and not this one.
+    fn patterns(&self) -> Result<Option<Vec<String>>, String> {
+        let Some(listed) = self.policy.listed() else {
+            return Ok(None);
+        };
+        listed
+            .get(&self.key_id())
+            .map(|(_, legs)| Some(legs.to_vec()))
             .ok_or_else(|| {
                 format!(
                     "the default branch's {} does not trust your key; add it under [signers.NAME]: key = \"{}\"",
                     signed::POLICY_PATH,
-                    signed::encode_key("ed25519", self.key.public_key().as_ref())
+                    self.public_key()
                 )
             })
     }
@@ -259,7 +269,7 @@ fn reseal(repo: &Path, sha: &str, origin: &str, directory: &str) -> Result<(), S
 }
 
 impl Clean {
-    fn new(session: &Session) -> Result<Self, String> {
+    fn new(session: &Session, named: Option<&str>) -> Result<Self, String> {
         if !git(&session.root, &["status", "--porcelain"])?.is_empty() {
             return Err("commit your changes first: a pass describes a commit".into());
         }
@@ -293,18 +303,16 @@ impl Clean {
         let origin = format!("https://github.com/{}", session.policy.repository);
         git(&repo, &["remote", "add", "origin", &origin])?;
 
-        let path = &session.policy.workflow;
-        let text = fs::read_to_string(repo.join(path)).map_err(|_| "cannot read the workflow")?;
-        let workflow = workflow::parse(path, &text)?;
-        let (mut args, setup_paths) =
-            environment::plan_args(&workflow).ok_or("the workflow has no readable plan step")?;
+        let (workflow, mut args, setup_paths) =
+            derive::workflow(&repo, named.or(session.policy.workflow.as_deref()))?;
         args.root = repo.clone();
         std::env::set_current_dir(&repo).map_err(|e| e.to_string())?;
-        prepare(
-            &session.policy.prepare.inventory,
-            &repo,
-            &scratch.0.join("prepare"),
-        )?;
+        let preparation = scratch.0.join("prepare");
+        if session.policy.prepare.inventory.is_empty() {
+            derive::inventory(&workflow, &args, &repo, &preparation)?;
+        } else {
+            prepare(&session.policy.prepare.inventory, &repo, &preparation)?;
+        }
         reseal(&repo, &sha, &origin, "")?;
         let mut matrices = BTreeMap::new();
         for matrix in &args.matrices {
@@ -367,28 +375,123 @@ fn which(name: &str, repo: &Path) -> Option<PathBuf> {
         .and_then(|path| fs::canonicalize(path).ok())
 }
 
-fn tool_versions(
+/// A tool one command needs at CI's version.
+struct Check {
+    tool: String,
+    /// Prints the version on this machine.
+    argv: Vec<String>,
+    expect: String,
+    /// Compare the `x.y.z` in what it printed, not the text itself.
+    exact: bool,
+}
+
+/// What one command needs from this machine.
+#[derive(Default)]
+struct Needs {
+    checks: Vec<Check>,
+    /// Programs the policy says the command starts, besides the checked tools.
+    host: Vec<String>,
+}
+
+/// A command's needs and the versions found for them, or why it cannot run here.
+type Checked = Result<(Needs, BTreeMap<String, String>), String>;
+
+/// The tools the job installs before this command, checked as the policy's
+/// portable entry states where one matches, else as read from the job.
+fn needs(
     policy: &Policy,
-    wanted: &BTreeSet<&String>,
+    workflow: &Workflow,
+    tree: &mut GitTree,
+    job: &str,
+    leg: &Leg,
+    i: usize,
+) -> Result<Needs, String> {
+    let script = leg
+        .scripts
+        .get(i)
+        .and_then(Option::as_ref)
+        .ok_or("only `stoop sh` steps can be recorded")?;
+    let vouched = policy
+        .portable
+        .get(&leg_ref(job, leg))
+        .filter(|entry| entry.run == script.body);
+    let installed = runner::installed(workflow, job, leg, i, tree)?;
+    let (os, arch) = host();
+    let mut needs = Needs::default();
+    if let Some(entry) = vouched {
+        for name in &entry.tools {
+            let tool = policy.tools.get(name).ok_or("unknown tool")?;
+            needs.checks.push(Check {
+                tool: name.clone(),
+                argv: tool.version.clone(),
+                expect: tool.expect.clone(),
+                exact: false,
+            });
+        }
+        needs.host = entry.host_tools.clone();
+    } else if leg.platform != Some(format!("{os}/{arch}")) {
+        // CI would refuse the record, so the command is not worth running.
+        if let Some(reason) = installed.unknown {
+            return Err(reason);
+        }
+    }
+    for (name, version) in installed.tools {
+        if needs.checks.iter().any(|check| check.tool == name) {
+            continue;
+        }
+        let (_, argv) = portable::TOOLS
+            .iter()
+            .find(|(tool, _)| *tool == name)
+            .ok_or_else(|| format!("stoop cannot check the version of {name}"))?;
+        needs.checks.push(Check {
+            tool: name,
+            argv: argv.iter().map(|&word| word.to_owned()).collect(),
+            expect: version,
+            exact: true,
+        });
+    }
+    Ok(needs)
+}
+
+/// The versions this machine prints, each equal to CI's. `printed` keeps each
+/// version command's output, so it runs once.
+fn versions(
+    needs: &Needs,
+    printed: &mut HashMap<Vec<String>, Option<String>>,
     repo: &Path,
     scratch: &Path,
 ) -> Result<BTreeMap<String, String>, String> {
-    wanted
+    needs
+        .checks
         .iter()
-        .map(|&name| {
-            let tool = policy.tools.get(name).ok_or("unknown tool")?;
-            let output = isolated(&tool.version, repo, scratch)?
-                .output()
-                .map_err(|_| format!("{name} is not installed"))?;
-            let found = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            if !output.status.success() || found != tool.expect {
+        .map(|check| {
+            let text = printed
+                .entry(check.argv.clone())
+                .or_insert_with(|| {
+                    let output = isolated(&check.argv, repo, scratch).ok()?.output().ok()?;
+                    output
+                        .status
+                        .success()
+                        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+                })
+                .as_deref()
+                .ok_or_else(|| {
+                    format!("{} is not installed, CI uses {}", check.tool, check.expect)
+                })?;
+            let found = check
+                .exact
+                .then(|| portable::exact_version(text))
+                .flatten()
+                .unwrap_or_else(|| text.to_owned());
+            if found != check.expect {
                 return Err(format!(
-                    "{name} is {}, CI uses {}; put that version first on PATH",
+                    "{} is {}, CI uses {}; put that version first on PATH",
+                    check.tool,
                     run::safe(&found),
-                    tool.expect
+                    check.expect
                 ));
             }
-            Ok((name.clone(), found))
+            Ok((check.tool.clone(), found))
         })
         .collect()
 }
@@ -397,10 +500,12 @@ fn tool_versions(
 struct Recording<'a> {
     session: &'a Session,
     clone: &'a Clean,
+    target: &'a derive::Target,
     job: &'a str,
     leg: &'a Leg,
     index: usize,
     environment: &'a CommandEnvironment,
+    needs: &'a Needs,
     versions: &'a BTreeMap<String, String>,
     /// How long the leg's earlier commands took.
     earlier_ns: u64,
@@ -505,23 +610,25 @@ impl Recording<'_> {
 
     /// The list of programs the portable sandbox lets the command start.
     fn allowed(&self, dir: &Path) -> Result<PathBuf, String> {
-        let policy = &self.session.policy;
-        let entry = policy
-            .portable
-            .get(&leg_ref(self.job, self.leg))
-            .ok_or("the leg is not declared platform independent")?;
         let mut list = String::new();
-        let tools = entry
-            .tools
+        let mut programs: Vec<PathBuf> = portable::HOST_PROGRAMS
             .iter()
-            .filter_map(|name| policy.tools.get(name)?.version.first());
-        let mut programs = Vec::new();
-        for program in entry.host_tools.iter().chain(tools) {
-            let path = which(program, &self.clone.repo)
-                .ok_or_else(|| format!("{program} is not on PATH"))?;
+            .filter_map(|program| which(program, &self.clone.repo))
+            .collect();
+        let tools = self
+            .needs
+            .checks
+            .iter()
+            .filter_map(|check| check.argv.first());
+        for program in self.needs.host.iter().chain(tools) {
+            programs.push(
+                which(program, &self.clone.repo)
+                    .ok_or_else(|| format!("{program} is not on PATH"))?,
+            );
+        }
+        for path in &programs {
             list.push_str(path.to_str().ok_or("a tool path is not UTF-8")?);
             list.push('\n');
-            programs.push(path);
         }
         // The command reads what preparation installed, and writes beside its clone only here.
         let read = confine::toolchains(&programs)
@@ -535,9 +642,12 @@ impl Recording<'_> {
             let path = path.to_str().ok_or("a tool path is not UTF-8")?;
             list.push_str(&format!("{kind} {path}\n"));
         }
-        for package in policy.native_packages() {
+        for package in self.session.policy.native_packages() {
             list.push_str(&format!("native {package}\n"));
         }
+        let report = dir.join(NATIVE_REPORT);
+        let report = report.to_str().ok_or("a tool path is not UTF-8")?;
+        list.push_str(&format!("report {report}\n"));
         let file = dir.join("allowed");
         fs::write(&file, list).map_err(|e| e.to_string())?;
         Ok(file)
@@ -555,13 +665,13 @@ impl Recording<'_> {
         if earlier.len() != self.index {
             return Err("an earlier command of the leg has no accepted pass".into());
         }
-        let listed = &self.session.policy.runner_variables;
-        let mut set_in_ci = listed.clone();
+        let mut set_in_ci = self.target.runner_variables.clone();
         set_in_ci.insert("CI".to_owned());
         let salt = run::env_salt();
         let mut tree = GitTree::load(&self.clone.repo, "HEAD").map_err(|e| e.0)?;
         let proof = Admission {
             policy: &self.session.policy,
+            recipient: &self.target.recipient,
             workflow: &self.clone.workflow,
             scope: &self.clone.scope,
             salt: salt.as_deref(),
@@ -641,23 +751,27 @@ impl Recording<'_> {
             (_, false) => Vec::new(),
         };
         let (os, arch) = host();
+        // What the overlay let through, which only it can write.
+        let native: BTreeSet<String> = fs::read_to_string(dir.join(NATIVE_REPORT))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
         let statement = Statement {
             schema: Statement::schema(),
             repository: policy.repository.clone(),
-            recipient: signed::encode_key("x25519", &policy.recipient()?),
+            workflow: self.clone.workflow.path.clone(),
+            recipient: self.target.recipient.clone(),
+            public_key: self.session.public_key(),
             signer: self.session.key_id(),
             leg: name.clone(),
             key: self.leg.commands[self.index].clone(),
             environment: self.environment.digest.clone(),
             os: os.into(),
             arch: arch.into(),
-            portable: self.portable(),
+            guards: self.portable().then_some(portable::GUARDS),
             tools: self.versions.clone(),
-            native: if self.portable() {
-                policy.native_packages()
-            } else {
-                Vec::new()
-            },
+            native: native.into_iter().collect(),
             proof_version: crate::trace::version::PROOF_VERSION,
             proof_blake3: blake3::hash(&bytes).to_hex().to_string(),
             commit: self.clone.sha.clone(),
@@ -671,18 +785,30 @@ impl Recording<'_> {
             Err("the command failed".into())
         };
         match &verdict {
-            Ok(_) if policy.runner_variables.is_empty() => eprintln!(
-                "stoop: {name}: accepted here, but CI may refuse it: the policy lists no \
-                 runner_variables"
+            Ok(_) if self.target.runner_variables.is_empty() => eprintln!(
+                "stoop: {name}: accepted here, but CI may refuse it: the runners' variables are \
+                 not known"
             ),
             Ok(_) => eprintln!("stoop: {name}: CI would skip this command"),
             Err(reason) => eprintln!("stoop: {name}: CI would run it: {}", run::safe(reason)),
         }
         // A failure is published too: it cancels this signer's earlier passes.
-        if publish && (verdict.is_ok() || !passed) {
+        // A failure only cancels this key's earlier passes, so without one it says
+        // nothing anyone needs. A listing that fails must not lose a cancellation.
+        let cancels = || {
+            self.session
+                .remote
+                .recorded(&statement.signer, &statement.key)
+                .unwrap_or(true)
+        };
+        if publish && (verdict.is_ok() || !passed && cancels()) {
             let (reference, record) = signed::sign(&statement, &bytes, &self.session.key)?;
-            let sealed =
-                signed::seal(&policy.recipient()?, &policy.repository, &reference, record)?;
+            let sealed = signed::seal(
+                &signed::recipient_key(&self.target.recipient)?,
+                &policy.repository,
+                &reference,
+                record,
+            )?;
             self.session.remote.publish(&reference, &sealed)?;
             eprintln!("stoop: {name}: published {reference}");
         }
@@ -690,25 +816,31 @@ impl Recording<'_> {
     }
 }
 
-fn record(
-    wanted: &BTreeSet<String>,
-    all: bool,
-    publish: bool,
-    limit: Option<Duration>,
-) -> Result<bool, String> {
+fn record(args: &RecordArgs) -> Result<bool, String> {
+    let RecordArgs {
+        legs: wanted,
+        all,
+        publish,
+        limit,
+        workflow,
+    } = args;
     let session = Session::open()?;
-    let patterns = session.patterns()?;
+    // Refuse a key the default branch does not list before doing any work.
+    session.patterns()?;
+    let target = derive::target(&session.policy)?;
     let original = std::env::current_dir().map_err(|e| e.to_string())?;
-    let clone = Clean::new(&session)?;
+    let clone = Clean::new(&session, workflow.as_deref())?;
     let result = (|| {
+        let id = session.key_id();
         let legs: Vec<(&str, &Leg)> = clone
             .legs()
             .filter(|(job, leg)| {
                 let name = leg_ref(job, leg);
                 wanted.contains(&name)
-                    || all
-                        && session.policy.portable.contains_key(&name)
-                        && signed::leg_matches(&patterns, &name)
+                    || *all
+                        && !leg.commands.is_empty()
+                        && leg.scripts.iter().all(Option::is_some)
+                        && session.policy.trusts(&id, &name)
             })
             .collect();
         // One leg the workflow cannot plan must not stop the others.
@@ -725,50 +857,94 @@ fn record(
         if legs.is_empty() {
             return Err("no leg to record".into());
         }
-        let tools: BTreeSet<&String> = legs
-            .iter()
-            .filter_map(|(job, leg)| session.policy.portable.get(&leg_ref(job, leg)))
-            .flat_map(|entry| &entry.tools)
-            .collect();
         let preparation = clone.scratch.0.join("prepare");
-        let versions = tool_versions(&session.policy, &tools, &clone.repo, &preparation)?;
-        prepare(&session.policy.prepare.setup, &clone.repo, &preparation)?;
+        // The jobs are read before any code of the branch runs against the clone.
+        let mut tree = GitTree::load(&clone.repo, "HEAD").map_err(|e| e.0)?;
+        let wanted_tools: Vec<Vec<Result<Needs, String>>> = legs
+            .iter()
+            .map(|(job, leg)| {
+                (0..leg.commands.len())
+                    .map(|i| needs(&session.policy, &clone.workflow, &mut tree, job, leg, i))
+                    .collect()
+            })
+            .collect();
+        let mut printed = HashMap::new();
+        let checked: Vec<Vec<Checked>> = wanted_tools
+            .into_iter()
+            .map(|leg| {
+                leg.into_iter()
+                    .map(|command| {
+                        let needs = command?;
+                        let found = versions(&needs, &mut printed, &clone.repo, &preparation)?;
+                        Ok((needs, found))
+                    })
+                    .collect()
+            })
+            .collect();
+        if checked.iter().flatten().any(Result::is_ok) {
+            if session.policy.prepare.setup.is_empty() {
+                let installs = derive::installs(&clone.workflow, &clone.repo, &legs);
+                prepare(&installs, &clone.repo, &preparation)?;
+            } else {
+                prepare(&session.policy.prepare.setup, &clone.repo, &preparation)?;
+            }
+        }
         let origin = format!("https://github.com/{}", session.policy.repository);
         reseal(&clone.repo, &clone.sha, &origin, "")?;
         let after_setup = untracked(&clone.repo)?;
         let mut skipped = 0;
-        let mut commands = 0;
-        for (job, leg) in &legs {
+        let commands: usize = legs.iter().map(|(_, leg)| leg.commands.len()).sum();
+        for ((job, leg), checked) in legs.iter().zip(&checked) {
             restore(&clone.repo, &after_setup)?;
-            let environments = environment::for_leg(
+            // One leg whose job cannot be rendered must not stop the others.
+            let environments = match environment::for_leg(
                 &clone.workflow,
                 &clone.args,
                 job,
                 &leg.value,
                 Some(&clone.scope),
                 &clone.setup,
-            )?;
+            ) {
+                Ok(environments) => environments,
+                Err(error) => {
+                    eprintln!("stoop: {}: {}", leg_ref(job, leg), run::safe(&error));
+                    continue;
+                }
+            };
             let deadline = limit.and_then(|limit| Instant::now().checked_add(limit));
             let mut earlier_ns = 0;
             let mut earlier = Vec::new();
-            for index in 0..leg.commands.len() {
-                commands += 1;
+            for (index, command) in checked.iter().enumerate() {
+                let ((needs, versions), environment) = match command {
+                    Ok(command) => match environments.get(&leg.commands[index]) {
+                        Some(environment) => (command, environment),
+                        None => {
+                            eprintln!("stoop: {}: no job environment", leg_ref(job, leg));
+                            break;
+                        }
+                    },
+                    // Nothing later in the leg could be accepted without this one.
+                    Err(error) => {
+                        eprintln!("stoop: {}: {}", leg_ref(job, leg), run::safe(error));
+                        break;
+                    }
+                };
                 let recording = Recording {
                     session: &session,
                     clone: &clone,
+                    target: &target,
                     job,
                     leg,
                     index,
-                    environment: environments
-                        .get(&leg.commands[index])
-                        .ok_or("no job environment")?,
-                    versions: &versions,
+                    environment,
+                    needs,
+                    versions,
                     earlier_ns,
                     deadline,
                 };
                 // A fresh folder no earlier command could write or plant links in.
                 let dir = crate::sys::CheckScratch::new()?;
-                match recording.record(&earlier, &dir.0, publish) {
+                match recording.record(&earlier, &dir.0, *publish) {
                     Ok((proof, wall_ns)) => {
                         skipped += usize::from(proof.is_some());
                         earlier_ns += wall_ns;
@@ -784,7 +960,7 @@ fn record(
     })();
     // The clone is removed from outside it.
     let _ = std::env::set_current_dir(original);
-    if publish {
+    if *publish {
         let week_ago = now_ns() / 1_000_000_000 - 7 * 86_400;
         if let Err(error) = session.remote.prune(&session.key_id(), week_ago) {
             eprintln!("stoop: old records kept: {}", run::safe(&error));
@@ -795,11 +971,14 @@ fn record(
 
 fn status() -> Result<bool, String> {
     let session = Session::open()?;
+    println!("key: {}", session.public_key());
     println!(
-        "key: {}",
-        signed::encode_key("ed25519", session.key.public_key().as_ref())
+        "trusted for: {}",
+        session.patterns()?.map_or_else(
+            || "every leg (the default branch lists no signers)".into(),
+            |legs| legs.join(" ")
+        )
     );
-    println!("trusted for: {}", session.patterns()?.join(" "));
     println!(
         "published records: {}",
         session.remote.count(&session.key_id())?
@@ -807,27 +986,35 @@ fn status() -> Result<bool, String> {
     Ok(true)
 }
 
-type RecordArgs = (BTreeSet<String>, bool, bool, Option<Duration>);
+/// What `stoop pass record` was asked to do.
+#[derive(Default)]
+struct RecordArgs {
+    legs: BTreeSet<String>,
+    all: bool,
+    publish: bool,
+    limit: Option<Duration>,
+    workflow: Option<String>,
+}
 
-/// The legs, `--all`, `--publish` and `--limit` of `stoop pass record`.
 fn record_args(args: &[&str]) -> Option<RecordArgs> {
-    let (mut legs, mut all, mut publish, mut limit) = (BTreeSet::new(), false, false, None);
+    let mut wanted = RecordArgs::default();
     let mut args = args.iter();
     while let Some(&arg) = args.next() {
         match arg {
-            "--all" => all = true,
-            "--publish" => publish = true,
+            "--all" => wanted.all = true,
+            "--publish" => wanted.publish = true,
             "--limit" => {
                 let seconds = run::parse_age(args.next()?).ok().filter(|&s| s > 0)?;
-                limit = Some(Duration::from_secs(seconds));
+                wanted.limit = Some(Duration::from_secs(seconds));
             }
+            "--workflow" => wanted.workflow = Some((*args.next()?).to_owned()),
             _ if arg.starts_with("--") => return None,
             _ => {
-                legs.insert(arg.to_owned());
+                wanted.legs.insert(arg.to_owned());
             }
         }
     }
-    (all || !legs.is_empty()).then_some((legs, all, publish, limit))
+    (wanted.all || !wanted.legs.is_empty()).then_some(wanted)
 }
 
 pub(crate) fn cmd(args: &[OsString]) -> i32 {
@@ -850,11 +1037,11 @@ pub(crate) fn cmd(args: &[OsString]) -> i32 {
             .map(|()| true),
         Some((&"status", [])) => status(),
         Some((&"record", rest)) => {
-            let Some((legs, all, publish, limit)) = record_args(rest) else {
+            let Some(wanted) = record_args(rest) else {
                 eprintln!("{HELP}");
                 return 2;
             };
-            record(&legs, all, publish, limit)
+            record(&wanted)
         }
         _ => {
             eprintln!("{HELP}");

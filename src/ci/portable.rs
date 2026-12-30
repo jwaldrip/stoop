@@ -61,7 +61,7 @@ pub(super) const PLATFORM_NAMES: &str = r"process\.platform|process\.arch|\bos\.
 
 /// The same package built for `platform` (`linux/x86_64`), for the families
 /// whose builds are one program compiled per platform.
-pub(super) fn sibling(package: &str, platform: &str) -> Option<String> {
+pub(crate) fn sibling(package: &str, platform: &str) -> Option<String> {
     let (os, arch) = platform.split_once('/')?;
     let os = match os {
         "linux" => "linux",

@@ -28,6 +28,9 @@ struct Listed {
     id: String,
 }
 
+/// `(signer, command key)` to its records as `(seconds, full ref, object id)`.
+type ByKey = BTreeMap<(String, String), Vec<(u64, String, String)>>;
+
 /// `<seconds>-<16 hex>`.
 fn leaf_time(leaf: &str) -> Option<u64> {
     let (time, unique) = leaf.split_once('-')?;
@@ -196,6 +199,13 @@ impl PassRemote {
             .map(|refs| refs.len())
     }
 
+    /// Whether this signer has published a record of this command.
+    pub(crate) fn recorded(&self, signer: &str, key: &str) -> Result<bool, String> {
+        self.renew();
+        self.listed(&format!("{REF_ROOT}{signer}/{key}/"))
+            .map(|refs| !refs.is_empty())
+    }
+
     /// The newest records of the wanted command keys, `per_key` of each signer,
     /// none older than `oldest`. `signers` is asked only when some ref matches,
     /// and limits them when it names any.
@@ -214,7 +224,7 @@ impl PassRemote {
         if let Some(signers) = signers()? {
             found.retain(|r| signers.contains(&r.signer));
         }
-        let mut by_key: BTreeMap<(String, String), Vec<(u64, String, String)>> = BTreeMap::new();
+        let mut by_key = ByKey::new();
         for r in found {
             by_key
                 .entry((r.signer, r.key))
