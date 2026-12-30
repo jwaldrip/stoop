@@ -903,9 +903,11 @@ fn compare_protected(
     {
         return None;
     }
-    // A certificate or key a package ships is installed, not committed. The lockfile
-    // that installs it is compared, as for every other installed file.
-    if (input.id.starts_with("pf:") || input.id.starts_with("px:"))
+    // A certificate or key a package ships is installed, not committed. Where the
+    // environment binds the lockfile that installs it, it is taken on trust, as
+    // every other installed file is.
+    if tree.tree.installs_bound()
+        && (input.id.starts_with("pf:") || input.id.starts_with("px:"))
         && crate::capture_guard::installed_key_material(&input.path)
         && tree.tree.entry(&input.path).is_none()
     {
@@ -1013,8 +1015,10 @@ fn in_tool_cache(path: &str) -> bool {
 /// caches, such as a test runner swapping in the dependencies it rebuilt.
 fn about_tool_caches(reason: &str) -> bool {
     if let Some(moved) = reason.strip_prefix("it renamed the directory ") {
+        // A path holding " to " would split in the wrong place.
         return moved
             .split_once(" to ")
+            .filter(|_| moved.matches(" to ").count() == 1)
             .is_some_and(|(from, to)| in_tool_cache(from) && in_tool_cache(to));
     }
     reason
@@ -1512,7 +1516,10 @@ fn evaluate(
                 }
             }
             // A planner installs nothing, so a tool's cache has no state here to compare.
-            for prior in priors.iter().filter(|prior| !in_tool_cache(&prior.path)) {
+            for prior in priors {
+                if in_tool_cache(&prior.path) && tree.tree.entry(&prior.path).is_none() {
+                    continue;
+                }
                 if prior.id == "a" && changed_paths.contains(prior.path.as_str()) {
                     let parent = prior.path.rsplit_once('/').map_or(".", |(p, _)| p);
                     let parent_named = if output_paths.contains(prior.path.as_str()) {
@@ -2410,6 +2417,7 @@ mod tests {
             ("node_modules/sdk/.npmrc", Code::Unplannable),
         ] {
             let mut f = Fixture::new();
+            f.tree.set_installs_bound(true);
             f.install(vec![proof(vec![input(path, &fingerprint)])]);
             assert_eq!(
                 f.decide_protected(BTreeMap::new(), true).code,

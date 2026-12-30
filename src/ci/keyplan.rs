@@ -550,7 +550,7 @@ pub(super) fn decide(
         current: current.to_owned(),
         scope: scope.to_owned(),
         root: root.to_path_buf(),
-        observations: RefCell::new(crate::input::Observations::frozen()),
+        observations: RefCell::new(crate::input::Observations::planning()),
         listings: RefCell::default(),
         index_requests: Cell::new(0),
         index_pages: Cell::new(0),
@@ -581,24 +581,29 @@ pub(super) fn decide(
         if let Some(reason) = errors.get(&leg.key) {
             return Err(reason.clone());
         }
-        let checkout = leg
-            .commands
-            .first()
-            .and_then(|key| source.environment.get(key)?.sparse.clone())
-            .and_then(|patterns| {
+        let mut views = leg.commands.iter().map(|key| {
+            let command = source.environment.get(key);
+            command.map_or((None, false), |c| (c.sparse.as_ref(), c.installs_bound))
+        });
+        let (patterns, installs_bound) = views.next().unwrap_or((None, false));
+        if views.any(|other| other != (patterns, installs_bound)) {
+            return Err("commands of the leg see different checkouts".into());
+        }
+        let checkout = match patterns {
+            None => None,
+            Some(patterns) => Some(
                 checkouts
-                    .entry(patterns)
-                    .or_insert_with_key(|patterns| {
+                    .entry(patterns.clone())
+                    .or_insert_with(|| {
                         ctx.tree
                             .sparse_checkout(patterns)
-                            .inspect_err(|e| {
-                                eprintln!("stoop: comparing the whole tree: {}", run::safe(&e.0));
-                            })
-                            .ok()
+                            .map_err(|e| format!("sparse checkout: {}", run::safe(&e.0)))
                     })
-                    .clone()
-            });
+                    .clone()?,
+            ),
+        };
         ctx.tree.set_checkout(checkout);
+        ctx.tree.set_installs_bound(installs_bound);
         let managed = (|| -> Result<Proven, String> {
             for key in &leg.commands {
                 match source.candidates.get(key) {

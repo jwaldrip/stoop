@@ -36,6 +36,8 @@ pub(crate) struct CommandEnvironment {
     pub written: BTreeSet<String>,
     /// The non-cone patterns the checkout is narrowed to before the command.
     pub sparse: Option<String>,
+    /// The digest binds a lockfile, so what an install made cannot change under it.
+    pub installs_bound: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
@@ -202,7 +204,9 @@ pub(crate) fn for_leg(
                     digest: format!("je-{}", hash.finalize().to_hex()),
                     declared,
                     written: written.clone(),
-                    sparse: sparse_patterns(plan, value, &prefix),
+                    sparse: sparse_patterns(plan, value, &prefix)?,
+                    installs_bound: plan.neutral.contains(id)
+                        && entries.iter().any(|entry| is_lockfile(&entry.path)),
                 },
             );
             next += 1;
@@ -216,18 +220,37 @@ pub(crate) fn for_leg(
 
 /// The patterns the last step before a command sets its checkout to, when the
 /// planner was told which variable holds them. A conditional step, or a value the
-/// workflow does not spell out, leaves the whole tree.
-fn sparse_patterns(plan: &PlanArgs, leg: &Value, prefix: &[Value]) -> Option<String> {
-    let name = plan.sparse_env.as_deref()?;
-    let step = prefix
+/// workflow does not spell out, keeps the runner: the checkout would be unknown.
+fn sparse_patterns(
+    plan: &PlanArgs,
+    leg: &Value,
+    prefix: &[Value],
+) -> Result<Option<String>, String> {
+    const UNKNOWN: &str = "the sparse checkout cannot be established";
+    let Some(name) = plan.sparse_env.as_deref() else {
+        return Ok(None);
+    };
+    let Some(step) = prefix
         .iter()
         .rev()
-        .find(|step| !step["env"][name].is_null())?;
-    if !step["if"].is_null() {
-        return None;
-    }
-    let value = matrix::render(step["env"][name].as_str()?, leg).ok()?;
-    (!value.contains("${{")).then_some(value)
+        .find(|step| !step["env"][name].is_null())
+    else {
+        return Ok(None);
+    };
+    step["env"][name]
+        .as_str()
+        .filter(|_| step["if"].is_null())
+        .and_then(|value| matrix::render(value, leg).ok())
+        .filter(|value| !value.contains("${{"))
+        .map(Some)
+        .ok_or_else(|| UNKNOWN.into())
+}
+
+fn is_lockfile(path: &str) -> bool {
+    matches!(
+        path.rsplit('/').next(),
+        Some("pnpm-lock.yaml" | "package-lock.json" | "yarn.lock" | "bun.lock" | "bun.lockb")
+    )
 }
 
 fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
@@ -539,9 +562,9 @@ mod tests {
         let (plan, _) = plan_args(&w).unwrap();
         assert_eq!(sparse(&w, &plan).as_deref(), Some("/*\n!/docs/\n"));
         assert_eq!(sparse(&w, &PlanArgs::default()), None);
-        // A step that may not run leaves the whole tree.
-        w.root["jobs"]["unit"]["steps"][2]["if"] = json!("matrix.sparse");
-        assert_eq!(sparse(&w, &plan), None);
+        // A step that may not run leaves the checkout unknown.
+        w.root["jobs"]["unit"]["steps"][2]["if"] = json!("success()");
+        assert!(for_leg(&w, &plan, "unit", &json!({}), None, &[]).is_err());
     }
 
     #[test]

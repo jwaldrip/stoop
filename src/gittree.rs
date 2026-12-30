@@ -68,6 +68,8 @@ pub struct GitTree {
     attr_error: Option<String>,
     /// The paths a sparse checkout writes, when one is being compared against.
     checkout: Option<Checkout>,
+    /// The leg being compared binds a lockfile in its environment.
+    installs_bound: bool,
     #[cfg(test)]
     test_home: Option<PathBuf>,
 }
@@ -90,6 +92,14 @@ impl GitTree {
         self.checkout.as_ref()
     }
 
+    pub fn set_installs_bound(&mut self, bound: bool) {
+        self.installs_bound = bound;
+    }
+
+    pub fn installs_bound(&self) -> bool {
+        self.installs_bound
+    }
+
     /// Whether the tree holds `path` and the current sparse checkout leaves it out.
     pub fn hidden(&self, path: &str) -> bool {
         self.checkout.as_ref().is_some_and(|present| {
@@ -106,7 +116,13 @@ impl GitTree {
             std::process::id(),
             blake3::hash(patterns.as_bytes()).to_hex()
         ));
-        std::fs::write(&rules, patterns).map_err(|e| GitError(e.to_string()))?;
+        // Never follow or reuse what is already at this name in a shared directory.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&rules)
+            .and_then(|mut file| file.write_all(patterns.as_bytes()))
+            .map_err(|e| GitError(e.to_string()))?;
         let mut paths = Vec::new();
         for (path, _) in self
             .entries
@@ -228,6 +244,7 @@ impl GitTree {
             conversions: None,
             attr_error: None,
             checkout: None,
+            installs_bound: false,
             #[cfg(test)]
             test_home: None,
         })

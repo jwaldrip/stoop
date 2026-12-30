@@ -1201,9 +1201,9 @@ impl Observations {
         }
     }
 
-    /// Also reads each entry only once. Path lists share most of their entries, and
-    /// planning changes nothing on disk.
-    pub(crate) fn frozen() -> Self {
+    /// For a planner: it reads each entry only once, since planning changes nothing
+    /// on disk, and allows for what it never installs. Only a view reads this way.
+    pub(crate) fn planning() -> Self {
         Self {
             seen: Some(Default::default()),
             ..Self::new()
@@ -1286,7 +1286,7 @@ pub(crate) fn entry_ids(
                 .flatten(),
         ]
     } else if crate::capture_guard::protected_input(path) {
-        return protected_entry_ids(root, path, &abs);
+        return protected_entry_ids(root, path, &abs, obs.seen.is_some());
     } else {
         let now = identify(&abs, inside, false);
         vec![absent_adjust(root, path, now.clone(), names), now]
@@ -1298,7 +1298,7 @@ pub(crate) fn entry_ids(
 /// directory witnessed by its name and permission bits. A link or any other kind of file at a
 /// protected name is an observation this reading does not decide.
 #[cfg_attr(not(unix), allow(dead_code))]
-fn protected_entry_ids(root: &Path, path: &str, abs: &Path) -> EntryIds {
+fn protected_entry_ids(root: &Path, path: &str, abs: &Path, planning: bool) -> EntryIds {
     match fs::symlink_metadata(abs) {
         Ok(metadata) if metadata.is_dir() => match protected_dir_now(root, path) {
             Some(id) if protected_dir_mode(&id).is_some() => EntryIds::Ids(vec![id]),
@@ -1317,11 +1317,14 @@ fn protected_entry_ids(root: &Path, path: &str, abs: &Path) -> EntryIds {
         {
             // A planner installs nothing, so what an install made is missing here. The
             // planner takes it on trust, so no pass is ruled out by it.
-            if crate::capture_guard::installed_key_material(path) {
+            if planning && crate::capture_guard::installed_key_material(path) {
                 return EntryIds::Unknown;
             }
             let mut ids = vec!["n".to_owned()];
-            if path.split('/').any(|part| part == "node_modules") && protected_dir_allowed(path) {
+            if planning
+                && path.split('/').any(|part| part == "node_modules")
+                && protected_dir_allowed(path)
+            {
                 ids.extend([protected_dir_id(0o755), protected_dir_id(0o775)]);
             }
             EntryIds::Ids(ids)
@@ -2167,7 +2170,7 @@ mod protected_directory_tests {
     fn a_view_keeps_a_pass_with_an_installed_directory_that_is_not_installed_here() {
         let root = tmp("uninstalled");
         let ignore = crate::ignore::Ignore::new(&[], None, &[]);
-        let mut obs = Observations::new();
+        let mut obs = Observations::planning();
         let mut ids = |path: &str| {
             let entry = crate::pass::PathEntry {
                 path: path.into(),
