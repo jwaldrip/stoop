@@ -1,5 +1,5 @@
 import * as core from '@actions/core';
-import {access, mkdir, rm, writeFile} from 'node:fs/promises';
+import {access, mkdir, readFile, rm, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {cacheBackend} from './lib/cache-backend.js';
 import {exitAfterDrain} from './lib/exit.js';
@@ -19,6 +19,8 @@ const COMMAND_TIMEOUT_MS = 30000;
 const SAVE_TIMEOUT_MS = 300000;
 const MAX_STORE_MIB = 256;
 const MAX_STORE_BYTES = MAX_STORE_MIB * 1024 * 1024;
+const RECORDER_ARTIFACT = 'stoop-signed-ci-v1';
+const RECORDER_EVENTS = new Set(['push', 'schedule', 'workflow_dispatch']);
 
 async function saveBounded(cacheApi, paths, key, coreApi, timeoutMs) {
   let timer;
@@ -179,6 +181,22 @@ async function shareStore(state, env, options) {
   }
 }
 
+/**
+ * Publishes what `stoop pass record` cannot work out on a developer's machine: the recipient CI's
+ * relay opens records for and the names of the runners' variables, which the plan step wrote. Only
+ * a default-branch run of an event no outsider triggers publishes them.
+ */
+async function publishRecorderFacts(env, options) {
+  if (!env.RUNNER_TEMP || !RECORDER_EVENTS.has(env.GITHUB_EVENT_NAME)) return;
+  const root = path.join(env.RUNNER_TEMP, 'stoop');
+  const file = path.join(root, 'signed-ci.json');
+  if (!(await exists(file))) return;
+  const event = JSON.parse(await readFile(env.GITHUB_EVENT_PATH, 'utf8'));
+  if (env.GITHUB_REF !== `refs/heads/${event.repository?.default_branch}`) return;
+  const api = options.shareApi ?? shareBackend();
+  await api.upload({name: RECORDER_ARTIFACT, files: [file], root, retentionDays: 30});
+}
+
 /** A failed record-role shim run replaces this job's cached store with an empty one. */
 async function finishShim(state, env, coreApi, cacheApi, timeoutMs) {
   console.log(`stoop: not installed (${safe(state.reason)})`);
@@ -225,6 +243,7 @@ export async function finish(options) {
     // Later setup steps cannot redirect this action's post commands into their stores.
     env = {...env, STOOP_STORE: state.store,
       STOOP_OUTPUTS_STORE: state.outputs?.store ?? state.postOutputsStore ?? ''};
+    await attempt(coreApi, 'publish for recorders', () => publishRecorderFacts(env, options));
     await attempt(coreApi, 'summary', () => summarize(state, env, coreApi));
     if (env.STOOP_REPORT === undefined && env.RUNNER_OS !== 'Windows') {
       await attempt(coreApi, 'report', async () => {

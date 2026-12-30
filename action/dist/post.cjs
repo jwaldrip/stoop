@@ -30719,8 +30719,8 @@ var require_graceful_fs = __commonJS({
       fs12.createReadStream = createReadStream3;
       fs12.createWriteStream = createWriteStream2;
       var fs$readFile = fs12.readFile;
-      fs12.readFile = readFile2;
-      function readFile2(path21, options, cb) {
+      fs12.readFile = readFile3;
+      function readFile3(path21, options, cb) {
         if (typeof options === "function")
           cb = options, options = null;
         return go$readFile(path21, options, cb);
@@ -114204,6 +114204,8 @@ var COMMAND_TIMEOUT_MS = 3e4;
 var SAVE_TIMEOUT_MS = 3e5;
 var MAX_STORE_MIB = 256;
 var MAX_STORE_BYTES = MAX_STORE_MIB * 1024 * 1024;
+var RECORDER_ARTIFACT = "stoop-signed-ci-v1";
+var RECORDER_EVENTS = /* @__PURE__ */ new Set(["push", "schedule", "workflow_dispatch"]);
 async function saveBounded(cacheApi, paths, key, coreApi, timeoutMs) {
   let timer;
   const operation = Promise.resolve().then(() => cacheApi.save(paths, key));
@@ -114349,6 +114351,16 @@ async function shareStore(state3, env, options) {
     });
   }
 }
+async function publishRecorderFacts(env, options) {
+  if (!env.RUNNER_TEMP || !RECORDER_EVENTS.has(env.GITHUB_EVENT_NAME)) return;
+  const root = import_node_path4.default.join(env.RUNNER_TEMP, "stoop");
+  const file = import_node_path4.default.join(root, "signed-ci.json");
+  if (!await exists3(file)) return;
+  const event = JSON.parse(await (0, import_promises9.readFile)(env.GITHUB_EVENT_PATH, "utf8"));
+  if (env.GITHUB_REF !== `refs/heads/${event.repository?.default_branch}`) return;
+  const api = options.shareApi ?? shareBackend();
+  await api.upload({ name: RECORDER_ARTIFACT, files: [file], root, retentionDays: 30 });
+}
 async function finishShim(state3, env, coreApi, cacheApi, timeoutMs) {
   console.log(`stoop: not installed (${safe(state3.reason)})`);
   if (state3.role !== "record") return;
@@ -114389,6 +114401,7 @@ async function finish(options) {
       STOOP_STORE: state3.store,
       STOOP_OUTPUTS_STORE: state3.outputs?.store ?? state3.postOutputsStore ?? ""
     };
+    await attempt(coreApi, "publish for recorders", () => publishRecorderFacts(env, options));
     await attempt(coreApi, "summary", () => summarize(state3, env, coreApi));
     if (env.STOOP_REPORT === void 0 && env.RUNNER_OS !== "Windows") {
       await attempt(coreApi, "report", async () => {

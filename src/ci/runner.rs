@@ -803,6 +803,59 @@ mod tests {
         assert!(installs(json!([moved]), &pin).is_err());
     }
 
+    #[test]
+    fn installs_are_read_from_steps_that_prove_their_version() {
+        let leg = leg();
+        let mut tree = GitTree::load(std::path::Path::new(env!("CARGO_MANIFEST_DIR")), "HEAD")
+            .expect("the source checkout");
+        let mut read = |setup: Value| {
+            let mut steps = setup.as_array().cloned().unwrap_or_default();
+            steps.push(json!({"name": "Test", "run": "node t.js"}));
+            let workflow = Workflow {
+                name: String::new(),
+                path: ".github/workflows/check.yml".into(),
+                root: json!({"jobs": {"unit": {"steps": steps}}}),
+            };
+            let found = installed(&workflow, "unit", &leg, 0, &mut tree).unwrap();
+            let tools: Vec<String> = found
+                .tools
+                .iter()
+                .map(|(name, version)| format!("{name}@{version}"))
+                .collect();
+            (tools, found.unknown.is_some())
+        };
+        let checked = json!({"name": "Set up Node", "shell": "bash -e {0}", "run":
+            "set -euo pipefail\ntar -xzf n.tar.gz -C \"$dir\"\ntest \"$(\"$dir/bin/node\" --version)\" = v22.24.0\nprintf '%s\\n' \"$dir/bin\" >> \"$GITHUB_PATH\""});
+        let pnpm = json!({"uses": "pnpm/action-setup@0123", "with": {"version": "10.25.0"}});
+        let node = |found: &str| (vec![found.to_owned()], false);
+        assert_eq!(read(json!([checked])), node("node@22.24.0"));
+        assert_eq!(
+            read(json!([pnpm, checked])),
+            (vec!["node@22.24.0".into(), "pnpm@10.25.0".into()], false)
+        );
+        let unproven = (Vec::new(), true);
+        for script in [
+            // A comment or a printed line asserts nothing.
+            "# test \"$(node --version)\" = v22.24.0\necho \"$dir\" >> \"$GITHUB_PATH\"",
+            "echo \"node --version is v22.24.0\" >> \"$GITHUB_PATH\"",
+            // A swallowed failure asserts nothing.
+            "test \"$(node --version)\" = v22.24.0 || true\necho x >> \"$GITHUB_PATH\"",
+            "set +e\ntest \"$(node --version)\" = v22.24.0\necho x >> \"$GITHUB_PATH\"",
+        ] {
+            assert_eq!(read(json!([{"run": script}])), unproven, "{script}");
+        }
+        let no_errexit = json!({"shell": "bash {0}", "run":
+            "test \"$(node --version)\" = v22.24.0\necho x >> \"$GITHUB_PATH\""});
+        assert_eq!(read(json!([no_errexit])), unproven);
+        let mut unsure = checked.clone();
+        unsure["if"] = json!("env.NEW == '1'");
+        assert_eq!(read(json!([unsure])), unproven);
+        // A later unchecked install of the same tool wins.
+        let setup = |version: &str| json!({"uses": "actions/setup-node@0123", "with": {"node-version": version}});
+        assert_eq!(read(json!([checked, setup("20")])), unproven);
+        assert_eq!(read(json!([checked, setup("20.1.0")])), node("node@20.1.0"));
+    }
+
     fn leg() -> Leg {
         let workflow = crate::gha::workflow::parse(
             ".github/workflows/check.yml",
