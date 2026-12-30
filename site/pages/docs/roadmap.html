@@ -16,7 +16,10 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.26.0</h2>
+<h2 id="shipped">Released in 0.26.1</h2>
+<p><strong>Fewer legs kept on a runner.</strong> The planner now accepts a pass that saw a protected-named directory inside an installed package, such as an SDK's <code>credentials</code> folder, and a pass whose only captured outputs are tool caches under <code>node_modules</code>, such as Vitest's. Passes already stored work; nothing has to be recorded again.</p>
+
+<h2 id="release-0-26-0">Released in 0.26.0</h2>
 <p><strong>Signed local passes.</strong> Record a CI leg on your own machine with <code>stoop pass record --publish</code>, and <code>stoop plan --ci</code> leaves that leg out without starting a runner. A repository opts in with <code>.stoop-passes.toml</code> on its default branch, which names the trusted signers and the legs whose result does not depend on the platform.</p>
 <p>A policy can also list, by exact version, the npm packages whose native binaries a macOS recording may read, so legs that run <code>esbuild</code> or <code>rollup</code> can pass. Writing a native binary still records nothing.</p>
 
