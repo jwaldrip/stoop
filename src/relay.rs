@@ -109,6 +109,8 @@ impl std::fmt::Display for StartError {
 pub(crate) fn command(args: &[OsString]) -> i32 {
     let result = match args.first().and_then(|v| v.to_str()) {
         Some("start") if args.len() == 1 => command_start(Target::Hosted),
+        // Released callers, the Action among them, name the hosted default this way.
+        Some("start") if args.len() == 2 && args[1] == "--managed" => command_start(Target::Hosted),
         Some("start") if args.len() == 3 && args[1] == "--url" => match args[2].to_str() {
             Some(url) => command_start(Target::Customer(url)),
             None => Err("invalid service origin".into()),

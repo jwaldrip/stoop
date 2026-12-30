@@ -1320,27 +1320,28 @@ fn neutral_steps(
                             .get_or_insert_with(|| "conditional Stoop setup".into());
                     }
                 }
-                let inputs = step["with"]
-                    .as_object()
-                    .ok_or("unsupported Stoop configuration")?;
-                if !inputs.contains_key("scope")
-                    || inputs.keys().any(|k| {
-                        !matches!(
-                            k.as_str(),
-                            "scope"
-                                | "matrix"
-                                | "identity-env"
-                                | "relay"
-                                | "lookup-timeout"
-                                | "mode"
-                                | "relay-retention-days"
-                                | "github-token"
-                                | "shared-passes"
-                        )
-                    })
-                    || inputs
-                        .get("shared-passes")
-                        .is_some_and(|v| v != "managed" || !managed_setup(step))
+                // Every input has a default, `scope` the job ID, so `with` may be absent.
+                let empty = serde_json::Map::new();
+                let inputs = match step.get("with") {
+                    Some(with) => with.as_object().ok_or("unsupported Stoop configuration")?,
+                    None => &empty,
+                };
+                if inputs.keys().any(|k| {
+                    !matches!(
+                        k.as_str(),
+                        "scope"
+                            | "matrix"
+                            | "identity-env"
+                            | "relay"
+                            | "lookup-timeout"
+                            | "mode"
+                            | "relay-retention-days"
+                            | "github-token"
+                            | "shared-passes"
+                    )
+                }) || inputs
+                    .get("shared-passes")
+                    .is_some_and(|v| v != "managed" || !managed_setup(step))
                     || step["with"].get("mode").is_some_and(|m| {
                         if m == "on" || m == "" {
                             return false;
@@ -1599,9 +1600,10 @@ fn eligible(context: &JobContext<'_>, legs: &mut [Leg]) -> Result<(), String> {
                     checkout = true;
                 }
                 "jwaldrip/stoop" if checkout && !stoop => {
-                    if inputs.is_none_or(|m| {
-                        !m.contains_key("scope")
-                            || m.keys().any(|k| {
+                    let malformed = step.get("with").is_some_and(|with| !with.is_object());
+                    if malformed
+                        || inputs.is_some_and(|m| {
+                            m.keys().any(|k| {
                                 !matches!(
                                     k.as_str(),
                                     "scope"
@@ -1614,10 +1616,11 @@ fn eligible(context: &JobContext<'_>, legs: &mut [Leg]) -> Result<(), String> {
                                         | "github-token"
                                         | "shared-passes"
                                 )
-                            })
-                            || m.get("shared-passes")
+                            }) || m
+                                .get("shared-passes")
                                 .is_some_and(|v| v != "managed" || !managed_setup(step))
-                    }) {
+                        })
+                    {
                         return Err("unsupported Stoop configuration".into());
                     }
                     if step["with"]

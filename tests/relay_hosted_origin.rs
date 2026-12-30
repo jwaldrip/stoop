@@ -141,6 +141,8 @@ fn a_forks_job_cannot_start_the_hosted_relay() {
         // A fork has no secrets, and a missing key never fails a step.
         for args in [
             &["relay", "start"][..],
+            // The name released callers use for the same default.
+            &["relay", "start", "--managed"],
             &["relay", "flush"],
             &["relay", "stop"],
         ] {

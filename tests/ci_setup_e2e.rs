@@ -232,13 +232,63 @@ fn managed_setup_refuses_indeterminate_secret_state_without_writing() {
     assert_eq!(read(&f.workflow()), SIMPLE);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_public_repository_gets_no_secret() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new(SIMPLE);
+    let gh = f.0.join("gh");
+    // Anything but the visibility question, a secret included, fails the run.
+    fs::write(
+        &gh,
+        "#!/bin/sh\n[ \"$*\" = \"api repos/example/repo --jq .private\" ] && echo false && exit 0\necho \"unexpected gh $*\" >&2\nexit 2\n",
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        f.0.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let result = Command::new(env!("CARGO_BIN_EXE_stoop"))
+        .current_dir(&f.0)
+        .args(["ci", "setup", "--shared-passes", "managed", "--key-only"])
+        .args(["--write", "--repository", "example/repo"])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", output(&result));
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("needs no STOOP_SECRET_KEY"),
+        "{}",
+        output(&result)
+    );
+}
+
+#[test]
+fn ci_key_prints_one_new_key_and_nothing_else() {
+    let key = || {
+        let result = Command::new(env!("CARGO_BIN_EXE_stoop"))
+            .args(["ci", "key"])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", output(&result));
+        assert!(result.stderr.is_empty(), "{}", output(&result));
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let first = key();
+    assert!(first.starts_with("stoopsk1_"), "{first}");
+    assert_eq!(first.len(), "stoopsk1_".len() + 43, "{first:?}");
+    assert_ne!(first, key());
+}
+
 #[test]
 fn managed_setup_checks_scope_even_when_the_job_cannot_be_planned() {
     let source = SIMPLE.replace(
         "      - run: cargo test",
         "      - uses: jwaldrip/stoop@v0\n        with:\n          shared-passes: managed\n      - run: cargo test ${{ matrix.package }}\n        shell: stoop sh {0}",
     );
-    for scope in ["", "          scope: ''\n", "          scope: bad/name\n"] {
+    for scope in ["          scope: bad/name\n", "          scope: a.b\n"] {
         let workflow = source.replace(
             "          shared-passes:",
             &format!("{scope}          shared-passes:"),
@@ -256,10 +306,16 @@ fn managed_setup_checks_scope_even_when_the_job_cannot_be_planned() {
             assert_eq!(read(&f.workflow()), workflow);
         }
     }
-    for scope in ["test", "test-${{ matrix.package }}"] {
+    // Without the input the Action uses the job ID.
+    for scope in [
+        "",
+        "          scope: ''\n",
+        "          scope: test\n",
+        "          scope: test-${{ matrix.package }}\n",
+    ] {
         let f = Fixture::new(&source.replace(
             "          shared-passes:",
-            &format!("          scope: {scope}\n          shared-passes:"),
+            &format!("{scope}          shared-passes:"),
         ));
         let result = f.run(&["--format", "json"]);
         assert!(result.status.success(), "{}", output(&result));

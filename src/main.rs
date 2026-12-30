@@ -125,6 +125,7 @@ USAGE
     --shared-passes managed                     use encrypted storage on an admitted GitHub repo
     --key-only --write --repository OWNER/REPO  initialize its managed key without editing workflows
   stoop ci verify --needs FILE                 verify the plan and required job coverage
+  stoop ci key                                 print a new STOOP_SECRET_KEY (private projects)
   stoop pass record JOB/LEG... [--publish]      record a CI leg here and publish a signed pass
   stoop check keygen                            create a local signing key and print its public key
   stoop check run NAME [--publish]              run a pinned container on the committed tree
