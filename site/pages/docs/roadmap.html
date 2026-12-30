@@ -16,7 +16,10 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.29.1</h2>
+<h2 id="shipped">Released in 0.30.0</h2>
+<p><strong>CircleCI jobs can skip.</strong> CircleCI's machine images and Ubuntu desktops run with umask 0002. Stoop made its own <code>.stoop</code> group-writable there and then refused it, so it stored no log and published no pass. What stoop writes to its store is now never writable by other users. An existing group-writable <code>.stoop</code> is still refused: run <code>chmod -R go-w .stoop</code> or delete it.</p>
+
+<h2 id="release-0-29-1">Released in 0.29.1</h2>
 <p><strong>Signed-pass safeguards.</strong> A portable recording never runs unconfined when its overlay cannot start. Native esbuild and rollup binaries are checked against the committed pnpm lockfile's archive integrity. Tool version comparisons refuse ambiguous workflow steps and unsupported setup scripts.</p>
 <p><strong>CircleCI jobs share passes.</strong> A CircleCI job can skip what an earlier job recorded; its per-job <code>BASH_ENV</code> path no longer causes a miss. Skips on CircleCI and Buildkite also replay their output.</p>
 
