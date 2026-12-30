@@ -67,6 +67,10 @@ struct FakeService {
     /// Every job report sent to the report service, and what it answers (0 accepts).
     job_reports: Arc<Mutex<Vec<Value>>>,
     job_report_status: Arc<AtomicU16>,
+    /// Every sign-in request: its path, bearer credential and body.
+    identity: Arc<Mutex<Vec<(String, String, Value)>>>,
+    /// Refuses every Stoop token, as a revoked one is refused.
+    revoked: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -134,6 +138,11 @@ impl FakeService {
         let server_job_reports = Arc::clone(&job_reports);
         let job_report_status = Arc::new(AtomicU16::new(0));
         let server_job_report_status = Arc::clone(&job_report_status);
+        let identity = Arc::new(Mutex::new(Vec::new()));
+        let server_identity = Arc::clone(&identity);
+        let revoked = Arc::new(AtomicBool::new(false));
+        let server_revoked = Arc::clone(&revoked);
+        let polls = AtomicU64::new(0);
         let thread = thread::spawn(move || {
             let mut staged = HashMap::<String, Vec<u8>>::new();
             let mut blobs = HashMap::<String, Vec<u8>>::new();
@@ -174,6 +183,55 @@ impl FakeService {
                         ),
                         status => reply(&mut stream, status, b""),
                     }
+                    continue;
+                }
+                if ["/v1/exchange", "/v1/login/", "/v1/logout", "/v1/tokens"]
+                    .iter()
+                    .any(|route| path.starts_with(route))
+                {
+                    let bearer = headers
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                        .and_then(|(_, value)| value.trim().strip_prefix("Bearer"))
+                        .map_or_else(String::new, |value| value.trim().to_owned());
+                    server_identity.lock().unwrap().push((
+                        path.clone(),
+                        bearer,
+                        serde_json::from_slice(&body).unwrap_or_default(),
+                    ));
+                    let (status, answer) = match path.as_str() {
+                        "/v1/exchange" if server_revoked.load(Ordering::Acquire) => {
+                            (401, json!({"refusal":"token"}))
+                        }
+                        "/v1/exchange" => (
+                            200,
+                            json!({"token":"header.payload.signature","expires_in":600}),
+                        ),
+                        "/v1/login/start" => (
+                            200,
+                            json!({"device_code":"CODE.secret","user_code":"BCDFGHJK","verify_url":"https://reports.stoop.build/auth/device?code=BCDFGHJK","interval":1,"expires_in":30}),
+                        ),
+                        "/v1/login/poll" if polls.fetch_add(1, Ordering::AcqRel) == 0 => {
+                            (200, json!({"pending":true}))
+                        }
+                        "/v1/login/poll" => (
+                            200,
+                            json!({"token":"stoop_lt1_fresh","host":"gitlab.example.com"}),
+                        ),
+                        "/v1/tokens" => (200, json!({"token":"stoop_pt1_new","id":"abc"})),
+                        "/v1/tokens/list" => (
+                            200,
+                            json!({"tokens":[{"id":"abc","name":"jenkins","created":"2026-12-30T00:00:00Z"}]}),
+                        ),
+                        _ => (204, Value::Null),
+                    };
+                    let answer = if status == 204 {
+                        Vec::new()
+                    } else {
+                        serde_json::to_vec(&answer).unwrap()
+                    };
+                    reply(&mut stream, status, &answer);
                     continue;
                 }
                 if path.starts_with("/v1/") && !authenticated {
@@ -582,6 +640,8 @@ impl FakeService {
             session_status,
             job_reports,
             job_report_status,
+            identity,
+            revoked,
             thread: Some(thread),
         }
     }
@@ -1749,6 +1809,188 @@ impl Drop for GitLabJobs {
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+impl GitLabJobs {
+    /// A run on a CI system stoop does not know, or a laptop: no provider
+    /// variables and no job token. Each checkout keeps its own store, so a
+    /// pass crosses between them only through the service.
+    fn elsewhere(&self, checkout: &str) -> Command {
+        let mut command = self.command("0", checkout);
+        for name in [
+            "CI",
+            "GITLAB_CI",
+            "CI_SERVER_HOST",
+            "CI_PROJECT_ID",
+            "CI_JOB_ID",
+            "STOOP_PASS_TOKEN",
+        ] {
+            command.env_remove(name);
+        }
+        command
+            .env_remove("XDG_CONFIG_HOME")
+            .env("STOOP_TEST_REPORTS_ORIGIN", &self.origin);
+        command
+    }
+
+    fn origin_remote(&self, checkout: &str, url: &str) {
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", url]] {
+            assert!(Command::new("git")
+                .current_dir(self.root.join(checkout))
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+    }
+}
+
+fn run_elsewhere(command: &mut Command) -> Output {
+    command
+        .args(["run", "--root", ".", "--", "sh", "-c", "cat input"])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_job_with_only_a_project_token_and_key_shares_a_pass_until_it_is_revoked() {
+    let service = FakeService::with_sealing(true);
+    let jobs = GitLabJobs::new(&service);
+    // Jenkins names a build, and nothing stoop knows as a CI system.
+    let run = |checkout: &str, extra: &[(&str, &str)]| {
+        let mut command = jobs.elsewhere(checkout);
+        command
+            .env("BUILD_TAG", "jenkins-app-7")
+            .env("STOOP_TOKEN", "stoop_pt1_project")
+            .envs(extra.iter().copied());
+        let output = run_elsewhere(&mut command);
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+        let stderr = text(&output.stderr);
+        assert!(!stderr.contains("stoop_pt1_"), "{stderr}");
+        jobs.wait_for_relays_to_exit();
+        stderr
+    };
+
+    let stderr = run("a", &[]);
+    assert!(!stderr.contains("shared passes off"), "{stderr}");
+    assert_eq!(
+        service.published_passes.lock().unwrap().len(),
+        1,
+        "{stderr}"
+    );
+    let exchanges = std::mem::take(&mut *service.identity.lock().unwrap());
+    assert!(!exchanges.is_empty());
+    for (path, bearer, body) in &exchanges {
+        assert_eq!(
+            (path.as_str(), bearer.as_str()),
+            ("/v1/exchange", "stoop_pt1_project")
+        );
+        assert_eq!(body["audience"], "https://passes.stoop.build");
+        assert_eq!(body["run"].as_str().unwrap().len(), 36);
+        // A project token names its own repository.
+        assert!(body.get("repository").is_none(), "{body}");
+    }
+    assert_eq!(service.sessions.lock().unwrap()[0]["custody"], "customer");
+
+    // Another job, sharing only the service, skips on the first one's pass.
+    let stderr = run("b", &[]);
+    assert!(stderr.contains("stoop: skip"), "{stderr}");
+
+    // A fork's build is given nothing and asks for nothing.
+    let asked = service.requests.load(Ordering::Acquire);
+    for (name, value) in [
+        ("SYSTEM_PULLREQUEST_ISFORK", "True"),
+        ("CHANGE_FORK", "someone/app"),
+    ] {
+        let stderr = run("a", &[(name, value)]);
+        assert!(stderr.contains("fork's code"), "{stderr}");
+    }
+    assert_eq!(service.requests.load(Ordering::Acquire), asked);
+
+    // Revoked, the next exchange is refused and the command still runs.
+    service.revoked.store(true, Ordering::Release);
+    service.identity.lock().unwrap().clear();
+    let sessions = service.sessions.lock().unwrap().len();
+    let stderr = run("b", &[("STOOP_FULL", "1")]);
+    assert!(
+        stderr.contains("this project token was revoked"),
+        "{stderr}"
+    );
+    assert!(!service.identity.lock().unwrap().is_empty());
+    assert_eq!(service.sessions.lock().unwrap().len(), sessions, "{stderr}");
+}
+
+#[test]
+fn a_logged_in_machine_shares_its_repositorys_passes_and_ci_tokens_are_managed_there() {
+    let service = FakeService::with_sealing(true);
+    let jobs = GitLabJobs::new(&service);
+    jobs.origin_remote("a", "git@gitlab.example.com:group/app.git");
+    let command = |args: &[&str]| {
+        let mut command = jobs.elsewhere("a");
+        command.args(args);
+        command.output().unwrap()
+    };
+
+    // Without a login nothing is sent and nothing is said.
+    let output = run_elsewhere(&mut jobs.elsewhere("a"));
+    assert!(!text(&output.stderr).contains("shared passes off"));
+    assert_eq!(service.requests.load(Ordering::Acquire), 0);
+
+    let output = command(&["login"]);
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("BCDFGHJK"), "{stderr}");
+    let file = jobs.root.join(".config/stoop/login.json");
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap(),
+        json!({"gitlab.example.com":"stoop_lt1_fresh"})
+    );
+    assert_eq!(
+        service.identity.lock().unwrap()[0].2["host"],
+        "gitlab.example.com"
+    );
+    service.identity.lock().unwrap().clear();
+
+    let output = run_elsewhere(jobs.elsewhere("a").env("STOOP_FULL", "1"));
+    let stderr = text(&output.stderr);
+    assert!(!stderr.contains("shared passes off"), "{stderr}");
+    jobs.wait_for_relays_to_exit();
+    assert_eq!(
+        service.published_passes.lock().unwrap().len(),
+        1,
+        "{stderr}"
+    );
+    let (_, bearer, body) = service.identity.lock().unwrap()[0].clone();
+    assert_eq!(bearer, "stoop_lt1_fresh");
+    assert_eq!(body["repository"], "gitlab.example.com/group/app");
+
+    // A project token for CI comes out alone, ready to pipe into a secret.
+    let output = command(&["ci", "token", "--name", "jenkins"]);
+    assert_eq!(
+        text(&output.stdout),
+        "stoop_pt1_new",
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(text(&command(&["ci", "token", "list"]).stdout).contains("abc  2026"));
+    assert_eq!(
+        command(&["ci", "token", "revoke", "abc"]).status.code(),
+        Some(0)
+    );
+    assert_eq!(command(&["logout"]).status.code(), Some(0));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap(),
+        json!({})
+    );
+    let calls = service.identity.lock().unwrap().clone();
+    let of = |route: &str| calls.iter().find(|call| call.0 == route).unwrap().clone();
+    assert_eq!(of("/v1/tokens").2["name"], "jenkins");
+    assert_eq!(of("/v1/tokens/revoke").2["id"], "abc");
+    assert_eq!(of("/v1/logout").1, "stoop_lt1_fresh");
 }
 
 /// A step token addressed to Bitbucket's workspace audience, the pass service and the

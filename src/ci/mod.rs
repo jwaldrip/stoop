@@ -80,12 +80,14 @@ pub(crate) fn cmd(args: &[std::ffi::OsString]) -> i32 {
         Some((sub, rest)) if sub == "setup" => setup::cmd(rest),
         Some((sub, rest)) if sub == "verify" => verify::cmd(rest),
         Some((sub, rest)) if sub == "key" && rest.is_empty() => key_cmd(),
+        #[cfg(unix)]
+        Some((sub, rest)) if sub == "token" => crate::login::token_cmd(rest),
         Some((sub, _)) if sub == "--help" || sub == "-h" => {
-            println!("stoop ci setup [--write|--check] [--workflow PATH] [--shared-passes managed] [--format text|json]\nstoop ci setup --shared-passes managed --key-only --write --repository OWNER/REPO\nstoop ci verify --needs FILE [--plan-job ID] [--workflow PATH] [--matrix ID=FILE]... [--format text|json]\nstoop ci key    print a new STOOP_SECRET_KEY for a private project");
+            println!("stoop ci setup [--write|--check] [--workflow PATH] [--shared-passes managed] [--format text|json]\nstoop ci setup --shared-passes managed --key-only --write --repository OWNER/REPO\nstoop ci verify --needs FILE [--plan-job ID] [--workflow PATH] [--matrix ID=FILE]... [--format text|json]\nstoop ci key    print a new STOOP_SECRET_KEY for a private project\nstoop ci token [--name NAME] | list | revoke ID    manage STOOP_TOKEN values for CI without OIDC");
             0
         }
         _ => {
-            eprintln!("stoop ci: expected setup, verify or key (see stoop ci --help)");
+            eprintln!("stoop ci: expected setup, verify, key or token (see stoop ci --help)");
             2
         }
     }

@@ -62,6 +62,9 @@ pub(crate) fn job_temp() -> Option<PathBuf> {
     if let Some(given) = given {
         return Some(given.into());
     }
+    if let Some(directory) = SIGNED_IN.get() {
+        return Some(directory.clone());
+    }
     let (provider, host, job) = match provider()? {
         // GitHub always sets `RUNNER_TEMP`.
         Provider::GitHub => return None,
@@ -86,8 +89,35 @@ pub(crate) fn job_temp() -> Option<PathBuf> {
             env_str("BITBUCKET_STEP_UUID")?,
         ),
     };
+    private_directory(&[provider, &host, &job])
+}
+
+/// The job directory of a run that no CI system names: its repository, token
+/// and key, so runs share one relay only while all three match.
+static SIGNED_IN: OnceLock<PathBuf> = OnceLock::new();
+
+/// The job directory of a signed-in run, which its relay must be told.
+pub(crate) fn signed_in() -> Option<&'static Path> {
+    SIGNED_IN.get().map(PathBuf::as_path)
+}
+
+fn signed_in_directory(credential: &crate::login::Credential) {
+    let key = crate::run::secret_key_value().unwrap_or_default();
+    let fields = [
+        "stoop-token",
+        credential.repository.as_deref().unwrap_or_default(),
+        &credential.token,
+        &key.to_string_lossy(),
+    ];
+    if let Some(directory) = private_directory(&fields) {
+        let _ = SIGNED_IN.set(directory);
+    }
+}
+
+/// A directory under `TMPDIR` for this user and these fields.
+fn private_directory(fields: &[&str]) -> Option<PathBuf> {
     let mut hash = blake3::Hasher::new();
-    for field in [provider, &host, &job] {
+    for field in fields {
         hash.update(&(field.len() as u64).to_le_bytes());
         hash.update(field.as_bytes());
     }
@@ -529,8 +559,24 @@ fn attach(may_start: bool, quiet: bool) -> Option<Attached> {
     }
     let url = env_str("STOOP_PASS_URL");
     let provider = provider();
-    if url.is_none() && provider.is_none() {
+    // A customer's own service takes no Stoop sign-in.
+    let signed = match url {
+        Some(_) => None,
+        None => crate::login::credential(),
+    };
+    if url.is_none() && provider.is_none() && signed.is_none() {
         return None;
+    }
+    let credential = match signed.map(Result::as_ref) {
+        Some(Ok(credential)) => Some(credential),
+        Some(Err(reason)) => {
+            say_once(None, reason, quiet);
+            return None;
+        }
+        None => None,
+    };
+    if let (None, Some(credential), None) = (provider, credential, job_temp()) {
+        signed_in_directory(credential);
     }
     // Leave no job state behind when there is no relay here and none can be started.
     let name = automatic_socket(url.as_deref());
@@ -559,7 +605,11 @@ fn attach(may_start: bool, quiet: bool) -> Option<Attached> {
         }
     };
     let directory = state.directory_path();
-    if let Some(reason) = provider.and_then(|provider| untrusted(provider, true)) {
+    let outside = credential.and_then(|_| crate::login::outside_code());
+    if let Some(reason) = provider
+        .and_then(|provider| untrusted(provider, true))
+        .or(outside)
+    {
         say_once(Some(&directory), reason, quiet);
         return None;
     }
@@ -607,7 +657,12 @@ fn start_relay(directory: &Path, url: Option<&str>) -> Result<(), String> {
         &blake3::hash(url.unwrap_or_default().as_bytes()).to_hex()[..16],
         u8::from(has_key())
     ));
-    if let Ok(reason) = std::fs::read_to_string(&refused) {
+    // A signed-in directory outlives any one job, so a refusal there expires.
+    let stale = SIGNED_IN.get().is_some()
+        && std::fs::metadata(&refused)
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= IDLE));
+    if let Some(reason) = std::fs::read_to_string(&refused).ok().filter(|_| !stale) {
         return Err(reason);
     }
     let target = url.map_or(crate::relay::Target::Hosted, crate::relay::Target::Customer);
@@ -664,7 +719,8 @@ fn say_once(directory: Option<&Path>, reason: &str, quiet: bool) {
     if quiet {
         return;
     }
-    if let Some(directory) = directory {
+    // Once a job; a signed-in directory serves many, so each run is told.
+    if let Some(directory) = directory.filter(|_| SIGNED_IN.get().is_none()) {
         let marker = directory.join(format!(
             "said-{}",
             &blake3::hash(reason.as_bytes()).to_hex()[..16]

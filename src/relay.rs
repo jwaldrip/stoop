@@ -62,9 +62,18 @@ struct Startup {
 /// Where the job's token comes from.
 #[derive(Serialize, Deserialize)]
 enum AuthSpec {
-    Github { url: String, token: String },
+    Github {
+        url: String,
+        token: String,
+    },
     Fixed(String),
     Cli(crate::hosted::CliMint),
+    /// A Stoop token, traded for a job token as the relay needs one.
+    Stoop {
+        url: String,
+        credential: crate::login::Credential,
+        run: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -300,12 +309,10 @@ fn fixed_auth() -> Option<AuthSpec> {
         .map(AuthSpec::Fixed)
 }
 
-fn hosted_startup() -> Result<Startup, StartError> {
+/// The job token the CI system gives this job, and the source Buildkite must name.
+fn provider_auth() -> Result<(AuthSpec, Option<String>), StartError> {
     use crate::hosted::{Provider, PASS_AUDIENCE};
     let provider = crate::hosted::provider().ok_or("this is not a supported CI job")?;
-    // A public project needs no key: the service holds one and the session returns it.
-    let secret_key = crate::hosted::has_key().then(pass_key).transpose()?;
-    let origin = hosted_origin().ok_or("this build of stoop has no hosted pass service")?;
     let auth = match provider {
         Provider::GitHub => github_auth().ok_or("grant the job `id-token: write` permission")?,
         Provider::GitLab => fixed_auth().ok_or(
@@ -321,6 +328,32 @@ fn hosted_startup() -> Result<Startup, StartError> {
         .then(|| crate::run::env_str("BUILDKITE_REPO"))
         .flatten()
         .map(|remote| crate::hosted::repository_path(&remote));
+    Ok((auth, source))
+}
+
+fn hosted_startup() -> Result<Startup, StartError> {
+    use crate::hosted::PASS_AUDIENCE;
+    // A public project needs no key: the service holds one and the session returns it.
+    let secret_key = crate::hosted::has_key().then(pass_key).transpose()?;
+    let origin = hosted_origin().ok_or("this build of stoop has no hosted pass service")?;
+    // A Stoop token is the user's own choice, so it wins over the CI system's.
+    let (auth, source) = match crate::login::credential() {
+        Some(credential) => {
+            let credential = credential.as_ref().map_err(|reason| *reason)?.clone();
+            let url =
+                crate::login::exchange_url().ok_or("this build of stoop has no sign-in service")?;
+            let run = crate::login::run_id()?;
+            (
+                AuthSpec::Stoop {
+                    url,
+                    credential,
+                    run,
+                },
+                None,
+            )
+        }
+        None => provider_auth()?,
+    };
     Ok(Startup {
         service_url: origin,
         curl: resolve_curl()?,
@@ -394,6 +427,7 @@ pub(crate) fn start(target: Target<'_>, idle: Option<Duration>) -> Result<(), St
     let secrets: Vec<&str> = match &startup.auth {
         Some(AuthSpec::Github { url, token }) => vec![url, token],
         Some(AuthSpec::Fixed(token)) => vec![token],
+        Some(AuthSpec::Stoop { credential, .. }) => vec![&credential.token],
         Some(AuthSpec::Cli(_)) | None => Vec::new(),
     }
     .into_iter()
@@ -419,6 +453,7 @@ pub(crate) fn start(target: Target<'_>, idle: Option<Duration>) -> Result<(), St
             || key == "STOOP_PASS_TOKEN"
             || key == "STOOP_REPORT_TOKEN"
             || key == "STOOP_SECRET_KEY"
+            || key == "STOOP_TOKEN"
             || crate::hosted::JOB_CREDENTIALS
                 .iter()
                 .any(|name| key == *name)
@@ -433,6 +468,9 @@ pub(crate) fn start(target: Target<'_>, idle: Option<Duration>) -> Result<(), St
                 std::path::absolute(value).map_err(|_| "invalid job temp")?,
             );
         }
+    }
+    if let Some(directory) = crate::hosted::signed_in() {
+        command.env("STOOP_JOB_TEMP", directory);
     }
     // Its own session: a step's cancel signals do not reach it, and it holds no terminal.
     // And not this process's child: the tracer waits for every child, so a relay it had
@@ -677,6 +715,15 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
         },
         AuthSpec::Fixed(token) => Auth::Fixed(token),
         AuthSpec::Cli(mint) => Auth::Cli(mint),
+        AuthSpec::Stoop {
+            url,
+            credential,
+            run,
+        } => Auth::Stoop {
+            url,
+            credential,
+            run,
+        },
     });
     let mut service = Service {
         origin,
@@ -909,6 +956,12 @@ enum Auth {
     },
     Fixed(String),
     Cli(crate::hosted::CliMint),
+    /// A Stoop token, traded for a job token as the relay needs one.
+    Stoop {
+        url: String,
+        credential: crate::login::Credential,
+        run: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -967,8 +1020,15 @@ impl Service {
     fn open_session(&self, session: &Session) -> Result<Option<crate::seal::Key>, String> {
         // Leave room for the ready frame to reach the parent.
         let deadline = Instant::now() + SESSION_TIMEOUT - CALL_TIMEOUT;
-        self.bearer(deadline, false)
-            .map_err(|_| "cannot get a job identity token")?;
+        // A refused Stoop token says why; its user can act on that.
+        let signed = matches!(self.credentials, Some(Auth::Stoop { .. }));
+        self.bearer(deadline, false).map_err(|reason| {
+            if signed {
+                reason
+            } else {
+                "cannot get a job identity token"
+            }
+        })?;
         let mut body = json!({
             "custody": if self.sealed.is_some() { "customer" } else { "none" },
         });
@@ -1034,6 +1094,11 @@ impl Service {
             } => send::token_with_curl(credentials, audience, deadline, &self.curl)
                 .map_err(|_| "unavailable")?,
             Auth::Cli(mint) => mint.mint(deadline).map_err(|_| "unavailable")?,
+            Auth::Stoop {
+                url,
+                credential,
+                run,
+            } => crate::login::exchange(url, credential, run, deadline, &self.curl)?,
             Auth::Fixed(value) => value.clone(),
         };
         *self.token.lock().map_err(|_| "unavailable")? =
