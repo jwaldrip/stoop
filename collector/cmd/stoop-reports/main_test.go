@@ -20,10 +20,31 @@ func productionEnv(t *testing.T) {
 	}
 	t.Setenv("REPORTS_OWNERS", "")
 	t.Setenv("REPORTS_REPOSITORIES", "")
-	for _, name := range []string{"REPORTS_GITLAB", "REPORTS_CIRCLECI", "REPORTS_BUILDKITE", "REPORTS_BITBUCKET", "REPORTS_BITBUCKET_CLIENT_ID", "REPORTS_BITBUCKET_CLIENT_SECRET", "REPORTS_PROJECTS"} {
+	for _, name := range []string{"REPORTS_GITLAB", "REPORTS_CIRCLECI", "REPORTS_BUILDKITE", "REPORTS_BITBUCKET", "REPORTS_BITBUCKET_CLIENT_ID", "REPORTS_BITBUCKET_CLIENT_SECRET", "REPORTS_PROJECTS", "REPORTS_ISSUER", "REPORTS_SIGNING_KEY"} {
 		t.Setenv(name, "")
 	}
 	t.Setenv("PORT", "8080")
+}
+
+func TestIssuerConfiguration(t *testing.T) {
+	enabledEnv(t)
+	t.Setenv("VIEWS_ACCEPTED", "true")
+	cfg, err := readConfig()
+	if err != nil || cfg.issue {
+		t.Fatalf("issuer on without configuration: %v", err)
+	}
+	t.Setenv("REPORTS_ISSUER", "true")
+	if _, err = readConfig(); err == nil {
+		t.Fatal("issuer without a signing key")
+	}
+	t.Setenv("REPORTS_SIGNING_KEY", "pem")
+	if cfg, err = readConfig(); err != nil || !cfg.issue || cfg.signingKey != "pem" {
+		t.Fatalf("issuer: %v", err)
+	}
+	t.Setenv("VIEWS_ACCEPTED", "false")
+	if _, err = readConfig(); err == nil {
+		t.Fatal("issuer without views")
+	}
 }
 
 func TestProviderConfiguration(t *testing.T) {

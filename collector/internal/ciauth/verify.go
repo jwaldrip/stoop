@@ -33,7 +33,13 @@ const (
 	CircleCI  Provider = "circleci"
 	Buildkite Provider = "buildkite"
 	Bitbucket Provider = "bitbucket"
+	// stoopSigned marks a token Stoop issued itself. No Identity carries it:
+	// the token names the code host whose repository it is for.
+	stoopSigned Provider = "stoop"
 )
+
+// stoopIssuer signs identities for CI without OIDC and for laptops.
+const stoopIssuer = "https://reports.stoop.build"
 
 // Each Bitbucket workspace is its own issuer, so a token names one that no
 // configuration lists. The host is fixed here, and only a bounded number of
@@ -112,6 +118,8 @@ type Config struct {
 	CircleCI  *CircleCIConfig
 	Buildkite bool
 	Bitbucket bool
+	// Stoop accepts the reports service's own tokens.
+	Stoop bool
 }
 
 // CircleCIConfig accepts root issuer tokens. An OrgID restricts them to that
@@ -340,6 +348,8 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		provider = Buildkite
 	case v.cfg.Bitbucket && bitbucketIssuer.MatchString(iss):
 		provider = Bitbucket
+	case v.cfg.Stoop && iss == stoopIssuer:
+		provider = stoopSigned
 	default:
 		return zero, oidc.ErrInvalid
 	}
@@ -487,6 +497,10 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		if id.Visibility, e = bitbucketVisibility(f["isPrivateRepository"]); e != nil {
 			return zero, e
 		}
+	case stoopSigned:
+		if e := v.stoopClaims(f, &id); e != nil {
+			return zero, e
+		}
 	}
 	fields := map[string]*string{}
 	switch provider {
@@ -522,6 +536,43 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		return zero, ErrUntrusted
 	}
 	return id, nil
+}
+
+// stoopClaims reads a Stoop-issued token. Its tenant and source take the
+// forms that the code host's own CI tokens give, so both share one tenant, and
+// only hosts this service is configured for are accepted.
+func (v *Verifier) stoopClaims(f map[string]json.RawMessage, id *Identity) error {
+	var provider, run string
+	for claim, dst := range map[string]*string{"provider": &provider, "tenant": &id.Tenant, "source": &id.Source, "visibility": &id.Visibility, "owner_id": &id.OwnerID, "run_id": &run} {
+		value, e := str(f, claim)
+		if e != nil {
+			return e
+		}
+		*dst = value
+	}
+	source, ok := Source(id.Source)
+	if !ok || source != id.Source || !uuid.MatchString(run) || !slices.Contains([]string{"public", "private", "internal"}, id.Visibility) {
+		return oidc.ErrInvalid
+	}
+	id.Provider, id.RunID = Provider(provider), run
+	host, path, _ := strings.Cut(source, "/")
+	switch id.Provider {
+	case GitHub:
+		ok = host == "github.com" && decimal.MatchString(id.Tenant)
+		id.Repository = path
+	case GitLab:
+		project, found := strings.CutPrefix(id.Tenant, "gitlab:"+host+":")
+		ok = found && decimal.MatchString(project) && slices.Contains(v.cfg.GitLab, "https://"+host)
+	case Bitbucket:
+		parts := strings.Split(id.Tenant, ":")
+		ok = v.cfg.Bitbucket && len(parts) == 3 && parts[0] == "bitbucket" && uuid.MatchString(parts[1]) && uuid.MatchString(parts[2]) && source == BitbucketSource(parts[1], parts[2])
+	default:
+		ok = false
+	}
+	if !ok {
+		return oidc.ErrInvalid
+	}
+	return nil
 }
 
 // audienceNamed reports whether a token is addressed to this service and to
@@ -801,6 +852,11 @@ func ParseProviders(raw, audience string) (Config, error) {
 				return c, errors.New("invalid providers")
 			}
 			c.Bitbucket = true
+		case "stoop":
+			if len(f) != 0 {
+				return c, errors.New("invalid providers")
+			}
+			c.Stoop = true
 		default:
 			return c, fmt.Errorf("invalid provider %q", k)
 		}

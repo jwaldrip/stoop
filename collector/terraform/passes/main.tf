@@ -61,6 +61,7 @@ variable "ci_issuers" {
     circleci  = optional(object({ org_id = optional(string) }))
     buildkite = optional(object({}))
     bitbucket = optional(object({}))
+    stoop     = optional(object({}))
   })
   default = {}
   validation {

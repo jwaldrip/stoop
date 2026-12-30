@@ -23,6 +23,7 @@ const bitbucketTokenLimit = 2800
 
 type bitbucketRepository struct {
 	UUID      string    `json:"uuid"`
+	Private   bool      `json:"is_private"`
 	FullName  string    `json:"full_name"`
 	CreatedAt time.Time `json:"created_on"`
 	Workspace struct {
@@ -213,6 +214,10 @@ func bitbucketReturn(path string) bool {
 func (h *Handler) bitbucketFinish(w http.ResponseWriter, r *http.Request) {
 	state, code, ok := h.takeState(w, r, string(ciauth.Bitbucket))
 	if !ok {
+		return
+	}
+	if state.Device != "" {
+		h.deviceSigned(w, r, state, code)
 		return
 	}
 	if !bitbucketReturn(state.Return) {

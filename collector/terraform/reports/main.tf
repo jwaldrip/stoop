@@ -45,6 +45,11 @@ variable "bitbucket_client" {
   type        = string
   default     = ""
 }
+variable "issuer" {
+  description = "Issue Stoop identities for project tokens and stoop login."
+  type        = bool
+  default     = false
+}
 variable "projects" {
   description = "Tenant keys of the projects outside GitHub that may publish reports."
   type        = list(string)
@@ -64,6 +69,7 @@ locals {
     var.buildkite ? { REPORTS_BUILDKITE = "true" } : {},
     var.bitbucket ? { REPORTS_BITBUCKET = "true" } : {},
     var.bitbucket_client == "" ? {} : { REPORTS_BITBUCKET_CLIENT_ID = var.bitbucket_client },
+    var.issuer ? { REPORTS_ISSUER = "true" } : {},
     length(var.projects) == 0 ? {} : { REPORTS_PROJECTS = join(",", var.projects) },
     var.passes_pins == null ? {} : { REPORTS_PASSES_PINS = var.passes_pins },
   )
@@ -136,6 +142,7 @@ resource "google_cloud_run_v2_service" "reports" {
             SESSION_KEY  = "stoop-reports-session-key"
           },
           var.bitbucket_client == "" ? {} : { REPORTS_BITBUCKET_CLIENT_SECRET = "stoop-reports-bitbucket-secret" },
+          var.issuer ? { REPORTS_SIGNING_KEY = "stoop-reports-signing-key" } : {},
         )
         content {
           name = env.key

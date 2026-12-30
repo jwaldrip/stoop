@@ -34,6 +34,9 @@ type config struct {
 	providers                                 hosted.Providers
 	// pins is the pass service's /v1/pins address.
 	pins string
+	// issue turns on project tokens and `stoop login`, signed with signingKey.
+	issue      bool
+	signingKey string
 }
 
 const uuidPattern = `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`
@@ -176,6 +179,19 @@ func readConfig() (config, error) {
 	if err != nil {
 		return config{}, err
 	}
+	if value := os.Getenv("REPORTS_ISSUER"); value != "" {
+		c.issue, err = strconv.ParseBool(value)
+		if err != nil {
+			return config{}, errors.New("invalid issuer switch")
+		}
+	}
+	if c.issue {
+		// Sign-in returns to the report routes, so those must be served.
+		c.signingKey = os.Getenv("REPORTS_SIGNING_KEY")
+		if c.signingKey == "" || !c.views {
+			return config{}, errors.New("the issuer requires a signing key and views")
+		}
+	}
 	return c, nil
 }
 
@@ -213,6 +229,11 @@ func run() error {
 		}
 		if e := reports.EnableProviders(cfg.providers, hosted.NewProjectStore(db)); e != nil {
 			return errors.New("invalid report providers")
+		}
+		if cfg.issue {
+			if e := reports.EnableIssuer(cfg.signingKey, cfg.key, hosted.NewDocuments(db), cfg.providers.Public); e != nil {
+				return errors.New("invalid issuer configuration")
+			}
 		}
 		handler = reports
 	}

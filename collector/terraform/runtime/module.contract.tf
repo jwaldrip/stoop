@@ -27,6 +27,7 @@ module "hosted_reports" {
   projects         = var.reports_projects
   bitbucket        = var.reports_bitbucket
   bitbucket_client = var.reports_bitbucket_client_id
+  issuer           = var.reports_issuer
   passes_pins      = local.buildkite_pins ? "https://stoop-passes-${var.project_number}.us-central1.run.app/v1/pins" : null
 
   providers = {

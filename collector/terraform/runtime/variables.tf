@@ -214,6 +214,13 @@ variable "reports_bitbucket_client_id" {
   }
 }
 
+variable "reports_issuer" {
+  description = "Issue Stoop identities for project tokens and stoop login. Setting it mounts stoop-reports-signing-key version 1."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
 variable "reports_projects" {
   description = "Tenant keys of the projects outside GitHub that may publish reports."
   type        = list(string)
@@ -411,6 +418,7 @@ variable "passes_ci_issuers" {
     circleci  = optional(object({ org_id = optional(string) }))
     buildkite = optional(object({}))
     bitbucket = optional(object({}))
+    stoop     = optional(object({}))
   })
   default = {
     gitlab    = { issuers = ["https://gitlab.com"] }

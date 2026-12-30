@@ -34,6 +34,7 @@ type Handler struct {
 	Repositories                   map[string]string // repository ID to owner ID
 	metrics                        *metricsReader
 	providers                      *providers // Nil unless a provider beyond GitHub is on.
+	issuer                         *issuer    // Nil unless Stoop issues its own identity.
 	sources                        githubSources
 	mu                             sync.Mutex
 	limits                         map[string]window
@@ -78,6 +79,9 @@ func headers(w http.ResponseWriter) {
 func fail(w http.ResponseWriter, status int) { http.Error(w, http.StatusText(status), status) }
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	headers(w)
+	if h.issuer != nil && h.serveIssuer(w, r) {
+		return
+	}
 	if r.URL.Path == "/v1/runs" {
 		if !h.PublishAccepted {
 			fail(w, 410)
@@ -898,6 +902,10 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) callback(w http.ResponseWriter, r *http.Request) {
 	s, code, ok := h.takeState(w, r, "")
 	if !ok {
+		return
+	}
+	if s.Device != "" {
+		h.deviceSigned(w, r, s, code)
 		return
 	}
 	if !h.githubReturn(s.Return) {

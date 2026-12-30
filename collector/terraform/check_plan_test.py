@@ -875,7 +875,7 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
             "reports_repositories": repositories,
             "commit_sha": "a" * 40, "image": image,
             "reports_gitlab": {}, "reports_circleci": False, "reports_buildkite": False, "reports_projects": [],
-            "reports_bitbucket": False, "reports_bitbucket_client_id": "",
+            "reports_bitbucket": False, "reports_bitbucket_client_id": "", "reports_issuer": False,
         }
         candidate["variables"].update({key: {"value": value} for key, value in values.items()})
         env_values = {
@@ -1076,6 +1076,15 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
             {"secret_key_ref": [{"secret": "stoop-reports-bitbucket-secret", "version": "1"}]}]})
         result = check("runtime", signing)
         self.assertEqual(result.returncode, 0, result.stderr)
+        # Issuing identities takes the switch and the signing key's mount.
+        issuing, env = candidate()
+        issuing["variables"]["reports_issuer"] = {"value": True}
+        env.append({"name": "REPORTS_ISSUER", "value": "true"})
+        self.assertNotEqual(check("runtime", issuing).returncode, 0)
+        env.append({"name": "REPORTS_SIGNING_KEY", "value_source": [
+            {"secret_key_ref": [{"secret": "stoop-reports-signing-key", "version": "1"}]}]})
+        result = check("runtime", issuing)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_hosting_log_exclusion_is_scoped_to_reports(self):
         candidate = plan("bootstrap", existing=True)
@@ -1100,7 +1109,7 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
                 "filter": 'resource.type="cloud_run_revision" AND resource.labels.service_name="stoop-reports" AND log_id("run.googleapis.com/requests")',
             }),
         ])
-        for collection in ("repos", "names", "runs", "login_states"):
+        for collection in ("repos", "names", "runs", "login_states", "login_requests", "logins"):
             candidate["resource_changes"].append(change("google_firestore_field", {
                 "project": PROJECT, "database": "reports", "collection": collection, "field": "expire_at",
                 "ttl_config": [{}], "index_config": [{"indexes": []}],

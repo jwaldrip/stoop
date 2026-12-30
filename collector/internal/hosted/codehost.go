@@ -397,8 +397,12 @@ func (h *Handler) gitlabFinish(w http.ResponseWriter, r *http.Request) {
 	p, ctx := h.providers, r.Context()
 	client := p.GitLab[state.Host]
 	// Only the instance that began the sign-in may receive its code.
-	if client == "" || r.URL.Path != gitlabCallback(state.Host) || !gitlabReturn(state.Host, state.Return) {
+	if client == "" || r.URL.Path != gitlabCallback(state.Host) || state.Device == "" && !gitlabReturn(state.Host, state.Return) {
 		fail(w, 400)
+		return
+	}
+	if state.Device != "" {
+		h.deviceSigned(w, r, state, code)
 		return
 	}
 	token, expiry, err := p.gitlab.Exchange(ctx, state.Host, client, code, state.Verifier)
