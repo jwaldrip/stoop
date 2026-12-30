@@ -16,7 +16,11 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.27.0</h2>
+<h2 id="shipped">Released in 0.28.0</h2>
+<p><strong>Signed local passes need no policy file.</strong> Anyone who can push to the repository can record a pass with <code>stoop pass record --publish</code>. Stoop reads the legs, tool versions and install from your workflow, creates the signing key, takes the recipient from your default branch's plan run, and works out whether a macOS result holds on Linux. <code>.stoop-passes.toml</code> is now only for narrowing who counts or adding what stoop cannot see. Passes recorded with an earlier version no longer count.</p>
+<p><strong>Fewer legs kept on a runner.</strong> The planner no longer runs out of its own time on large repositories, can follow a job's sparse checkout with <code>--sparse-env</code>, and accepts several kinds of installed and cached files it used to refuse.</p>
+
+<h2 id="release-0-27-0">Released in 0.27.0</h2>
 <p><strong><code>pass record</code> agrees with the planner.</strong> The pass policy can list the variables your runners set, in <code>runner_variables</code>. Your machine and <code>stoop plan --ci</code> both compare a pass against that list, so a pass CI would refuse is refused while you record it, and the plan prints the names the list lacks. A policy with this key needs 0.27.0 or newer.</p>
 <p><strong>A time limit for recording.</strong> <code>stoop pass record --limit 5m</code> stops a leg that runs longer and publishes nothing for it. A leg the workflow cannot plan no longer stops the others from recording.</p>
 
