@@ -157,7 +157,7 @@ stoop report ci --input ci.json --output run.html</code></pre>
   <dt id="opt-no-outputs">--no-outputs</dt>
   <dd>Disable automatic file capture and log capture, so a skip needs the files the run created to be in place. <code>STOOP_NO_OUTPUTS=1</code> does the same. Roots named with <code>--restore</code> are still captured.</dd>
   <dt id="opt-log">Recorded log</dt>
-  <dd>On Unix, when neither stdout nor stderr is a terminal and outputs are enabled, stoop records the log of an eligible successful run as a required output. A skip replays it; a missing, evicted, unreachable or refused log makes the command run again.</dd>
+  <dd>On Unix, when outputs are enabled and neither stdout nor stderr is a terminal, or the job runs on CircleCI or Buildkite, stoop records the log of an eligible successful run as a required output. A skip replays it; a missing, evicted, unreachable or refused log makes the command run again.</dd>
   <dd>Proofs recorded before log capture, in a terminal or with <code>--no-outputs</code> have no log, so a capturing CI run reruns the step. Windows neither captures nor requires logs.</dd>
   <dd>The log is compressed plaintext, stored separately from captured file bundles. Stoop retains the first 1 MiB and last 3 MiB, and reports omitted bytes on replay. The guard checks kept bytes for secret-named environment values and common credential shapes; <code>STOOP_CAPTURE_ALLOW</code> can allow <code>stoop:log</code>.</dd>
   <dd>A NUL byte or an add-mask command anywhere in the log prevents storage, as does a detected secret, a child holding a stream open beyond two seconds, or a reader closing early. Each refusal prints <code>stoop: log not stored: REASON</code>; subsequent runs requiring the log run again.</dd>
