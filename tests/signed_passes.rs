@@ -383,12 +383,10 @@ fn a_leg_of_two_commands_needs_both_passes_under_the_repositorys_salt() {
         text(&out)
     };
 
-    // The first command fails, so the second is not one CI could skip alone.
+    // The first command fails, so CI would not start the second command either.
     let recorded = record();
-    assert!(
-        recorded.contains("an earlier command of the leg has no accepted pass"),
-        "{recorded}"
-    );
+    assert!(recorded.contains("the command failed"), "{recorded}");
+    assert_eq!(recorded.matches("stoop: run sh-").count(), 1, "{recorded}");
     assert_eq!(world.plan_with("push", &salt).0, ",");
 
     fs::write(dev.join("sub/input"), "hello\n").unwrap();

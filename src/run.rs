@@ -7468,8 +7468,13 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         Ok(t) => t,
         Err(e) => {
             if !o.quiet {
+                let action = if crate::overlay::portable::active() {
+                    "the command was not started"
+                } else {
+                    "running without a proof"
+                };
                 eprintln!(
-                    "stoop: not traced ({}); running without a proof",
+                    "stoop: not traced ({}); {action}",
                     observer_launch_error(o, &e.to_string())
                 );
             }
