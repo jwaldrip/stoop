@@ -1,6 +1,8 @@
 //! Small platform helpers that behave the same on Unix and Windows.
 
-use std::fs::OpenOptions;
+use std::fs::{DirBuilder, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitStatus;
 
 /// A private top-level directory with an engine-safe mount name.
@@ -51,6 +53,71 @@ impl Private for OpenOptions {
             self
         }
     }
+}
+
+/// Whether the user made the store at `store` one that other users write to.
+fn shared(store: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(store).is_ok_and(|metadata| metadata.mode() & 0o022 != 0)
+    }
+    #[cfg(windows)]
+    {
+        let _ = store;
+        false
+    }
+}
+
+/// What stoop creates in the proof store at `store`. Stoop refuses a store other users can
+/// write, so what it creates is not group- or world-writable, whatever the umask: CircleCI's
+/// machine images and Ubuntu desktops run with umask 0002. Who may read it is still the umask's
+/// decision, and so is everything in a store the user already shared.
+pub trait Stored {
+    /// At most `0644` for a file and `0755` for a directory on Unix. Nothing on Windows.
+    fn stored(&mut self, store: &Path) -> &mut Self;
+}
+
+impl Stored for OpenOptions {
+    fn stored(&mut self, store: &Path) -> &mut Self {
+        #[cfg(unix)]
+        if !shared(store) {
+            use std::os::unix::fs::OpenOptionsExt;
+            self.mode(0o644);
+        }
+        #[cfg(windows)]
+        let _ = shared(store);
+        self
+    }
+}
+
+impl Stored for DirBuilder {
+    fn stored(&mut self, store: &Path) -> &mut Self {
+        #[cfg(unix)]
+        if !shared(store) {
+            use std::os::unix::fs::DirBuilderExt;
+            self.mode(0o755);
+        }
+        #[cfg(windows)]
+        let _ = shared(store);
+        self
+    }
+}
+
+/// [`std::fs::create_dir_all`] for `path`, the store at `store` or a directory in it.
+pub fn create_store_dir_all(store: &Path, path: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).stored(store).create(path)
+}
+
+/// [`std::fs::write`] for a file in the store at `store`.
+pub fn write_store_file(store: &Path, path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .stored(store)
+        .open(path)?
+        .write_all(bytes.as_ref())
 }
 
 /// The exit code stoop reports for a finished command: its own code, or 128 plus the signal

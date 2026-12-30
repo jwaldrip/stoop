@@ -7,6 +7,8 @@ mod support;
 use serde_json::Value;
 use std::fs;
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -513,6 +515,46 @@ fn a_later_circleci_job_skips_and_replays_what_an_earlier_one_recorded() {
         "{}",
         stderr(&later)
     );
+}
+
+/// CircleCI's machine images and Ubuntu desktops run jobs with umask 0002. Stoop refuses a store
+/// other users can write, so the store it makes itself must not be one.
+#[test]
+fn a_umask_that_lets_the_group_write_still_stores_and_replays_the_log() {
+    let work = Workspace::new();
+    let run = || {
+        let mut command = work.command("run", "log", &[], PRINTS);
+        // SAFETY: umask is async-signal-safe and changes only the child.
+        unsafe {
+            command.pre_exec(|| {
+                libc::umask(0o002);
+                Ok(())
+            })
+        };
+        command.output().unwrap()
+    };
+    let recorded = run();
+    passed(&recorded);
+    let text = stderr(&recorded);
+    assert!(text.contains("stoop: stored the log ("), "{text}");
+
+    let skipped = run();
+    passed(&skipped);
+    assert_eq!(work.runs(), 1, "{}", stderr(&skipped));
+    assert_eq!(stdout(&skipped), "tests passed: 3\ndone\n");
+
+    let mut pending = vec![work.root.join(".stoop")];
+    while let Some(path) = pending.pop() {
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(metadata.mode() & 0o022, 0, "{}", path.display());
+        if metadata.is_dir() {
+            pending.extend(
+                fs::read_dir(&path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+        }
+    }
 }
 
 #[test]

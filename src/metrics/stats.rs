@@ -1,5 +1,6 @@
 use super::format::fmt_duration;
 use super::measure::Counters;
+use crate::sys::{create_store_dir_all, Stored};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -78,10 +79,15 @@ fn load(path: &Path) -> Result<Days, LoadError> {
     Ok(data)
 }
 
-fn lock(dir: &Path) -> io::Result<File> {
-    fs::create_dir_all(dir)?;
+fn lock(store: &Path, dir: &Path) -> io::Result<File> {
+    create_store_dir_all(store, dir)?;
     let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
+    options
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .stored(store);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -112,9 +118,9 @@ fn lock(dir: &Path) -> io::Result<File> {
     }
 }
 
-fn child_directory(parent: &Path, name: &str) -> io::Result<PathBuf> {
+fn child_directory(store: &Path, parent: &Path, name: &str) -> io::Result<PathBuf> {
     let dir = parent.join(name);
-    match fs::create_dir(&dir) {
+    match fs::DirBuilder::new().stored(store).create(&dir) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
@@ -129,13 +135,14 @@ fn child_directory(parent: &Path, name: &str) -> io::Result<PathBuf> {
 }
 
 fn update(store: &Path, contribution: Counters) -> io::Result<()> {
-    fs::create_dir_all(store)?;
-    let metrics = child_directory(store, super::exclusion::directory())?;
-    let dir = child_directory(&metrics, "v1")?;
-    let _guard = lock(&dir)?;
+    create_store_dir_all(store, store)?;
+    let metrics = child_directory(store, store, super::exclusion::directory())?;
+    let dir = child_directory(store, &metrics, "v1")?;
+    let _guard = lock(store, &dir)?;
     match OpenOptions::new()
         .write(true)
         .create_new(true)
+        .stored(store)
         .open(store.join(".gitignore"))
     {
         Ok(mut file) => file.write_all(b"*\n")?,
@@ -169,6 +176,7 @@ fn update(store: &Path, contribution: Counters) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
+        .stored(store)
         .open(&temporary)?;
     file.write_all(&body)?;
     drop(file);
@@ -645,9 +653,9 @@ mod tests {
     fn contested_lock_gives_up_after_the_deadline() {
         let store = std::env::temp_dir().join(format!("stoop-metrics-lock-{}", std::process::id()));
         let dir = store.join("metrics/v1");
-        let held = lock(&dir).unwrap();
+        let held = lock(&dir, &dir).unwrap();
         let started = Instant::now();
-        assert!(lock(&dir).is_err());
+        assert!(lock(&dir, &dir).is_err());
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_millis(80), "{elapsed:?}");
         assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");

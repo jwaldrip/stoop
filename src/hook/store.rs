@@ -1,6 +1,6 @@
 //! Durable templates identify shell-erased hooks; they never confer a proof hit.
 
-use crate::sys::Private;
+use crate::sys::{create_store_dir_all, Private};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -86,7 +86,7 @@ fn read_catalog(store: &Path) -> Result<Catalog, Damage> {
 }
 
 fn lock(store: &Path) -> io::Result<File> {
-    fs::create_dir_all(store)?;
+    create_store_dir_all(store, store)?;
     match OpenOptions::new()
         .write(true)
         .create_new(true)
