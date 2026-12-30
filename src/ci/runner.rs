@@ -178,6 +178,17 @@ fn prints_environment(command: &str) -> bool {
             })
 }
 
+/// Whether a recording already accounts for `name`: it sets the runner's value
+/// or its own, or refuses every command that names it.
+pub(super) fn accounted_for(name: &str) -> bool {
+    HOST_ENV.contains(&name)
+        || EMULATED.contains(&name)
+        || SHELL_OWN.contains(&name)
+        || RUNNER_ONLY.contains(&name)
+        || name.starts_with("STOOP_")
+        || name.starts_with("INPUT_")
+}
+
 /// Whether `text` holds `name` as a whole word.
 fn names_word(names: &[String]) -> Result<regex::bytes::RegexSet, String> {
     regex::bytes::RegexSet::new(names.iter().map(|name| {

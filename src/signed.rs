@@ -11,7 +11,7 @@ use ring::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
 };
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -54,6 +54,11 @@ pub(crate) struct Policy {
     /// exact versions allowed. Any other native file still refuses the recording.
     #[serde(default)]
     pub native: BTreeMap<String, Vec<String>>,
+    /// Names of the variables the runners set. A recording machine cannot see
+    /// them, so `pass record` and the planner both compare against this list.
+    /// `stoop plan --ci` names the ones it lacks.
+    #[serde(default)]
+    pub runner_variables: BTreeSet<String>,
 }
 
 /// Commands the recorder runs in its clean clone before recording.
