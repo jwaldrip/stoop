@@ -1,7 +1,8 @@
 //! Signed passes: a developer records a command on their own machine, signs the
 //! result and publishes it as a Git ref, so the CI planner can skip that command.
-//! A ref only locates a record. The signature, the encryption binding and the
-//! default branch's policy decide whether it counts.
+//! Publishing the ref takes push access, which is what trusts a record. The
+//! signature binds it to the ref, the encryption binding to the repository, and
+//! an optional policy on the default branch may narrow or add to the defaults.
 use crate::pass;
 use ring::{
     aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305},
@@ -23,40 +24,49 @@ pub(crate) const REF_ROOT: &str = "refs/stoop-passes/";
 pub(crate) const MAX_SEALED: usize = 1024 * 1024;
 const MAX_PROOF: u64 = 16 * 1024 * 1024;
 const MAX_STATEMENT: usize = 16 * 1024;
-const SCHEMA: &str = "stoop.pass/1";
+const SCHEMA: &str = "stoop.pass/2";
 /// Separates a pass statement from a `stoop check` statement under the same key.
 const SIGNATURE_DOMAIN: &[u8] = b"stoop signed pass v1\0";
 const SEAL_MAGIC: &[u8; 12] = b"stooppass\x00\x00\x01";
 const SEAL_HEADER: usize = SEAL_MAGIC.len() + 32 + 12;
 const BILLION: u64 = 1_000_000_000;
-const WEEK: u64 = 7 * 86_400;
+pub(crate) const WEEK: u64 = 7 * 86_400;
 
-#[derive(Debug, Deserialize)]
+/// The optional override file. Every key but `version` may be left out; without
+/// the file every field takes its default.
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Policy {
     version: u32,
+    /// The repository a pass is for; the file may state it as a check.
+    #[serde(default)]
     pub repository: String,
-    recipient: String,
+    /// Replaces the recipient CI publishes.
+    #[serde(default)]
+    recipient: Option<String>,
     #[serde(default)]
     max_age: Option<String>,
-    /// The workflow whose `stoop plan --ci` step decides the legs.
-    pub workflow: String,
+    /// Limits passes to the legs of this workflow.
+    #[serde(default)]
+    pub workflow: Option<String>,
     #[serde(default)]
     pub prepare: Prepare,
+    /// When present, only these keys count, each for its legs; an empty table
+    /// turns signed passes off. Absent, anyone who can push the record counts.
     #[serde(default)]
-    pub signers: BTreeMap<String, Signer>,
+    pub signers: Option<BTreeMap<String, Signer>>,
+    /// Tools checked as stated here instead of as read from the leg's job.
     #[serde(default)]
     pub tools: BTreeMap<String, Tool>,
-    /// Legs a machine of another platform may prove, by `job/leg`.
+    /// Legs another platform may prove with extra programs and without the
+    /// platform name search, while the command matches.
     #[serde(default)]
     pub portable: BTreeMap<String, Portable>,
-    /// Native binaries a portable recording may read: npm package name to the
-    /// exact versions allowed. Any other native file still refuses the recording.
+    /// Native packages a portable recording may also read: npm package name to
+    /// the exact versions allowed.
     #[serde(default)]
     pub native: BTreeMap<String, Vec<String>>,
-    /// Names of the variables the runners set. A recording machine cannot see
-    /// them, so `pass record` and the planner both compare against this list.
-    /// `stoop plan --ci` names the ones it lacks.
+    /// Variables the runners set that the plan step does not see.
     #[serde(default)]
     pub runner_variables: BTreeSet<String>,
 }
@@ -162,26 +172,43 @@ fn name(text: &str) -> bool {
 }
 
 impl Policy {
+    /// The default branch's file, or the defaults when it has none.
+    pub(crate) fn load(file: Option<&[u8]>, repository: &str) -> Result<Self, String> {
+        match file {
+            Some(bytes) => Self::parse(bytes, repository),
+            None => Ok(Self {
+                version: 1,
+                repository: repository.to_owned(),
+                ..Self::default()
+            }),
+        }
+    }
+
     pub(crate) fn parse(bytes: &[u8], repository: &str) -> Result<Self, String> {
         if bytes.len() > MAX_POLICY {
             return Err("pass policy exceeds 128 KiB".into());
         }
         let text = std::str::from_utf8(bytes).map_err(|_| "pass policy must be UTF-8")?;
-        let policy: Policy =
+        let mut policy: Policy =
             toml::from_str(text).map_err(|e| format!("invalid {POLICY_PATH}: {}", e.message()))?;
         if policy.version != 1 {
             return Err("unsupported pass policy version".into());
         }
-        if policy.repository != repository {
+        if policy.repository.is_empty() {
+            policy.repository = repository.to_owned();
+        } else if policy.repository != repository {
             return Err("pass policy names another repository".into());
         }
         policy.max_age()?;
-        policy.recipient()?;
-        if policy.signers.is_empty() {
-            return Err("pass policy trusts no signer".into());
+        if policy
+            .recipient
+            .as_deref()
+            .is_some_and(|text| recipient_key(text).is_err())
+        {
+            return Err("pass policy needs an x25519: recipient".into());
         }
         let mut ids = std::collections::BTreeSet::new();
-        for (signer, spec) in &policy.signers {
+        for (signer, spec) in policy.signers.iter().flatten() {
             let key = public_key(&spec.key, "ed25519:")
                 .ok_or_else(|| format!("signer {signer} needs an ed25519: public key"))?;
             if !name(signer) || spec.legs.is_empty() || !ids.insert(key_id(&key)) {
@@ -254,21 +281,48 @@ impl Policy {
             .collect()
     }
 
-    pub(crate) fn recipient(&self) -> Result<[u8; 32], String> {
-        public_key(&self.recipient, "x25519:")
-            .ok_or_else(|| "pass policy needs an x25519: recipient".into())
+    /// The recipient a pass must name: the file's, else the one CI's relay uses.
+    pub(crate) fn recipient<'a>(&'a self, ci: &'a str) -> &'a str {
+        self.recipient.as_deref().unwrap_or(ci)
     }
 
-    /// Trusted signers by key id: policy name, public key and leg patterns.
-    pub(crate) fn trusted(&self) -> BTreeMap<String, (&str, [u8; 32], &[String])> {
-        self.signers
-            .iter()
-            .filter_map(|(signer, spec)| {
-                let key = public_key(&spec.key, "ed25519:")?;
-                Some((key_id(&key), (signer.as_str(), key, spec.legs.as_slice())))
-            })
-            .collect()
+    pub(crate) fn pinned_recipient(&self) -> Option<&str> {
+        self.recipient.as_deref()
     }
+
+    /// The listed signers by key id, with their names and leg patterns. `None`
+    /// when the file lists none, so every key counts.
+    pub(crate) fn listed(&self) -> Option<BTreeMap<String, (&str, &[String])>> {
+        Some(
+            self.signers
+                .as_ref()?
+                .iter()
+                .filter_map(|(signer, spec)| {
+                    let key = public_key(&spec.key, "ed25519:")?;
+                    Some((key_id(&key), (signer.as_str(), spec.legs.as_slice())))
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn trusts(&self, signer: &str, leg: &str) -> bool {
+        self.listed().is_none_or(|listed| {
+            listed
+                .get(signer)
+                .is_some_and(|(_, legs)| leg_matches(legs, leg))
+        })
+    }
+
+    /// The name reports give a signer: the file's, else the key id.
+    pub(crate) fn signer_name<'a>(&'a self, signer: &'a str) -> &'a str {
+        self.listed()
+            .and_then(|listed| listed.get(signer).map(|(name, _)| *name))
+            .unwrap_or(signer)
+    }
+}
+
+pub(crate) fn recipient_key(text: &str) -> Result<[u8; 32], String> {
+    public_key(text, "x25519:").ok_or_else(|| "not an x25519: recipient".into())
 }
 
 /// `name` or `@scope/name`, as npm spells a package.
@@ -306,8 +360,12 @@ pub(crate) fn leg_matches(patterns: &[String], leg: &str) -> bool {
 pub(crate) struct Statement {
     pub schema: String,
     pub repository: String,
+    /// Path of the workflow whose leg was recorded.
+    pub workflow: String,
     pub recipient: String,
-    /// Signer key id.
+    /// The signing key, `ed25519:...`.
+    pub public_key: String,
+    /// Its key id.
     pub signer: String,
     /// `job/leg`.
     pub leg: String,
@@ -317,11 +375,13 @@ pub(crate) struct Statement {
     pub environment: String,
     pub os: String,
     pub arch: String,
-    /// Recorded under the portable guards, so another platform may use it.
-    pub portable: bool,
-    /// Versions the listed tools printed on the recording machine.
+    /// The portable guard version it was recorded under, when it was, so that
+    /// another platform may use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guards: Option<u32>,
+    /// Versions the leg's tools printed on the recording machine.
     pub tools: BTreeMap<String, String>,
-    /// `name@version` of each native package the recording was allowed to read.
+    /// `name@version` of each native package the recording read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native: Vec<String>,
     pub proof_version: u32,
@@ -381,12 +441,8 @@ fn ref_name(statement: &Statement, signature: &[u8]) -> String {
     )
 }
 
-/// Verify a decrypted record against the trusted key and the ref that named it.
-pub(crate) fn verify(
-    plaintext: &[u8],
-    reference: &str,
-    key: &[u8; 32],
-) -> Result<(Statement, Vec<u8>), String> {
+/// Verify a decrypted record against its own key and the ref that named it.
+pub(crate) fn verify(plaintext: &[u8], reference: &str) -> Result<(Statement, Vec<u8>), String> {
     let bad = || "malformed pass record".to_string();
     let length =
         u32::from_be_bytes(plaintext.get(..4).ok_or_else(bad)?.try_into().unwrap()) as usize;
@@ -395,13 +451,14 @@ pub(crate) fn verify(
     }
     let (json, rest) = plaintext[4..].split_at(length);
     let (signature, compressed) = rest.split_at(64);
+    let statement: Statement =
+        serde_json::from_slice(json).map_err(|_| "invalid signed pass statement")?;
+    let key = public_key(&statement.public_key, "ed25519:").ok_or_else(bad)?;
     UnparsedPublicKey::new(&ED25519, key)
         .verify(&[SIGNATURE_DOMAIN, json].concat(), signature)
         .map_err(|_| "invalid pass signature")?;
-    let statement: Statement =
-        serde_json::from_slice(json).map_err(|_| "invalid signed pass statement")?;
     if statement.schema != SCHEMA
-        || statement.signer != key_id(key)
+        || statement.signer != key_id(&key)
         || reference != ref_name(&statement, signature)
     {
         return Err("signed pass does not match its ref or signer".into());
@@ -539,14 +596,16 @@ mod tests {
         Statement {
             schema: Statement::schema(),
             repository: "owner/repo".into(),
+            workflow: ".github/workflows/ci.yml".into(),
             recipient: "x25519:key".into(),
+            public_key: encode_key("ed25519", key.public_key().as_ref()),
             signer: key_id(key.public_key().as_ref()),
             leg: "test/unit".into(),
             key: "sh-0123456789abcdef0123".into(),
             environment: "je-1".into(),
             os: "macos".into(),
             arch: "aarch64".into(),
-            portable: true,
+            guards: Some(1),
             tools: BTreeMap::new(),
             native: Vec::new(),
             proof_version: 1,
@@ -561,14 +620,13 @@ mod tests {
     #[test]
     fn a_record_round_trips_and_every_binding_is_enforced() {
         let signer = key();
-        let public: [u8; 32] = signer.public_key().as_ref().try_into().unwrap();
         let secret = recipient_secret(b"service key");
         let recipient = recipient_public(&secret);
         let proof = br#"{"v":1}"#;
         let (reference, plaintext) = sign(&statement(&signer, proof), proof, &signer).unwrap();
         let sealed = seal(&recipient, "owner/repo", &reference, plaintext.clone()).unwrap();
         let opened = open(&secret, "owner/repo", &reference, sealed.clone()).unwrap();
-        let (read, body) = verify(&opened, &reference, &public).unwrap();
+        let (read, body) = verify(&opened, &reference).unwrap();
         assert_eq!(
             (read.leg.as_str(), body.as_slice()),
             ("test/unit", &proof[..])
@@ -587,19 +645,49 @@ mod tests {
         )
         .is_err());
 
-        let other: [u8; 32] = key().public_key().as_ref().try_into().unwrap();
-        assert!(verify(&plaintext, &reference, &other).is_err());
-        assert!(verify(&plaintext, "refs/stoop-passes/a/b/1-2", &public).is_err());
+        // Another key's signature does not verify under the key the statement names.
+        let length = u32::from_be_bytes(plaintext[..4].try_into().unwrap()) as usize;
+        let mut resigned = plaintext.clone();
+        resigned[4 + length..4 + length + 64].copy_from_slice(
+            key()
+                .sign(&[SIGNATURE_DOMAIN, &plaintext[4..4 + length]].concat())
+                .as_ref(),
+        );
+        assert!(verify(&resigned, &reference).is_err());
+        assert!(verify(&plaintext, "refs/stoop-passes/a/b/1-2").is_err());
         let mut forged = plaintext.clone();
         forged[10] ^= 1;
-        assert!(verify(&forged, &reference, &public).is_err());
+        assert!(verify(&forged, &reference).is_err());
 
         // A signature over the bare statement, as `stoop check` makes, is not a pass.
-        let length = u32::from_be_bytes(plaintext[..4].try_into().unwrap()) as usize;
         let mut undomained = plaintext.clone();
         undomained[4 + length..4 + length + 64]
             .copy_from_slice(signer.sign(&plaintext[4..4 + length]).as_ref());
-        assert!(verify(&undomained, &reference, &public).is_err());
+        assert!(verify(&undomained, &reference).is_err());
+    }
+
+    #[test]
+    fn without_a_file_every_key_counts_and_a_listed_file_narrows() {
+        let id = key_id(&[2; 32]);
+        let open = Policy::load(None, "owner/repo").unwrap();
+        assert!(open.trusts(&id, "test/unit"));
+        assert_eq!(open.recipient("x25519:ci"), "x25519:ci");
+        assert_eq!(open.signer_name(&id), id);
+        let off = Policy::parse(b"version=1\n[signers]\n", "owner/repo").unwrap();
+        assert!(!off.trusts(&id, "test/unit"));
+        let narrow = Policy::parse(
+            format!(
+                "version=1\n[signers.dev]\nkey='{}'\nlegs=['test/*']\n",
+                encode_key("ed25519", &[2; 32])
+            )
+            .as_bytes(),
+            "owner/repo",
+        )
+        .unwrap();
+        assert!(narrow.trusts(&id, "test/unit"));
+        assert!(!narrow.trusts(&id, "lint/unit"));
+        assert!(!narrow.trusts(&key_id(&[3; 32]), "test/unit"));
+        assert_eq!(narrow.signer_name(&id), "dev");
     }
 
     #[test]
@@ -612,8 +700,9 @@ mod tests {
         );
         let parse = |text: &str| Policy::parse(text.as_bytes(), "owner/repo");
         let policy = parse(&base).unwrap();
-        assert!(leg_matches(&policy.signers["dev"].legs, "test/unit"));
-        assert!(!leg_matches(&policy.signers["dev"].legs, "lint/unit"));
+        let dev = &policy.signers.as_ref().unwrap()["dev"];
+        assert!(leg_matches(&dev.legs, "test/unit"));
+        assert!(!leg_matches(&dev.legs, "lint/unit"));
         assert!(Policy::parse(base.as_bytes(), "owner/other").is_err());
         let native = parse(&format!(
             "{base}[native]\n'@esbuild/linux-x64'=['0.28.1', '0.23.1']\nesbuild=['0.28.1-rc.1']\n"

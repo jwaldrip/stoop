@@ -7,6 +7,7 @@ pub(crate) mod environment;
 mod model;
 #[cfg(unix)]
 pub(crate) mod plan;
+mod portable;
 #[cfg(unix)]
 mod record;
 #[cfg(unix)]

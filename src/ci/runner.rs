@@ -4,6 +4,7 @@
 use super::{
     environment::CommandEnvironment,
     model::{self, Leg},
+    portable,
     signed::{declared_value, HOST_ENV},
 };
 use crate::{
@@ -14,7 +15,10 @@ use crate::{
     signed::{Tool, SETUP_ACTIONS},
 };
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 /// Variables the recorder sets to what the runner gives every `run` step of this
 /// repository, so a command behaves the same and need not be compared.
@@ -202,6 +206,8 @@ fn names_word(names: &[String]) -> Result<regex::bytes::RegexSet, String> {
 
 /// Refuse a proof of a command that may read a variable CI sets and the recording
 /// did not: its text or a file it read names it, or it reads the whole environment.
+/// With `platform`, the proof is from another platform, so naming the platform
+/// refuses it too.
 pub(super) fn reads_runner_only(
     tree: &mut GitTree,
     leg: &Leg,
@@ -209,6 +215,7 @@ pub(super) fn reads_runner_only(
     environment: &CommandEnvironment,
     set_in_ci: &BTreeSet<String>,
     proof: &Proof,
+    platform: bool,
 ) -> Result<(), String> {
     let relevance = proof
         .env_relevance
@@ -264,6 +271,17 @@ pub(super) fn reads_runner_only(
     if let Some(index) = matcher.matches(&command).iter().next() {
         return refuse(index, "the command");
     }
+    let platforms = platform
+        .then(|| regex::bytes::Regex::new(portable::PLATFORM_NAMES))
+        .transpose()
+        .map_err(|_| "cannot search for platform names")?;
+    let names_platform = |text: &[u8], place: &str| match &platforms {
+        Some(names) if names.is_match(text) => Err(format!(
+            "{place} asks which platform it runs on, so another platform's result may differ"
+        )),
+        _ => Ok(()),
+    };
+    names_platform(&command, "the command")?;
     let mut files = Vec::new();
     for input in env_relevance::content_inputs(&proof.inputs, &relevance.metadata_only) {
         if Path::new(&input.path).is_absolute() {
@@ -290,6 +308,7 @@ pub(super) fn reads_runner_only(
         {
             return refuse(index, &path);
         }
+        names_platform(&bytes, &path)?;
     }
     Ok(())
 }
@@ -473,6 +492,182 @@ pub(super) fn installs(
         String::new()
     };
     Err(format!("the job does not install the pinned {name}{hint}"))
+}
+
+/// What the steps before a command install, as far as stoop can tell.
+pub(super) struct Installed {
+    /// Tool name to the exact version the job installs.
+    pub tools: BTreeMap<String, String>,
+    /// Why the command's programs may be others than these.
+    pub unknown: Option<String>,
+}
+
+/// Read the tools the steps before command `i` install from the job itself: a
+/// setup action with an exact version, or a script that changes `PATH` and
+/// checks the version it installed. The last install of a tool wins.
+pub(super) fn installed(
+    workflow: &Workflow,
+    job: &str,
+    leg: &Leg,
+    i: usize,
+    tree: &mut GitTree,
+) -> Result<Installed, String> {
+    let job = &workflow.root["jobs"][job];
+    let (steps, at) = command_step(job, leg, i).ok_or("the command step is not found")?;
+    let mut found = Installed {
+        tools: BTreeMap::new(),
+        unknown: None,
+    };
+    for step in &steps[..at] {
+        if model::setup_condition_false(&step["if"], &leg.value) {
+            continue;
+        }
+        let certain = surely_runs(&step["if"], &leg.value)
+            && matches!(step["continue-on-error"], Value::Null | Value::Bool(false));
+        if let Some(uses) = step["uses"].as_str() {
+            let action = uses
+                .split('@')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let Some(&(name, _, input_name)) =
+                SETUP_ACTIONS.iter().find(|(_, setup, _)| *setup == action)
+            else {
+                continue;
+            };
+            match action_version(step, leg, name, input_name, tree)? {
+                Some(version) if certain => {
+                    found.tools.insert(name.to_owned(), version);
+                }
+                _ => {
+                    found.tools.remove(name);
+                    found.unknown = Some(format!("{action} may not install one known {name}"));
+                }
+            }
+        } else if let Some(run) = step["run"].as_str() {
+            if !run.contains("GITHUB_PATH") {
+                continue;
+            }
+            let script = crate::gha::matrix::render(run, &leg.value)
+                .map_err(|_| "a setup script cannot be read")?;
+            let versions = asserted_versions(&script);
+            if certain && !versions.is_empty() && stops_on_failure(workflow, job, step, &script) {
+                found.tools.extend(versions);
+            } else {
+                for (name, _) in &versions {
+                    found.tools.remove(name);
+                }
+                let step = step["name"].as_str().unwrap_or("a setup step");
+                found.unknown = Some(format!(
+                    "'{step}' changes PATH without checking the version it installs"
+                ));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The exact version a setup action installs: its version input, the version
+/// file it names, or `packageManager` for pnpm.
+fn action_version(
+    step: &Value,
+    leg: &Leg,
+    name: &str,
+    input_name: &str,
+    tree: &mut GitTree,
+) -> Result<Option<String>, String> {
+    let file = input(step, &format!("{input_name}-file"));
+    if let Some(raw) = input(step, input_name) {
+        return Ok(file
+            .is_none()
+            .then(|| declared_value(leg, raw))
+            .flatten()
+            .and_then(|value| portable::exact_version(&value)));
+    }
+    let (path, manifest) = match file {
+        Some(raw) => match declared_value(leg, raw) {
+            Some(path) => (path, false),
+            None => return Ok(None),
+        },
+        None if name == "pnpm" => ("package.json".to_owned(), true),
+        None => return Ok(None),
+    };
+    let Some(Entry::Blob { oid, .. }) = tree.entry(path.trim_start_matches("./")) else {
+        return Ok(None);
+    };
+    let oid = oid.clone();
+    tree.ensure_present(std::slice::from_ref(&oid))
+        .map_err(|e| e.0)?;
+    let bytes = tree.blob_bounded(&oid, MAX_SCANNED).map_err(|e| e.0)?;
+    let text = if manifest {
+        serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|package| {
+                let manager = package["packageManager"].as_str()?.strip_prefix("pnpm@")?;
+                Some(manager.split('+').next().unwrap_or(manager).to_owned())
+            })
+    } else {
+        String::from_utf8(bytes.to_vec()).ok()
+    };
+    Ok(text.and_then(|text| portable::exact_version(&text)))
+}
+
+/// The versions a script asserts: a `test` or `[` line, whose failure nothing
+/// swallows, comparing `TOOL --version` with one exact version.
+fn asserted_versions(script: &str) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for line in script.lines().map(str::trim) {
+        if !(line.starts_with("test ") || line.starts_with("[ ") || line.starts_with("[[ "))
+            || ["||", "&&", "!"].iter().any(|op| line.contains(op))
+        {
+            continue;
+        }
+        let words: Vec<&str> = line
+            .split(|c: char| c.is_whitespace() || "\"'()$=[];|<>".contains(c))
+            .filter(|word| !word.is_empty())
+            .collect();
+        let asked = words.windows(2).find_map(|pair| {
+            let program = pair[0].rsplit('/').next().unwrap_or_default();
+            match (program, pair[1]) {
+                ("node" | "pnpm" | "bun", "--version") => Some(program),
+                ("python" | "python3", "--version") => Some("python"),
+                ("go", "version") => Some("go"),
+                _ => None,
+            }
+        });
+        let versions: BTreeSet<String> = words
+            .iter()
+            .filter_map(|word| portable::exact_version(word))
+            .collect();
+        if let (Some(name), 1, Some(version)) = (asked, versions.len(), versions.first()) {
+            found.push((name.to_owned(), version.clone()));
+        }
+    }
+    found
+}
+
+/// Whether a failing command ends the script of this step.
+fn stops_on_failure(workflow: &Workflow, job: &Value, step: &Value, script: &str) -> bool {
+    let shell = step["shell"]
+        .as_str()
+        .or_else(|| job["defaults"]["run"]["shell"].as_str())
+        .or_else(|| workflow.root["defaults"]["run"]["shell"].as_str());
+    let by_shell = match shell {
+        // The runner's default and `bash` both pass `-e`.
+        None | Some("bash") => true,
+        Some(custom) => custom
+            .split_whitespace()
+            .any(|word| word.starts_with('-') && !word.starts_with("--") && word.contains('e')),
+    };
+    let by_script = script.lines().map(str::trim).any(|line| {
+        line.strip_prefix("set -").is_some_and(|flags| {
+            flags
+                .split_whitespace()
+                .next()
+                .is_some_and(|f| f.contains('e'))
+        })
+    });
+    (by_shell || by_script) && !script.lines().any(|line| line.trim().starts_with("set +e"))
 }
 
 /// A `timeout-minutes` value of this leg.
