@@ -23,7 +23,7 @@
   <thead><tr><th>Command</th><th>What it does</th></tr></thead>
   <tbody>
     <tr><td><code>stoop ci key</code></td><td>Print a new <code>STOOP_SECRET_KEY</code>. Pipe it into your CI provider's <a href="ci.html#ci-key">secret store</a>.</td></tr>
-    <tr><td><code>stoop relay start</code></td><td>Start the encrypted relay for the <a href="ci.html#managed-passes">hosted pass service</a>. Requires a release build and a valid <code>STOOP_SECRET_KEY</code>; there is no plaintext fallback. <code>stoop run</code> and <code>stoop sh</code> start it for you in CI.</td></tr>
+    <tr><td><code>stoop relay start</code></td><td>Start the encrypted relay for the <a href="ci.html#managed-passes">hosted pass service</a>. Requires a release build. Seals with <code>STOOP_SECRET_KEY</code>, or for a public project without one with a key Stoop holds; there is no plaintext fallback. <code>stoop run</code> and <code>stoop sh</code> start it for you in CI.</td></tr>
     <tr><td><code>stoop relay start --url ORIGIN</code></td><td>Start the plaintext relay for a <a href="ci.html#shared-passes">customer-run pass service</a>. Use its HTTPS origin as the OIDC audience. Stoop-operated origins are refused.</td></tr>
     <tr><td><code>stoop relay flush [--deadline-ms N]</code></td><td>Wait for queued passes and report the confirmed count. The default is 30,000 ms. A timeout or delivery failure returns nonzero.</td></tr>
     <tr><td><code>stoop relay stop</code></td><td>Stop the relay. Flush first if you want confirmation of pending uploads.</td></tr>
@@ -306,7 +306,7 @@ stoop report ci --input ci.json --output run.html</code></pre>
   <thead><tr><th>Variable</th><th>Effect</th></tr></thead>
   <tbody>
     <tr><td><code>STOOP_FULL=1</code></td><td>Never skip; still record.</td></tr>
-    <tr><td><code>STOOP_SECRET_KEY</code></td><td>The project's key for <a href="ci.html#managed-passes">hosted passes</a>, from <code>stoop ci key</code>. Stoop takes it out of the environment before it runs a command. Never put it in logs or command arguments.</td></tr>
+    <tr><td><code>STOOP_SECRET_KEY</code></td><td>Your own key for <a href="ci.html#managed-passes">hosted passes</a>, from <code>stoop ci key</code>. A private project needs one to share. Stoop takes it out of the environment before it runs a command. Never put it in logs or command arguments.</td></tr>
     <tr><td><code>STOOP_PASS_URL</code></td><td>Origin of a <a href="ci.html#shared-passes">customer-run pass service</a>. When set, Stoop uses it instead of the hosted service.</td></tr>
     <tr><td><code>STOOP_PASS_MODE</code></td><td><code>off</code> turns sharing off. <code>on</code> uses the relay socket named by <code>STOOP_PASS</code>. Leave it unset to let Stoop start the relay.</td></tr>
     <tr><td><code>STOOP_PASS_SEALED=1</code></td><td>Managed-job marker selecting encrypted sharing, even if a job must run locally.</td></tr>

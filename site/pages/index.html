@@ -219,7 +219,7 @@ proof 1 (0s ago):
 <section class="lines" id="ci">
   <div class="body">
     <h2>Reuse a pass on a fresh runner.</h2>
-    <p>Add Stoop, give CI <a href="docs/ci.html#ci-key">one key</a> and wrap your check. A check that passed on one branch can then skip on another, through Stoop's <a href="docs/ci.html#managed-passes">hosted pass service</a>. It admits approved projects for now; others use the local store. You can also <a href="docs/ci.html#shared-passes">run your own service</a>.</p>
+    <p>Add Stoop and wrap your check. A check that passed on one branch can then skip on another, through Stoop's <a href="docs/ci.html#managed-passes">hosted pass service</a>. A public project needs no secret; a private one adds <a href="docs/ci.html#ci-key">one key</a>. You can also <a href="docs/ci.html#shared-passes">run your own service</a>.</p>
     <div class="recipes" data-tabs>
       <div role="tablist" aria-label="CI provider">
         <button role="tab" id="r1" aria-controls="s1" aria-selected="true">GitHub Actions</button>
@@ -230,22 +230,22 @@ proof 1 (0s ago):
       <div class="panel" role="tabpanel" id="s1" aria-labelledby="r1">
         <h3 class="vh">GitHub Actions</h3>
         {{recipe:github}}
-        <p class="aside">Create the key once with <code>stoop ci key | gh secret set STOOP_SECRET_KEY</code>. The action installs Stoop.</p>
+        <p class="aside">Private repository: pass a <code>STOOP_SECRET_KEY</code> secret to the action step. Without it, Stoop still runs and exits normally; passes just aren't shared through the hosted service.</p>
       </div>
       <div class="panel" role="tabpanel" id="s2" aria-labelledby="r2">
         <h3 class="vh">GitLab CI</h3>
         {{recipe:gitlab}}
-        <p class="aside">Add the key from <code>stoop ci key</code> as a masked CI/CD variable. The include installs Stoop and declares the job's ID token.</p>
+        <p class="aside">Private project: add <code>STOOP_SECRET_KEY</code> as a masked CI/CD variable. Without it, Stoop still runs and exits normally; passes just aren't shared.</p>
       </div>
       <div class="panel" role="tabpanel" id="s3" aria-labelledby="r3">
         <h3 class="vh">CircleCI</h3>
         {{recipe:circleci}}
-        <p class="aside">Add the key from <code>stoop ci key</code> as a project environment variable.</p>
+        <p class="aside">Private project: add <code>STOOP_SECRET_KEY</code> as a project environment variable. Without it, Stoop still runs and exits normally; passes just aren't shared.</p>
       </div>
       <div class="panel" role="tabpanel" id="s4" aria-labelledby="r4">
         <h3 class="vh">Buildkite</h3>
         {{recipe:buildkite}}
-        <p class="aside">Store the key from <code>stoop ci key</code> as a Buildkite secret. The agent supplies the job's identity.</p>
+        <p class="aside">Private project: add <code>STOOP_SECRET_KEY</code> as a Buildkite secret. Without it, Stoop still runs and exits normally; passes just aren't shared. Keep third-party fork builds off (Buildkite's default) and <strong>Prefix third-party fork branch names</strong> on; a refused build still exits 0 when its checks pass, with shared passes off.</p>
       </div>
     </div>
     <p><a href="docs/ci.html">Recipes for GitHub Actions, GitLab CI, CircleCI and Buildkite</a></p>

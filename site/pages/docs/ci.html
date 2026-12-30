@@ -1,11 +1,11 @@
 <!--meta {"title": "CI recipes", "description": "Share passes between CI runs through Stoop's hosted pass service or your own.", "lede": "A fresh runner can reuse a check that passed on a different machine. The runner still checks the inputs before it skips.", "image": "04-city", "alt": "A peregrine on the parapet of a high-rise at dawn above a hazy city."}-->
 <h2 id="shape">Set up CI</h2>
-<p>Add Stoop, give CI one secret key, and put <code>stoop run --</code> in front of a check. Passes go to Stoop's hosted pass service, so a check that passed on one branch can skip on another. There is no service to deploy and no relay to manage. Pick your provider: <a href="#github-actions">GitHub Actions</a>, <a href="#gitlab">GitLab CI</a>, <a href="#circleci">CircleCI</a> or <a href="#buildkite">Buildkite</a>.</p>
-<p class="note">The hosted pass service admits approved projects for now. Other projects use the local store: checks still run and record on the runner, and on GitHub the Action keeps using the Actions cache and, in a private repository, shares passes across branches through <a href="#artifact-permissions">artifacts</a>. You can also <a href="#shared-passes">run your own pass service</a>.</p>
-<h3 id="ci-key">Create the key</h3>
-<p>Each project needs one <code>STOOP_SECRET_KEY</code>. Runners use it to encrypt proofs, logs and saved outputs before they leave the job, and Stoop never holds it. <code>stoop ci key</code> prints a new one:</p>
+<p>Add Stoop and put <code>stoop run --</code> in front of a check. Passes go to Stoop's hosted pass service, so a check that passed on one branch can skip on another. A public project needs no secret, and there is no service to deploy and no relay to manage. Pick your provider: <a href="#github-actions">GitHub Actions</a>, <a href="#gitlab">GitLab CI</a>, <a href="#circleci">CircleCI</a> or <a href="#buildkite">Buildkite</a>.</p>
+<p class="note">For a public project without its own key, Stoop holds the key and can read the project's logs and outputs. For a private project, only your key decrypts them. See <a href="privacy.html#passes">shared pass privacy</a>. You can also <a href="#shared-passes">run your own pass service</a>.</p>
+<h3 id="ci-key">Add a key for a private project</h3>
+<p>A private project adds one <code>STOOP_SECRET_KEY</code>. Runners use it to encrypt proofs, logs and saved outputs before they leave the job, and Stoop never receives it. A public project can add one too, so that Stoop can't read its passes. <code>stoop ci key</code> prints a new one:</p>
 <pre><code><span class="p">$</span> stoop ci key | gh secret set STOOP_SECRET_KEY</code></pre>
-<p>On another provider, pipe it to that provider's CLI or paste it into the project's secret settings. Losing the key makes earlier encrypted passes unreadable. Without a key, Stoop sends nothing to the hosted service, says why once and records locally.</p>
+<p>On another provider, pipe it to that provider's CLI or paste it into the project's secret settings. Losing the key makes earlier encrypted passes unreadable. Without a key, a private project's checks still run, record locally and keep their own exit status. No pass is shared through the hosted service, and Stoop says why once.</p>
 <p>No job needs Git push access for these setups. Keep deploys, publishing and other steps with external effects outside Stoop.</p>
 <div class="note warn">
   <p><strong>Limit who can write.</strong> A proof lets a later run skip a check. Only trusted jobs should publish proofs. Check who can write to the cache or service before you use it.</p>
@@ -45,15 +45,15 @@
 
 <p>The <code>v0</code> action tag moves to each verified v0 release. Pin a specific release commit SHA for stricter supply-chain control.</p>
 <h2 id="managed-passes">Hosted passes</h2>
-<p>Stoop runs the pass service. When <code>STOOP_PASS_URL</code> is unset, <code>stoop run</code> and <code>stoop sh</code> in a CI job that has <code>STOOP_SECRET_KEY</code> use it. The service admits approved projects for now; other projects use the local store. On GitHub Actions these are also called managed passes: the Action's managed mode, the managed planner and <code>shared-passes: managed</code> all use this service.</p>
+<p>Stoop runs the pass service. When <code>STOOP_PASS_URL</code> is unset, <code>stoop run</code> and <code>stoop sh</code> in a CI job use it. Any project can use it, within its <a href="#service-limits">upload limits</a>. A public project needs no secret; a private one adds <a href="#ci-key"><code>STOOP_SECRET_KEY</code></a>. On GitHub Actions these are also called managed passes: the Action's managed mode, the managed planner and <code>shared-passes: managed</code> all use this service.</p>
 <h3 id="hosted-identity">How a job proves its project</h3>
 <table>
   <thead><tr><th>CI provider</th><th>You add</th><th>Job identity</th></tr></thead>
   <tbody>
-    <tr><td><a href="#github-actions">GitHub Actions</a></td><td><code>id-token: write</code> and one secret</td><td>The relay requests the job's OIDC token.</td></tr>
-    <tr><td><a href="#gitlab">GitLab CI</a></td><td>One include and one masked variable</td><td>The include declares the job's ID token.</td></tr>
-    <tr><td><a href="#circleci">CircleCI</a></td><td>One project variable</td><td>Stoop asks the CircleCI environment CLI for a token.</td></tr>
-    <tr><td><a href="#buildkite">Buildkite</a></td><td>One secret</td><td>Stoop asks the Buildkite agent for a token.</td></tr>
+    <tr><td><a href="#github-actions">GitHub Actions</a></td><td><code>id-token: write</code>; a private repository also adds one secret</td><td>The relay requests the job's OIDC token.</td></tr>
+    <tr><td><a href="#gitlab">GitLab CI</a></td><td>One include; a private project also adds one masked variable</td><td>The include declares the job's ID token.</td></tr>
+    <tr><td><a href="#circleci">CircleCI</a></td><td>The install step; a private project also adds one project variable</td><td>Stoop asks the CircleCI environment CLI for a token.</td></tr>
+    <tr><td><a href="#buildkite">Buildkite</a></td><td>The install line; a private project also adds one secret</td><td>Stoop asks the Buildkite agent for a token.</td></tr>
   </tbody>
 </table>
 <p>Each project has its own passes, even if two providers build the same Git repository. A command key finds candidates within that project. The runner checks the recorded inputs, environment, options, probes and required outputs before it skips. Keep the default <code>.stoop</code> store on fresh runners so a temporary checkout path or an authenticated clone URL doesn't change the key.</p>
@@ -67,16 +67,17 @@
   <li>On GitHub, every run of the repository shares: pushes, merge groups, same-repository pull requests and their reviews, schedules, manual and repository dispatches, releases, deployments and branch or tag events, including bot runs. Pull requests from forks do not. Nor do <code>pull_request_target</code>, <code>issue_comment</code> and <code>workflow_run</code>, which an outsider can start with the repository's secrets. Those run checks without sharing or cache use.</li>
   <li>On GitLab, a merge request pipeline from a fork shares nothing.</li>
   <li>On CircleCI, a build of a forked pull request shares nothing.</li>
-  <li>On Buildkite, Stoop shares nothing when the pull request's repository differs from the pipeline's. The service can't check this, so turn off fork builds or keep the key away from them.</li>
+  <li>On Buildkite, Stoop shares nothing when the pull request's repository differs from the pipeline's. The service can't check this, so follow the <a href="#buildkite">fork settings</a>.</li>
 </ul>
-<p>Runners encrypt output files, replay logs and job receipts before upload. Only holders of the project's key can decrypt them. The service still receives operational metadata, including project identity, timing, hashes and pass index information. See <a href="privacy.html#passes">shared pass privacy</a>.</p>
+<p>A job the service refuses still runs its checks and exits normally, with shared passes off.</p>
+<p>Runners encrypt output files, replay logs and job receipts before upload. With your own key, only its holders can decrypt them. For a public project without one, Stoop holds the key and can read them. The service still receives operational metadata, including project identity, timing, hashes and pass index information. See <a href="privacy.html#passes">shared pass privacy</a>.</p>
 <p>Stoop takes the key and the job token out of the environment before it runs a wrapped command. Local job files are still plaintext, and any process running as the job's user can use the relay socket to publish passes for the project. Give the key only to jobs that run code you trust. On GitHub, set it on the Action's step only, never as an action input, command argument or job-wide variable.</p>
 <h3 id="ci-setup-hosted">Let setup edit a GitHub workflow</h3>
-<p>On GitHub, preview setup with <code>stoop ci setup --shared-passes managed</code>. Add <code>--write</code> to apply workflow changes and create the repository's <code>STOOP_SECRET_KEY</code> secret if setup can establish that it is absent. Setup refuses indeterminate secret states and does not intentionally overwrite an existing key. Initialize from one trusted administrator session at a time: GitHub's secret API is an upsert, so concurrent initializations are not atomic. Preview and <code>--check</code> make no writes.</p>
+<p>For a private GitHub repository, preview setup with <code>stoop ci setup --shared-passes managed</code>. Add <code>--write</code> to apply workflow changes and create the repository's <code>STOOP_SECRET_KEY</code> secret if setup can establish that it is absent. Setup refuses indeterminate secret states and does not intentionally overwrite an existing key. Initialize from one trusted administrator session at a time: GitHub's secret API is an upsert, so concurrent initializations are not atomic. Preview and <code>--check</code> make no writes.</p>
 <p>For a custom planner workflow, <code>stoop ci setup --shared-passes managed --key-only --write --repository OWNER/REPO</code> initializes the secret without reading or changing workflows. The same single-administrator and existing-secret safeguards apply.</p>
 <p>With <code>shared-passes: managed</code> on the Action, a missing or malformed key on a run that shares fails setup, except on Dependabot runs without an Actions secret, which run unshared. That mode does not fall back to Git sync, peer artifacts or Actions caches.</p>
 <h3 id="service-limits">Sharing and retries</h3>
-<p>Stoop's hosted service has no request or upload quota for admitted projects. Each object can be up to 64 MiB.</p>
+<p>The hosted service limits each project to 1 GiB of uploads over ten UTC dates and 10 requests per second, and all projects share a daily upload ceiling. Each object can be up to 64 MiB. Reaching a limit stops sharing, not the check.</p>
 <p>The managed GitHub planner looks up candidates for up to 16 command keys at once. When a check needs another page, the same request can fetch the next page for other unfinished checks. Before omitting a job, the planner checks the selected passes again for contests. A service that cannot supply environment-matched candidates cannot authorize an omission.</p>
 <p>On a rate-limited single-command lookup, Stoop can retry the page once within the original deadline. Background polls wait for their next turn.</p>
 <p>The planner queries the pass service by command key and keyed job environment. The service supplies eligible witnesses for successful executions and replays. The planner verifies the pass against the planned tree and rechecks it for contests before omitting a job. It does not read GitHub run history. Passes recorded before environment witnesses are available cannot authorize an omission until an eligible execution or replay supplies one.</p>
@@ -116,7 +117,7 @@
 <p>If a command records a signature that was still waiting when the command started, <code>stoop: pass-missed-v1</code> reports the number waiting and the match's position, starting at 1. This is a possible missed saving, not a verified hit. The earlier recording still needed its log, outputs and other checks.</p>
 
 <h2 id="github-actions">GitHub Actions</h2>
-<p>Add the <code>STOOP_SECRET_KEY</code> repository secret, give the job <code>id-token: write</code> and wrap the check. The action installs Stoop, starts the relay and waits for pending passes when the job ends.</p>
+<p>Give the job <code>id-token: write</code> and wrap the check. The action installs Stoop, starts the relay and waits for pending passes when the job ends.</p>
 <pre data-recipe="github"><code><span class="k">name</span>: CI
 <span class="k">on</span>: [push]
 <span class="k">permissions</span>:
@@ -129,11 +130,10 @@
     <span class="k">steps</span>:
       - <span class="k">uses</span>: actions/checkout@v4
       - <span class="k">uses</span>: jwaldrip/stoop@v0
-        <span class="k">env</span>:
-          <span class="k">STOOP_SECRET_KEY</span>: ${{ secrets.STOOP_SECRET_KEY }}
       - <span class="k">run</span>: stoop run -- cargo test</code></pre>
+<p>Private repository: add a <code>STOOP_SECRET_KEY</code> secret and give the action step <code>env: { STOOP_SECRET_KEY: "${{ secrets.STOOP_SECRET_KEY }}" }</code>. Without it, Stoop still runs and exits normally; passes just aren't shared through the hosted service.</p>
 <p>The <code>v0</code> tag follows the latest 0.x release. For supply-chain hardening, you may pin the commit SHA behind a release tag instead. Don't pin <code>main</code>: it is not a release and its action falls back to plain command execution. To test a custom or locally built binary, pass its path with the action's <code>binary</code> input.</p>
-<p>Without <code>STOOP_SECRET_KEY</code>, or when the hosted service does not admit the repository, the action installs the matching release, restores the Actions cache for the job's scope and exports the store and role settings, as in the <a href="getting-started.html#ci">cache-only setup</a>. In a private repository, <code>actions: read</code> also lets it share passes across branches through <a href="#relay">artifacts</a>. Hosted passes use separate job-local storage and use neither.</p>
+<p>When a job can't use hosted passes, such as in a private repository without <code>STOOP_SECRET_KEY</code>, the action installs the matching release, restores the Actions cache for the job's scope and exports the store and role settings, as in the <a href="getting-started.html#ci">cache-only setup</a>. In a private repository, <code>actions: read</code> also lets it share passes across branches through <a href="#relay">artifacts</a>. Hosted passes use separate job-local storage and use neither.</p>
 <ul>
   <li>If installation fails, commands run without Stoop. If the cache cannot be restored, they run without a usable store.</li>
   <li>The post step summarizes the job. In the record role it also prunes proofs and outputs and saves the store if it changed. Cancellation skips the post step.</li>
@@ -458,7 +458,7 @@ env:
 <p>On Namespace GitHub Actions runners, stoop excludes <code>NSC_INSTANCE_ID</code>, <code>NSC_INSTANCE_URL</code> and <code>NSC_VM_ID</code> when <code>NAMESPACE_GITHUB_RUNTIME</code> is set. The planner assumes these variables when a proof records that their exclusion was curated rather than learned. This was measured on one Linux runner shape, not macOS or Windows.</p>
 
 <h2 id="gitlab">GitLab CI</h2>
-<p>Add <code>STOOP_SECRET_KEY</code> as a masked CI/CD variable, include Stoop's template and extend <code>.stoop</code>. The template installs Stoop and declares the <a href="https://docs.gitlab.com/ci/secrets/id_token_authentication/">ID token</a> that proves the job's project.</p>
+<p>Include Stoop's template and extend <code>.stoop</code>. The template installs Stoop and declares the <a href="https://docs.gitlab.com/ci/secrets/id_token_authentication/">ID token</a> that proves the job's project.</p>
 <pre data-recipe="gitlab"><code><span class="k">include</span>: [{ remote: "https://stoop.build/ci/gitlab-v1.yml" }]
 
 <span class="k">test</span>:
@@ -466,6 +466,7 @@ env:
   <span class="k">image</span>: rust:1
   <span class="k">script</span>:
     - stoop run -- cargo test</code></pre>
+<p>Private project: add <code>STOOP_SECRET_KEY</code> as a masked CI/CD variable. Without it, Stoop still runs and exits normally; passes just aren't shared.</p>
 <ul>
   <li>The image needs <code>curl</code>. A job with its own <code>before_script</code> keeps the template's lines with <code>!reference [.stoop, before_script]</code>.</li>
   <li>A protected variable reaches only protected branches and tags, so other jobs don't share.</li>
@@ -474,7 +475,7 @@ env:
 </ul>
 
 <h2 id="circleci">CircleCI</h2>
-<p>Add <code>STOOP_SECRET_KEY</code> as a project environment variable. The installer puts Stoop on <code>PATH</code> for later steps, and Stoop asks the <a href="https://circleci.com/docs/guides/permissions-authentication/oidc-tokens-with-custom-claims/">CircleCI environment CLI</a> for the job's token.</p>
+<p>The installer puts Stoop on <code>PATH</code> for later steps, and Stoop asks the <a href="https://circleci.com/docs/guides/permissions-authentication/oidc-tokens-with-custom-claims/">CircleCI environment CLI</a> for the job's token.</p>
 <pre data-recipe="circleci"><code><span class="k">version</span>: 2.1
 <span class="k">jobs</span>:
   <span class="k">test</span>:
@@ -487,18 +488,19 @@ env:
 <span class="k">workflows</span>:
   <span class="k">ci</span>:
     <span class="k">jobs</span>: [test]</code></pre>
+<p>Private project: add <code>STOOP_SECRET_KEY</code> as a project environment variable. Without it, Stoop still runs and exits normally; passes just aren't shared.</p>
 
 <h2 id="buildkite">Buildkite</h2>
-<p>Store <code>STOOP_SECRET_KEY</code> as a <a href="https://buildkite.com/docs/pipelines/security/secrets/buildkite-secrets">Buildkite secret</a>. The <a href="https://buildkite.com/docs/agent/cli/reference/oidc">Buildkite agent</a> issues the job's token.</p>
+<p>Install Stoop in the step and wrap the check. The <a href="https://buildkite.com/docs/agent/cli/reference/oidc">Buildkite agent</a> issues the job's token.</p>
 <pre data-recipe="buildkite"><code><span class="k">steps</span>:
   - <span class="k">label</span>: Run tests
-    <span class="k">secrets</span>:
-      - STOOP_SECRET_KEY
     <span class="k">command</span>: |
       curl -fsSL https://stoop.build/install.sh | sh
       ~/.local/bin/stoop run -- cargo test</code></pre>
+<p>Private project: store <code>STOOP_SECRET_KEY</code> as a <a href="https://buildkite.com/docs/pipelines/security/secrets/buildkite-secrets">Buildkite secret</a> and add <code>secrets: [STOOP_SECRET_KEY]</code> to the step. Without it, Stoop still runs and exits normally; passes just aren't shared.</p>
 <ul>
-  <li>The <code>secrets</code> key needs agent 3.106.0 or later. If you keep secrets elsewhere, remove it and export <code>STOOP_SECRET_KEY</code> from your environment hook.</li>
+  <li>Keep <strong>Allow builds from third-party forked repositories</strong> off, which is Buildkite's default, and turn <strong>Prefix third-party fork branch names</strong> on in the pipeline's GitHub settings. A refused build still exits 0 when its checks pass, with shared passes off.</li>
+  <li>The <code>secrets</code> key needs agent 3.106.0 or later. If you keep secrets elsewhere, export <code>STOOP_SECRET_KEY</code> from your environment hook.</li>
   <li>The step needs <code>buildkite-agent</code>. A container without it has no job identity, so its checks run without sharing.</li>
 </ul>
 

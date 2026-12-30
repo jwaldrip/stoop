@@ -130,7 +130,7 @@ test("each quick setup uses the hosted pass service: a check through stoop, with
     github: "id-token: write",
     gitlab: "https://stoop.build/ci/gitlab-v1.yml",
     circleci: "curl -fsSL https://stoop.build/install.sh | sh",
-    buildkite: "STOOP_SECRET_KEY",
+    buildkite: "~/.local/bin/stoop run",
   };
   for (const path of ["index.html", "docs/ci.html"]) {
     const nodes = findAll(parseHtml(read(path)), (n) => n.tag === "pre" && n.attrs["data-recipe"]);
@@ -143,6 +143,7 @@ test("each quick setup uses the hosted pass service: a check through stoop, with
       assert.ok(code.includes(needed), `${provider} has ${needed}`);
       assert.match(code, /stoop run -- cargo test/);
       assert.doesNotMatch(code, /STOOP_PASS|relay|passes\.|https?:\/\/(?!stoop\.build\/)/i, `${path} ${provider} names no pass URL or relay`);
+      assert.doesNotMatch(code, /secret/i, `${path} ${provider} needs no secret for a public project`);
     }
   }
 });

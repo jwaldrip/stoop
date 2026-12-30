@@ -116,14 +116,12 @@ jobs:
       - uses: jwaldrip/stoop@v0
         with:
           scope: test
-        env:
-          STOOP_SECRET_KEY: ${{ secrets.STOOP_SECRET_KEY }}
       - run: cargo test
 ```
 
 The `v0` tag moves to each verified v0 release. For stricter supply-chain control, pin the commit SHA behind a specific release tag instead.
 
-The key shares passes through the [hosted pass service](#proofs-across-refs). Without it, or for a repository the service has not admitted, the action installs stoop and manages the job's cache:
+Passes are shared through the [hosted pass service](#proofs-across-refs). When a job can't use it, such as in a private repository without `STOOP_SECRET_KEY`, the action installs stoop and manages the job's cache:
 
 - A job that can write the Actions cache uses the record role, whatever its ref or event: it restores the scoped store, skips matching commands, records eligible runs, and saves the store.
 - A job that cannot write the cache, such as one with a read-only cache mode, uses the check role: it uses existing proofs and runs misses without recording.
@@ -136,15 +134,17 @@ See [CI recipes](https://stoop.build/docs/ci.html) for planning, trust limits an
 
 ### Proofs across refs
 
-Stoop runs a [hosted pass service](https://stoop.build/docs/ci.html#managed-passes) for GitHub Actions, GitLab CI, CircleCI and Buildkite. A pass from one branch lets a clean job on another skip and replay its output. There is no URL to set and no relay to start: create a key once, save it as a CI secret and keep your `stoop run` commands.
+Stoop runs a [hosted pass service](https://stoop.build/docs/ci.html#managed-passes) for GitHub Actions, GitLab CI, CircleCI and Buildkite. A pass from one branch lets a clean job on another skip and replay its output. There is no URL to set and no relay to start: keep your `stoop run` commands.
+
+A public project needs no secret: Stoop holds its key and can read its logs and outputs. A private project creates a key once and saves it as a CI secret, and only that key decrypts its passes:
 
 ```sh
 stoop ci key | gh secret set STOOP_SECRET_KEY
 ```
 
-On GitHub, pass that secret to the action step as `env: STOOP_SECRET_KEY`. The [CI recipes](https://stoop.build/docs/ci.html) have the setup for each provider. The hosted service admits approved projects for now; other projects use the local store, and on GitHub the Action uses the Actions cache, plus artifacts if the job grants `actions: read`. You can also [run your own pass service](https://stoop.build/docs/ci.html#shared-passes).
+On GitHub, pass that secret to the action step as `env: STOOP_SECRET_KEY`. Without it, a private project's checks still run and exit normally, and nothing is shared through the hosted service. The [CI recipes](https://stoop.build/docs/ci.html) have the setup and upload limits. You can also [run your own pass service](https://stoop.build/docs/ci.html#shared-passes).
 
-Your runners encrypt saved outputs, replay logs and job receipts before upload. Stoop's service receives metadata but can't read those objects without your project's CI key. On GitHub, the planner looks up each command by key and job environment, then verifies its recorded inputs and checks for a contest. It does not query GitHub run history. Push and merge-group runs can establish environment witnesses; pull-request runners can reuse passes but do not establish witnesses.
+Your runners encrypt saved outputs, replay logs and job receipts before upload. With your own key, Stoop's service receives metadata but can't read those objects. On GitHub, the planner looks up each command by key and job environment, then verifies its recorded inputs and checks for a contest. It does not query GitHub run history. Push and merge-group runs can establish environment witnesses; pull-request runners can reuse passes but do not establish witnesses.
 
 With the artifact relay, a merge queue can use the pass a pull request just earned. In a private repository the Action shares a successful command through a GitHub artifact as soon as it records the proof. There is no minimum run time. The same command on another branch can skip if its inputs still match, even in a different job or workflow. A changed source file, relevant environment variable or probe still runs the command.
 

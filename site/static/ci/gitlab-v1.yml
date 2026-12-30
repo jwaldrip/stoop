@@ -6,7 +6,8 @@
 #     image: rust:1
 #     script: [stoop run -- cargo test]
 #
-# Add STOOP_SECRET_KEY as a masked CI/CD variable to share passes.
+# A public project needs no secret: Stoop holds its key.
+# A private project adds STOOP_SECRET_KEY as a masked CI/CD variable.
 # A job with its own before_script must keep these lines:
 #   before_script: [!reference [.stoop, before_script], ./setup.sh]
 #
