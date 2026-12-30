@@ -66,13 +66,103 @@ pub struct GitTree {
     fetched: usize,
     conversions: Option<BTreeMap<Vec<u8>, String>>,
     attr_error: Option<String>,
+    /// The paths a sparse checkout writes, when one is being compared against.
+    checkout: Option<Checkout>,
+    /// The leg being compared binds a lockfile in its environment.
+    installs_bound: bool,
     #[cfg(test)]
     test_home: Option<PathBuf>,
 }
+
+/// The files and parent directories a sparse checkout writes.
+pub type Checkout = std::sync::Arc<std::collections::HashSet<Vec<u8>>>;
+
 impl GitTree {
     /// The checkout this tree was read from.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Compare against what `checkout` writes, or the whole tree for `None`.
+    pub fn set_checkout(&mut self, checkout: Option<Checkout>) {
+        self.checkout = checkout;
+    }
+
+    pub fn checkout(&self) -> Option<&Checkout> {
+        self.checkout.as_ref()
+    }
+
+    pub fn set_installs_bound(&mut self, bound: bool) {
+        self.installs_bound = bound;
+    }
+
+    pub fn installs_bound(&self) -> bool {
+        self.installs_bound
+    }
+
+    /// Whether the tree holds `path` and the current sparse checkout leaves it out.
+    pub fn hidden(&self, path: &str) -> bool {
+        self.checkout.as_ref().is_some_and(|present| {
+            self.entries.contains_key(path.as_bytes()) && !present.contains(path.as_bytes())
+        })
+    }
+
+    /// What a sparse checkout with non-cone `patterns` writes, as git itself
+    /// matches them.
+    pub fn sparse_checkout(&self, patterns: &str) -> Result<Checkout, GitError> {
+        let mut rules = std::env::temp_dir();
+        rules.push(format!(
+            "stoop-sparse-{}-{}",
+            std::process::id(),
+            blake3::hash(patterns.as_bytes()).to_hex()
+        ));
+        // Never follow or reuse what is already at this name in a shared directory.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&rules)
+            .and_then(|mut file| file.write_all(patterns.as_bytes()))
+            .map_err(|e| GitError(e.to_string()))?;
+        let mut paths = Vec::new();
+        for (path, _) in self
+            .entries
+            .iter()
+            .filter(|(_, entry)| !matches!(entry, Entry::Tree))
+        {
+            paths.extend_from_slice(path);
+            paths.push(0);
+        }
+        let matched = (|| {
+            let mut child = git(&self.root)
+                .current_dir(&self.root)
+                .args(["sparse-checkout", "check-rules", "-z", "--no-cone"])
+                .arg("--rules-file")
+                .arg(&rules)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()?;
+            let mut input = child.stdin.take().expect("piped stdin");
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(move || input.write_all(&paths));
+                let output = child.wait_with_output()?;
+                writer.join().expect("writer thread")?;
+                Ok::<_, std::io::Error>(output)
+            })
+        })();
+        let _ = std::fs::remove_file(&rules);
+        let output = matched.map_err(|e| GitError(e.to_string()))?;
+        if !output.status.success() {
+            return Err(GitError("git cannot match sparse-checkout rules".into()));
+        }
+        let mut present = std::collections::HashSet::new();
+        for path in output.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+            for (at, _) in path.iter().enumerate().filter(|(_, b)| **b == b'/') {
+                present.insert(path[..at].to_vec());
+            }
+            present.insert(path.to_vec());
+        }
+        Ok(std::sync::Arc::new(present))
     }
 
     pub fn load(root: &Path, rev: &str) -> Result<Self, GitError> {
@@ -153,6 +243,8 @@ impl GitTree {
             fetched: 0,
             conversions: None,
             attr_error: None,
+            checkout: None,
+            installs_bound: false,
             #[cfg(test)]
             test_home: None,
         })
@@ -696,6 +788,74 @@ mod partial_tests {
         }
         command.output().unwrap()
     }
+    #[cfg(unix)]
+    #[test]
+    fn a_sparse_view_answers_as_a_sparse_checkout_does() {
+        let base = std::env::temp_dir().join(format!(
+            "stoop-sparse-view-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let source = base.join("source");
+        let leg = base.join("leg");
+        for file in [
+            "docs/out.md",
+            "docs/sub/out.md",
+            "docs/keep/in.md",
+            "src/in",
+        ] {
+            let path = source.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, file).unwrap();
+        }
+        ok(&source, &["init", "-q"]);
+        ok(&source, &["add", "."]);
+        ok(&source, &["commit", "-qm", "fixture"]);
+        ok(&base, &["clone", "-q", "source", "leg"]);
+        let patterns = ["/*", "!/docs/", "/docs/keep/"];
+        let mut set = vec!["sparse-checkout", "set", "--no-cone"];
+        set.extend(patterns);
+        ok(&leg, &set);
+        assert!(!leg.join("docs/out.md").exists() && leg.join("docs/keep/in.md").exists());
+
+        let mut tree = GitTree::load(&source, "HEAD").unwrap();
+        let checkout = tree.sparse_checkout(&patterns.join("\n")).unwrap();
+        tree.set_checkout(Some(checkout));
+        let ignore = crate::ignore::Ignore::from_text(None, &[], &[]);
+        let names = std::sync::OnceLock::new();
+        for (path, listed) in [
+            (".", true),
+            ("docs", true),
+            ("docs/sub", true),
+            ("docs/out.md", false),
+            ("docs/sub", false),
+        ] {
+            let on_disk = crate::input::current_id(
+                &leg,
+                &crate::input::Input {
+                    path: path.into(),
+                    id: if listed { "dl:" } else { "a" }.into(),
+                    oid: None,
+                    oid_basis: None,
+                },
+                &ignore,
+                &names,
+            );
+            let entry = crate::pass::PathEntry {
+                path: path.into(),
+                listed,
+                presence: false,
+            };
+            assert_eq!(
+                crate::plan::eval::sparse_entry_id(&mut tree, &ignore, &entry),
+                on_disk,
+                "{path} {listed}"
+            );
+        }
+        assert!(!tree.hidden("docs") && !tree.hidden("docs/keep/in.md"));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     fn ok(dir: &Path, args: &[&str]) -> String {
         let out = git(dir, args);
         assert!(
