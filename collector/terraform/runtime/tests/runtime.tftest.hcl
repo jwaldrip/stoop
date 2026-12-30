@@ -176,7 +176,7 @@ run "passes_off_by_default_when_provisioned" {
       "PASSES_JOB_AUDIENCE", "PASSES_PROVIDERS", "PASSES_KEY_RELEASE", "PASSES_KEY_RELEASE_PROVIDERS",
       "PASSES_ADMISSION", "PASSES_OPEN_DAILY_BYTES",
     ])
-    error_message = "Default settings must add the proof providers and nothing that admits unlisted projects."
+    error_message = "Default settings must add the proof providers and open admission under its daily ceiling."
   }
 }
 
