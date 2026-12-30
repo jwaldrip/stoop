@@ -662,6 +662,26 @@ impl Planner {
         })
     }
 
+    /// The variables a pass is compared against: what this runner sets, and what
+    /// the policy says runners set, which is all a recording machine knows.
+    pub(super) fn set_in_ci(&self, found: BTreeSet<String>) -> BTreeSet<String> {
+        let listed = &self.offers.policy.runner_variables;
+        let unlisted: Vec<&str> = found
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !runner::accounted_for(name) && !listed.contains(*name))
+            .collect();
+        if !unlisted.is_empty() {
+            eprintln!(
+                "stoop: add these to runner_variables in {}, or `stoop pass record` may claim \
+                 a skip this plan refuses: {}",
+                signed::POLICY_PATH,
+                run::safe(&unlisted.join(" "))
+            );
+        }
+        found.into_iter().chain(listed.iter().cloned()).collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prove(
         &self,

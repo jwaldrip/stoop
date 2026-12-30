@@ -26,11 +26,13 @@ use std::{
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
-    process::Command,
-    time::Duration,
+    process::{Child, Command, ExitStatus},
+    time::{Duration, Instant},
 };
 
-const HELP: &str = "stoop pass keygen\nstoop pass record JOB/LEG... [--all] [--publish]\nstoop pass status\n\n`record` runs the leg's commands in a clean clone of HEAD and prints whether CI would skip them.\nThe default branch's .stoop-passes.toml names the trusted keys and the platform independent legs.";
+const HELP: &str = "stoop pass keygen\nstoop pass record JOB/LEG... [--all] [--publish] [--limit 5m]\nstoop pass status\n\n`record` runs the leg's commands in a clean clone of HEAD and prints whether CI would skip them.\n`--limit` stops a leg that runs longer, and publishes nothing for it.\nThe default branch's .stoop-passes.toml names the trusted keys and the platform independent legs.";
+/// How long a command has to stop after SIGTERM, which `stoop sh` passes on.
+const STOP_GRACE: Duration = Duration::from_secs(10);
 const REMOTE_BUDGET: Duration = Duration::from_secs(120);
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -402,6 +404,33 @@ struct Recording<'a> {
     versions: &'a BTreeMap<String, String>,
     /// How long the leg's earlier commands took.
     earlier_ns: u64,
+    /// When the leg is out of time.
+    deadline: Option<Instant>,
+}
+
+/// Wait for `child`, stopping it at `deadline`; `None` when it was stopped.
+fn wait_until(child: &mut Child, deadline: Option<Instant>) -> std::io::Result<Option<ExitStatus>> {
+    let Some(deadline) = deadline else {
+        return child.wait().map(Some);
+    };
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: the child is not reaped yet, so its id is still its own.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        let stopped = Instant::now() + STOP_GRACE;
+        while Instant::now() < stopped && child.try_wait()?.is_none() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let _ = child.kill();
+    child.wait()?;
+    Ok(None)
 }
 
 impl Recording<'_> {
@@ -461,8 +490,11 @@ impl Recording<'_> {
             command.env("STOOP_PORTABLE", self.allowed(dir)?);
         }
         let passed = command
-            .status()
+            .spawn()
+            .and_then(|mut child| wait_until(&mut child, self.deadline))
             .map_err(|e| format!("cannot run stoop sh: {e}"))?
+            // Stopped is not failed: publishing it would cancel a good pass.
+            .ok_or("it ran past the time limit; nothing published")?
             .success();
         let proof = Store::new(dir.join("store"))
             .load(&leg.commands[self.index])
@@ -523,7 +555,9 @@ impl Recording<'_> {
         if earlier.len() != self.index {
             return Err("an earlier command of the leg has no accepted pass".into());
         }
-        let set_in_ci = BTreeSet::from(["CI".to_owned()]);
+        let listed = &self.session.policy.runner_variables;
+        let mut set_in_ci = listed.clone();
+        set_in_ci.insert("CI".to_owned());
         let salt = run::env_salt();
         let mut tree = GitTree::load(&self.clone.repo, "HEAD").map_err(|e| e.0)?;
         let proof = Admission {
@@ -637,6 +671,10 @@ impl Recording<'_> {
             Err("the command failed".into())
         };
         match &verdict {
+            Ok(_) if policy.runner_variables.is_empty() => eprintln!(
+                "stoop: {name}: accepted here, but CI may refuse it: the policy lists no \
+                 runner_variables"
+            ),
             Ok(_) => eprintln!("stoop: {name}: CI would skip this command"),
             Err(reason) => eprintln!("stoop: {name}: CI would run it: {}", run::safe(reason)),
         }
@@ -652,7 +690,12 @@ impl Recording<'_> {
     }
 }
 
-fn record(wanted: &BTreeSet<String>, all: bool, publish: bool) -> Result<bool, String> {
+fn record(
+    wanted: &BTreeSet<String>,
+    all: bool,
+    publish: bool,
+    limit: Option<Duration>,
+) -> Result<bool, String> {
     let session = Session::open()?;
     let patterns = session.patterns()?;
     let original = std::env::current_dir().map_err(|e| e.to_string())?;
@@ -668,12 +711,17 @@ fn record(wanted: &BTreeSet<String>, all: bool, publish: bool) -> Result<bool, S
                         && signed::leg_matches(&patterns, &name)
             })
             .collect();
-        if let Some(missing) = wanted
+        // One leg the workflow cannot plan must not stop the others.
+        let missing = wanted
             .iter()
-            .find(|name| !legs.iter().any(|(job, leg)| leg_ref(job, leg) == **name))
-        {
-            return Err(format!("the workflow has no plannable leg {missing}"));
-        }
+            .filter(|name| !legs.iter().any(|(job, leg)| leg_ref(job, leg) == **name))
+            .inspect(|name| {
+                eprintln!(
+                    "stoop: the workflow has no plannable leg {}",
+                    run::safe(name)
+                )
+            })
+            .count();
         if legs.is_empty() {
             return Err("no leg to record".into());
         }
@@ -700,6 +748,7 @@ fn record(wanted: &BTreeSet<String>, all: bool, publish: bool) -> Result<bool, S
                 Some(&clone.scope),
                 &clone.setup,
             )?;
+            let deadline = limit.and_then(|limit| Instant::now().checked_add(limit));
             let mut earlier_ns = 0;
             let mut earlier = Vec::new();
             for index in 0..leg.commands.len() {
@@ -715,6 +764,7 @@ fn record(wanted: &BTreeSet<String>, all: bool, publish: bool) -> Result<bool, S
                         .ok_or("no job environment")?,
                     versions: &versions,
                     earlier_ns,
+                    deadline,
                 };
                 // A fresh folder no earlier command could write or plant links in.
                 let dir = crate::sys::CheckScratch::new()?;
@@ -730,7 +780,7 @@ fn record(wanted: &BTreeSet<String>, all: bool, publish: bool) -> Result<bool, S
             }
         }
         eprintln!("stoop: CI would skip {skipped} of {commands} recorded commands");
-        Ok(skipped == commands)
+        Ok(skipped == commands && missing == 0)
     })();
     // The clone is removed from outside it.
     let _ = std::env::set_current_dir(original);
@@ -757,6 +807,29 @@ fn status() -> Result<bool, String> {
     Ok(true)
 }
 
+type RecordArgs = (BTreeSet<String>, bool, bool, Option<Duration>);
+
+/// The legs, `--all`, `--publish` and `--limit` of `stoop pass record`.
+fn record_args(args: &[&str]) -> Option<RecordArgs> {
+    let (mut legs, mut all, mut publish, mut limit) = (BTreeSet::new(), false, false, None);
+    let mut args = args.iter();
+    while let Some(&arg) = args.next() {
+        match arg {
+            "--all" => all = true,
+            "--publish" => publish = true,
+            "--limit" => {
+                let seconds = run::parse_age(args.next()?).ok().filter(|&s| s > 0)?;
+                limit = Some(Duration::from_secs(seconds));
+            }
+            _ if arg.starts_with("--") => return None,
+            _ => {
+                legs.insert(arg.to_owned());
+            }
+        }
+    }
+    (all || !legs.is_empty()).then_some((legs, all, publish, limit))
+}
+
 pub(crate) fn cmd(args: &[OsString]) -> i32 {
     let Some(args) = args
         .iter()
@@ -777,21 +850,11 @@ pub(crate) fn cmd(args: &[OsString]) -> i32 {
             .map(|()| true),
         Some((&"status", [])) => status(),
         Some((&"record", rest)) => {
-            let all = rest.contains(&"--all");
-            let publish = rest.contains(&"--publish");
-            let legs: BTreeSet<String> = rest
-                .iter()
-                .filter(|arg| !arg.starts_with("--"))
-                .map(|arg| (*arg).to_owned())
-                .collect();
-            let unknown = rest
-                .iter()
-                .any(|arg| arg.starts_with("--") && !matches!(*arg, "--all" | "--publish"));
-            if unknown || (legs.is_empty() && !all) {
+            let Some((legs, all, publish, limit)) = record_args(rest) else {
                 eprintln!("{HELP}");
                 return 2;
-            }
-            record(&legs, all, publish)
+            };
+            record(&legs, all, publish, limit)
         }
         _ => {
             eprintln!("{HELP}");
