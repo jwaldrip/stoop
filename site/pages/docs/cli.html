@@ -308,6 +308,7 @@ stoop report ci --input ci.json --output run.html</code></pre>
     <tr><td><code>STOOP_FULL=1</code></td><td>Never skip; still record.</td></tr>
     <tr><td><code>STOOP_SECRET_KEY</code></td><td>Your own key for <a href="ci.html#managed-passes">hosted passes</a>, from <code>stoop ci key</code>. A private project needs one to share. Stoop takes it out of the environment before it runs a command. Never put it in logs or command arguments.</td></tr>
     <tr><td><code>STOOP_PASS_URL</code></td><td>Origin of a <a href="ci.html#shared-passes">customer-run pass service</a>. When set, Stoop uses it instead of the hosted service.</td></tr>
+    <tr><td><code>STOOP_HISTORY</code></td><td>In GitLab CI, CircleCI and Buildkite, job history is <a href="privacy.html#hosted-history">on by default and private</a> for jobs that use hosted passes. <code>off</code> stops it. On GitLab CI, <code>public</code> publishes a public project's history publicly.</td></tr>
     <tr><td><code>STOOP_PASS_MODE</code></td><td><code>off</code> turns sharing off. <code>on</code> uses the relay socket named by <code>STOOP_PASS</code>. Leave it unset to let Stoop start the relay.</td></tr>
     <tr><td><code>STOOP_PASS_SEALED=1</code></td><td>Managed-job marker selecting encrypted sharing, even if a job must run locally.</td></tr>
     <tr><td><code>STOOP_PASS</code></td><td>Path to the relay socket, <code>stoop/relay.sock</code> under the job's temporary directory.</td></tr>

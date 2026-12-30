@@ -258,7 +258,7 @@
           retention-days: '7'</code></pre>
 <p>Open the job summary or download <code>stoop-ci-report-ATTEMPT</code> under Artifacts. Open the HTML file locally, or use the <a href="cli.html#ci-report">JSON evidence</a> to render it again. The reporting job itself can still be running. The report marks pending work and gaps in the logs. GitHub controls who can download artifacts.</p>
 <h3 id="hosted-history">Publish a run history (opt-in)</h3>
-<p>Hosted history is off by default, including for public repositories. If your GitHub account or organization is enrolled, <a href="https://github.com/apps/stoop-reports/installations/new">install Stoop Reports</a> for the repositories you want to publish. The App needs read access to metadata and Actions. Installing it alone publishes nothing.</p>
+<p>On GitHub Actions, hosted history is off by default, including for public repositories. In GitLab CI, CircleCI and Buildkite it is <a href="privacy.html#hosted-history">on by default and private</a> for jobs that use hosted passes. If your GitHub account or organization is enrolled, <a href="https://github.com/apps/stoop-reports/installations/new">install Stoop Reports</a> for the repositories you want to publish. The App needs read access to metadata and Actions. Installing it alone publishes nothing.</p>
 <ol class="steps">
   <li>In the enrolled repository's default branch, add the <code>ci-report</code> action to <code>.github/workflows/stoop-report.yml</code>. Run it on <code>workflow_run</code> completion, as in the <a href="#report-action">reporter workflow</a>.</li>
   <li>Grant <code>actions: read</code>, <code>contents: read</code> and <code>id-token: write</code>. Never check out or run code from the source workflow.</li>

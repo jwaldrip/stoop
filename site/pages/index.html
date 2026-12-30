@@ -196,7 +196,7 @@ proof 1 (0s ago):
 
     <div class="facts">
       <h3>How reporting works.</h3>
-      <div class="fact"><h4>Reporting controls</h4><p>Set <code>STOOP_REPORT=off</code> on the job and its reporter to stop job metrics. Set <code>publish: 'off'</code> on the CI report action to stop publishing hosted history. Developer machines don't report by default.</p></div>
+      <div class="fact"><h4>Reporting controls</h4><p>Set <code>STOOP_REPORT=off</code> on the job and its reporter to stop job metrics. Set <code>publish: 'off'</code> on the CI report action to stop publishing hosted history. In GitLab CI, CircleCI and Buildkite, set <code>STOOP_HISTORY=off</code>. Developer machines don't report by default.</p></div>
       <div class="fact"><h4>Who can report</h4><p>The collector accepts a GitHub Actions OIDC token unless it denies the repository or owner. GitHub verifies the sender, not the measurements. You can check each job's counts in its GitHub log and summary.</p></div>
       <div class="fact"><h4>What Stoop keeps</h4><p>Stoop keeps hashes of repository and job IDs until they expire. It hashes the source job's check-run ID the same way when another workflow sends the report. It discards the token and its claims.</p></div>
       <div class="fact"><h4>Available today</h4><p>Actions jobs can submit counts and claim badges. Anyone can read the totals or a linked badge. While this page is visible it checks for updates every 15 seconds. Reports shares a reading for up to 30 seconds. Developer reports and deletion are off. <a href="docs/privacy.html">Metrics privacy</a></p></div>

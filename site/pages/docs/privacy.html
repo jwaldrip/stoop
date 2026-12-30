@@ -6,7 +6,7 @@
     <tr><td><a href="../#totals">CI totals</a></td><td>Anyone</td><td>Combined job metrics and time saved before launch from public and private reports. The totals list no repositories.</td></tr>
     <tr><td><a href="#badge-access">README badge</a></td><td>Anyone with the image link</td><td>One repository's net time saved over the last 30 UTC days.</td></tr>
     <tr><td><a href="ci.html#ci-report-action">Run artifact</a></td><td>Readers GitHub allows to download the artifact</td><td>An HTML report and JSON evidence, including repository and job names, links and timings.</td></tr>
-    <tr><td><a href="#hosted-history">Hosted history</a></td><td>Public for published public reports. Private reports require current GitHub Actions access.</td><td>Published runs, their totals and any command details the repository chose to share.</td></tr>
+    <tr><td><a href="#hosted-history">Hosted history</a></td><td>Public for published public reports. Private GitHub reports require current GitHub Actions access.</td><td>Published runs, their totals and any command details the repository chose to share.</td></tr>
   </tbody>
 </table>
 <p>The collector at <code>https://metrics.stoop.build</code> accepts authenticated GitHub Actions reports unless it denies the repository or its owner. Developer reports and deletion are off.</p>
@@ -75,7 +75,8 @@
 <p>The image link grants no access to history. Old <code>/r/</code> links show the same instructions to everyone. The old JSON address returns HTTP 410. Anyone who saved a copy earlier may still have it.</p>
 
 <h2 id="hosted-history">Optional repository history</h2>
-<p>The <a href="ci.html#ci-report-action">CI report Action</a> keeps the HTML and JSON artifacts on GitHub. Hosted history defaults to <code>publish: 'off'</code>. An App installation alone publishes nothing.</p>
+<p>The <a href="ci.html#ci-report-action">CI report Action</a> keeps the HTML and JSON artifacts on GitHub. On GitHub Actions, hosted history defaults to <code>publish: 'off'</code>. An App installation alone publishes nothing.</p>
+<p>In GitLab CI, CircleCI and Buildkite, history is on by default and private for a job that uses <a href="#passes">hosted passes</a>. On GitLab CI, set <code>STOOP_HISTORY=public</code> to publish a public project's history publicly.</p>
 <p>If no hosted history is visible, the setup page asks GitHub for recent public Actions runs using the repository name in the address. Your browser makes that request without cookies or a token. These runs show GitHub activity, not Stoop savings.</p>
 <dl class="facts">
   <dt>Public</dt>
@@ -99,9 +100,10 @@
 <h2 id="passes">Shared passes</h2>
 <p><strong>Who can read a hosted pass depends on who holds its key.</strong> For a public project without a <code>STOOP_SECRET_KEY</code>, Stoop holds the key, so Stoop can read that project's logs and saved outputs, as well as its proofs, path lists and job receipts. For a private project, only your <code>STOOP_SECRET_KEY</code> decrypts them: Stoop never receives that key, and without it none of them are sent to the hosted service. A public project that sets its own key is protected the same way. If a public project becomes private, passes already stored under Stoop's key stay readable by Stoop until they are deleted.</p>
 <p>With <a href="ci.html#managed-passes">hosted passes</a>, now in public beta, runners encrypt proofs, path lists, saved outputs, replay logs and job receipts before sending them to Stoop. The service verifies the CI provider's signed job token, including for a job that shares nothing, and receives project identity, the project's source repository, timing, hashes and pass index information. Treat every job with a project's key or access to its relay as trusted.</p>
+<p>In GitLab CI, CircleCI and Buildkite, a job that uses hosted passes also sends its job totals to Reports, visible only to people who can read the project. Set <code>STOOP_HISTORY=off</code> to stop.</p>
 <p>For GitHub Actions, the service keeps job receipts for seven days. GitHub identifies the repository, run, attempt, check and commit. The encrypted record holds job and matrix identifiers, ordered command outcomes and references to earlier jobs. It contains no scripts, paths or log text. Stopping metrics or hosted reports does not disable managed sharing.</p>
 <p>The relay reports which shared pass a skip used. The service keeps references to encrypted files so it can retain files another pass still needs. Passes <a href="ci.html#service-limits">expire when idle</a>. Firestore and Cloud Storage remove expired data asynchronously.</p>
-<p>Local job files remain plaintext and processes running as the job user can use the relay socket. On GitHub, keep the key on the Action's step, not in logs or job-wide environment. With hosted passes the Action does not use Actions caches or peer artifacts, and does not fall back to plaintext sharing. Metrics and opted-in history remain separate.</p>
+<p>Local job files remain plaintext and processes running as the job user can use the relay socket. On GitHub, keep the key on the Action's step, not in logs or job-wide environment. With hosted passes the Action does not use Actions caches or peer artifacts, and does not fall back to plaintext sharing. Metrics and hosted history remain separate.</p>
 <p>A <a href="ci.html#shared-passes">customer-run pass service</a> is also available. Its storage holds proofs, path lists, output files and logs under the operator's control; the plaintext relay refuses Stoop-operated origins. Actions cache and artifact relay payloads have their own <a href="ci.html#artifact-privacy">plaintext access rules</a>.</p>
 <h2 id="provider">Hosting and request metadata</h2>
 <p>Firebase Hosting, Cloud Run and Google infrastructure receive ordinary request metadata. Cloud Run can sample request traces. The project excludes Cloud Run request logs from one sink. Other sinks, traces and hosting logs may still contain request metadata, even if a log sample is empty.</p>
