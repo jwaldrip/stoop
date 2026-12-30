@@ -1000,6 +1000,13 @@ func (h *Handler) manageTokens(w http.ResponseWriter, r *http.Request) {
 			hostFailure(w, errArchived)
 			return
 		}
+		// An exchange asks GitHub about a private repository as the App. The
+		// other hosts answer only for public ones, so a token for any other
+		// could never be used.
+		if repo.Visibility != "public" && i.hosts[l.Host].provider() != ciauth.GitHub {
+			refuseReport(w, http.StatusForbidden, "private")
+			return
+		}
 		value, err := randomValue(32)
 		if err != nil {
 			fail(w, http.StatusServiceUnavailable)

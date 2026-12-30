@@ -636,12 +636,17 @@ fn attach(may_start: bool, quiet: bool) -> Option<Attached> {
 
 /// The socket of the relay stoop starts for one target. Each service has its own, apart from
 /// the `relay.sock` of an explicit `relay start`, so a step never publishes through a relay
-/// another step pointed somewhere else.
+/// another step pointed somewhere else. So does each Stoop token or login, since its relay
+/// shares as that project.
 pub(crate) fn automatic_socket(url: Option<&str>) -> String {
-    url.map_or_else(
-        || "hosted.sock".into(),
-        |url| format!("url-{}.sock", &blake3::hash(url.as_bytes()).to_hex()[..12]),
-    )
+    let short = |value: &str| blake3::hash(value.as_bytes()).to_hex()[..12].to_owned();
+    if let Some(url) = url {
+        return format!("url-{}.sock", short(url));
+    }
+    match crate::login::credential() {
+        Some(Ok(credential)) => format!("hosted-{}.sock", short(&credential.token)),
+        _ => "hosted.sock".into(),
+    }
 }
 
 /// Start the job's relay, once across the steps that ask for it together. A service that
@@ -655,7 +660,7 @@ fn start_relay(directory: &Path, url: Option<&str>) -> Result<(), String> {
     // A step with a key may be admitted where one without it was refused.
     let refused = directory.join(format!(
         "refused-{}-{}",
-        &blake3::hash(url.unwrap_or_default().as_bytes()).to_hex()[..16],
+        &blake3::hash(automatic_socket(url).as_bytes()).to_hex()[..16],
         u8::from(has_key())
     ));
     // A signed-in directory outlives any one job, so a refusal there expires.

@@ -121,7 +121,8 @@ fn repository() -> Option<String> {
     let remote = String::from_utf8(output.stdout).ok()?;
     let path = crate::hosted::repository_path(remote.trim());
     let (host, name) = path.split_once('/')?;
-    (host.contains('.') && !name.is_empty()).then_some(path)
+    // A query or fragment in the origin can carry a credential.
+    (host.contains('.') && !name.is_empty() && !path.contains(['?', '#'])).then_some(path)
 }
 
 /// What the user's login file holds.
@@ -179,6 +180,24 @@ fn write_logins(logins: &Logins) -> Result<(), String> {
     std::fs::rename(&partial, &path).map_err(failed)
 }
 
+/// Change the login file while no other stoop does, so that concurrent logins
+/// and logouts keep each other's tokens.
+fn update_logins<T>(change: impl FnOnce(&mut Logins) -> T) -> Result<T, String> {
+    let path = login_file().ok_or("set HOME to keep a login")?;
+    let parent = path.parent().ok_or("invalid login path")?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    let _lock = crate::hosted::lock_file(parent, "login.lock", libc::LOCK_EX)
+        .ok_or("cannot lock the login file")?;
+    let mut logins = read_logins()?;
+    let out = change(&mut logins);
+    write_logins(&logins)?;
+    Ok(out)
+}
+
 /// What a refusal from the sign-in service means to the person reading it.
 fn refused(status: u16, refusal: &str) -> &'static str {
     match (status, refusal) {
@@ -192,6 +211,7 @@ fn refused(status: u16, refusal: &str) -> &'static str {
         (_, "limit") => "this project has as many tokens as it may",
         (_, "archived") => "this repository is archived",
         (_, "moved") => "this repository was renamed or transferred; create a new token",
+        (_, "private") => "project tokens work only for public repositories on this code host",
         (410, _) => "the sign-in request expired; run `stoop login` again",
         (404, _) => "the sign-in service does not serve this",
         (429, _) => "the sign-in service is busy; try again shortly",
@@ -301,7 +321,8 @@ fn chosen_host(args: &[OsString]) -> Result<String, String> {
 }
 
 fn sign_in(host: &str) -> Result<(), String> {
-    let mut logins = read_logins()?;
+    // A login file that cannot be read stops this before anyone approves it.
+    read_logins()?;
     let repository = repository().ok_or("run this in a repository with an origin remote")?;
     if repository.split('/').next() != Some(host) {
         return Err("the selected host does not match this repository".into());
@@ -350,13 +371,14 @@ fn sign_in(host: &str) -> Result<(), String> {
             .and_then(Value::as_str)
             .filter(|token| valid_token(token) && token.starts_with(LOGIN_TOKEN))
         {
-            if let Some(previous) = logins.hosts.insert(repository.clone(), token.to_owned()) {
-                logins.revoke.push(previous);
-            }
-            write_logins(&logins)?;
+            update_logins(|logins| {
+                if let Some(previous) = logins.hosts.insert(repository.clone(), token.to_owned()) {
+                    logins.revoke.push(previous);
+                }
+            })?;
             eprintln!("Signed in to {host}.");
             // What this replaces is dropped at the service; a failure is retried.
-            if !revoke(&mut logins)? {
+            if !revoke()? {
                 eprintln!("stoop login: the earlier sign-in is not yet revoked; `stoop logout` retries it");
             }
             return Ok(());
@@ -367,31 +389,33 @@ fn sign_in(host: &str) -> Result<(), String> {
 
 /// Ask the service to drop every signed-out token, keeping those it did not
 /// confirm. Reports whether all are gone.
-fn revoke(logins: &mut Logins) -> Result<bool, String> {
-    if logins.revoke.is_empty() {
+fn revoke() -> Result<bool, String> {
+    let mut dropped = read_logins()?.revoke;
+    if dropped.is_empty() {
         return Ok(true);
     }
-    logins
-        .revoke
-        .retain(|token| post("/v1/logout", token, &json!({})).is_err());
-    write_logins(logins)?;
-    Ok(logins.revoke.is_empty())
+    dropped.retain(|token| post("/v1/logout", token, &json!({})).is_ok());
+    update_logins(|logins| {
+        logins.revoke.retain(|token| !dropped.contains(token));
+        logins.revoke.is_empty()
+    })
 }
 
 fn sign_out(host: &str) -> Result<(), String> {
-    let mut logins = read_logins()?;
+    let logins = read_logins()?;
     let repository = repository().ok_or("run this in a repository with an origin remote")?;
     if repository.split('/').next() != Some(host) {
         return Err("the selected host does not match this repository".into());
     }
-    let held = logins.hosts.remove(&repository);
-    if held.is_none() && logins.revoke.is_empty() {
+    if !logins.hosts.contains_key(&repository) && logins.revoke.is_empty() {
         eprintln!("Not signed in to {host}.");
         return Ok(());
     }
-    logins.revoke.extend(held);
-    write_logins(&logins)?;
-    if !revoke(&mut logins)? {
+    update_logins(|logins| {
+        let held = logins.hosts.remove(&repository);
+        logins.revoke.extend(held);
+    })?;
+    if !revoke()? {
         return Err(
             "signed out here, but the service did not confirm; run `stoop logout` again".into(),
         );

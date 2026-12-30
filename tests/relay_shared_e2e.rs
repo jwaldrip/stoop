@@ -2017,6 +2017,33 @@ fn a_job_with_only_a_project_token_and_key_shares_a_pass_until_it_is_revoked() {
 }
 
 #[test]
+fn a_second_token_in_one_job_never_shares_through_the_firsts_relay() {
+    let service = FakeService::with_sealing(true);
+    let jobs = GitLabJobs::new(&service);
+    let temp = jobs.root.join("job");
+    fs::create_dir(&temp).unwrap();
+    for token in ["stoop_pt1_first", "stoop_pt1_second"] {
+        let mut command = jobs.elsewhere("a");
+        command
+            .env("BUILD_TAG", "jenkins-app-7")
+            .env("STOOP_JOB_TEMP", &temp)
+            // The first relay is still up when the second command asks.
+            .env("STOOP_TEST_RELAY_IDLE_MS", "5000")
+            .env("STOOP_TOKEN", token)
+            .env("STOOP_FULL", "1");
+        let output = run_elsewhere(&mut command);
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    }
+    let exchanges = service.identity.lock().unwrap();
+    for token in ["stoop_pt1_first", "stoop_pt1_second"] {
+        assert!(
+            exchanges.iter().any(|(_, bearer, _)| bearer == token),
+            "{token} never signed in"
+        );
+    }
+}
+
+#[test]
 fn a_logged_in_machine_shares_its_repositorys_passes_and_ci_tokens_are_managed_there() {
     let service = FakeService::with_sealing(true);
     let jobs = GitLabJobs::new(&service);

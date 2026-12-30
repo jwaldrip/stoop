@@ -450,7 +450,12 @@ func (h bitbucketCodeHost) repository(ctx context.Context, access, _, path strin
 }
 
 // project asks by the repository's IDs, which a rename or a replacement cannot
-// take over. Bitbucket Cloud has no archived state.
+// take over. Bitbucket Cloud has no archived state. A private repository and a
+// deleted one look the same to anyone, so neither is answered for.
 func (bitbucketCodeHost) project(ctx context.Context, check publicrepo.Check, stored projectToken) (bool, error) {
-	return check(ctx, stored.Source, "")
+	public, err := check(ctx, stored.Source, "")
+	if err == nil && !public {
+		err = errDenied
+	}
+	return public, err
 }

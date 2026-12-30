@@ -42,7 +42,7 @@ type Providers struct {
 
 // Enabled reports whether any provider is on.
 func (p Providers) Enabled() bool {
-	return len(p.GitLab) != 0 || p.CircleCI || p.Buildkite || p.Bitbucket
+	return len(p.GitLab) != 0 || p.CircleCI || p.Buildkite || p.Bitbucket || p.BitbucketClientID != ""
 }
 
 type jobVerifier interface {

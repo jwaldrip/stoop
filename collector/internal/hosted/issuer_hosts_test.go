@@ -67,6 +67,16 @@ func TestGitLabAccessIsReadFromMembership(t *testing.T) {
 	}
 }
 
+// Bitbucket answers the same for a private repository and a deleted one.
+func TestBitbucketProjectTokensNeedAPublicRepository(t *testing.T) {
+	for public, want := range map[bool]error{true: nil, false: errDenied} {
+		check := func(context.Context, string, string) (bool, error) { return public, nil }
+		if _, err := (bitbucketCodeHost{}).project(context.Background(), check, projectToken{}); !errors.Is(err, want) {
+			t.Errorf("public %v: %v", public, err)
+		}
+	}
+}
+
 func TestBitbucketAccessCountsOnlyThisRepository(t *testing.T) {
 	const workspace, repository, other = "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222", "33333333-3333-3333-3333-333333333333"
 	permission, named := "write", repository

@@ -496,6 +496,7 @@ def check_hosted_reports_run(after, change, project, switches, plan):
     if repositories:
         expected["REPORTS_REPOSITORIES"] = repositories
     providers = report_provider_env(plan)
+    require(views or "REPORTS_ISSUER" not in providers, "the reports issuer requires accepted views")
     gitlab = providers.pop("REPORTS_GITLAB", None)
     expected.update(providers)
     secrets = {

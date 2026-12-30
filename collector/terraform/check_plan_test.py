@@ -1044,8 +1044,8 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
         self.assertNotEqual(check("runtime", candidate).returncode, 0)
 
     def test_reports_providers_must_match_their_variables(self):
-        def candidate():
-            result = self.candidate()
+        def candidate(**switches):
+            result = self.candidate(**switches)
             circle = "circleci:%s:%s:github.com~acme~app" % ("1" * 8 + "-1111-4111-8111-" + "1" * 12, "2" * 8 + "-2222-4222-8222-" + "2" * 12)
             values = {"reports_gitlab": {"gitlab.com": "app-id"}, "reports_circleci": True,
                       "reports_projects": ["gitlab:gitlab.com:42", circle]}
@@ -1078,8 +1078,11 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
             {"secret_key_ref": [{"secret": "stoop-reports-bitbucket-secret", "version": "1"}]}]})
         result = check("runtime", signing)
         self.assertEqual(result.returncode, 0, result.stderr)
-        # The issuer takes its signing key's mount.
-        issuing, env = candidate()
+        # The issuer takes its signing key's mount, and signs in through views.
+        dark, env = candidate()
+        dark["variables"]["reports_issuer"] = {"value": True}
+        self.assertIn("requires accepted views", check("runtime", dark).stderr)
+        issuing, env = candidate(views=True, actions=["update"])
         issuing["variables"]["reports_issuer"] = {"value": True}
         env.append({"name": "REPORTS_ISSUER", "value": "true"})
         self.assertIn("names must match", check("runtime", issuing).stderr)
