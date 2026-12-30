@@ -16,7 +16,10 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.28.0</h2>
+<h2 id="shipped">Released in 0.28.1</h2>
+<p><strong><code>--sparse-env</code> works.</strong> The planner now accepts <code>--sparse-env</code> in its own workflow step. In 0.28.0 a workflow passing the flag had every leg run.</p>
+
+<h2 id="release-0-28-0">Released in 0.28.0</h2>
 <p><strong>Signed local passes need no policy file.</strong> Anyone who can push to the repository can record a pass with <code>stoop pass record --publish</code>. Stoop reads the legs, tool versions and install from your workflow, creates the signing key, takes the recipient from your default branch's plan run, and works out whether a macOS result holds on Linux. <code>.stoop-passes.toml</code> is now only for narrowing who counts or adding what stoop cannot see. Passes recorded with an earlier version no longer count.</p>
 <p><strong>Fewer legs kept on a runner.</strong> The planner no longer runs out of its own time on large repositories, can follow a job's sparse checkout with <code>--sparse-env</code>, and accepts several kinds of installed and cached files it used to refuse.</p>
 
