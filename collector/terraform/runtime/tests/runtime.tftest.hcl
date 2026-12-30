@@ -201,6 +201,26 @@ run "passes_hosted_settings" {
   }
 }
 
+run "passes_open_limits_and_key_release" {
+  command = plan
+  variables {
+    project_number                  = "123456"
+    passes_provisioned              = true
+    passes_session_accepted         = true
+    passes_admission                = "open"
+    passes_open_daily_bytes         = 5368709120
+    passes_open_quota_bytes         = 2147483648
+    passes_open_requests_per_second = 5
+    passes_max_instances            = 2
+    passes_key_release              = true
+    passes_key_release_providers    = ["github", "gitlab"]
+  }
+  assert {
+    condition     = module.passes[0].environment["PASSES_OPEN_QUOTA_BYTES"] == "2147483648" && module.passes[0].environment["PASSES_OPEN_REQUESTS_PER_SECOND"] == "5" && module.passes[0].environment["PASSES_KEY_RELEASE"] == "true" && module.passes[0].environment["PASSES_KEY_RELEASE_PROVIDERS"] == "github,gitlab"
+    error_message = "Open limits and key release must reach the pass service."
+  }
+}
+
 run "self_hosted_passes_open_admission" {
   command = plan
   module {
