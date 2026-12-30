@@ -231,6 +231,7 @@ fn wired(w: &Workflow, entries: &[Entry], plan: &str, argv: &[String]) -> bool {
                     .is_some_and(|v| v.bytes().all(|c| c.is_ascii_digit())) => {}
             "--neutral-setup" if iter.next().is_some_and(model::valid_id) => {}
             "--setup-input" if iter.next().is_some_and(valid_setup_input) => {}
+            "--sparse-env" if iter.next().is_some_and(model::valid_id) => {}
             "--runner"
                 if iter.next().is_some_and(|v| {
                     v.split_once('=').is_some_and(|(label, platform)| {
