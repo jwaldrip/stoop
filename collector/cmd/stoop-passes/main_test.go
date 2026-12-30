@@ -7,6 +7,7 @@ import (
 
 	"github.com/jwaldrip/stoop/collector/internal/ciauth"
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
+	"github.com/jwaldrip/stoop/collector/internal/passes"
 )
 
 func TestRepositoryQuotas(t *testing.T) {
@@ -104,5 +105,74 @@ func TestReadConfigLoadsRepositoryAllowances(t *testing.T) {
 	t.Setenv("PASSES_REPOSITORIES", `{"gitlab:gitlab.example:42":null}`)
 	if _, err := readConfig(); err == nil {
 		t.Fatal("accepted an unconfigured provider")
+	}
+
+	// Hosted settings are all off unless set.
+	t.Setenv("PASSES_REPOSITORIES", `{"42":null}`)
+	if cfg, err := readConfig(); err != nil || cfg.open || cfg.openDailyBytes != 0 || cfg.deny != nil || cfg.providers.JobAudience != "" || cfg.release != nil ||
+		cfg.openTenant != (passes.Limits{DailyOperations: 900_000, DailyDownloadBytes: 256 << 20, MaxAgeDays: 7}) ||
+		cfg.openPool != (passes.Limits{DailyOperations: 9_000_000, DailyDownloadBytes: 2 << 30}) {
+		t.Fatalf("hosted defaults: %+v err=%v", cfg, err)
+	}
+	for name, value := range map[string]string{
+		"PASSES_OPEN_DAILY_OPERATIONS": "0", "PASSES_OPEN_DAILY_DOWNLOAD_BYTES": "x",
+		"PASSES_OPEN_TENANT_DAILY_OPERATIONS": "-1", "PASSES_OPEN_TENANT_DAILY_DOWNLOAD_BYTES": "1.5",
+		"PASSES_OPEN_MAX_AGE_DAYS": "8",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, value)
+			if _, err := readConfig(); err == nil {
+				t.Errorf("accepted %s=%q", name, value)
+			}
+		})
+	}
+	for name, values := range map[string][]string{
+		"PASSES_ADMISSION":        {"closed", "open"}, // Open needs a ceiling.
+		"PASSES_OPEN_DAILY_BYTES": {"0", "-1", "1.5", "x"},
+		"PASSES_DENY":             {"0", "42,", "gitlab:42", "circleci:a:b", " 42"},
+		"PASSES_JOB_AUDIENCE":     {"http://passes.example", "https://passes.example/v1", "passes.example"},
+	} {
+		for _, value := range values {
+			t.Setenv(name, value)
+			if _, err := readConfig(); err == nil {
+				t.Errorf("accepted %s=%q", name, value)
+			}
+		}
+		t.Setenv(name, "")
+	}
+	t.Setenv("PASSES_ADMISSION", "open")
+	t.Setenv("PASSES_OPEN_DAILY_BYTES", "1000")
+	// A denied provider may be turned off without editing the list.
+	t.Setenv("PASSES_DENY", "43,gitlab:gitlab.example:42")
+	t.Setenv("PASSES_JOB_AUDIENCE", "https://passes.example")
+	cfg, err = readConfig()
+	if err != nil || !cfg.open || cfg.openDailyBytes != 1000 || !cfg.deny["43"] || !cfg.deny["gitlab:gitlab.example:42"] || cfg.providers.JobAudience != "https://passes.example" {
+		t.Fatalf("hosted settings: %+v err=%v", cfg, err)
+	}
+	t.Setenv("PASSES_OPEN_QUOTA_BYTES", "2048")
+	t.Setenv("PASSES_OPEN_REQUESTS_PER_SECOND", "5")
+	t.Setenv("PASSES_SEALED", "true")
+	t.Setenv("PASSES_KEY_RELEASE", "true")
+	cfg, err = readConfig()
+	if err != nil || cfg.openQuotaBytes != 2048 || cfg.openRequestsPerSecond != 5 || len(cfg.release) != 4 || !cfg.release["buildkite"] {
+		t.Fatalf("limits and release: %+v err=%v", cfg, err)
+	}
+	t.Setenv("PASSES_KEY_RELEASE_PROVIDERS", "github,gitlab")
+	if cfg, err = readConfig(); err != nil || len(cfg.release) != 2 || cfg.release["buildkite"] {
+		t.Fatalf("release providers: %+v err=%v", cfg.release, err)
+	}
+	for name, value := range map[string]string{
+		"PASSES_KEY_RELEASE_PROVIDERS":    "github,bitbucket",
+		"PASSES_SEALED":                   "false",
+		"PASSES_JOB_AUDIENCE":             "",
+		"PASSES_OPEN_QUOTA_BYTES":         "0",
+		"PASSES_OPEN_REQUESTS_PER_SECOND": "31",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, value)
+			if _, err := readConfig(); err == nil {
+				t.Errorf("accepted %s=%q", name, value)
+			}
+		})
 	}
 }

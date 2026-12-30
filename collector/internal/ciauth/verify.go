@@ -1,4 +1,4 @@
-// Package ciauth verifies CI identities for the customer-operated pass service.
+// Package ciauth verifies CI identities for the pass service.
 package ciauth
 
 import (
@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,12 +37,40 @@ const (
 const (
 	githubIssuer    = "https://token.actions.githubusercontent.com"
 	buildkiteIssuer = "https://agent.buildkite.com"
+	circleIssuer    = "https://oidc.circleci.com"
 )
+
+// ErrUntrusted marks a genuine token whose job runs code from outside its project.
+var ErrUntrusted = errors.New("untrusted job")
+
+// writerEvents are the GitHub events whose jobs may write, the same list as
+// action/src/lib/own-run.js. A job from any other event reads passes only. The
+// token names no head repository, so a pull request is trusted on GitHub's
+// rule that a fork's run gets no identity token.
+var writerEvents = map[string]bool{
+	"push": true, "merge_group": true, "workflow_dispatch": true, "repository_dispatch": true, "schedule": true,
+	"release": true, "create": true, "delete": true, "deployment": true, "deployment_status": true,
+	"pull_request": true, "pull_request_review": true, "pull_request_review_comment": true,
+}
 
 var (
 	uuid    = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	decimal = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
+	// A CircleCI checkout source as host/path, and as its part of a tenant
+	// key, which cannot hold a slash.
+	circleSource = regexp.MustCompile(`^[a-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9_.-]+)+$`)
+	circleKey    = regexp.MustCompile(`^[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+$`)
 )
+
+// CircleTenant is the key of one CircleCI project building one source. A
+// fork's build carries the upstream project's identity and its own source, so
+// it gets a key of its own.
+func CircleTenant(org, project, source string) (string, bool) {
+	if !uuid.MatchString(org) || !uuid.MatchString(project) || !circleSource.MatchString(source) {
+		return "", false
+	}
+	return "circleci:" + org + ":" + project + ":" + strings.ReplaceAll(source, "/", "~"), true
+}
 
 type Identity struct {
 	Provider                                                                            Provider
@@ -49,23 +78,42 @@ type Identity struct {
 	RunAttempt                                                                          int64
 	Issuer, Subject, Ref, SHA, Actor, Config, JobID, JobWorkflowRef, WorkflowSHA, Event string
 	ExpiresAt                                                                           int64
+	// IssuedAt is when the token was signed. It is zero for GitHub, whose
+	// reports do not order by it.
+	IssuedAt int64
+	// Source is the signed code location as host/path, and Visibility the
+	// signed project visibility. Either is empty when the token names none.
+	Source, Visibility string
+	// OwnerID is the provider's stable id of the account that holds the
+	// project: a GitHub owner, a GitLab namespace or an organization.
+	OwnerID string
+	// Trusted reports whether the job may write.
+	Trusted bool
 }
 type Config struct {
 	Audience string
-	GitLab   *struct {
-		Issuer string `json:"issuer"`
-	}
-	CircleCI *struct {
-		OrgID string `json:"org_id"`
-	}
+	// JobAudience is a second accepted audience, empty when there is none.
+	JobAudience string
+	// GitLab lists the accepted instance origins. It comes from reviewed
+	// configuration only, so a token cannot choose what the service fetches.
+	GitLab    []string
+	CircleCI  *CircleCIConfig
 	Buildkite bool
 }
-type keyCache struct {
-	keys          map[string]*rsa.PublicKey
-	expires, next time.Time
-	failed        bool
-	invalid       bool
-}
+
+// CircleCIConfig accepts root issuer tokens. An OrgID restricts them to that
+// organization and also accepts its organization issuer.
+type (
+	CircleCIConfig struct{ OrgID string }
+	keyCache       struct {
+		keys          map[string]*rsa.PublicKey
+		expires, next time.Time
+		failed        bool
+		invalid       bool
+		pending       chan struct{} // Closed when the fetch in flight ends.
+	}
+)
+
 type Verifier struct {
 	cfg    Config
 	github interface {
@@ -82,14 +130,17 @@ func validIssuer(raw string) bool {
 	return err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == "" && u.Host == strings.ToLower(u.Host) && u.Hostname() != "" && !strings.Contains(u.Host, "%")
 }
 
+// New expects github to accept the same audiences as cfg.
 func New(cfg Config, github *oidc.Verifier) (*Verifier, error) {
 	if cfg.Audience == "" || github == nil {
 		return nil, errors.New("invalid authentication configuration")
 	}
-	if cfg.GitLab != nil && (!validIssuer(cfg.GitLab.Issuer) || cfg.GitLab.Issuer == githubIssuer || cfg.GitLab.Issuer == buildkiteIssuer || strings.HasPrefix(cfg.GitLab.Issuer, "https://oidc.circleci.com")) {
-		return nil, errors.New("invalid GitLab issuer")
+	for i, issuer := range cfg.GitLab {
+		if !validIssuer(issuer) || issuer == githubIssuer || issuer == buildkiteIssuer || strings.HasPrefix(issuer, circleIssuer) || slices.Contains(cfg.GitLab[:i], issuer) {
+			return nil, errors.New("invalid GitLab issuer")
+		}
 	}
-	if cfg.CircleCI != nil && !uuid.MatchString(cfg.CircleCI.OrgID) {
+	if cfg.CircleCI != nil && cfg.CircleCI.OrgID != "" && !uuid.MatchString(cfg.CircleCI.OrgID) {
 		return nil, errors.New("invalid CircleCI organization")
 	}
 	return &Verifier{cfg: cfg, github: github, client: &http.Client{Timeout: 1500 * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, now: time.Now, caches: map[string]*keyCache{}}, nil
@@ -102,12 +153,14 @@ func (v *Verifier) ValidTenant(s string) bool {
 	}
 	p := strings.Split(s, ":")
 	switch {
-	case len(p) >= 3 && p[0] == "gitlab" && v.cfg.GitLab != nil:
+	case len(p) >= 3 && p[0] == "gitlab":
 		host := strings.Join(p[1:len(p)-1], ":")
-		u, _ := url.Parse(v.cfg.GitLab.Issuer)
-		return host == u.Host && decimal.MatchString(p[len(p)-1])
-	case len(p) == 3 && p[0] == "circleci" && v.cfg.CircleCI != nil:
-		return p[1] == v.cfg.CircleCI.OrgID && uuid.MatchString(p[2])
+		return decimal.MatchString(p[len(p)-1]) && slices.ContainsFunc(v.cfg.GitLab, func(issuer string) bool {
+			return issuer == "https://"+host
+		})
+	case p[0] == "circleci" && v.cfg.CircleCI != nil:
+		p = strings.SplitN(s, ":", 4)
+		return len(p) == 4 && uuid.MatchString(p[1]) && (v.cfg.CircleCI.OrgID == "" || p[1] == v.cfg.CircleCI.OrgID) && uuid.MatchString(p[2]) && circleKey.MatchString(p[3])
 	case len(p) == 3 && p[0] == "buildkite" && v.cfg.Buildkite:
 		return uuid.MatchString(p[1]) && uuid.MatchString(p[2])
 	}
@@ -177,6 +230,41 @@ func optional(m map[string]json.RawMessage, k string) (string, error) {
 	return value, nil
 }
 
+// Source reduces a repository location, such as a clone URL, to host/path.
+func Source(raw string) (string, bool) {
+	if len(raw) == 0 || len(raw) > 512 || strings.ContainsFunc(raw, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
+		return "", false
+	}
+	var host, path string
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http" && u.Scheme != "ssh" && u.Scheme != "git") || u.RawQuery != "" || u.Fragment != "" {
+			return "", false
+		}
+		host, path = u.Host, u.Path
+	} else {
+		// host/path, host:port/path or the scp form [user@]host:path.
+		head, tail, colon := strings.Cut(raw, ":")
+		first, _, _ := strings.Cut(tail, "/")
+		_, notPort := strconv.ParseUint(first, 10, 16)
+		if colon && !strings.Contains(head, "/") && (strings.Contains(head, "@") || notPort != nil) {
+			host, path = head[strings.LastIndex(head, "@")+1:], tail
+		} else {
+			host, path, _ = strings.Cut(raw, "/")
+		}
+	}
+	path = strings.TrimSuffix(strings.Trim(path, "/"), ".git")
+	if host == "" || strings.ContainsAny(host, "@/?#\\") {
+		return "", false
+	}
+	for segment := range strings.SplitSeq(path, "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return "", false
+		}
+	}
+	return strings.ToLower(host) + "/" + path, true
+}
+
 func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 	var zero Identity
 	if len(token) == 0 || len(token) > 8192 {
@@ -224,13 +312,16 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		if e != nil {
 			return zero, e
 		}
-		return Identity{Provider: GitHub, Tenant: g.RepositoryID, Repository: g.Repository, RunID: g.RunID, RunAttempt: attempt, Issuer: iss, Subject: subject, Config: g.WorkflowRef, Ref: g.Ref, SHA: g.SHA, Actor: g.Actor, JobID: g.CheckRunID, JobWorkflowRef: g.JobWorkflowRef, WorkflowSHA: g.WorkflowSHA, Event: g.EventName, ExpiresAt: g.ExpiresAt}, nil
+		return Identity{
+			Provider: GitHub, Tenant: g.RepositoryID, Repository: g.Repository, RunID: g.RunID, RunAttempt: attempt, Issuer: iss, Subject: subject, Config: g.WorkflowRef, Ref: g.Ref, SHA: g.SHA, Actor: g.Actor, JobID: g.CheckRunID, JobWorkflowRef: g.JobWorkflowRef, WorkflowSHA: g.WorkflowSHA, Event: g.EventName, ExpiresAt: g.ExpiresAt,
+			Source: "github.com/" + g.Repository, Visibility: g.Visibility, OwnerID: g.OwnerID, Trusted: writerEvents[g.EventName],
+		}, nil
 	}
 	var provider Provider
 	switch {
-	case v.cfg.GitLab != nil && iss == v.cfg.GitLab.Issuer:
+	case slices.Contains(v.cfg.GitLab, iss):
 		provider = GitLab
-	case v.cfg.CircleCI != nil && iss == "https://oidc.circleci.com/org/"+v.cfg.CircleCI.OrgID:
+	case v.cfg.CircleCI != nil && (iss == circleIssuer || (v.cfg.CircleCI.OrgID != "" && iss == circleIssuer+"/org/"+v.cfg.CircleCI.OrgID)):
 		provider = CircleCI
 	case v.cfg.Buildkite && iss == buildkiteIssuer:
 		provider = Buildkite
@@ -249,7 +340,7 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		return zero, oidc.ErrInvalid
 	}
 	aud, e := str(f, "aud")
-	if e != nil || aud != v.cfg.Audience {
+	if e != nil || (aud != v.cfg.Audience && (v.cfg.JobAudience == "" || aud != v.cfg.JobAudience)) {
 		return zero, oidc.ErrInvalid
 	}
 	exp, e := num(f, "exp")
@@ -274,7 +365,8 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 	if e != nil {
 		return zero, e
 	}
-	id := Identity{Provider: provider, Issuer: iss, Subject: sub, RunAttempt: 1, ExpiresAt: exp}
+	id := Identity{Provider: provider, Issuer: iss, Subject: sub, RunAttempt: 1, IssuedAt: iat, ExpiresAt: exp, Trusted: true}
+	outsider := false
 	switch provider {
 	case GitLab:
 		project, e := str(f, "project_id")
@@ -288,26 +380,59 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		u, _ := url.Parse(iss)
 		id.Tenant = "gitlab:" + u.Host + ":" + project
 		id.RunID = run
+		// project_id is the source project, so a fork normally has its own
+		// tenant. A job running elsewhere on its behalf runs outside code.
+		for _, claim := range []string{"job_project_id", "source_project_id"} {
+			other, e := optional(f, claim)
+			if e != nil {
+				return zero, e
+			}
+			outsider = outsider || (other != "" && other != project)
+		}
+		path, e := optional(f, "project_path")
+		if e != nil {
+			return zero, e
+		}
+		if path != "" {
+			id.Source = u.Host + "/" + path
+		}
+		if id.Visibility, e = optional(f, "project_visibility"); e != nil {
+			return zero, e
+		}
+		if id.OwnerID, e = optional(f, "namespace_id"); e != nil {
+			return zero, e
+		}
 	case CircleCI:
 		org, e := str(f, "oidc.circleci.com/org-id")
-		if e != nil || org != v.cfg.CircleCI.OrgID {
+		if e != nil || !uuid.MatchString(org) || (v.cfg.CircleCI.OrgID != "" && org != v.cfg.CircleCI.OrgID) {
 			return zero, oidc.ErrInvalid
 		}
+		checkout, e := str(f, "oidc.circleci.com/checkout-source")
+		if e != nil {
+			return zero, e
+		}
+		id.OwnerID = org
+		id.Source, _ = Source(checkout)
 		project, e := str(f, "oidc.circleci.com/project-id")
-		if e != nil || !uuid.MatchString(project) {
-			return zero, oidc.ErrInvalid
+		if e != nil {
+			return zero, e
 		}
 		run, e := str(f, "oidc.circleci.com/workflow-id")
 		if e != nil || !uuid.MatchString(run) {
 			return zero, oidc.ErrInvalid
 		}
-		id.Tenant = "circleci:" + org + ":" + project
+		tenant, ok := CircleTenant(org, project, id.Source)
+		if !ok {
+			return zero, oidc.ErrInvalid
+		}
+		id.Tenant = tenant
 		id.RunID = run
 	case Buildkite:
 		org, e := str(f, "organization_id")
 		if e != nil || !uuid.MatchString(org) {
 			return zero, oidc.ErrInvalid
 		}
+		id.OwnerID = org
 		project, e := str(f, "pipeline_id")
 		if e != nil || !uuid.MatchString(project) {
 			return zero, oidc.ErrInvalid
@@ -324,7 +449,7 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 	case GitLab:
 		fields = map[string]*string{"ref": &id.Ref, "sha": &id.SHA, "user_login": &id.Actor, "ci_config_ref_uri": &id.Config, "job_id": &id.JobID, "ci_config_sha": &id.WorkflowSHA, "pipeline_source": &id.Event}
 	case CircleCI:
-		fields = map[string]*string{"oidc.circleci.com/job-id": &id.JobID}
+		fields = map[string]*string{"oidc.circleci.com/job-id": &id.JobID, "oidc.circleci.com/checkout-ref": &id.Ref}
 	case Buildkite:
 		fields = map[string]*string{"build_branch": &id.Ref, "build_commit": &id.SHA, "job_id": &id.JobID, "build_source": &id.Event}
 	}
@@ -334,6 +459,11 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 			return zero, e
 		}
 	}
+	if provider == Buildkite {
+		// Buildkite prefixes a fork's branch with its owner and a colon,
+		// which no git branch name holds. Its tokens name forks no other way.
+		id.Trusted = id.Ref != "" && !strings.Contains(id.Ref, ":")
+	}
 	key, e := v.key(ctx, iss, kid)
 	if e != nil {
 		return zero, e
@@ -341,6 +471,9 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 	sum := sha256.Sum256([]byte(p[0] + "." + p[1]))
 	if rsa.VerifyPKCS1v15(key, crypto.SHA256, sum[:], sig) != nil {
 		return zero, oidc.ErrInvalid
+	}
+	if outsider {
+		return zero, ErrUntrusted
 	}
 	return id, nil
 }
@@ -367,35 +500,69 @@ func (v *Verifier) get(ctx context.Context, u string) ([]byte, error) {
 	return b, nil
 }
 
+// key returns an issuer's signing key, fetching its key set at most once a
+// minute. Each issuer has one fetch in flight at a time, and waiting callers
+// leave without stopping it.
 func (v *Verifier) key(ctx context.Context, issuer, kid string) (*rsa.PublicKey, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	now := v.now()
 	c := v.caches[issuer]
 	if c == nil {
 		c = &keyCache{}
 		v.caches[issuer] = c
 	}
-	if now.Before(c.expires) {
-		if k := c.keys[kid]; k != nil {
-			return k, nil
+	for {
+		now := v.now()
+		if now.Before(c.expires) {
+			if k := c.keys[kid]; k != nil {
+				return k, nil
+			}
 		}
-	}
-	if now.Before(c.next) {
-		if c.invalid {
-			return nil, oidc.ErrInvalid
+		if c.pending == nil {
+			if now.Before(c.next) {
+				if c.invalid {
+					return nil, oidc.ErrInvalid
+				}
+				if c.failed || !now.Before(c.expires) {
+					return nil, oidc.ErrUnavailable
+				}
+				return nil, oidc.ErrInvalid
+			}
+			c.next = now.Add(time.Minute)
+			c.pending = make(chan struct{})
+			go v.refresh(issuer, c)
 		}
-		if c.failed || !now.Before(c.expires) {
+		done := c.pending
+		v.mu.Unlock()
+		select {
+		case <-done:
+			v.mu.Lock()
+		case <-ctx.Done():
+			v.mu.Lock()
 			return nil, oidc.ErrUnavailable
 		}
-		return nil, oidc.ErrInvalid
 	}
-	c.next = now.Add(time.Minute)
-	c.failed = true
-	c.invalid = false
+}
+
+func (v *Verifier) refresh(issuer string, c *keyCache) {
 	// Bound discovery and key retrieval together, not each independently.
-	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
+	keys, err := v.fetch(ctx, issuer)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	c.invalid = errors.Is(err, oidc.ErrInvalid)
+	c.failed = err != nil
+	if err == nil {
+		c.keys, c.expires = keys, v.now().Add(time.Hour)
+	}
+	close(c.pending)
+	c.pending = nil
+}
+
+// fetch reads an issuer's key set. oidc.ErrInvalid means the issuer names a
+// key set it may not.
+func (v *Verifier) fetch(ctx context.Context, issuer string) (map[string]*rsa.PublicKey, error) {
 	b, e := v.get(ctx, issuer+"/.well-known/openid-configuration")
 	if e != nil {
 		return nil, e
@@ -410,7 +577,6 @@ func (v *Verifier) key(ctx context.Context, issuer, kid string) (*rsa.PublicKey,
 	i, _ := url.Parse(issuer)
 	u, e := url.Parse(d.JWKS)
 	if e != nil || u.Scheme != "https" || u.Host != i.Host || u.User != nil || u.Fragment != "" {
-		c.invalid = true
 		return nil, oidc.ErrInvalid
 	}
 	b, e = v.get(ctx, d.JWKS)
@@ -449,13 +615,7 @@ func (v *Verifier) key(ctx context.Context, issuer, kid string) (*rsa.PublicKey,
 	if len(keys) == 0 {
 		return nil, oidc.ErrUnavailable
 	}
-	c.keys = keys
-	c.expires = now.Add(time.Hour)
-	c.failed = false
-	if k := keys[kid]; k != nil {
-		return k, nil
-	}
-	return nil, oidc.ErrInvalid
+	return keys, nil
 }
 
 // ParseProviders accepts only the documented provider configuration shape.
@@ -478,24 +638,27 @@ func ParseProviders(raw, audience string) (Config, error) {
 			if len(f) != 1 {
 				return c, errors.New("invalid providers")
 			}
+			if raw, ok := f["issuers"]; ok {
+				if json.Unmarshal(raw, &c.GitLab) != nil || len(c.GitLab) == 0 {
+					return c, errors.New("invalid providers")
+				}
+				continue
+			}
 			s, e := str(f, "issuer")
 			if e != nil {
 				return c, e
 			}
-			c.GitLab = &struct {
-				Issuer string `json:"issuer"`
-			}{s}
+			c.GitLab = []string{s}
 		case "circleci":
-			if len(f) != 1 {
-				return c, errors.New("invalid providers")
+			c.CircleCI = &CircleCIConfig{}
+			if len(f) == 0 {
+				continue
 			}
 			s, e := str(f, "org_id")
-			if e != nil {
-				return c, e
+			if e != nil || len(f) != 1 {
+				return c, errors.New("invalid providers")
 			}
-			c.CircleCI = &struct {
-				OrgID string `json:"org_id"`
-			}{s}
+			c.CircleCI.OrgID = s
 		case "buildkite":
 			if len(f) != 0 {
 				return c, errors.New("invalid providers")

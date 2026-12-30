@@ -19,6 +19,13 @@ APPROVED_REPOSITORIES = """
 1384376389 1385920304 1388127493 1408025489 1409674176 1420160816
 1427644698 1446061616 1461001280 1461965814 1477116421 1477117594
 1479398351 1479398443 1481549366 1483913266 1502220993 1503579584
+1517696711 1517696797
+gitlab:gitlab.com:90899395
+gitlab:gitlab.com:90899400
+circleci:55dd8c25-dc83-4de6-bb9a-2a2cf2f549c5:8fc14b7d-7e84-486c-942d-3dbc5859b79f:github.com~jwaldrip~stoop-proof
+circleci:55dd8c25-dc83-4de6-bb9a-2a2cf2f549c5:9d1f5c97-984b-4209-ab43-a82ca530b621:github.com~jwaldrip~stoop-proof-private
+buildkite:01a2c575-6743-465c-94bb-04d6b89a7a84:01a2c5b5-48f3-4969-929c-b6a0d7bbf984
+buildkite:01a2c575-6743-465c-94bb-04d6b89a7a84:01a2c5b7-10db-4438-a2ed-a1e413a5cfab
 """.split()
 RULES = (
     "rules_version = '2';\n"
@@ -628,11 +635,25 @@ class PassesPlanGuardTest(unittest.TestCase):
         candidate = plan("runtime", existing=True)
         candidate["variables"].update(project_number={"value": "123456"}, passes_provisioned={"value": True},
                                       passes_enabled={"value": False}, commit_sha={"value": "a"*40},
-                                      image={"value": f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics@sha256:{DIGEST}"})
+                                      image={"value": f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics@sha256:{DIGEST}"},
+                                      passes_session_accepted={"value": True}, passes_admission={"value": "allowlist"},
+                                      passes_open_daily_bytes={"value": 0}, passes_deny={"value": []},
+                                      passes_open_quota_bytes={"value": 1 << 30},
+                                      passes_open_requests_per_second={"value": 10},
+                                      passes_open_ceilings={"value": {}},
+                                      passes_max_instances={"value": 1}, passes_key_release={"value": True},
+                                      passes_key_release_providers={"value": ["github", "gitlab", "circleci", "buildkite"]},
+                                      reports_buildkite={"value": False},
+                                      passes_ci_issuers={"value": {"buildkite": {}, "circleci": {"org_id": None},
+                                          "gitlab": {"issuer": None, "issuers": ["https://gitlab.com"]}}})
         candidate["variables"]["passes_repositories"] = {"value": {
             repo_id: {"quota_bytes": None} for repo_id in APPROVED_REPOSITORIES
         }}
         values = {
+            "PASSES_JOB_AUDIENCE": "https://passes.stoop.build",
+            "PASSES_PROVIDERS": json.dumps({"buildkite": {}, "circleci": {}, "gitlab": {"issuers": ["https://gitlab.com"]}}),
+            "PASSES_KEY_RELEASE": "true",
+            "PASSES_KEY_RELEASE_PROVIDERS": "github,gitlab,circleci,buildkite",
             "GOOGLE_CLOUD_PROJECT": PROJECT,
             "FIRESTORE_DATABASE": "(default)",
             "PASSES_BUCKET": f"{PROJECT}-passes",
@@ -747,6 +768,82 @@ class PassesPlanGuardTest(unittest.TestCase):
         next(item for item in env if item["name"] == "PASSES_ENABLED")["value"] = "false"
         self.assertEqual(check("runtime", candidate).returncode, 0)
 
+    def test_hosted_settings_match_their_variables(self):
+        def enabled():
+            candidate = self.candidate()
+            candidate["variables"]["passes_enabled"]["value"] = True
+            candidate["resource_changes"][-1]["change"]["actions"] = ["update"]
+            next(e for e in self.env(candidate) if e["name"] == "PASSES_ENABLED")["value"] = "true"
+            return candidate
+
+        candidate = enabled()
+        deny = ["1044537650", "gitlab:gitlab.com:42"]
+        candidate["variables"].update(passes_deny={"value": deny})
+        self.env(candidate).append({"name": "PASSES_DENY", "value": ",".join(deny)})
+        result = check("runtime", candidate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in ("PASSES_JOB_AUDIENCE", "PASSES_DENY", "PASSES_PROVIDERS", "PASSES_KEY_RELEASE"):
+            with self.subTest(missing=name):
+                bad = copy.deepcopy(candidate)
+                self.env(bad).remove(next(e for e in self.env(bad) if e["name"] == name))
+                self.assertIn("passes environment differs", check("runtime", bad).stderr)
+            with self.subTest(changed=name):
+                bad = copy.deepcopy(candidate)
+                next(e for e in self.env(bad) if e["name"] == name)["value"] = "{}"
+                self.assertIn(f"incorrect passes environment value: {name}", check("runtime", bad).stderr)
+        for mutate, message in (
+            (lambda c: (c["variables"]["passes_session_accepted"].update(value=False),
+                        c["variables"]["passes_key_release"].update(value=False)), "require the session"),
+            (lambda c: c["variables"]["passes_admission"].update(value="open"), "requires a daily byte ceiling"),
+            (lambda c: c["variables"]["passes_open_daily_bytes"].update(value=(100 << 30) + 1), "daily byte ceiling"),
+            (lambda c: c["variables"]["passes_open_quota_bytes"].update(value=11 << 30), "open project quota"),
+            (lambda c: c["variables"]["passes_open_requests_per_second"].update(value=31), "open request rate"),
+            (lambda c: c["variables"]["passes_max_instances"].update(value=4), "instance cap"),
+            (lambda c: c["variables"]["passes_open_ceilings"].update(value={"daily_operations": 9_000_001}), "open ceilings"),
+            (lambda c: c["variables"]["passes_open_ceilings"].update(value={"max_age_days": 8}), "open ceilings"),
+            (lambda c: c["variables"]["passes_key_release_providers"].update(value=["bitbucket"]), "key release providers"),
+            (lambda c: c["variables"]["passes_deny"].update(value=["x"]), "deny list"),
+            (lambda c: c["variables"]["passes_ci_issuers"]["value"].update(bitbucket={}), "CI issuers"),
+            (lambda c: c["variables"]["passes_ci_issuers"]["value"]["circleci"].update(org_id="mine"), "CircleCI organization"),
+            (lambda c: c["variables"]["passes_ci_issuers"]["value"]["gitlab"].update(issuers=[]), "GitLab issuers"),
+            (lambda c: c["variables"]["passes_ci_issuers"]["value"]["gitlab"].update(issuers=["https://gitlab.com/"]), "GitLab issuers"),
+            (lambda c: c["variables"]["passes_repositories"]["value"].update(
+                {"gitlab:gitlab.example:42": {"quota_bytes": None}}), "a provider that is off"),
+        ):
+            with self.subTest(message=message):
+                bad = copy.deepcopy(candidate)
+                mutate(bad)
+                self.assertIn(message, check("runtime", bad).stderr)
+        # Open admission and key release are set by their variables alone.
+        opened = copy.deepcopy(candidate)
+        next(e for e in self.env(opened) if e["name"] == "PASSES_KEY_RELEASE_PROVIDERS")["value"] = "github,gitlab"
+        opened["variables"].update(
+            passes_admission={"value": "open"}, passes_open_daily_bytes={"value": 5 << 30},
+            passes_open_quota_bytes={"value": 2 << 30}, passes_open_requests_per_second={"value": 5},
+            passes_open_ceilings={"value": {"daily_operations": 1_000_000, "max_age_days": None}},
+            passes_max_instances={"value": 1}, passes_key_release={"value": True},
+            passes_key_release_providers={"value": ["github", "gitlab"]})
+        self.env(opened).extend({"name": k, "value": v} for k, v in {
+            "PASSES_ADMISSION": "open", "PASSES_OPEN_DAILY_BYTES": str(5 << 30),
+            "PASSES_OPEN_DAILY_OPERATIONS": "1000000",
+            "PASSES_OPEN_QUOTA_BYTES": str(2 << 30), "PASSES_OPEN_REQUESTS_PER_SECOND": "5"}.items())
+        result = check("runtime", opened)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        crowded = copy.deepcopy(opened)
+        crowded["variables"]["passes_max_instances"]["value"] = 2
+        self.assertIn("open admission allows one instance", check("runtime", crowded).stderr)
+        # An environment setting that no variable asked for is refused.
+        for name, value in (("PASSES_ADMISSION", "open"), ("PASSES_OPEN_DAILY_BYTES", "1"),
+                            ("PASSES_DENY", "42"), ("PASSES_REPORTS_ACCOUNT", "other@example.iam.gserviceaccount.com")):
+            with self.subTest(unasked=name):
+                bad = enabled()
+                self.env(bad).append({"name": name, "value": value})
+                self.assertIn("passes environment differs", check("runtime", bad).stderr)
+
+    @staticmethod
+    def env(candidate):
+        return candidate["resource_changes"][-1]["change"]["after"]["template"][0]["containers"][0]["env"]
+
     def test_no_storage_resource_is_allowed_for_passes(self):
         for kind in ("google_storage_bucket", "google_storage_bucket_object", "google_storage_bucket_iam_member"):
             with self.subTest(kind=kind):
@@ -775,6 +872,7 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
             "reports_github_client_id": "Iv1.example", "reports_owners": owners,
             "reports_repositories": repositories,
             "commit_sha": "a" * 40, "image": image,
+            "reports_gitlab": {}, "reports_circleci": False, "reports_buildkite": False, "reports_projects": [],
         }
         candidate["variables"].update({key: {"value": value} for key, value in values.items()})
         env_values = {
@@ -939,6 +1037,32 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
         candidate["resource_changes"][-3]["change"]["after"]["template"][0]["containers"][0]["env"].append(
             {"name": "FIRESTORE_EMULATOR_HOST", "value": "localhost:1234"})
         self.assertNotEqual(check("runtime", candidate).returncode, 0)
+
+    def test_reports_providers_must_match_their_variables(self):
+        def candidate():
+            result = self.candidate()
+            circle = "circleci:%s:%s:github.com~acme~app" % ("1" * 8 + "-1111-4111-8111-" + "1" * 12, "2" * 8 + "-2222-4222-8222-" + "2" * 12)
+            values = {"reports_gitlab": {"gitlab.com": "app-id"}, "reports_circleci": True,
+                      "reports_projects": ["gitlab:gitlab.com:42", circle]}
+            result["variables"].update({key: {"value": value} for key, value in values.items()})
+            env = result["resource_changes"][-3]["change"]["after"]["template"][0]["containers"][0]["env"]
+            env.extend([{"name": "REPORTS_GITLAB", "value": '{"gitlab.com":"app-id"}'},
+                        {"name": "REPORTS_CIRCLECI", "value": "true"},
+                        {"name": "REPORTS_PROJECTS", "value": "gitlab:gitlab.com:42," + circle}])
+            return result, env
+
+        accepted, _ = candidate()
+        result = check("runtime", accepted)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name, value in (("REPORTS_GITLAB", '{"gitlab.com":"other-app"}'),
+                            ("REPORTS_PROJECTS", "gitlab:gitlab.com:42"), ("REPORTS_CIRCLECI", "false")):
+            with self.subTest(name=name):
+                drifted, env = candidate()
+                next(item for item in env if item["name"] == name)["value"] = value
+                self.assertNotEqual(check("runtime", drifted).returncode, 0)
+        unconfigured, env = candidate()
+        env.append({"name": "REPORTS_BUILDKITE", "value": "true"})
+        self.assertNotEqual(check("runtime", unconfigured).returncode, 0)
 
     def test_hosting_log_exclusion_is_scoped_to_reports(self):
         candidate = plan("bootstrap", existing=True)

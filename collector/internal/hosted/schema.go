@@ -346,6 +346,105 @@ func (rec *RunRecord) validateBreakdown() error {
 	return nil
 }
 
+// JobReport is the closed body of POST /v1/jobs, published in
+// schema/report-job-v1.json. It names no identity: the token does.
+type JobReport struct {
+	V     int64  `json:"v"`
+	Mode  string `json:"mode"`
+	Seq   int64  `json:"seq"`
+	Shard int64  `json:"shard"`
+	// Source is Buildkite's repository location and SHA the commit of a
+	// job whose token names none. Both are the job's own claim.
+	Source string    `json:"source,omitempty"`
+	SHA    string    `json:"sha,omitempty"`
+	Totals JobTotals `json:"totals"`
+}
+
+// JobTotals are the job's cumulative counts, as stoop summary reports them.
+type JobTotals struct {
+	Commands        int64 `json:"commands" firestore:"commands"`
+	Skipped         int64 `json:"skipped" firestore:"skipped"`
+	SkippedShared   int64 `json:"skipped_shared" firestore:"skipped_shared"`
+	WouldSkip       int64 `json:"would_skip" firestore:"would_skip"`
+	WouldSkipFailed int64 `json:"would_skip_failed" firestore:"would_skip_failed"`
+	ExitedEarly     int64 `json:"exited_early" firestore:"exited_early"`
+	Ran             int64 `json:"ran" firestore:"ran"`
+	Recorded        int64 `json:"recorded" firestore:"recorded"`
+	Unrecorded      int64 `json:"unrecorded" firestore:"unrecorded"`
+	Failed          int64 `json:"failed" firestore:"failed"`
+	Untraced        int64 `json:"untraced" firestore:"untraced"`
+	Plain           int64 `json:"plain" firestore:"plain"`
+	Off             int64 `json:"off" firestore:"off"`
+	LookupMS        int64 `json:"lookup_ms" firestore:"lookup_ms"`
+	CommandMS       int64 `json:"command_ms" firestore:"command_ms"`
+	SavedMS         int64 `json:"saved_ms" firestore:"saved_ms"`
+}
+
+const maxJobReport = 16 << 10
+
+// DecodeJob rejects unknown, missing and duplicate fields and impossible counts.
+func DecodeJob(raw []byte) (JobReport, error) {
+	var rep JobReport
+	if len(raw) > maxJobReport {
+		return rep, fmt.Errorf("body too large")
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	shape, err := parseValue(d)
+	if err != nil {
+		return rep, err
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return rep, fmt.Errorf("trailing JSON")
+	}
+	if err := requiredShape(shape, reflect.TypeOf(rep)); err != nil {
+		return rep, err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&rep); err != nil {
+		return JobReport{}, err
+	}
+	obj := shape.(map[string]interface{})
+	_, sha := obj["sha"]
+	_, source := obj["source"]
+	if rep.V != 1 || !oneOf(rep.Mode, "public", "private") || rep.Seq < 1 || rep.Seq > maxSafeInteger ||
+		!bounded(rep.Shard, 9999) || (sha && !sha40.MatchString(rep.SHA)) || (source && rep.Source == "") {
+		return JobReport{}, fmt.Errorf("invalid job report")
+	}
+	t := rep.Totals
+	for _, count := range []int64{t.Skipped, t.WouldSkip, t.WouldSkipFailed, t.ExitedEarly, t.Ran, t.Recorded, t.Unrecorded, t.Failed, t.Untraced, t.Plain, t.Off} {
+		if !bounded(count, t.Commands) {
+			return JobReport{}, fmt.Errorf("invalid count")
+		}
+	}
+	if !bounded(t.Commands, maxCount) || !bounded(t.SkippedShared, t.Skipped) ||
+		!bounded(t.LookupMS, maxMilliseconds) || !bounded(t.CommandMS, maxMilliseconds) || !bounded(t.SavedMS, maxMilliseconds) {
+		return JobReport{}, fmt.Errorf("invalid totals")
+	}
+	return rep, nil
+}
+
+// add sums another job's totals.
+func (t *JobTotals) add(o JobTotals) {
+	t.Commands += o.Commands
+	t.Skipped += o.Skipped
+	t.SkippedShared += o.SkippedShared
+	t.WouldSkip += o.WouldSkip
+	t.WouldSkipFailed += o.WouldSkipFailed
+	t.ExitedEarly += o.ExitedEarly
+	t.Ran += o.Ran
+	t.Recorded += o.Recorded
+	t.Unrecorded += o.Unrecorded
+	t.Failed += o.Failed
+	t.Untraced += o.Untraced
+	t.Plain += o.Plain
+	t.Off += o.Off
+	t.LookupMS += o.LookupMS
+	t.CommandMS += o.CommandMS
+	t.SavedMS += o.SavedMS
+}
+
 // DecodeRun rejects unknown, missing and duplicate fields, unsanitized strings,
 // non-integral numbers, and inconsistent counters.
 func DecodeRun(raw []byte) (RunRecord, error) {

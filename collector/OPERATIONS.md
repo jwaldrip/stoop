@@ -37,7 +37,7 @@ Set `idle_days` in the passes module or `PASSES_IDLE_DAYS` directly on the servi
 
 ```hcl
 ci_issuers = {
-  gitlab    = { issuer = "https://gitlab.example.com" }
+  gitlab    = { issuer = "https://gitlab.example.com" } # or issuers = ["https://...", "https://..."]
   circleci  = { org_id = "12345678-1234-1234-1234-123456789abc" }
   buildkite = {}
 }
@@ -45,16 +45,59 @@ ci_issuers = {
 repositories = {
   "42" = {}
   "gitlab:gitlab.example.com:42" = {}
-  "circleci:12345678-1234-1234-1234-123456789abc:abcdef01-1234-1234-1234-123456789abc" = {}
+  "circleci:12345678-1234-1234-1234-123456789abc:abcdef01-1234-1234-1234-123456789abc:github.com~owner~repo" = {}
   "buildkite:12345678-1234-1234-1234-123456789abc:abcdef01-1234-1234-1234-123456789abc" = {}
 }
 ```
 
-Keys are provider-scoped and must match the configured issuer or organization. Each key has its own storage namespace. All tokens must have an audience equal to `PASSES_ORIGIN`. GitLab jobs declare `id_tokens` with `aud: <origin>`. CircleCI's default token has the organization as its audience, so mint a custom audience with `circleci run oidc get --claims '{"aud":"<origin>"}'`. Buildkite jobs request one with `buildkite-agent oidc request-token --audience <origin>`. Put the token in `STOOP_PASS_TOKEN` for the relay, and do not print it. See the [GitLab ID token](https://docs.gitlab.com/ci/secrets/id_token_authentication/), [CircleCI custom claims](https://circleci.com/docs/guides/permissions-authentication/oidc-tokens-with-custom-claims/), and [Buildkite OIDC](https://buildkite.com/docs/agent/cli/reference/oidc/) references.
+Keys are provider-scoped and must match a configured issuer or organization. GitLab instances come only from this list, never from a token. `circleci = {}` accepts CircleCI's root issuer (`--root-issuer`) for any organization. With `org_id` it accepts that organization's tokens from either issuer. A CircleCI key ends with the repository the job checked out, host and path with `~` for each `/`, taken from the token's `checkout-source` claim (V2 and V3 tokens carry it). A forked build carries the upstream project's identity and its own checkout source, so it gets its own key and cannot reach the upstream passes. Keys without the source are no longer accepted, so add it to existing `circleci:` entries before upgrading. Each key has its own storage namespace. All tokens must have an audience equal to `PASSES_ORIGIN`. GitLab jobs declare `id_tokens` with `aud: <origin>`. CircleCI's default token has the organization as its audience, so mint a custom audience with `circleci run oidc get --claims '{"aud":"<origin>"}'`. Buildkite jobs request one with `buildkite-agent oidc request-token --audience <origin>`. Put the token in `STOOP_PASS_TOKEN` for the relay, and do not print it. See the [GitLab ID token](https://docs.gitlab.com/ci/secrets/id_token_authentication/), [CircleCI custom claims](https://circleci.com/docs/guides/permissions-authentication/oidc-tokens-with-custom-claims/), and [Buildkite OIDC](https://buildkite.com/docs/agent/cli/reference/oidc/) references.
+
+A token that verifies can still be refused with HTTP 403 `{"refusal":"untrusted"}`. GitHub jobs may write passes only when their event is `push`, `merge_group`, `workflow_dispatch`, `repository_dispatch`, `schedule`, `release`, `create`, `delete`, `deployment`, `deployment_status`, `pull_request`, `pull_request_review` or `pull_request_review_comment`. Any other event, such as `pull_request_target`, `issue_comment` or `workflow_run`, reads passes and does not write them. GitHub tokens name no head repository, so the service relies on GitHub giving a fork's pull request no identity token. Do not enable "Send write tokens to workflows from fork pull requests" on a private repository that shares passes. A Buildkite job whose branch holds a colon, which is how Buildkite names fork branches, or whose token names no branch, reads and does not write. Keep that prefix setting on for pipelines that build forks. A GitLab job whose `job_project_id` or `source_project_id` differs from its `project_id` runs another project's code and gets nothing.
 
 The verifier accepts RS256 and discovers the provider's keys from its configured issuer. GitLab's [discovery document](https://gitlab.com/.well-known/openid-configuration) publishes `/oauth/discovery/keys`. CircleCI's organization-specific discovery document is at `https://oidc.circleci.com/org/<org-id>/.well-known/openid-configuration` and publishes an organization-scoped JWKS URL. [Buildkite's discovery document](https://agent.buildkite.com/.well-known/openid-configuration) publishes `/.well-known/jwks`. The existing GitHub verifier uses the key URL published in [GitHub's discovery document](https://token.actions.githubusercontent.com/.well-known/openid-configuration). These documents advertise RS256.
 
 Set `STOOP_PASS_URL` in CI to the exact `pass_origin` output. Cloud Run accepts requests at the public origin. The service checks the signed identity, audience and allowlist. An unauthenticated `POST /v1/pathsets` should return 410 before you enable it and 401 once enabled. For the first trusted check, look for a confirmed upload at flush, then run the same check on a clean runner and check for a shared hit and the original output. If you need to stop sharing, turn `enabled` off in your pipeline. Keep the bucket private even when the service is off.
+
+### Open admission, deny list and job sessions
+
+These settings are off unless you set them.
+
+- `admission = "open"` (`PASSES_ADMISSION`) also admits any project whose token verifies, without listing it. Each gets 1 GiB of uploads over the current and previous nine UTC dates. Listed keys keep their own terms. `open_daily_bytes` (`PASSES_OPEN_DAILY_BYTES`) is required with it and caps the uploads of all unlisted projects together per UTC date.
+- Unlisted projects also have daily ceilings, for each project and for all of them together; see [Usage and limits](#usage-and-limits). A request past one gets 429 `{"refusal":"quota"}`, and the client runs without shared passes.
+- An unlisted project has two request limits, each 10 per second with a burst of 60: one for skip notices (`/v1/passes:use`), which can write to Firestore and extend how long files are kept, and one for everything else. Budget it as up to 20 requests per second.
+- `open_daily_bytes` counts upload reservations on the date they are made, not bytes received. A signed upload stays valid for five minutes, so authorizations made just before midnight UTC can upload after it, on top of the next date's ceiling. Each upload's exact size is still signed, so reserved bytes bound stored bytes.
+- `deny` (`PASSES_DENY`, comma-separated keys) refuses a project even when it is listed, with the same 404 as an unlisted one. A `circleci:<organization ID>:<project ID>` entry refuses every source that project builds.
+- `job_audience` (`PASSES_JOB_AUDIENCE`) accepts a second token audience and serves `POST /v1/session`, which the Stoop-hosted service uses. A session from a job that may write pins the project's source repository, stored in the Firestore document `tenants/<key>`. A later session naming another source gets 403 `{"refusal":"source"}`. After a Buildkite pipeline or GitLab project moves, delete that document to pin it again. A read-only job's session pins nothing.
+- A session states who holds the pass key: `{"custody":"customer"}` when the job has `STOOP_SECRET_KEY`, else `{"custody":"none"}`, plus `source` on Buildkite only. It answers `{"tenant":..., "custody":"customer"}` or `{"tenant":..., "custody":"stoop", "key":...}`, or 403 with refusal `source`, `custody` or `untrusted`. Once a tenant says `customer`, the service never gives it a key and deletes any it held.
+- `key_release` (`PASSES_KEY_RELEASE`, with the job audience and sealing) gives a public project without its own key a random key per tenant, stored in `tenants/<key>` and returned only by the session. `key_release_providers` (`PASSES_KEY_RELEASE_PROVIDERS`) narrows the providers, `github,gitlab,circleci,buildkite` by default. GitHub and GitLab are public when the token says so. CircleCI and Buildkite are public only when `https://<host>/<path>.git/info/refs` answers anonymously on github.com, gitlab.com or bitbucket.org. Buildkite signs no repository, so the one a job names must also hold the job's signed `build_commit`, looked up anonymously. GitHub and GitLab trust the token's visibility, so a token signed while a repository was public can still fetch the key until it expires. A read-only job never gets a key. A private project needs its own `STOOP_SECRET_KEY`.
+- `PASSES_REPORTS_ACCOUNT` names the reports service's account, which alone may call `POST /v1/pins` with a Google identity token for that URL. Reports pin a Buildkite pipeline to the same `tenants/<key>` source as sessions do. The runtime stack sets it, and `REPORTS_PASSES_PINS` on the reports service, when `reports_buildkite`, both services and the session are on. Without it the reports service refuses Buildkite reports.
+- While sessions are on, a Buildkite job writes only after a session settled its tenant's custody, since Buildkite signs neither a repository nor a fork flag.
+- `open_quota_bytes`, `open_requests_per_second` and `max_instances` set each unlisted project's upload allowance (1 GiB over ten UTC dates), its request rate (10) and the Cloud Run instance cap (1).
+
+### Usage and limits
+
+The service counts every admitted tenant's use per UTC date in Firestore:
+
+| Document | Fields |
+|---|---|
+| `tenants/<key>/usage/<date>` | `requests`, `operations` (work units, one being about one document read), `upload_bytes` (reserved), `download_bytes` (signed reads and response bodies) |
+| `tenants/<key>/usage/stored` | `days`: bytes by the last date the bucket surely keeps them. The sum of today and later is what the tenant stores now |
+| `tenants/<key>` | `provider`, `issuer` and `owner_id`: the GitHub owner, GitLab namespace or organization that the tenant's tokens name |
+| `admission/open/usage/<date>` | The same counts for all unlisted tenants without a plan, together |
+
+Counts are written every five seconds while the service serves and when it stops, so a crash loses at most that much. With more than one instance, each sees the others' counts up to a minute late.
+
+To give one tenant its own limits, set a `plan` map on `tenants/<key>` with any of `quota_bytes` (uploads over ten dates), `requests_per_second`, `burst`, `daily_operations`, `daily_download_bytes` and `max_age_days`. An unset field keeps the tenant's default. A tenant with a plan is outside the shared ceilings. A plan does not admit a tenant: it must still be listed or covered by open admission. It takes effect within a minute. Deleting the document to pin a source again also deletes its plan.
+
+| Unlisted tenant without a plan | Default | Setting (`open_ceilings` field) |
+|---|---|---|
+| Work units per date | 900,000 | `PASSES_OPEN_TENANT_DAILY_OPERATIONS` (`tenant_daily_operations`) |
+| Download bytes per date | 256 MiB | `PASSES_OPEN_TENANT_DAILY_DOWNLOAD_BYTES` (`tenant_daily_download_bytes`) |
+| Work units per date, all together | 9,000,000 | `PASSES_OPEN_DAILY_OPERATIONS` (`daily_operations`) |
+| Download bytes per date, all together | 2 GiB | `PASSES_OPEN_DAILY_DOWNLOAD_BYTES` (`daily_download_bytes`) |
+| Days an object is kept at most | 7 | `PASSES_OPEN_MAX_AGE_DAYS` (`max_age_days`) |
+
+A contradiction is still accepted up to a tenth past a work or download ceiling. Listed tenants have no daily ceiling and no maximum age unless their plan sets one.
 
 ## Stoop-hosted operations only
 
@@ -82,7 +125,28 @@ To disable sharing, set `STOOP_PASSES_ENABLED=false` and use the same deployment
 
 The service trusts the job. It cannot tell stoop from other code running as the job's user. Its boundaries include verified GitHub repository claims, cross-repository isolation, the pinned allowlist, object size, create-only writes, integrity verification and expiry. In sealed mode, saved outputs and replay logs are encrypted by the client with a repository secret unavailable to the service. A repository's own authorized jobs can publish or contest its passes.
 
-The managed service has no request or upload quota. The plan guard pins the same repository IDs, each with a `null` allowance, and requires the rate setting to be absent. Every upload still needs a signed reservation for a unique staging key. Each object must fit in 64 MiB.
+Listed repositories have no request or upload quota. The plan guard pins the same repository IDs, each with a `null` allowance, and requires the rate setting to be absent. Every upload still needs a signed reservation for a unique staging key. Each object must fit in 64 MiB.
+
+Hosted settings are Terraform variable defaults in `collector/terraform/runtime/variables.tf`, so each change is a reviewed pull request that deploys through the same path. Sessions, GitLab.com, CircleCI, Buildkite and key release are on for the proof projects listed there; admission stays `allowlist`, so no other project is admitted by them.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `passes_session_accepted` | `true` | Accepts the `https://passes.stoop.build` audience and serves `/v1/session` |
+| `passes_ci_issuers` | GitLab.com, CircleCI, Buildkite | Accepts jobs from these providers. The guard requires the session with it, and each listed key's provider to be on |
+| `passes_repositories` | the pilot and proof projects | Admits listed keys. Changing the set needs the new digest in `check-plan.py` and `collector-deploy.yml` |
+| `passes_deny` | `[]` | Refuses keys |
+| `passes_admission` | `allowlist` | `open` also admits any verified project. It needs a daily ceiling |
+| `passes_open_daily_bytes` | `0` | Upload bytes all unlisted projects share per UTC date. Guard maximum 10 GiB |
+| `passes_open_ceilings` | `{}` | The daily ceilings and maximum age under [Usage and limits](#usage-and-limits). The guard allows lowering them, not raising them |
+| `passes_open_quota_bytes` | 1 GiB | Each unlisted project's allowance over ten UTC dates. Guard maximum 10 GiB |
+| `passes_open_requests_per_second` | `10` | Each unlisted project's request rate, 1 to 30 |
+| `passes_max_instances` | `1` | Cloud Run instance cap, 1 to 3, and 1 while admission is open |
+| `passes_key_release` | `true` | Gives listed public projects without their own key a hosted key |
+| `passes_key_release_providers` | all four | Providers whose public projects may get one |
+
+Open admission is opened by setting `passes_admission` and `passes_open_daily_bytes` after the live provider tests. See the open admission cost under Spending and containment.
+
+Released clients use the `run.app` audience, which stays accepted whatever these settings are. To roll one back, revert it and deploy.
 
 On a self-hosted service, both controls are optional. To keep the former defaults on upgrade, set `requests_per_second = 10` and `quota_bytes = 1073741824` for each repository that needs a byte allowance. Omitting the rate or the allowance now removes that restriction.
 
@@ -137,6 +201,35 @@ A pair requires the same App installation and default-branch reporter. The repos
 A repeat upload replaces that run attempt. An identity, installation, visibility or mode change starts a separate history on publication. Withdrawal invalidates the current history and removes its name lookup. Inaccessible records can remain at rest until Firestore TTL deletes them. Reads enforce the 90-day limit independently.
 
 To stop new uploads, remove `publish` from the reporter. To withdraw access, uninstall the App. To exclude one paired repository, remove its pair. To exclude an owner, remove its ID from the owner list or all its pairs from the repository list. Delete the optional secret when its last pair is removed. Deploy through CI with a valid remaining owner list. To contain a service-wide issue or stop the last listed owner, disable both acceptance switches while keeping the service provisioned. Removing provisioning would request deletion.
+
+### Reports for GitLab, CircleCI and Buildkite
+
+Jobs on these providers post their own totals to `https://reports.stoop.build/v1/jobs`, described by `collector/schema/report-job-v1.json`, with an identity token whose audience is that URL. No pass key is involved, and publishing and signing in work the same whether or not the job has `STOOP_SECRET_KEY`. GitHub repositories keep using the reporter workflow and are refused at this route.
+
+Each provider is off until its variable is set, and a provider that is on still admits only the listed projects. GitLab.com, CircleCI and Buildkite are set for the proof projects. Both acceptance switches apply to these routes too. Change the defaults in `collector/terraform/runtime/variables.tf` in a reviewed pull request.
+
+| Variable | Value | Project key to list in `reports_projects` |
+|---|---|---|
+| `reports_gitlab` | `{ "gitlab.com" = "<OAuth application ID>" }`, one entry per instance | `gitlab:<host>:<project ID>` |
+| `reports_circleci` | `true` | `circleci:<organization ID>:<project ID>:<source>`, such as `...:github.com~owner~repo` |
+| `reports_buildkite` | `true` | `buildkite:<organization ID>:<pipeline ID>` |
+
+For each GitLab instance, register an OAuth application with redirect URI `https://reports.stoop.build/auth/gitlab/callback` for gitlab.com, or `https://reports.stoop.build/auth/gitlab/callback/<instance host>` for any other instance, scope `read_api`, and **Confidential** unchecked. The separate paths keep one instance from obtaining another's sign-in code. Sign-in uses the authorization code flow with PKCE, so the service holds no GitLab secret. The application ID is public. The service must reach the instance over public HTTPS.
+
+CircleCI and Buildkite have no sign-in of their own here. Readers sign in to the host of the source repository, either GitHub or a listed GitLab instance. A GitHub source also needs the reports GitHub App installed on that repository, which pins its ID when the first private report arrives. A GitLab source is pinned by the first authorized read, and never to a project created after the first report was stored. CircleCI names the source in its token and in its project key, so a forked build is a different, unlisted project. Buildkite does not name it, so the job names it, and passes and reports hold the pipeline to the first value.
+
+No project may have a path segment named `data.json`, which the report pages use for their data.
+
+Who can read a report:
+
+- A report is private unless the job asks for `mode: public`.
+- A GitLab project that publishes `mode: public` while its token says the project is public is readable by anyone. Every view asks GitLab again, and a project that is no longer public has its report withdrawn.
+- A CircleCI or Buildkite project may publish `mode: public` when its source passes the same public proof as key release, including the signed commit on Buildkite; otherwise it gets 403 `visibility`. It needs no GitHub App installation. Every view asks the source host again, and a source that is no longer public has its report withdrawn.
+- Every other report is private. Each request asks the source host whether the reader can still list the project's pipelines (GitLab) or read the repository (a CircleCI or Buildkite source), so removing access applies to the next request. A reader without access gets the same answer as for a project that does not exist, and the reader's token is checked before anything stored is consulted. A GitLab path belongs to the project whose job token was signed latest, so an older token cannot take it back.
+
+Buildkite refuses builds whose branch holds a colon, which is how it names fork branches. Keep that prefix setting on for pipelines that build forks. A report a Buildkite job publishes names its source repository on the job's word, so it shows what that pipeline sent, not something the source repository vouched for.
+
+Rows are kept for 90 days. A project's source cannot change once set, except that a renamed GitLab project follows its signed path. A moved CircleCI repository has a new project key, so list that one. To reset a Buildkite project after a repository move, delete the Firestore document `repos/p-<SHA-256 of the project key>` in the `reports` database. To withdraw a project, remove it from `reports_projects` and deploy.
 
 ## Trust and deployment gates
 
@@ -592,6 +685,32 @@ Firebase Hosting or another proxy may continue serving responses cached before t
 To contain a particular source, add its `repo:<id>` or `owner:<id>` to `METRICS_REPORT_DENIED` through the protected deployment configuration and deploy. Verify the new revision's configuration and observe refusals of that source's legitimate reports or claims when available. To stop all intake, set `reports_accepted` to false through the protected production workflow and opt CI out as above. To stop public reads and badge lookup too, turn off their three switches. Verify 100% traffic on the new revision and a 410 on each disabled, uncached route at all three origins. Allow in-flight requests to drain. A `rollback-<digest>` tag retains an image but does not move traffic. Disabling routes does not remove prior data, provider logs or public ingress.
 
 The request-log exclusion applies only to the project's `_Default` sink. It does not apply to other project sinks, folder or organization sinks, or other logging charges. Check those sinks separately.
+
+### Open admission cost
+
+Open use is approved up to $200 a month. Figures use us-central1 list prices: [Cloud Storage](https://cloud.google.com/storage/pricing) Standard $0.020 per GiB-month, $0.005 per 1,000 writes, $0.0004 per 1,000 reads and $0.12 per GiB of internet egress; [Cloud Run](https://cloud.google.com/run/pricing) $0.000024 per vCPU-second, $0.0000025 per GiB-second and $0.40 per million requests; [Firestore](https://cloud.google.com/firestore/pricing) $0.03 per 100,000 reads, $0.09 per 100,000 writes and $0.18 per GiB stored. A work unit is priced at one read, $0.0000003: a write is 3 units and 1 more per KiB committed, an object read 2, an object change 17, and each request 6. With the default ceilings, a 5 GiB daily upload ceiling and one instance, a month flat out costs at most about:
+
+| Charge | Bound | Month |
+|---|---|---|
+| Cloud Run compute | one instance, always busy | $65 |
+| Cloud Run requests, Firestore and object operations | 9,000,000 units a day, a tenth more with contradictions | $90 |
+| Downloads | 2 GiB a day | $7 |
+| Stored objects | 5 GiB a day, each kept at most nine days | $2 |
+| Stored documents | what those writes can leave behind until they expire | $35 |
+
+These are estimates from list prices, not a measured bill. The ceilings do not bound:
+
+- A signed URL fetched more than once. A read is charged once, and its URL works for 60 seconds. A replayed upload fails its precondition but is still a billed operation.
+- Requests the service refuses, including those without a valid token: $0.40 per million, beyond the instance time counted above.
+- Listed tenants and tenants with a plan, which are outside the shared ceilings.
+
+Neither Cloud Run nor a budget alert stops spending, so a hard cap needs a billing action, such as turning `passes_enabled` off, when an alert fires. The repository has no budget resource. Create the alert once, as a principal with `roles/billing.costsManager` on the billing account:
+
+```sh
+gcloud billing budgets create --billing-account=BILLING_ACCOUNT_ID --display-name="stoop passes" --budget-amount=200USD --filter-projects=projects/PROJECT_NUMBER --threshold-rule=percent=0.5 --threshold-rule=percent=0.8 --threshold-rule=percent=1.0
+```
+
+Billing data reaches a budget hours after the use.
 
 ## Registry retention and rollback
 
