@@ -580,7 +580,8 @@ fn attach(may_start: bool, quiet: bool) -> Option<Attached> {
     }
     // Leave no job state behind when there is no relay here and none can be started.
     let name = automatic_socket(url.as_deref());
-    let running = job_temp().is_some_and(|temp| temp.join("stoop").join(&name).exists());
+    let running = job_temp()
+        .is_some_and(|temp| crate::pass::socket_location(&temp.join("stoop").join(&name)).exists());
     if !running {
         if !may_start {
             return None;

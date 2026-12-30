@@ -52,6 +52,8 @@ impl Workspace {
             .env("STOOP_REPORT", "off")
             .env_remove("GITHUB_ACTIONS")
             .env_remove("CI")
+            .env_remove("CIRCLECI")
+            .env_remove("BUILDKITE")
             .env_remove("STOOP_STORE")
             .env_remove("STOOP_RESTORE")
             .env_remove("STOOP_OUTPUTS_STORE")
@@ -462,6 +464,54 @@ fn a_run_in_a_terminal_keeps_no_log_and_a_later_run_does_not_skip_on_it() {
         stderr(&piped).contains("log not recorded"),
         "{}",
         stderr(&piped)
+    );
+}
+
+/// CircleCI runs a job under a pseudo-terminal and names its `BASH_ENV` file after the job.
+#[test]
+fn a_later_circleci_job_skips_and_replays_what_an_earlier_one_recorded() {
+    let work = Workspace::new();
+    let job = |id: &str| {
+        let mut command = work.command("run", "log", &[], PRINTS);
+        command
+            .env("CIRCLECI", "true")
+            .env("CIRCLE_WORKFLOW_JOB_ID", id)
+            .env("BASH_ENV", format!("/tmp/.bash_env-{id}-0-build"))
+            .env("STOOP_PASS_MODE", "off");
+        command
+    };
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty fills in two descriptors this test then owns.
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        0
+    );
+    // SAFETY: both descriptors were just created and nothing else owns them.
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    let status = job("11111111-aaaa")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave))
+        .status()
+        .unwrap();
+    drop(master);
+    assert!(status.success());
+
+    let later = job("22222222-bbbb").output().unwrap();
+    passed(&later);
+    assert_eq!(work.runs(), 1, "{}", stderr(&later));
+    assert!(
+        stdout(&later).contains("tests passed: 3"),
+        "{}",
+        stderr(&later)
     );
 }
 

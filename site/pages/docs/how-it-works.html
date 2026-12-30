@@ -34,7 +34,7 @@
     <tr><td>Inputs</td><td>Content hashes for reads, file presence, executable state, absent names, symlink targets and tracked names in eligible directory listings.</td></tr>
     <tr><td>Environment</td><td>A hash of each variable's value. See <a href="#env">the environment</a> below.</td></tr>
     <tr><td>Outputs</td><td>What the run left inside the repository, with hashes. A skip needs them in place unless stoop kept a copy: what the run created, or paths named with <code>--restore</code>. Paths the run created and then removed again are listed as removed.</td></tr>
-    <tr><td>Log</td><td>On Unix with both streams non-terminal and outputs enabled, a reference to the command's recorded stdout and stderr. A skip requires and replays it; missing or refused logs make the command run.</td></tr>
+    <tr><td>Log</td><td>On Unix with outputs enabled, and both streams non-terminal or the job on CircleCI or Buildkite, a reference to the command's recorded stdout and stderr. A skip requires and replays it; missing or refused logs make the command run.</td></tr>
     <tr><td>Probes</td><td>For each <code>--probe</code> command, a hash of what it printed.</td></tr>
     <tr><td>Directory and repository</td><td>The working directory relative to the root and, for an external store, a repository identity.</td></tr>
     <tr><td>Platform</td><td>The operating system, architecture, overlay version and observed view.</td></tr>

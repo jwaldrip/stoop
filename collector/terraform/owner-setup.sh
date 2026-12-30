@@ -3,13 +3,18 @@ set +x
 # Owner-operated setup. The CI workflows remain disabled until separately approved.
 set -euo pipefail
 
-if [[ $# != 4 || ! $1 =~ ^(print|apply|verify|passes-print|passes-apply|passes-verify|reports-print|reports-prepare|reports-apply|reports-verify)$ ]]; then
-  echo 'usage: owner-setup.sh {print|apply|verify|passes-print|passes-apply|passes-verify|reports-print|reports-prepare|reports-apply|reports-verify} PROJECT_ID PROJECT_NUMBER STATE_BUCKET' >&2
+if [[ $# != 4 || ! $1 =~ ^(print|apply|verify|passes-print|passes-apply|passes-verify|reports-print|reports-prepare|reports-apply|reports-verify|reports-bitbucket-print|reports-bitbucket-apply)$ ]]; then
+  echo 'usage: owner-setup.sh {print|apply|verify|passes-print|passes-apply|passes-verify|reports-print|reports-prepare|reports-apply|reports-verify|reports-bitbucket-print|reports-bitbucket-apply} PROJECT_ID PROJECT_NUMBER STATE_BUCKET' >&2
   exit 2
 fi
 mode=$1 project=$2 number=$3 bucket=$4
 passes_mode=false
 reports_mode=false
+bitbucket_mode=false
+if [[ $mode == reports-bitbucket-* ]]; then
+  bitbucket_mode=true
+  mode=${mode#reports-bitbucket-}
+fi
 if [[ $mode == reports-* ]]; then
   reports_mode=true
   mode=${mode#reports-}
@@ -58,7 +63,7 @@ retry() {
 }
 notice() { printf '# %s\n' "$*"; }
 
-if [[ $mode == print && $passes_mode == false && $reports_mode == false ]]; then
+if [[ $mode == print && $passes_mode == false && $reports_mode == false && $bitbucket_mode == false ]]; then
   notice 'REVIEW ONLY: operations below include conditional create branches.'
   notice 'After review, copy only this one invocation (without the leading comment) to perform the reviewed setup:'
   show "$script_dir/owner-setup.sh" apply "$project" "$number" "$bucket"
@@ -186,6 +191,7 @@ check_cloud_trust() {
 
 reports_account=stoop-metrics-reports-run@$project.iam.gserviceaccount.com
 reports_secrets=(stoop-reports-app-key stoop-reports-oauth-secret stoop-reports-session-key)
+bitbucket_secrets=(stoop-reports-bitbucket-secret stoop-reports-signing-key)
 
 reports_status() {
   capture "$tmp/reports-variables.json" gh api "$api/actions/variables?per_page=100"
@@ -270,6 +276,59 @@ reports_verify() {
   run jq -e 'type == "array" and ([.[].name] | length == (unique | length)) and ([.[] | select(.name == "METRICS_REPORTS_OWNERS")] | length) == 1' "$tmp/reports-actions-secrets.json"
   run jq -e '[.variables[] | select(.name == "STOOP_REPORTS_GITHUB_APP_ID") | .value] as $a | [.variables[] | select(.name == "STOOP_REPORTS_GITHUB_CLIENT_ID") | .value] as $c | ($a | length) == 1 and ($c | length) == 1 and ($a[0] | test("^[1-9][0-9]*$")) and ($c[0] | test("^[A-Za-z0-9_][A-Za-z0-9_.-]*$"))' "$tmp/reports-variables.json"
 }
+
+if [[ $bitbucket_mode == true ]]; then
+  if [[ $mode == print ]]; then
+    notice 'Review only. This opt-in mode creates the two empty Bitbucket secret containers and grants only the reports runtime access.'
+    show "$script_dir/owner-setup.sh" reports-bitbucket-apply "$project" "$number" "$bucket"
+    for name in "${bitbucket_secrets[@]}"; do
+      show gcloud secrets create "$name" --project="$project" --replication-policy=automatic --quiet
+      show gcloud secrets add-iam-policy-binding "$name" --project="$project" --member="serviceAccount:$reports_account" --role=roles/secretmanager.secretAccessor --condition=None --quiet
+    done
+    exit 0
+  fi
+
+  owner_identity
+  check_variables verify
+  check_owner_secret present
+  inspect_environments
+  for environment in production-bootstrap production; do
+    capture "$tmp/environment.json" gh api "$api/environments/$environment"
+    capture "$tmp/branches.json" gh api "$api/environments/$environment/deployment-branch-policies?per_page=100"
+    run python3 "$checker" environment "$tmp/environment.json" "$tmp/branches.json"
+  done
+  reports_verify
+  reports_no_runs
+  reports_inventory
+
+  # Validate both existing containers before writing either, so conflicts fail closed.
+  for name in "${bitbucket_secrets[@]}"; do
+    if jq -e --arg p "$project" --arg n "$number" --arg s "$name" 'any(.[]; .name == ("projects/" + $p + "/secrets/" + $s) or .name == ("projects/" + $n + "/secrets/" + $s))' "$tmp/reports-secrets.json" >/dev/null; then
+      capture "$tmp/$name.json" gcloud secrets describe "$name" --project="$project" --format=json
+      run jq -e '.replication.automatic != null and (.replication | keys) == ["automatic"]' "$tmp/$name.json"
+      capture "$tmp/$name-policy.json" gcloud secrets get-iam-policy "$name" --project="$project" --format=json
+      run jq -e --arg m "serviceAccount:$reports_account" '
+        type == "object" and ((.bindings // []) == [] or
+        (.bindings // []) == [{"role":"roles/secretmanager.secretAccessor","members":[$m]}])
+      ' "$tmp/$name-policy.json"
+      capture "$tmp/$name-versions.json" gcloud secrets versions list "$name" --project="$project" --format=json
+      run jq -e 'type == "array" and length == 0' "$tmp/$name-versions.json"
+    fi
+  done
+  reports_no_runs
+  for name in "${bitbucket_secrets[@]}"; do
+    if ! jq -e --arg p "$project" --arg n "$number" --arg s "$name" 'any(.[]; .name == ("projects/" + $p + "/secrets/" + $s) or .name == ("projects/" + $n + "/secrets/" + $s))' "$tmp/reports-secrets.json" >/dev/null; then
+      run gcloud secrets create "$name" --project="$project" --replication-policy=automatic --quiet
+      capture "$tmp/$name-policy.json" gcloud secrets get-iam-policy "$name" --project="$project" --format=json
+    fi
+    if jq -e '(.bindings // []) == []' "$tmp/$name-policy.json" >/dev/null; then
+      retry gcloud secrets add-iam-policy-binding "$name" --project="$project" --member="serviceAccount:$reports_account" --role=roles/secretmanager.secretAccessor --condition=None --quiet
+    fi
+    capture "$tmp/$name-policy.json" gcloud secrets get-iam-policy "$name" --project="$project" --format=json
+    run jq -e --arg m "serviceAccount:$reports_account" '(.bindings // []) == [{"role":"roles/secretmanager.secretAccessor","members":[$m]}]' "$tmp/$name-policy.json"
+  done
+  exit 0
+fi
 
 if [[ $reports_mode == true ]]; then
   if [[ $mode == print ]]; then

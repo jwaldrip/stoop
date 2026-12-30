@@ -258,7 +258,9 @@ elif args[:2] == ["secrets", "describe"]:
     emit({"replication": {"automatic": {}}})
 elif args[:2] == ["secrets", "add-iam-policy-binding"] and args[2].startswith("stoop-reports-"):
     complete = json.loads((dir / "reports-complete.json").read_text())
-    data.setdefault("reports_policies", {})[args[2]] = complete["reports_policies"][args[2]]
+    data.setdefault("reports_policies", {})[args[2]] = complete["reports_policies"].get(
+        args[2], {"bindings": [{"role": "roles/secretmanager.secretAccessor",
+                                "members": [f"serviceAccount:stoop-metrics-reports-run@{data['project']}.iam.gserviceaccount.com"]}]})
     (dir / "data.json").write_text(json.dumps(data))
 elif args[:2] == ["secrets", "get-iam-policy"]:
     if args[2].startswith("stoop-reports-"):
@@ -272,7 +274,9 @@ elif args[:3] == ["secrets", "versions", "describe"]:
     emit({"name": f"projects/{data['project']}/secrets/{secret}/versions/1",
           "state": os.environ.get("FAKE_REPORTS_VERSION_STATE", "ENABLED")})
 elif args[:3] == ["secrets", "versions", "list"]:
-    if args[3].startswith("stoop-reports-") and os.environ.get("FAKE_REPORTS_VERSIONS") == "1":
+    base = args[3] in ("stoop-reports-app-key", "stoop-reports-oauth-secret", "stoop-reports-session-key")
+    bitbucket = args[3] in ("stoop-reports-bitbucket-secret", "stoop-reports-signing-key")
+    if (base and os.environ.get("FAKE_REPORTS_VERSIONS") == "1") or (bitbucket and os.environ.get("FAKE_BITBUCKET_VERSIONS") == "1"):
         if os.environ.get("FAKE_REPORTS_MISSING_VERSION") == args[3]:
             emit([])
         else:
@@ -872,6 +876,59 @@ class ReportsOwnerSetupTest(unittest.TestCase):
         missing = self.rail.run("reports-verify", FAKE_REPORTS_VERSIONS="1")
         self.assertNotEqual(missing.returncode, 0)
         self.assertEqual(writes(self.rail.calls()), operations)
+
+    def test_bitbucket_opt_in_is_idempotent_and_restricts_grants(self):
+        self.prepared()
+        applied = self.rail.run("reports-apply", input_text="123,456", **self.args)
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        before = len(self.rail.calls())
+        printed = self.rail.run("reports-bitbucket-print")
+        self.assertEqual(printed.returncode, 0, printed.stderr)
+        self.assertEqual(len(self.rail.calls()), before)
+        self.assertNotIn("REVIEW ONLY", printed.stdout)
+        self.assertNotIn("owner-setup.sh apply ", printed.stdout)
+        result = self.rail.run("reports-bitbucket-apply", FAKE_REPORTS_VERSIONS="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        changes = writes(self.rail.calls()[before:])
+        names = ["stoop-reports-bitbucket-secret", "stoop-reports-signing-key"]
+        self.assertEqual([c[3] for c in changes if c[:3] == ["gcloud", "secrets", "create"]], names)
+        grants = [c for c in changes if c[:3] == ["gcloud", "secrets", "add-iam-policy-binding"]]
+        self.assertEqual([c[3] for c in grants], names)
+        self.assertEqual(len(changes), 4)
+        for grant in grants:
+            self.assertIn("--member=serviceAccount:stoop-metrics-reports-run@" + self.rail.data["project"] + ".iam.gserviceaccount.com", grant)
+            self.assertIn("--role=roles/secretmanager.secretAccessor", grant)
+            self.assertIn("--condition=None", grant)
+        before = len(self.rail.calls())
+        result = self.rail.run("reports-bitbucket-apply", FAKE_REPORTS_VERSIONS="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(writes(self.rail.calls()[before:]), [])
+
+    def test_bitbucket_conflict_refuses_all_writes(self):
+        self.prepared()
+        applied = self.rail.run("reports-apply", input_text="123,456", **self.args)
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        containers = self.names + ["stoop-reports-signing-key"]
+        (self.rail.directory / "reports-containers.json").write_text(json.dumps(containers))
+        data = json.loads((self.rail.directory / "data.json").read_text())
+        data["reports_policies"]["stoop-reports-signing-key"] = {
+            "bindings": [{"role": "roles/secretmanager.secretAccessor", "members": ["allUsers"]}]}
+        (self.rail.directory / "data.json").write_text(json.dumps(data))
+        before = len(self.rail.calls())
+        result = self.rail.run("reports-bitbucket-apply", FAKE_REPORTS_VERSIONS="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(writes(self.rail.calls()[before:]), [])
+
+    def test_bitbucket_existing_version_refuses_without_writes(self):
+        self.prepared()
+        applied = self.rail.run("reports-apply", input_text="123,456", **self.args)
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        containers = self.names + ["stoop-reports-bitbucket-secret", "stoop-reports-signing-key"]
+        (self.rail.directory / "reports-containers.json").write_text(json.dumps(containers))
+        before = len(self.rail.calls())
+        result = self.rail.run("reports-bitbucket-apply", FAKE_REPORTS_VERSIONS="1", FAKE_BITBUCKET_VERSIONS="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(writes(self.rail.calls()[before:]), [])
 
     def test_collector_started_during_preflight(self):
         self.prepared()
