@@ -1,7 +1,7 @@
 <!--meta {"title": "CI recipes", "description": "Share passes between CI runs through Stoop's hosted pass service or your own.", "lede": "A fresh runner can reuse a check that passed on a different machine. The runner still checks the inputs before it skips.", "image": "04-city", "alt": "A peregrine on the parapet of a high-rise at dawn above a hazy city."}-->
 <h2 id="shape">Set up CI</h2>
 <p>Add Stoop, give CI one secret key, and put <code>stoop run --</code> in front of a check. Passes go to Stoop's hosted pass service, so a check that passed on one branch can skip on another. There is no service to deploy and no relay to manage. Pick your provider: <a href="#github-actions">GitHub Actions</a>, <a href="#gitlab">GitLab CI</a>, <a href="#circleci">CircleCI</a> or <a href="#buildkite">Buildkite</a>.</p>
-<p class="note">The hosted pass service admits approved projects for now. Other projects use the local store: checks still run and record on the runner, and on GitHub the Action keeps using the Actions cache, plus <a href="#artifact-permissions">artifacts</a> if the job grants <code>actions: read</code>. You can also <a href="#shared-passes">run your own pass service</a>.</p>
+<p class="note">The hosted pass service admits approved projects for now. Other projects use the local store: checks still run and record on the runner, and on GitHub the Action keeps using the Actions cache and, in a private repository, shares passes across branches through <a href="#artifact-permissions">artifacts</a>. You can also <a href="#shared-passes">run your own pass service</a>.</p>
 <h3 id="ci-key">Create the key</h3>
 <p>Each project needs one <code>STOOP_SECRET_KEY</code>. Runners use it to encrypt proofs, logs and saved outputs before they leave the job, and Stoop never holds it. <code>stoop ci key</code> prints a new one:</p>
 <pre><code><span class="p">$</span> stoop ci key | gh secret set STOOP_SECRET_KEY</code></pre>
@@ -121,6 +121,7 @@
 <span class="k">on</span>: [push]
 <span class="k">permissions</span>:
   <span class="k">contents</span>: read
+  <span class="k">actions</span>: read
   <span class="k">id-token</span>: write
 <span class="k">jobs</span>:
   <span class="k">test</span>:
@@ -132,7 +133,7 @@
           <span class="k">STOOP_SECRET_KEY</span>: ${{ secrets.STOOP_SECRET_KEY }}
       - <span class="k">run</span>: stoop run -- cargo test</code></pre>
 <p>The <code>v0</code> tag follows the latest 0.x release. For supply-chain hardening, you may pin the commit SHA behind a release tag instead. Don't pin <code>main</code>: it is not a release and its action falls back to plain command execution. To test a custom or locally built binary, pass its path with the action's <code>binary</code> input.</p>
-<p>Without <code>STOOP_SECRET_KEY</code>, or when the hosted service does not admit the repository, the action installs the matching release, restores the Actions cache for the job's scope and exports the store and role settings, as in the <a href="getting-started.html#ci">cache-only setup</a>. Hosted passes use separate job-local storage and do not use this cache.</p>
+<p>Without <code>STOOP_SECRET_KEY</code>, or when the hosted service does not admit the repository, the action installs the matching release, restores the Actions cache for the job's scope and exports the store and role settings, as in the <a href="getting-started.html#ci">cache-only setup</a>. In a private repository, <code>actions: read</code> also lets it share passes across branches through <a href="#relay">artifacts</a>. Hosted passes use separate job-local storage and use neither.</p>
 <ul>
   <li>If installation fails, commands run without Stoop. If the cache cannot be restored, they run without a usable store.</li>
   <li>The post step summarizes the job. In the record role it also prunes proofs and outputs and saves the store if it changed. Cancellation skips the post step.</li>
