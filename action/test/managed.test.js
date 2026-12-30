@@ -97,6 +97,25 @@ test('managed action keeps credentials in the sealed relay and unsupported runne
   assert.ok(calls.some((call) => call.args.join(' ') === 'relay stop'));
 });
 
+test('only a default-branch run publishes what recorders need', {skip: process.platform === 'win32'}, async (t) => {
+  for (const [name, event, ref, published] of [
+    ['default branch push', 'push', 'refs/heads/main', true],
+    ['branch push', 'push', 'refs/heads/topic', false],
+    ['pull_request_target', 'pull_request_target', 'refs/heads/main', false],
+  ]) {
+    const f = await fixture(t, {GITHUB_EVENT_NAME: event, GITHUB_REF: ref});
+    f.env.GITHUB_EVENT_PATH = path.join(f.env.RUNNER_TEMP, 'event.json');
+    await writeFile(f.env.GITHUB_EVENT_PATH, JSON.stringify({repository: {default_branch: 'main'}}));
+    await mkdir(path.join(f.env.RUNNER_TEMP, 'stoop'), {recursive: true});
+    await writeFile(path.join(f.env.RUNNER_TEMP, 'stoop', 'signed-ci.json'), '{"v":1}');
+    const uploads = [];
+    await finish({env: f.env, coreApi: f.options.coreApi, cacheApi: f.options.cacheApi,
+      state: {mode: 'on', scope: 'test', shim: false, managed: true, store: f.env.RUNNER_TEMP, file: f.options.binary},
+      shareApi: {upload: async (artifact) => uploads.push(artifact.name)}});
+    assert.deepEqual(uploads, published ? ['stoop-signed-ci-v1'] : [], name);
+  }
+});
+
 test('every run of the repository shares; runs carrying outside code do not', () => {
   const env = {GITHUB_REPOSITORY_ID: '123', GITHUB_ACTOR: 'other[bot]'};
   const ours = {id: 123};

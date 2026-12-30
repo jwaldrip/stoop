@@ -1,6 +1,6 @@
 //! Signed passes in CI. The planner and `stoop pass record` share one admission,
 //! so what the recorder says would skip is what the planner accepts.
-use super::{environment::CommandEnvironment, model::Leg, plan::VerifiedJob, runner};
+use super::{environment::CommandEnvironment, model::Leg, plan::VerifiedJob, portable, runner};
 use crate::{
     gha::workflow::Workflow,
     gittree::GitTree,
@@ -75,6 +75,8 @@ pub(super) fn now_ns() -> u64 {
 /// What a record must match besides its signature.
 pub(super) struct Admission<'a> {
     pub policy: &'a Policy,
+    /// The recipient CI's relay opens records for, `x25519:...`.
+    pub recipient: &'a str,
     pub workflow: &'a Workflow,
     pub scope: &'a str,
     pub salt: Option<&'a [u8]>,
@@ -97,20 +99,24 @@ impl Admission<'_> {
         bytes: &[u8],
     ) -> Result<Proof, String> {
         let policy = self.policy;
-        if self.workflow.path != policy.workflow {
+        if policy
+            .workflow
+            .as_ref()
+            .is_some_and(|only| *only != self.workflow.path)
+        {
             return Err("the policy covers another workflow".into());
+        }
+        if statement.workflow != self.workflow.path {
+            return Err("made for another workflow".into());
         }
         let name = leg_ref(job, leg);
         let key = &leg.commands[i];
-        let recipient = signed::encode_key("x25519", &policy.recipient()?);
-        if statement.repository != policy.repository || statement.recipient != recipient {
+        if statement.repository != policy.repository
+            || statement.recipient != policy.recipient(self.recipient)
+        {
             return Err("made for another repository or recipient".into());
         }
-        if !policy
-            .trusted()
-            .get(&statement.signer)
-            .is_some_and(|(_, _, legs)| signed::leg_matches(legs, &name))
-        {
+        if !policy.trusts(&statement.signer, &name) {
             return Err("its signer is not trusted for this leg".into());
         }
         if statement.leg != name || statement.key != *key {
@@ -177,43 +183,92 @@ impl Admission<'_> {
             .get(i)
             .and_then(Option::as_ref)
             .ok_or("not a shell command")?;
-        runner::reads_runner_only(tree, leg, &script.body, environment, self.set_in_ci, &proof)?;
-        if Some(format!("{}/{}", statement.os, statement.arch)) != leg.platform {
-            self.portable(job, leg, i, statement, &proof)?;
+        let cross = Some(format!("{}/{}", statement.os, statement.arch)) != leg.platform;
+        // An override entry vouches for this exact command on any platform.
+        let vouched = policy
+            .portable
+            .get(&name)
+            .filter(|entry| entry.run == script.body);
+        runner::reads_runner_only(
+            tree,
+            leg,
+            &script.body,
+            environment,
+            self.set_in_ci,
+            &proof,
+            cross && vouched.is_none(),
+        )?;
+        let installed = runner::installed(self.workflow, job, leg, i, tree)?;
+        if let Some(entry) = vouched {
+            for tool_name in &entry.tools {
+                let tool = policy.tools.get(tool_name).ok_or("unknown tool")?;
+                if statement.tools.get(tool_name) != Some(&tool.expect) {
+                    return Err(format!("it used another {tool_name} version"));
+                }
+                // A pinned script's hash covers its job's defaults, not the workflow's.
+                if tool.pin.starts_with("run:") && !self.workflow.root["defaults"]["run"].is_null()
+                {
+                    return Err(format!(
+                        "workflow run defaults decide where {tool_name} is installed"
+                    ));
+                }
+                runner::installs(&self.workflow.root["jobs"][job], leg, i, tool_name, tool)?;
+            }
+        } else if cross {
+            if let Some(reason) = &installed.unknown {
+                return Err(reason.clone());
+            }
+        }
+        for (tool_name, version) in &installed.tools {
+            if vouched.is_some_and(|entry| entry.tools.contains(tool_name)) {
+                continue;
+            }
+            if statement.tools.get(tool_name) != Some(version) {
+                return Err(format!(
+                    "it used another {tool_name} version than {version}"
+                ));
+            }
+        }
+        if cross {
+            self.portable(tree, leg, script, statement, &proof)?;
         }
         Ok(proof)
     }
 
-    /// Another platform's pass counts only for a leg the policy declares portable.
+    /// Another platform's pass counts only when it was recorded under this
+    /// planner's guards and used nothing that differs between platforms.
     fn portable(
         &self,
-        job: &str,
+        tree: &mut GitTree,
         leg: &Leg,
-        i: usize,
+        script: &super::model::Script,
         statement: &Statement,
         proof: &Proof,
     ) -> Result<(), String> {
-        let entry = self
-            .policy
-            .portable
-            .get(&leg_ref(job, leg))
-            .ok_or("the leg is not declared platform independent")?;
-        let script = leg
-            .scripts
-            .get(i)
-            .and_then(Option::as_ref)
-            .ok_or("not a shell command")?;
-        if entry.run != script.body {
-            return Err("the command differs from the declared portable command".into());
-        }
-        if !statement.portable {
-            return Err("it was recorded without the portable guards".into());
+        if statement.guards != Some(portable::GUARDS) {
+            return Err("it was recorded without the portable guards this planner knows".into());
         }
         let allowed = self.policy.native_packages();
-        if let Some(package) = statement.native.iter().find(|p| !allowed.contains(p)) {
-            return Err(format!(
-                "it was recorded allowing {package}, which the policy no longer allows"
-            ));
+        let platform = leg
+            .platform
+            .as_deref()
+            .ok_or("the leg's platform is not known")?;
+        for native in &statement.native {
+            if allowed.contains(native) {
+                continue;
+            }
+            let (package, version) = native
+                .rsplit_once('@')
+                .filter(|(package, _)| !package.is_empty())
+                .ok_or("its native package list is malformed")?;
+            let sibling = portable::sibling(package, platform).ok_or_else(|| {
+                format!("it read the native package {native}, which stoop cannot vouch for")
+            })?;
+            if !portable::locked(tree, &sibling, version)? {
+                return Err(format!(
+                    "it read {native}, and no committed lockfile installs {sibling}@{version} for CI"
+                ));
+            }
         }
         // An overlay proof cannot say whether the network was used; the recording
         // sandbox is what keeps a portable run off it.
@@ -229,19 +284,6 @@ impl Admission<'_> {
             .is_some_and(|restore| !restore.derived)
         {
             return Err("a portable command cannot declare outputs".into());
-        }
-        for name in &entry.tools {
-            let tool = self.policy.tools.get(name).ok_or("unknown tool")?;
-            if statement.tools.get(name) != Some(&tool.expect) {
-                return Err(format!("it used another {name} version"));
-            }
-            // A pinned script's hash covers its job's defaults, not the workflow's.
-            if tool.pin.starts_with("run:") && !self.workflow.root["defaults"]["run"].is_null() {
-                return Err(format!(
-                    "workflow run defaults decide where {name} is installed"
-                ));
-            }
-            runner::installs(&self.workflow.root["jobs"][job], leg, i, name, tool)?;
         }
         Ok(())
     }
@@ -360,21 +402,32 @@ pub(super) struct SignedBy {
 }
 
 impl Offers {
-    /// `open` decrypts one sealed record; only the relay can.
+    /// `open` decrypts one sealed record; only the relay can. The default
+    /// branch's policy is read only when a wanted command has a record.
     pub(super) fn fetch(
-        policy: Policy,
+        repository: &str,
         remote: &PassRemote,
         wanted: &BTreeSet<String>,
         deadline: Instant,
         mut left: u64,
         open: impl Fn(&str, &[u8]) -> Option<Vec<u8>>,
     ) -> Result<Self, String> {
-        let trusted = policy.trusted();
-        let signers: Vec<&str> = trusted.keys().map(String::as_str).collect();
-        let oldest = (now_ns() / BILLION).saturating_sub(policy.max_age()?);
         let mut records: BTreeMap<String, Vec<Record>> = BTreeMap::new();
         let mut unreadable = Vec::new();
-        let mut fetched = remote.records(&signers, wanted, oldest, PER_KEY)?;
+        let mut loaded = None;
+        // No policy accepts an older record than this.
+        let oldest = (now_ns() / BILLION).saturating_sub(signed::WEEK);
+        let mut fetched = remote.records(wanted, oldest, PER_KEY, || {
+            let file = remote.default_branch_file(signed::POLICY_PATH)?;
+            let policy = Policy::load(file.as_deref(), repository)?;
+            let listed = policy.listed().map(|listed| listed.into_keys().collect());
+            loaded = Some(policy);
+            Ok(listed)
+        })?;
+        let policy = match loaded {
+            Some(policy) => policy,
+            None => Policy::load(None, repository)?,
+        };
         // Newest first, so the size limit keeps the newest passes.
         fetched.sort_by_key(|(reference, _)| {
             std::cmp::Reverse(ref_parts(reference).map(|(_, _, seconds)| seconds))
@@ -387,12 +440,9 @@ impl Offers {
             let Some((id, key, seconds)) = ref_parts(&reference) else {
                 continue;
             };
-            let Some(signer) = trusted.get(id) else {
-                continue;
-            };
             let verified = open(&reference, &sealed)
                 .ok_or_else(|| "cannot decrypt".to_string())
-                .and_then(|plaintext| signed::verify(&plaintext, &reference, &signer.1));
+                .and_then(|plaintext| signed::verify(&plaintext, &reference));
             match verified {
                 Ok((statement, mut proof)) => {
                     // A failure only cancels; it needs no proof.
@@ -426,7 +476,6 @@ impl Offers {
         for found in records.values_mut() {
             found.sort_by_key(|record| std::cmp::Reverse(record.statement.finished_ns));
         }
-        drop(trusted);
         Ok(Self {
             policy,
             records,
@@ -539,13 +588,8 @@ impl Offers {
                 return Some(Err(refusal));
             };
             wall_ns += record.statement.wall_ns();
-            let signer = self
-                .policy
-                .trusted()
-                .get(&record.statement.signer)
-                .map(|(name, _, _)| (*name).to_owned())?;
             commands.push(SignedBy {
-                signer,
+                signer: self.policy.signer_name(&record.statement.signer).to_owned(),
                 key_id: record.statement.signer.clone(),
                 reference: record.reference.clone(),
                 os: record.statement.os.clone(),
@@ -588,9 +632,29 @@ fn github_header() -> Option<String> {
     ))
 }
 
+/// What a recording machine cannot work out for itself: the recipient CI's relay
+/// opens records for, and the names of the variables the runners set. The plan
+/// job writes it, and the action publishes it from the default branch.
+pub(super) fn publish_for_recorders(recipient: &str, runner_variables: &BTreeSet<String>) {
+    let Some(temp) = run::env_str("RUNNER_TEMP") else {
+        return;
+    };
+    let folder = std::path::Path::new(&temp).join("stoop");
+    let body = json!({"v": 1, "recipient": recipient, "runner_variables": runner_variables});
+    let written = std::fs::create_dir_all(&folder)
+        .and_then(|()| std::fs::write(folder.join(CI_FILE), body.to_string()));
+    if let Err(error) = written {
+        eprintln!("stoop: cannot write {CI_FILE}: {error}");
+    }
+}
+
+/// The name of that file, under `$RUNNER_TEMP/stoop`.
+pub(super) const CI_FILE: &str = "signed-ci.json";
+
 /// The signed passes offered to one plan.
 pub(super) struct Planner {
     offers: Offers,
+    recipient: String,
     // Proofs admitted here live only as long as the plan, so the relay never
     // publishes them as managed passes.
     store: Store,
@@ -598,18 +662,14 @@ pub(super) struct Planner {
 }
 
 impl Planner {
-    /// `None` when the committed tree has no policy file, or nothing can be read.
+    /// `None` when nothing can be read.
     pub(super) fn open(
-        tree: &mut GitTree,
         client: &Client,
+        recipient: &str,
         wanted: &BTreeSet<String>,
         deadline: Instant,
     ) -> Option<Self> {
-        let recipient = client.signed_recipient(deadline)?;
-        // The public half a policy needs to name this repository's CI.
-        eprintln!("stoop: signed pass recipient {recipient}");
-        tree.entry(signed::POLICY_PATH)?;
-        Self::fetch(client, &recipient, wanted, deadline)
+        Self::fetch(client, recipient, wanted, deadline)
             .inspect_err(|error| {
                 eprintln!("stoop: signed passes unavailable: {}", run::safe(error))
             })
@@ -638,47 +698,34 @@ impl Planner {
             header,
             deadline.saturating_duration_since(Instant::now()),
         )?;
-        let policy = Policy::parse(
-            &remote.default_branch_file(signed::POLICY_PATH)?,
-            &repository,
-        )?;
-        if signed::encode_key("x25519", &policy.recipient()?) != recipient {
-            return Err("the policy names another recipient".into());
-        }
-        let name = policy.repository.clone();
         let offers = Offers::fetch(
-            policy,
+            &repository,
             &remote,
             wanted,
             deadline,
             MAX_EXPANDED,
-            |reference, sealed| client.open_signed(&name, reference, sealed, deadline),
+            |reference, sealed| client.open_signed(&repository, reference, sealed, deadline),
         )?;
+        if offers
+            .policy
+            .pinned_recipient()
+            .is_some_and(|pinned| pinned != recipient)
+        {
+            return Err("the policy names another recipient".into());
+        }
         let scratch = crate::sys::CheckScratch::new()?;
         Ok(Self {
             offers,
+            recipient: recipient.to_owned(),
             store: Store::new(scratch.0.clone()),
             _scratch: scratch,
         })
     }
 
     /// The variables a pass is compared against: what this runner sets, and what
-    /// the policy says runners set, which is all a recording machine knows.
+    /// the policy adds for runners the plan step does not see.
     pub(super) fn set_in_ci(&self, found: BTreeSet<String>) -> BTreeSet<String> {
         let listed = &self.offers.policy.runner_variables;
-        let unlisted: Vec<&str> = found
-            .iter()
-            .map(String::as_str)
-            .filter(|name| !runner::accounted_for(name) && !listed.contains(*name))
-            .collect();
-        if !unlisted.is_empty() {
-            eprintln!(
-                "stoop: add these to runner_variables in {}, or `stoop pass record` may claim \
-                 a skip this plan refuses: {}",
-                signed::POLICY_PATH,
-                run::safe(&unlisted.join(" "))
-            );
-        }
         found.into_iter().chain(listed.iter().cloned()).collect()
     }
 
@@ -697,6 +744,7 @@ impl Planner {
         let salt = ctx.salt.clone();
         let admission = Admission {
             policy: &self.offers.policy,
+            recipient: &self.recipient,
             workflow,
             scope,
             salt: salt.as_deref(),
@@ -727,14 +775,16 @@ mod tests {
             statement: Statement {
                 schema: Statement::schema(),
                 repository: "owner/repo".into(),
+                workflow: ".github/workflows/check.yml".into(),
                 recipient: String::new(),
+                public_key: String::new(),
                 signer: signer.into(),
                 leg: "unit/unit".into(),
                 key: "sh-1".into(),
                 environment: String::new(),
                 os: "macos".into(),
                 arch: "aarch64".into(),
-                portable: true,
+                guards: Some(portable::GUARDS),
                 tools: BTreeMap::new(),
                 native: Vec::new(),
                 proof_version: 0,
@@ -750,16 +800,7 @@ mod tests {
 
     #[test]
     fn a_later_failure_cancels_only_that_signers_earlier_passes() {
-        let policy = Policy::parse(
-            format!(
-                "version=1\nrepository='owner/repo'\nrecipient='{}'\nworkflow='w'\n[signers.a]\nkey='{}'\nlegs=['*']\n",
-                signed::encode_key("x25519", &[1; 32]),
-                signed::encode_key("ed25519", &[2; 32]),
-            )
-            .as_bytes(),
-            "owner/repo",
-        )
-        .unwrap();
+        let policy = Policy::load(None, "owner/repo").unwrap();
         let offers = Offers {
             policy,
             unreadable: Vec::new(),
@@ -809,10 +850,11 @@ mod tests {
             "owner/repo",
         )
         .unwrap();
-        let signer = policy.trusted().into_keys().next().unwrap();
+        let signer = policy.listed().unwrap().into_keys().next().unwrap();
         let finished = now_ns();
         let mut statement = record(&signer, true, finished).statement;
-        statement.recipient = recipient;
+        statement.workflow = path.into();
+        statement.recipient = recipient.clone();
         statement.started_ns = finished - seconds * BILLION;
         statement.key = leg.commands[0].clone();
         statement.environment = "je".into();
@@ -827,6 +869,7 @@ mod tests {
             .expect("the source checkout");
         Admission {
             policy: &policy,
+            recipient: &recipient,
             workflow: &workflow,
             scope: "scope",
             salt: None,
@@ -843,31 +886,35 @@ mod tests {
         use ring::signature::{Ed25519KeyPair, KeyPair};
         let origin = crate::sys::CheckScratch::new().unwrap();
         let url = origin.0.to_str().unwrap();
-        assert!(std::process::Command::new("git")
-            .args(["init", "--quiet", "--bare", url])
-            .status()
-            .unwrap()
-            .success());
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(["-c", "commit.gpgsign=false", "-C", url])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "--quiet", "--bare", "-b", "main"]);
+        // The policy is read from the default branch, here one with no file.
+        let tree = git(&["mktree"]);
+        let commit = git(&["commit-tree", &tree, "-m", "empty"]);
+        git(&["update-ref", "refs/heads/main", &commit]);
         let der = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
         let pair = Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap();
-        let policy = || {
-            Policy::parse(
-                format!(
-                    "version=1\nrepository='owner/repo'\nrecipient='{}'\nworkflow='w'\n[signers.a]\nkey='{}'\nlegs=['*']\n",
-                    signed::encode_key("x25519", &[1; 32]),
-                    signed::encode_key("ed25519", pair.public_key().as_ref()),
-                )
-                .as_bytes(),
-                "owner/repo",
-            )
-            .unwrap()
-        };
-        let id = policy().trusted().into_keys().next().unwrap();
+        let id = signed::key_id(pair.public_key().as_ref());
         let remote = PassRemote::open(url, None, Duration::from_secs(30)).unwrap();
         let base = now_ns() / BILLION - 100;
         let publish = |key: &str, after: u64, passed: bool| {
             let proof = vec![b'p'; 100];
             let mut statement = record(&id, passed, (base + after) * BILLION).statement;
+            statement.public_key = signed::encode_key("ed25519", pair.public_key().as_ref());
             statement.key = key.into();
             statement.proof_blake3 = blake3::hash(&proof).to_hex().to_string();
             let (reference, bytes) = signed::sign(&statement, &proof, &pair).unwrap();
@@ -883,7 +930,7 @@ mod tests {
             .into();
         let fetch = |deadline: Instant| {
             Offers::fetch(
-                policy(),
+                "owner/repo",
                 &remote,
                 &wanted,
                 deadline,

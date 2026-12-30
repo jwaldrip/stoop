@@ -560,17 +560,24 @@ pub(super) fn decide(
     source.collect();
     source.prefetch();
     let signed_deadline = started + deadline.saturating_duration_since(started) * 7 / 8;
-    // Signed passes come from developers' machines. Only a committed policy opts in,
-    // and the policy itself is read from the default branch. Managed passes are
+    // Signed passes come from developers' machines: whoever can push the ref,
+    // narrowed by the default branch's policy if it has one. Managed passes are
     // collected first, so signed ones never spend their budget.
     let fetch_deadline = signed_fetch_deadline(Instant::now(), signed_deadline);
-    let signed = signed::Planner::open(
-        ctx.tree,
-        &source.client,
-        &source.order.iter().cloned().collect(),
-        fetch_deadline,
-    );
     let set_in_ci = signed::set_in_ci(workflow, &o.plan);
+    let signed = source
+        .client
+        .signed_recipient(fetch_deadline)
+        .and_then(|recipient| {
+            eprintln!("stoop: signed pass recipient {recipient}");
+            signed::publish_for_recorders(&recipient, &set_in_ci);
+            signed::Planner::open(
+                &source.client,
+                &recipient,
+                &source.order.iter().cloned().collect(),
+                fetch_deadline,
+            )
+        });
     let set_in_ci = match &signed {
         Some(planner) => planner.set_in_ci(set_in_ci),
         None => set_in_ci,
