@@ -1187,7 +1187,7 @@ fn read_catalog(store: &Path) -> Result<Catalog, Damage> {
 
 /// An exclusive lock on the store, held for one read-modify-write. The store is created if absent.
 fn lock(store: &Path) -> io::Result<File> {
-    create_store_dir_all(store)?;
+    create_store_dir_all(store, store)?;
     match OpenOptions::new()
         .write(true)
         .create_new(true)

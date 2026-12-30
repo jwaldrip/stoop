@@ -129,10 +129,10 @@ impl JobStore {
         records.truncate(MAX_RECORDS);
         records.sort_by(|a, b| b.order_key().cmp(&a.order_key()));
         let path = self.file(key);
-        create_store_dir_all(path.parent().unwrap())?;
+        create_store_dir_all(&self.dir, path.parent().unwrap())?;
         let ignore = self.dir.join(".gitignore");
         if !ignore.exists() {
-            let _ = write_store_file(&ignore, "*\n");
+            let _ = write_store_file(&self.dir, &ignore, "*\n");
         }
         let bytes = serde_json::to_vec(&JobFile {
             v: 2,
@@ -142,7 +142,7 @@ impl JobStore {
         })
         .map_err(io::Error::other)?;
         let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-        write_store_file(&tmp, bytes)?;
+        write_store_file(&self.dir, &tmp, bytes)?;
         fs::rename(tmp, path)
     }
     pub fn save(&self, key: &str, record: JobRecord) -> io::Result<()> {

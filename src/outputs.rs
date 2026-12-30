@@ -1340,7 +1340,10 @@ mod unix {
             match open_at(root, name, flags, 0) {
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    let made = mkdir_at(root, name, 0o755).map_err(store_error)?;
+                    // A store the user shares stays shared; any other stays the user's to write.
+                    let shared = root.metadata().map_err(store_error)?.mode() & 0o022 != 0;
+                    let mode = if shared { 0o777 } else { 0o755 };
+                    let made = mkdir_at(root, name, mode).map_err(store_error)?;
                     let dir = open_at(root, name, flags, 0).map_err(store_error)?;
                     if made {
                         dir.sync_all().map_err(store_error)?;
@@ -7790,12 +7793,11 @@ mod unix {
             crate::proof::Store::new(proof_store.clone())
                 .save("live", Fixture::proof())
                 .unwrap();
+            // What an earlier stoop left under this umask.
             let proofs = proof_store.join("proofs");
-            assert_eq!(fs::metadata(&proofs).unwrap().mode() & 0o777, 0o775);
-            assert_eq!(
-                fs::metadata(proofs.join("live.json")).unwrap().mode() & 0o777,
-                0o664
-            );
+            fs::set_permissions(&proofs, fs::Permissions::from_mode(0o775)).unwrap();
+            fs::set_permissions(proofs.join("live.json"), fs::Permissions::from_mode(0o664))
+                .unwrap();
             let live = capture_for_prune(&fixture, "live", b"live capture", true);
             let orphan = capture_for_prune(&fixture, "orphan", b"orphan", false);
             let outputs = proof_store.join("outputs");

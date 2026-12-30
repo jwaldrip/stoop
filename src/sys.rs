@@ -55,54 +55,67 @@ impl Private for OpenOptions {
     }
 }
 
-/// What stoop creates in its proof store. Stoop refuses a store other users can write, so it
-/// is never group- or world-writable, whatever the umask: CircleCI's machine images and
-/// Ubuntu desktops run with umask 0002. Who may read it is still the umask's decision.
+/// Whether the user made the store at `store` one that other users write to.
+fn shared(store: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(store).is_ok_and(|metadata| metadata.mode() & 0o022 != 0)
+    }
+    #[cfg(windows)]
+    {
+        let _ = store;
+        false
+    }
+}
+
+/// What stoop creates in the proof store at `store`. Stoop refuses a store other users can
+/// write, so what it creates is not group- or world-writable, whatever the umask: CircleCI's
+/// machine images and Ubuntu desktops run with umask 0002. Who may read it is still the umask's
+/// decision, and so is everything in a store the user already shared.
 pub trait Stored {
     /// At most `0644` for a file and `0755` for a directory on Unix. Nothing on Windows.
-    fn stored(&mut self) -> &mut Self;
+    fn stored(&mut self, store: &Path) -> &mut Self;
 }
 
 impl Stored for OpenOptions {
-    fn stored(&mut self) -> &mut Self {
+    fn stored(&mut self, store: &Path) -> &mut Self {
         #[cfg(unix)]
-        {
+        if !shared(store) {
             use std::os::unix::fs::OpenOptionsExt;
-            self.mode(0o644)
+            self.mode(0o644);
         }
         #[cfg(windows)]
-        {
-            self
-        }
+        let _ = shared(store);
+        self
     }
 }
 
 impl Stored for DirBuilder {
-    fn stored(&mut self) -> &mut Self {
+    fn stored(&mut self, store: &Path) -> &mut Self {
         #[cfg(unix)]
-        {
+        if !shared(store) {
             use std::os::unix::fs::DirBuilderExt;
-            self.mode(0o755)
+            self.mode(0o755);
         }
         #[cfg(windows)]
-        {
-            self
-        }
+        let _ = shared(store);
+        self
     }
 }
 
-/// [`std::fs::create_dir_all`] for a directory in the proof store.
-pub fn create_store_dir_all(path: &Path) -> io::Result<()> {
-    DirBuilder::new().recursive(true).stored().create(path)
+/// [`std::fs::create_dir_all`] for `path`, the store at `store` or a directory in it.
+pub fn create_store_dir_all(store: &Path, path: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).stored(store).create(path)
 }
 
-/// [`std::fs::write`] for a file in the proof store.
-pub fn write_store_file(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
+/// [`std::fs::write`] for a file in the store at `store`.
+pub fn write_store_file(store: &Path, path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
     OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
-        .stored()
+        .stored(store)
         .open(path)?
         .write_all(bytes.as_ref())
 }

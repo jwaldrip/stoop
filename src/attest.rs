@@ -809,7 +809,7 @@ fn attest_store_with(
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .stored()
+        .stored(store)
         .open(&path)
         .map_err(|error| format!("cannot create store attestation: {error}"))?;
     if let Err(error) = serde_json::to_writer(file, &attestation) {
