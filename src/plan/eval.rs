@@ -861,6 +861,16 @@ fn compare_protected(
     {
         return Some(refuse(Cause::ProtectedGitlink));
     }
+    // A directory an install made, such as an SDK's `lib/credentials`, holds only its
+    // permission bits and is not in the tree. It is taken on trust like every other
+    // untracked path: the lockfile that installs it is compared.
+    if crate::input::protected_dir_mode(&input.id).is_some()
+        && input.path.split('/').any(|part| part == "node_modules")
+        && crate::input::protected_dir_allowed(&input.path)
+        && tree.tree.entry(&input.path).is_none()
+    {
+        return None;
+    }
     let changed = |cause| {
         decision(
             Code::InputChanged,
@@ -941,6 +951,19 @@ fn protected_cause(input: &Input) -> Option<Cause> {
         "n" | "a" => Cause::ProtectedAbsence,
         _ => Cause::ProtectedFingerprint,
     })
+}
+
+/// Whether every captured root is a tool's own cache inside an installed package tree.
+fn only_tool_caches(restore: &crate::outputs::Restore) -> bool {
+    !restore.roots.is_empty()
+        && restore.roots.iter().all(|root| {
+            let mut parts = root.split('/').skip_while(|part| *part != "node_modules");
+            parts.next().is_some()
+                && matches!(
+                    parts.next(),
+                    Some(".cache" | ".vite" | ".vite-temp" | ".vitest")
+                )
+        })
 }
 
 /// Whether a verified proof names a protected prior or input that needs a checkout comparison.
@@ -1121,6 +1144,8 @@ fn evaluate(
                 format!("step {index}: ignore rules changed"),
             );
         }
+        // Caches a test runner leaves behind have no reader in a job that never starts.
+        let restore_safe = restore_safe || proof.restore.as_ref().is_some_and(only_tool_caches);
         let output_paths: BTreeSet<&str> =
             proof.outputs.iter().map(|out| out.path.as_str()).collect();
         let mut pair_priors: BTreeMap<&str, Option<&Input>> = BTreeMap::new();
@@ -2295,6 +2320,26 @@ mod tests {
         assert_eq!(result.code, Code::InputChanged);
         assert_cause(&result, Cause::InputContent, 1, None);
         assert!(!result.detail.contains(path));
+    }
+
+    #[test]
+    fn an_installed_packages_protected_directory_needs_no_runner() {
+        let installed = "node_modules/sdk/lib/credentials";
+        for (path, id, code) in [
+            (installed, "pd:0755", Code::Proved),
+            // A file, a directory outside an install and a secret directory still need one.
+            (installed, "d", Code::Unplannable),
+            ("lib/credentials", "pd:0755", Code::Unplannable),
+            ("node_modules/sdk/.ssh", "pd:0700", Code::Unplannable),
+        ] {
+            let mut f = Fixture::new();
+            f.install(vec![proof(vec![input(path, id)])]);
+            assert_eq!(
+                f.decide_protected(BTreeMap::new(), true).code,
+                code,
+                "{path} {id}"
+            );
+        }
     }
 
     #[test]
@@ -3909,6 +3954,38 @@ mod tests {
             .detail
             .contains("its outputs are restored on a skip, which a planned job skip cannot do"));
     }
+    #[test]
+    fn captured_tool_caches_do_not_keep_a_runner() {
+        for (roots, code) in [
+            (
+                &["apps/a/node_modules/.vite", "node_modules/.vite-temp"][..],
+                Code::Proved,
+            ),
+            (
+                &["node_modules/.vite", "apps/a/dist"][..],
+                Code::Unplannable,
+            ),
+            (&["node_modules/.prisma"][..], Code::Unplannable),
+            (&[".cache"][..], Code::Unplannable),
+        ] {
+            let mut f = Fixture::new();
+            let mut p = proof(vec![]);
+            p.restore = Some(crate::outputs::Restore {
+                v: 1,
+                roots: roots.iter().map(|root| (*root).to_owned()).collect(),
+                manifest: format!("m-{}", "a".repeat(64)),
+                entries: 1,
+                bytes: 0,
+                mac: None,
+                content: None,
+                derived: false,
+            });
+            p.unplannable.push(crate::run::RESTORE_UNPLANNABLE.into());
+            f.install(vec![p]);
+            assert_eq!(f.decide(BTreeMap::new()).code, code, "{roots:?}");
+        }
+    }
+
     #[test]
     fn verified_job_restore_only_skips_when_no_later_consumer() {
         let mut f = Fixture::new();
