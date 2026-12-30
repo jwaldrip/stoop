@@ -55,6 +55,7 @@ use crate::proof::{now, sanitize, Proof, SeenStat, Store};
 use crate::sync::Remote;
 use crate::trace::{self, Trace};
 use crate::volatile;
+use std::borrow::Cow;
 use std::cell::RefCell;
 #[cfg(unix)]
 use std::collections::VecDeque;
@@ -813,13 +814,31 @@ fn env_hashes(names: &[String], salt: Option<&[u8]>) -> BTreeMap<String, String>
             } else {
                 std::env::var_os(env_name(name)).map_or_else(
                     || ENV_UNSET.to_string(),
-                    |value| env_hash_bytes(name, value.as_encoded_bytes(), salt),
+                    |value| {
+                        env_hash_bytes(name, &across_jobs(name, value.as_encoded_bytes()), salt)
+                    },
                 )
             };
             (name.clone(), hash)
         })
         .collect()
 }
+/// CircleCI names each job's `BASH_ENV` file after the job. The job id is taken out, so the same
+/// setup hashes the same in every job.
+fn across_jobs<'a>(name: &str, value: &'a [u8]) -> Cow<'a, [u8]> {
+    if name == "BASH_ENV" {
+        if let (Ok(job), Ok(text)) = (
+            std::env::var("CIRCLE_WORKFLOW_JOB_ID"),
+            std::str::from_utf8(value),
+        ) {
+            if !job.is_empty() && text.contains(&job) {
+                return Cow::Owned(text.replace(&job, "{job}").into_bytes());
+            }
+        }
+    }
+    Cow::Borrowed(value)
+}
+
 fn environment_label(name: &str) -> String {
     if name.starts_with('\0') {
         let escaped = format!("{:?}", env_name(name));
