@@ -240,6 +240,9 @@ ENVIRONMENT
   STOOP_REPORT=on   send job totals after checks; end defers to `stoop report`
                     defaults to end on github.com Actions, otherwise off; off disables it
   STOOP_REPORT_URL  report endpoint, HTTPS or HTTP to loopback only
+  STOOP_HISTORY     private or public: in GitLab, CircleCI and Buildkite jobs, send the job's
+                    totals to reports.stoop.build after each check (GitLab needs
+                    STOOP_REPORT_TOKEN)
   DO_NOT_TRACK=1    disable reporting; setting or clearing it re-records proofs
 
   The reported project ID is an unsalted hash of the repository host, owner,

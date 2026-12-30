@@ -21,7 +21,6 @@ use crate::run::{env_flag, env_str};
 /// The audience of a job token for the hosted pass service. It is a name and needs no DNS.
 pub(crate) const PASS_AUDIENCE: &str = "https://passes.stoop.build";
 /// The audience of a job token sent with a job report.
-#[allow(dead_code)]
 pub(crate) const REPORT_AUDIENCE: &str = "https://reports.stoop.build/v1/jobs";
 /// How long a relay stoop started stays up with no `stoop` running in the job.
 const IDLE: Duration = Duration::from_secs(300);
@@ -314,7 +313,6 @@ impl CliMint {
 
 /// This job's identity token for `audience`. GitHub, CircleCI and Buildkite mint it; GitLab
 /// declares its tokens in the pipeline file, so each audience has its own variable.
-#[allow(dead_code)] // Job report publishing is the next caller.
 pub(crate) fn job_token(audience: &str) -> Result<String, String> {
     let provider = provider().ok_or("this is not a supported CI job")?;
     let deadline = Instant::now() + TOKEN_TIMEOUT;
@@ -405,9 +403,15 @@ pub(crate) fn drop_sharing(reason: &str) {
     say_once(directory, reason, quiet);
 }
 
-/// Wait for the passes this command queued. The Action sets `STOOP_PASS_FINALIZER` and waits
-/// in its post step instead.
+/// After a command: wait for the passes it queued, then send the job report if one was asked
+/// for. A report needs no relay and no key.
 pub(crate) fn finish() {
+    flush_passes();
+    crate::metrics::history::publish(SESSION.get().is_some_and(|session| session.1));
+}
+
+/// The Action sets `STOOP_PASS_FINALIZER` and waits in its post step instead.
+fn flush_passes() {
     if !attached() || env_flag("STOOP_PASS_FINALIZER") {
         return;
     }

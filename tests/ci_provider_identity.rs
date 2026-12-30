@@ -128,3 +128,114 @@ fn runner_metadata_and_absolute_checkout_location_do_not_partition_default_store
         assert_ne!(one, key(&b, provider, "101", r#"{"shard":2}"#, false));
     }
 }
+
+/// Answer each job report with `status`, and hand the request back to the test.
+#[cfg(unix)]
+fn report_service(status: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/jobs", listener.local_addr().unwrap());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut head, mut length) = (String::new(), 0);
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            head.push_str(std::str::from_utf8(&body).unwrap());
+            sender.send(head).unwrap();
+            let answer = r#"{"refusal":"tenant"}"#;
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            )
+            .unwrap();
+        }
+    });
+    (url, receiver)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_report_is_opt_in_counts_as_summary_does_and_stops_after_a_refusal() {
+    let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let root = Root(temp.join(format!("stoop-job-report-{}", std::process::id())));
+    std::fs::create_dir(&root.0).unwrap();
+    let stoop = |job: &str, history: Option<&str>, url: &str, args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        command
+            .current_dir(&root.0)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &root.0)
+            .env("GITLAB_CI", "true")
+            .env("CI_SERVER_HOST", "gitlab.com")
+            .env("CI_JOB_ID", job)
+            .env("STOOP_JOB_TEMP", root.0.join(job))
+            .env("STOOP_OFF", "1")
+            .env("STOOP_REPORT", "off")
+            .env("STOOP_REPORT_TOKEN", "job.report.token")
+            .env("STOOP_TEST_HISTORY_URL", url)
+            .args(args);
+        if let Some(history) = history {
+            command.env("STOOP_HISTORY", history);
+        }
+        std::fs::create_dir_all(root.0.join(job)).unwrap();
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8([output.stdout, output.stderr].concat()).unwrap()
+    };
+    let run = ["run", "--", "true"];
+    let sent = |requests: &std::sync::mpsc::Receiver<String>| {
+        let request = requests.try_recv().unwrap();
+        assert!(
+            request.contains("Authorization: Bearer job.report.token"),
+            "{request}"
+        );
+        serde_json::from_str::<serde_json::Value>(&request[request.find('{').unwrap()..]).unwrap()
+    };
+
+    let (url, requests) = report_service("200 OK");
+    stoop("1", None, &url, &run);
+    assert!(requests.try_recv().is_err(), "sent without STOOP_HISTORY");
+
+    stoop("2", Some("private"), &url, &run);
+    let first = sent(&requests);
+    stoop("2", Some("private"), &url, &run);
+    let second = sent(&requests);
+    assert_eq!(first["seq"], 1);
+    assert_eq!(second["seq"], 2);
+    assert_eq!(second["mode"], "private");
+    let summary = stoop("2", None, &url, &["summary"]);
+    let summary = summary
+        .lines()
+        .find_map(|line| line.strip_prefix("stoop: totals "))
+        .unwrap();
+    let summary: serde_json::Value = serde_json::from_str(summary).unwrap();
+    let totals = second["totals"].as_object().unwrap();
+    assert_eq!(totals.len(), 16);
+    assert_eq!(totals["commands"], 2);
+    for (name, value) in totals {
+        assert_eq!(value, &summary[name], "{name}");
+    }
+
+    let (url, requests) = report_service("403 Forbidden");
+    let first = stoop("3", Some("private"), &url, &run);
+    assert!(first.contains("not admitted"), "{first}");
+    sent(&requests);
+    stoop("3", Some("private"), &url, &run);
+    assert!(requests.try_recv().is_err(), "asked again after a refusal");
+}

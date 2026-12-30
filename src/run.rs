@@ -210,7 +210,6 @@ pub(crate) fn secret_key_value() -> Option<OsString> {
 }
 
 #[cfg(unix)]
-#[allow(dead_code)] // Read by `hosted::job_token` for job reports.
 pub(crate) fn report_token_value() -> Option<OsString> {
     match REPORT_TOKEN_ENV.get() {
         Some(value) => value.clone(),

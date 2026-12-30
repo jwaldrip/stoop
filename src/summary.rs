@@ -396,8 +396,15 @@ fn guard_line(job: &str, guards: &BTreeMap<String, GuardGroup>) -> Option<String
 }
 
 #[cfg(unix)]
-pub(crate) fn print() {
-    let (rows, flushes, guards) = match ledger::with_reader(|file| {
+type Ledger = (
+    Vec<Row>,
+    BTreeMap<String, crate::pass::FlushSnapshot>,
+    BTreeMap<String, GuardGroup>,
+);
+
+#[cfg(unix)]
+fn read() -> Ledger {
+    match ledger::with_reader(|file| {
         let mut rows = Vec::new();
         let mut flushes = BTreeMap::<String, crate::pass::FlushSnapshot>::new();
         let mut guards = BTreeMap::<String, GuardGroup>::new();
@@ -456,7 +463,63 @@ pub(crate) fn print() {
             );
             (Vec::new(), BTreeMap::new(), BTreeMap::new())
         }
-    };
+    }
+}
+
+/// The totals a job report sends.
+#[cfg(unix)]
+#[derive(Serialize)]
+pub(crate) struct JobTotals {
+    pub(crate) commands: u64,
+    skipped: u64,
+    skipped_shared: u64,
+    would_skip: u64,
+    would_skip_failed: u64,
+    exited_early: u64,
+    ran: u64,
+    recorded: u64,
+    unrecorded: u64,
+    failed: u64,
+    untraced: u64,
+    plain: u64,
+    off: u64,
+    lookup_ms: u64,
+    command_ms: u64,
+    saved_ms: u64,
+}
+
+/// This job's totals so far, counted as `stoop summary` counts them.
+#[cfg(unix)]
+pub(crate) fn job_totals() -> JobTotals {
+    let (rows, flushes, _) = read();
+    let mut totals = Totals::new();
+    for row in &rows {
+        totals.add(row);
+    }
+    totals.add_shared(&rows, &flushes);
+    JobTotals {
+        commands: totals.commands,
+        skipped: totals.skipped,
+        skipped_shared: totals.skipped_shared,
+        would_skip: totals.would_skip,
+        would_skip_failed: totals.would_skip_failed,
+        exited_early: totals.exited_early,
+        ran: totals.ran,
+        recorded: totals.recorded,
+        unrecorded: totals.unrecorded,
+        failed: totals.failed,
+        untraced: totals.untraced,
+        plain: totals.plain,
+        off: totals.off,
+        lookup_ms: totals.lookup_ms,
+        command_ms: totals.command_ms,
+        saved_ms: totals.saved_ms,
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn print() {
+    let (rows, flushes, guards) = read();
     let mut totals = Totals::new();
     for row in &rows {
         totals.add(row);
