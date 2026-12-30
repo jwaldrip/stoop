@@ -43,7 +43,7 @@ func (v testVerifier) Verify(_ context.Context, token string) (ciauth.Identity, 
 	if parts[1] == "expired" {
 		expiry = v.clock.Add(-time.Second).Unix()
 	}
-	return ciauth.Identity{Tenant: parts[0], RunID: parts[1], RunAttempt: 1, Event: "push", Ref: "refs/heads/main", Actor: "tester", JobWorkflowRef: "workflow", WorkflowSHA: "workflow-sha", SHA: "commit-sha", ExpiresAt: expiry}, nil
+	return ciauth.Identity{Trusted: true, Tenant: parts[0], RunID: parts[1], RunAttempt: 1, Event: "push", Ref: "refs/heads/main", Actor: "tester", JobWorkflowRef: "workflow", WorkflowSHA: "workflow-sha", SHA: "commit-sha", ExpiresAt: expiry}, nil
 }
 
 func loopback(t *testing.T, addr string, isURL bool) {
@@ -520,7 +520,7 @@ func TestSharedPassEmulators(t *testing.T) {
 	h.Verifier = identities
 	proofs := make(map[string]Envelope)
 	for _, id := range providers {
-		id.RunAttempt, id.ExpiresAt = 1, now.Add(time.Hour).Unix()
+		id.RunAttempt, id.ExpiresAt, id.Trusted = 1, now.Add(time.Hour).Unix(), true
 		identities[id.Tenant+":"+id.RunID] = id
 		h.Allowlist[id.Tenant] = nil
 		env := makeEnv("shared-key", string(id.Provider), id.Tenant, id.RunID)
@@ -805,7 +805,7 @@ func TestSharedPassEmulators(t *testing.T) {
 	h.Verifier = verifierFunc(func(context.Context, string) (ciauth.Identity, error) {
 		exp := now.Add(time.Second).Unix()
 		now = now.Add(2 * time.Second)
-		return ciauth.Identity{Tenant: "100", RunID: "11", RunAttempt: 1, ExpiresAt: exp}, nil
+		return ciauth.Identity{Trusted: true, Tenant: "100", RunID: "11", RunAttempt: 1, ExpiresAt: exp}, nil
 	})
 	if w := call("100", "11", "POST", "/v1/pathsets", map[string]any{"key": a.Key}); w.Code != 401 {
 		t.Fatalf("token expired during verification: %d", w.Code)

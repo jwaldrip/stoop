@@ -17,7 +17,8 @@ import (
 type (
 	Firestore struct {
 		Client            *firestore.Client
-		RequestsPerSecond int // Zero disables both request and use buckets.
+		RequestsPerSecond int        // Zero disables both request and use buckets.
+		Open              *OpenTerms // Set when unlisted tenants are admitted.
 	}
 	storedPathset struct {
 		Pathset  Pathset   `firestore:"pathset"`
@@ -77,13 +78,28 @@ func (s *Firestore) reserveRate(ctx context.Context, repo string, now time.Time,
 // revisions already treat this state as empty and cannot spend those slots.
 func (s *Firestore) take(ctx context.Context, repo, bucketID string, now time.Time, units int, limit time.Duration, claim func() bool) (time.Time, bool, error) {
 	rate := s.RequestsPerSecond
+	open := s.Open.covers(repo)
+	if open {
+		rate = openRequestsPerSecond
+		if s.Open.RequestsPerSecond != 0 {
+			rate = s.Open.RequestsPerSecond
+		}
+	}
+	if bucketID == "use_rate" && !open && rate != 0 {
+		rate = 10
+	}
+	burst := 60.0
+	if t := termsFrom(ctx); t != nil {
+		if t.limits.RequestsPerSecond > 0 {
+			rate = t.limits.RequestsPerSecond
+		}
+		if t.limits.Burst > 0 {
+			burst = float64(t.limits.Burst)
+		}
+	}
 	if rate == 0 {
 		return now, true, nil
 	}
-	if bucketID == "use_rate" {
-		rate = 10
-	}
-	const burst = 60
 	cost := float64(units)
 	// Keep fractional nanoseconds until scheduling. Truncating the
 	// interval for rates such as 30/s would grant the next token early.
@@ -107,9 +123,10 @@ func (s *Firestore) take(ctx context.Context, repo, bucketID string, now time.Ti
 			if err := snap.DataTo(&b); err != nil {
 				return err
 			}
-			if !(b.Tokens >= 0 && b.Tokens <= burst) || b.Last.IsZero() {
+			if !(b.Tokens >= 0) || b.Last.IsZero() {
 				return ErrInvalid
 			}
+			b.Tokens = min(burst, b.Tokens) // A lowered plan burst.
 			if elapsed := now.Sub(b.Last); elapsed > 0 {
 				b.Tokens = min(burst, b.Tokens+float64(elapsed)/interval)
 				b.Last = now
@@ -736,27 +753,48 @@ func (s *Firestore) Reserve(ctx context.Context, repo, hash string, size int64, 
 				return nil
 			}
 		}
+		// Firestore requires every read before the first write.
+		charges := make(map[*firestore.DocumentRef]quota, 2)
+		charge := func(ref *firestore.DocumentRef, limit, dates int64) error {
+			next, err := chargeUpload(tx, ref, size, limit, dates, now)
+			charges[ref] = next
+			return err
+		}
 		if limit != nil {
-			if err := chargeUpload(tx, base, size, *limit, now); err != nil {
+			if err := charge(base.Collection("quota").Doc("uploads"), *limit, 10); err != nil {
+				return err
+			}
+		}
+		if t := termsFrom(ctx); s.Open.covers(repo) && (t == nil || t.pooled) {
+			if err := charge(s.Client.Collection("admission").Doc("open"), s.Open.DailyBytes, 1); err != nil {
+				return err
+			}
+		}
+		for ref, next := range charges {
+			if err := tx.Set(ref, next); err != nil {
 				return err
 			}
 		}
 		result = created
 		return tx.Set(reservationRef, created)
 	})
+	if err == nil && result.UploadID == created.UploadID {
+		charge(ctx, Tally{UploadBytes: size})
+	}
 	return result, err
 }
 
-func chargeUpload(tx *firestore.Transaction, repo *firestore.DocumentRef, size, limit int64, now time.Time) error {
-	ref := repo.Collection("quota").Doc("uploads")
+// chargeUpload returns the ledger at ref with size added, or ErrQuota when
+// that would pass limit over the latest dates UTC dates.
+func chargeUpload(tx *firestore.Transaction, ref *firestore.DocumentRef, size, limit, dates int64, now time.Time) (quota, error) {
+	var q quota
 	doc, err := tx.Get(ref)
 	if err != nil && !notFound(err) {
-		return err
+		return q, err
 	}
-	var q quota
 	if err == nil {
 		if err := doc.DataTo(&q); err != nil {
-			return err
+			return q, err
 		}
 	}
 	if q.Days == nil {
@@ -767,23 +805,23 @@ func chargeUpload(tx *firestore.Transaction, repo *firestore.DocumentRef, size, 
 	for key, value := range q.Days {
 		d, parseErr := strconv.ParseInt(key, 10, 64)
 		if parseErr != nil || d > day || value < 0 {
-			return ErrInvalid
+			return q, ErrInvalid
 		}
-		if d < day-9 {
+		if d <= day-dates {
 			delete(q.Days, key)
 		} else {
 			if total > 1<<63-1-value {
-				return ErrInvalid
+				return q, ErrInvalid
 			}
 			total += value
 		}
 	}
 	charge := reservationCharge(size)
 	if total > limit-charge {
-		return ErrQuota
+		return q, ErrQuota
 	}
 	q.Days[strconv.FormatInt(day, 10)] += charge
-	return tx.Set(ref, q)
+	return q, nil
 }
 
 func (s *Firestore) Reservation(ctx context.Context, repo, hash string, now time.Time) (UploadReservation, error) {

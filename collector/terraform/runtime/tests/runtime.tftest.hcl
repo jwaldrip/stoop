@@ -169,6 +169,117 @@ run "passes_off_by_default_when_provisioned" {
     condition     = !var.passes_enabled && !output.passes_enabled && output.passes_origin == "https://stoop-passes-123456.us-central1.run.app"
     error_message = "A provisioned passes service must default to sharing off."
   }
+  assert {
+    condition = sort(keys(module.passes[0].environment)) == sort([
+      "GOOGLE_CLOUD_PROJECT", "FIRESTORE_DATABASE", "PASSES_BUCKET", "PASSES_ORIGIN", "PASSES_ACCOUNT",
+      "PASSES_REPOSITORIES", "PASSES_IDLE_DAYS", "PASSES_ENABLED", "PASSES_SEALED",
+    ])
+    error_message = "Default settings must leave the pass service environment as it was."
+  }
+}
+
+run "passes_hosted_settings" {
+  command = plan
+  variables {
+    passes_provisioned      = true
+    project_number          = "123456"
+    passes_session_accepted = true
+    passes_deny             = ["42", "gitlab:gitlab.com:42"]
+    passes_ci_issuers = {
+      gitlab    = { issuers = ["https://gitlab.com"] }
+      circleci  = {}
+      buildkite = {}
+    }
+    reports_provisioned      = true
+    reports_github_app_id    = "123"
+    reports_github_client_id = "Iv1.example"
+    reports_owners           = "9999999999999999"
+    reports_buildkite        = true
+  }
+  assert {
+    condition     = module.passes[0].environment["PASSES_REPORTS_ACCOUNT"] == "stoop-metrics-reports-run@stoop-ci-test.iam.gserviceaccount.com" && module.hosted_reports[0].environment["REPORTS_PASSES_PINS"] == "https://stoop-passes-123456.us-central1.run.app/v1/pins"
+    error_message = "Buildkite reports must pin sources with the pass service."
+  }
+  assert {
+    condition     = module.passes[0].environment["PASSES_JOB_AUDIENCE"] == "https://passes.stoop.build" && module.passes[0].environment["PASSES_DENY"] == "42,gitlab:gitlab.com:42"
+    error_message = "Hosted settings must reach the pass service."
+  }
+  assert {
+    condition     = jsondecode(module.passes[0].environment["PASSES_PROVIDERS"]) == jsondecode("{\"buildkite\":{},\"circleci\":{},\"gitlab\":{\"issuers\":[\"https://gitlab.com\"]}}")
+    error_message = "Providers must be encoded without unset attributes."
+  }
+}
+
+run "passes_open_limits_and_key_release" {
+  command = plan
+  variables {
+    project_number                  = "123456"
+    passes_provisioned              = true
+    passes_session_accepted         = true
+    passes_admission                = "open"
+    passes_open_daily_bytes         = 5368709120
+    passes_open_quota_bytes         = 2147483648
+    passes_open_requests_per_second = 5
+    passes_open_ceilings            = { daily_operations = 1000000, max_age_days = 3 }
+    passes_max_instances            = 1
+    passes_key_release              = true
+    passes_key_release_providers    = ["github", "gitlab"]
+  }
+  assert {
+    condition     = module.passes[0].environment["PASSES_OPEN_QUOTA_BYTES"] == "2147483648" && module.passes[0].environment["PASSES_OPEN_REQUESTS_PER_SECOND"] == "5" && module.passes[0].environment["PASSES_KEY_RELEASE"] == "true" && module.passes[0].environment["PASSES_KEY_RELEASE_PROVIDERS"] == "github,gitlab"
+    error_message = "Open limits and key release must reach the pass service."
+  }
+  assert {
+    condition     = module.passes[0].environment["PASSES_OPEN_DAILY_OPERATIONS"] == "1000000" && module.passes[0].environment["PASSES_OPEN_MAX_AGE_DAYS"] == "3" && !contains(keys(module.passes[0].environment), "PASSES_OPEN_DAILY_DOWNLOAD_BYTES")
+    error_message = "Set open ceilings must reach the pass service, and unset ones must not."
+  }
+}
+
+run "self_hosted_passes_open_admission" {
+  command = plan
+  module {
+    source = "../passes"
+  }
+  variables {
+    project_number   = "123456"
+    enabled          = true
+    repositories     = { "123" = {} }
+    admission        = "open"
+    open_daily_bytes = 10737418240
+    ci_issuers       = { gitlab = { issuer = "https://gitlab.example" } }
+  }
+  assert {
+    condition     = output.environment["PASSES_ADMISSION"] == "open" && output.environment["PASSES_OPEN_DAILY_BYTES"] == "10737418240" && output.environment["PASSES_PROVIDERS"] == "{\"gitlab\":{\"issuer\":\"https://gitlab.example\"}}"
+    error_message = "Open admission and a single issuer must reach the pass service."
+  }
+}
+
+run "reject_open_admission_without_ceiling" {
+  command = plan
+  module {
+    source = "../passes"
+  }
+  variables {
+    project_number = "123456"
+    enabled        = true
+    repositories   = { "123" = {} }
+    admission      = "open"
+  }
+  expect_failures = [google_cloud_run_v2_service.passes]
+}
+
+run "reject_two_gitlab_issuer_forms" {
+  command = plan
+  module {
+    source = "../passes"
+  }
+  variables {
+    project_number = "123456"
+    enabled        = true
+    repositories   = { "123" = {} }
+    ci_issuers     = { gitlab = { issuer = "https://gitlab.com", issuers = ["https://gitlab.com"] } }
+  }
+  expect_failures = [var.ci_issuers]
 }
 
 run "hosted_passes_without_usage_limits" {
@@ -554,6 +665,10 @@ run "hosted_reports_module_contract" {
     error_message = "Reports must omit the repository list when empty."
   }
   assert {
+    condition     = length([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : e.name if contains(["REPORTS_GITLAB", "REPORTS_CIRCLECI", "REPORTS_BUILDKITE", "REPORTS_PROJECTS"], e.name)]) == 0
+    error_message = "Providers beyond GitHub must be off by default."
+  }
+  assert {
     condition     = google_cloud_run_v2_service.reports.deletion_protection && google_cloud_run_v2_service.reports.name == "stoop-reports" && one(google_cloud_run_v2_service.reports.template).service_account == "stoop-metrics-reports-run@stoop-ci-test.iam.gserviceaccount.com" && one(one(google_cloud_run_v2_service.reports.template).scaling).max_instance_count == 1
     error_message = "Reports must use its protected, bounded, separate service identity."
   }
@@ -587,6 +702,30 @@ run "hosted_reports_module_repositories" {
   assert {
     condition     = one([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : e.value if e.name == "REPORTS_REPOSITORIES"]) == var.repositories
     error_message = "Reports must receive the configured private repository list."
+  }
+}
+
+run "hosted_reports_module_providers" {
+  command = plan
+  module {
+    source = "../reports"
+  }
+  variables {
+    project_id       = "test-project"
+    image            = "us-central1-docker.pkg.dev/test-project/collector/stoop-metrics@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    commit_sha       = "0000000000000000000000000000000000000000"
+    publish_accepted = false
+    views_accepted   = false
+    github_app_id    = "123"
+    github_client_id = "client123"
+    owners           = "1,2,3"
+    gitlab           = { "gitlab.com" = "app-id" }
+    circleci         = true
+    projects         = ["gitlab:gitlab.com:42"]
+  }
+  assert {
+    condition     = jsondecode(one([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : e.value if e.name == "REPORTS_GITLAB"]))["gitlab.com"] == "app-id" && one([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : e.value if e.name == "REPORTS_CIRCLECI"]) == "true" && one([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : e.value if e.name == "REPORTS_PROJECTS"]) == "gitlab:gitlab.com:42" && !contains([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : e.name], "REPORTS_BUILDKITE")
+    error_message = "Reports must receive exactly the configured providers."
   }
 }
 

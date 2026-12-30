@@ -29,6 +29,14 @@ ALLOWED = {
         "google_firestore_index",
     },
 }
+UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+# A CircleCI key also names the source it builds, with ~ for each slash.
+CIRCLE = rf"circleci:{UUID}:{UUID}"
+TENANT = (r"(?:[1-9][0-9]{0,19}|gitlab:[a-z0-9.-]+(?::[0-9]+)?:[1-9][0-9]{0,19}|"
+          rf"buildkite:{UUID}:{UUID}|{CIRCLE}:[a-z0-9.-]+(?::[0-9]+)?(?:~[A-Za-z0-9_.-]+)+)")
+# The server also takes a deny entry naming a whole CircleCI project.
+DENY = rf"(?:{TENANT}|{CIRCLE})"
+ISSUER = r"https://[a-z0-9.-]+(?::[0-9]+)?"
 REPLACEABLE = {
     "google_cloud_run_v2_service",
     "google_firebase_hosting_version",
@@ -222,7 +230,7 @@ def check_pass_run(after, change, project, plan):
     require(isinstance(repositories, dict) and repositories, "passes repositories must be a nonempty map")
     quotas = {}
     for repo_id, config in repositories.items():
-        require(isinstance(repo_id, str) and re.fullmatch(r"[1-9][0-9]{0,19}", repo_id),
+        require(isinstance(repo_id, str) and re.fullmatch(TENANT, repo_id),
                 "passes repository ID is invalid")
         require(isinstance(config, dict) and set(config) == {"quota_bytes"},
                 "passes repository settings differ")
@@ -233,6 +241,7 @@ def check_pass_run(after, change, project, plan):
     # Pin the approved tenants with null allowances when enabled. Leave
     # disabled plans deployable for containment even if quotas change.
     encoded_quotas = json.dumps(quotas, sort_keys=True, separators=(",", ":"))
+    hosted, providers = pass_settings(plan, enabled, project)
     if enabled:
         require(hashlib.sha256(encoded_quotas.encode("utf-8")).hexdigest()
                 == "e33ed8cf32375b41c604ca458068e5732f7ed1688696ca329ee5604b15738fd3",
@@ -253,8 +262,10 @@ def check_pass_run(after, change, project, plan):
     require(empty(template.get("volumes")), "passes volumes are not allowed")
     scaling = one(template.get("scaling"), "passes scaling")
     known(change, "template", 0, "scaling", 0, "max_instance_count")
-    require(scaling.get("max_instance_count") == 1 and scaling.get("min_instance_count") in (0, None),
-            "passes must have at most one instance for cost control")
+    instances = variable(plan, "passes_max_instances")
+    require(type(instances) is int and 1 <= instances <= 3
+            and scaling.get("max_instance_count") == instances and scaling.get("min_instance_count") in (0, None),
+            "passes must keep a bounded instance cap for cost control")
     require(template.get("max_instance_request_concurrency") == 10 and template.get("timeout") == "60s",
             "incorrect passes concurrency or timeout")
     container = one(template.get("containers"), "passes container")
@@ -279,12 +290,132 @@ def check_pass_run(after, change, project, plan):
         "PASSES_IDLE_DAYS": "5",
         "PASSES_ENABLED": str(enabled).lower(),
         "PASSES_SEALED": "true",
+        **hosted,
     }
     by_name = {e["name"]: e for e in env}
-    require(len(env) == len(by_name) and set(by_name) == set(expected), "passes environment differs")
+    names = set(expected) | ({"PASSES_PROVIDERS"} if providers else set())
+    require(len(env) == len(by_name) and set(by_name) == names, "passes environment differs")
     for name, value in expected.items():
         require(by_name[name].get("value") == value and empty(by_name[name].get("value_source")),
                 f"incorrect passes environment value: {name}")
+    if providers:
+        entry = by_name["PASSES_PROVIDERS"]
+        try:
+            configured = json.loads(entry.get("value"))
+        except (TypeError, ValueError):
+            configured = None
+        require(configured == providers and empty(entry.get("value_source")),
+                "incorrect passes environment value: PASSES_PROVIDERS")
+
+
+def check_providers(providers, tenants):
+    """Refuse provider settings and tenant keys the server rejects at startup."""
+    gitlab, issuers = providers.get("gitlab"), []
+    if gitlab is not None:
+        require(set(gitlab) in ({"issuer"}, {"issuers"}), "invalid passes GitLab issuers")
+        issuers = [gitlab["issuer"]] if "issuer" in gitlab else gitlab["issuers"]
+        require(isinstance(issuers, list) and issuers and all(
+            isinstance(i, str) and re.fullmatch(ISSUER, i) and not i.startswith("https://oidc.circleci.com")
+            and i not in ("https://token.actions.githubusercontent.com", "https://agent.buildkite.com")
+            for i in issuers) and len(set(issuers)) == len(issuers), "invalid passes GitLab issuers")
+    circle = providers.get("circleci")
+    require(circle is None or circle == {} or set(circle) == {"org_id"}
+            and isinstance(circle["org_id"], str) and re.fullmatch(UUID, circle["org_id"]),
+            "invalid passes CircleCI organization")
+    require(providers.get("buildkite") in (None, {}), "invalid passes Buildkite settings")
+    for tenant in tenants:
+        parts = tenant.split(":")
+        if parts[0] == "gitlab":
+            served = "https://" + ":".join(parts[1:-1]) in issuers
+        elif parts[0] == "circleci":
+            served = circle is not None and circle.get("org_id", parts[1]) == parts[1]
+        else:
+            served = parts[0] != "buildkite" or "buildkite" in providers
+        require(served, "passes repository names a provider that is off")
+
+
+# Each open ceiling's environment name and the most a variable may set it to.
+OPEN_CEILINGS = {
+    "daily_operations": ("PASSES_OPEN_DAILY_OPERATIONS", 9_000_000),
+    "daily_download_bytes": ("PASSES_OPEN_DAILY_DOWNLOAD_BYTES", 2 << 30),
+    "tenant_daily_operations": ("PASSES_OPEN_TENANT_DAILY_OPERATIONS", 9_000_000),
+    "tenant_daily_download_bytes": ("PASSES_OPEN_TENANT_DAILY_DOWNLOAD_BYTES", 2 << 30),
+    "max_age_days": ("PASSES_OPEN_MAX_AGE_DAYS", 7),
+}
+
+
+def buildkite_pins(plan):
+    """Report whether the reports service pins Buildkite sources with the pass service."""
+    def on(name):
+        value = variable(plan, name)
+        require(type(value) is bool, f"{name} must be a known boolean")
+        return value
+    return on("reports_buildkite") and on("reports_provisioned") and on("passes_provisioned") and on("passes_session_accepted")
+
+
+def pass_settings(plan, enabled, project):
+    """Return the environment the hosted pass settings add, and the providers apart."""
+    session = variable(plan, "passes_session_accepted")
+    require(type(session) is bool, "passes_session_accepted must be a known boolean")
+    admission = variable(plan, "passes_admission")
+    require(admission in ("allowlist", "open"), "invalid passes admission")
+    # These bounds cap what a configuration change alone can spend.
+    ceiling = variable(plan, "passes_open_daily_bytes")
+    require(type(ceiling) is int and 0 <= ceiling <= 10 << 30, "invalid passes daily byte ceiling")
+    # One instance and the server's own defaults keep open use within the
+    # approved monthly cost; OPERATIONS.md states the sums.
+    require(admission == "allowlist" or variable(plan, "passes_max_instances") == 1,
+            "open admission allows one instance")
+    ceilings = variable(plan, "passes_open_ceilings")
+    require(isinstance(ceilings, dict) and set(ceilings) <= set(OPEN_CEILINGS)
+            and all(value is None or (type(value) is int and 1 <= value <= OPEN_CEILINGS[name][1])
+                    for name, value in ceilings.items()), "invalid passes open ceilings")
+    require(admission == "allowlist" or ceiling > 0, "open admission requires a daily byte ceiling")
+    quota = variable(plan, "passes_open_quota_bytes")
+    require(type(quota) is int and 0 < quota <= 10 << 30, "invalid passes open project quota")
+    rate = variable(plan, "passes_open_requests_per_second")
+    require(type(rate) is int and 1 <= rate <= 30, "invalid passes open request rate")
+    release = variable(plan, "passes_key_release")
+    require(type(release) is bool, "passes_key_release must be a known boolean")
+    released = variable(plan, "passes_key_release_providers")
+    require(isinstance(released, list) and released and len(set(released)) == len(released)
+            and set(released) <= {"github", "gitlab", "circleci", "buildkite"},
+            "invalid passes key release providers")
+    require(session or not release, "passes key release requires the session")
+    deny = variable(plan, "passes_deny")
+    require(isinstance(deny, list) and all(isinstance(t, str) and re.fullmatch(DENY, t) for t in deny),
+            "invalid passes deny list")
+    issuers = variable(plan, "passes_ci_issuers")
+    require(isinstance(issuers, dict) and set(issuers) <= {"gitlab", "circleci", "buildkite"}
+            and all(value is None or isinstance(value, dict) for value in issuers.values()),
+            "invalid passes CI issuers")
+    providers = {name: {key: value for key, value in settings.items() if value is not None}
+                 for name, settings in issuers.items() if settings is not None}
+    check_providers(providers, variable(plan, "passes_repositories"))
+    # Jobs from other providers reach the hosted service through a session.
+    require(session or not providers, "passes CI issuers require the session")
+    env = {}
+    if session:
+        env["PASSES_JOB_AUDIENCE"] = "https://passes.stoop.build"
+    if buildkite_pins(plan):
+        env["PASSES_REPORTS_ACCOUNT"] = f"stoop-metrics-reports-run@{project}.iam.gserviceaccount.com"
+    if admission != "allowlist":
+        env["PASSES_ADMISSION"] = admission
+    if ceiling:
+        env["PASSES_OPEN_DAILY_BYTES"] = str(ceiling)
+    if deny:
+        env["PASSES_DENY"] = ",".join(deny)
+    if quota != 1 << 30:
+        env["PASSES_OPEN_QUOTA_BYTES"] = str(quota)
+    if rate != 10:
+        env["PASSES_OPEN_REQUESTS_PER_SECOND"] = str(rate)
+    for name, value in ceilings.items():
+        if value is not None:
+            env[OPEN_CEILINGS[name][0]] = str(value)
+    if release:
+        env["PASSES_KEY_RELEASE"] = "true"
+        env["PASSES_KEY_RELEASE_PROVIDERS"] = ",".join(released)
+    return env, providers
 
 
 def check_hosted_reports_run(after, change, project, switches, plan):
@@ -357,6 +488,9 @@ def check_hosted_reports_run(after, change, project, switches, plan):
     }
     if repositories:
         expected["REPORTS_REPOSITORIES"] = repositories
+    providers = report_provider_env(plan)
+    gitlab = providers.pop("REPORTS_GITLAB", None)
+    expected.update(providers)
     secrets = {
         "APP_KEY": "stoop-reports-app-key",
         "OAUTH_SECRET": "stoop-reports-oauth-secret",
@@ -366,11 +500,20 @@ def check_hosted_reports_run(after, change, project, switches, plan):
     require(isinstance(env, list) and all(isinstance(e, dict) and isinstance(e.get("name"), str) for e in env),
             "invalid reports environment")
     by_name = {e["name"]: e for e in env}
-    require(len(env) == len(by_name) and set(by_name) == set(expected) | set(secrets),
+    names = set(expected) | set(secrets) | ({"REPORTS_GITLAB"} if gitlab else set())
+    require(len(env) == len(by_name) and set(by_name) == names,
             "reports environment names must match the contract exactly")
     for name, value in expected.items():
         require(by_name[name].get("value") == value and empty(by_name[name].get("value_source")),
                 f"incorrect reports environment value: {name}")
+    if gitlab:
+        entry = by_name["REPORTS_GITLAB"]
+        try:
+            configured = json.loads(entry.get("value"))
+        except (TypeError, ValueError):
+            configured = None
+        require(configured == gitlab and empty(entry.get("value_source")),
+                "incorrect reports environment value: REPORTS_GITLAB")
     for name, secret_name in secrets.items():
         entry = by_name[name]
         require(empty(entry.get("value")), f"{name} must use a secret reference")
@@ -378,6 +521,32 @@ def check_hosted_reports_run(after, change, project, switches, plan):
         key = one(source.get("secret_key_ref"), f"{name} reference")
         require(key.get("secret") == secret_name and key.get("version") == "1",
                 f"incorrect {name} secret reference")
+
+
+def report_provider_env(plan):
+    """Return the environment the providers beyond GitHub add, GitLab's as a map."""
+    gitlab = variable(plan, "reports_gitlab")
+    require(isinstance(gitlab, dict) and all(
+        host != "github.com" and re.fullmatch(r"[a-z0-9.-]+(?::[0-9]+)?", host)
+        and isinstance(client, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", client)
+        for host, client in gitlab.items()), "invalid reports GitLab instances")
+    env = {}
+    if gitlab:
+        env["REPORTS_GITLAB"] = gitlab
+    for name in ("circleci", "buildkite"):
+        enabled = variable(plan, f"reports_{name}")
+        require(type(enabled) is bool, f"reports_{name} must be a known boolean")
+        if enabled:
+            env[f"REPORTS_{name.upper()}"] = "true"
+    projects = variable(plan, "reports_projects")
+    require(isinstance(projects, list) and all(
+        isinstance(t, str) and re.fullmatch(TENANT, t) and ":" in t for t in projects),
+            "invalid reports project list")
+    if projects:
+        env["REPORTS_PROJECTS"] = ",".join(projects)
+    if buildkite_pins(plan):
+        env["REPORTS_PASSES_PINS"] = f"https://stoop-passes-{variable(plan, 'project_number')}.us-central1.run.app/v1/pins"
+    return env
 
 
 def check_scheduler(after, change, project):

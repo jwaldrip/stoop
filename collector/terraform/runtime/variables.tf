@@ -171,6 +171,42 @@ variable "reports_repositories" {
   }
 }
 
+variable "reports_gitlab" {
+  description = "GitLab instance host to public OAuth application ID, for reports and sign-in."
+  type        = map(string)
+  default     = {}
+  nullable    = false
+  validation {
+    condition     = alltrue([for host, client in var.reports_gitlab : host != "github.com" && can(regex("^[a-z0-9.-]+(:[0-9]+)?$", host)) && can(regex("^[A-Za-z0-9_.-]{1,128}$", client))])
+    error_message = "GitLab entries map an instance host to its OAuth application ID."
+  }
+}
+
+variable "reports_circleci" {
+  description = "Accept CircleCI job reports and serve them."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "reports_buildkite" {
+  description = "Accept Buildkite job reports and serve them."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "reports_projects" {
+  description = "Tenant keys of the projects outside GitHub that may publish reports."
+  type        = list(string)
+  default     = []
+  nullable    = false
+  validation {
+    condition     = alltrue([for id in var.reports_projects : can(regex("^(gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|buildkite:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|circleci:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+)$", id))])
+    error_message = "Report projects must be GitLab, CircleCI or Buildkite tenant identifiers."
+  }
+}
+
 variable "passes_provisioned" {
   description = "The owner has provisioned and verified the passes bucket and runtime identity."
   type        = bool
@@ -241,11 +277,106 @@ variable "passes_repositories" {
   validation {
     condition = length(var.passes_repositories) > 0 && alltrue([
       for id, repo in var.passes_repositories :
-      can(regex("^[1-9][0-9]{0,19}$", id)) && (repo.quota_bytes == null ? true : (
+      can(regex("^([1-9][0-9]{0,19}|gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|buildkite:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|circleci:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+)$", id)) && (repo.quota_bytes == null ? true : (
         repo.quota_bytes > 0 && repo.quota_bytes <= 9223372036854775807 &&
         floor(repo.quota_bytes) == repo.quota_bytes
       ))
     ])
-    error_message = "Repositories must have numeric IDs and positive, integral 64-bit byte quotas when set."
+    error_message = "Repositories must have tenant identifiers and positive, integral 64-bit byte quotas when set."
   }
+}
+
+variable "passes_session_accepted" {
+  description = "Accept the https://passes.stoop.build job audience and serve /v1/session with pinned sources."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "passes_open_quota_bytes" {
+  description = "Upload bytes each unlisted project may reserve over ten UTC dates. The plan guard caps it at 10 GiB."
+  type        = number
+  default     = 1073741824
+  nullable    = false
+}
+
+variable "passes_open_requests_per_second" {
+  description = "Requests per second for each unlisted project, from 1 through 30."
+  type        = number
+  default     = 10
+  nullable    = false
+}
+
+variable "passes_open_ceilings" {
+  description = "Daily limits of unlisted projects; an unset field keeps the server's default, which the plan guard also caps at."
+  type = object({
+    daily_operations            = optional(number)
+    daily_download_bytes        = optional(number)
+    tenant_daily_operations     = optional(number)
+    tenant_daily_download_bytes = optional(number)
+    max_age_days                = optional(number)
+  })
+  default  = {}
+  nullable = false
+}
+
+variable "passes_max_instances" {
+  description = "Cloud Run instance cap for the pass service. The plan guard allows 1 through 3, and 1 while admission is open."
+  type        = number
+  default     = 1
+  nullable    = false
+}
+
+variable "passes_key_release" {
+  description = "Give public projects without their own key a key held by the service."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "passes_key_release_providers" {
+  description = "Providers whose public projects may be given a key."
+  type        = list(string)
+  default     = ["github", "gitlab", "circleci", "buildkite"]
+  nullable    = false
+}
+
+variable "passes_admission" {
+  description = "allowlist admits the listed tenants. open also admits any verified project, within the open limits."
+  type        = string
+  default     = "allowlist"
+  nullable    = false
+  validation {
+    condition     = contains(["allowlist", "open"], var.passes_admission)
+    error_message = "Admission must be allowlist or open."
+  }
+}
+
+variable "passes_open_daily_bytes" {
+  description = "Upload bytes all unlisted tenants share per UTC date, or 0 while admission is closed."
+  type        = number
+  default     = 0
+  nullable    = false
+  validation {
+    condition     = var.passes_open_daily_bytes >= 0 && floor(var.passes_open_daily_bytes) == var.passes_open_daily_bytes
+    error_message = "The open daily byte ceiling must be a whole number of bytes."
+  }
+}
+
+variable "passes_deny" {
+  description = "Tenant keys refused even when listed."
+  type        = list(string)
+  default     = []
+  nullable    = false
+}
+
+variable "passes_ci_issuers" {
+  description = "Providers the hosted service accepts beside GitHub."
+  type = object({
+    gitlab    = optional(object({ issuer = optional(string), issuers = optional(list(string)) }))
+    circleci  = optional(object({ org_id = optional(string) }))
+    buildkite = optional(object({}))
+  })
+  default  = {}
+  nullable = false
 }

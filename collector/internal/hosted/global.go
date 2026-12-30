@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -81,6 +82,10 @@ func (s *firestoreStore) Planned(parent context.Context, admit func(Repository) 
 		if err != nil {
 			cancel(err)
 			break
+		}
+		if strings.HasPrefix(snap.Ref.ID, projectPrefix) {
+			// Projects outside GitHub have no planner credit.
+			continue
 		}
 		var d repositoryDoc
 		if err := snap.DataTo(&d); err != nil {

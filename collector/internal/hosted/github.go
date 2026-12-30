@@ -302,6 +302,41 @@ func (g *githubClient) User(ctx context.Context, token string) (int64, error) {
 	return out.ID, nil
 }
 
+// SourceRepository reads the ID of a repository the App is installed on.
+func (g *githubClient) SourceRepository(ctx context.Context, repo string) (int64, error) {
+	jwt, err := g.jwt()
+	if err != nil {
+		return 0, errDenied
+	}
+	var install struct {
+		ID int64 `json:"id"`
+	}
+	if err := g.call(ctx, "GET", g.api+"/repos/"+repo+"/installation", jwt, nil, &install); err != nil {
+		return 0, err
+	}
+	_, name, _ := strings.Cut(repo, "/")
+	body, _ := json.Marshal(map[string]any{"repositories": []string{name}, "permissions": map[string]string{"metadata": "read"}})
+	var tok struct {
+		Token string `json:"token"`
+	}
+	if err := g.call(ctx, "POST", g.api+"/app/installations/"+strconv.FormatInt(install.ID, 10)+"/access_tokens", jwt, bytes.NewReader(body), &tok); err != nil {
+		return 0, err
+	}
+	return g.ReaderRepository(ctx, repo, tok.Token)
+}
+
+// ReaderRepository reads a repository's ID with a token that must see it.
+func (g *githubClient) ReaderRepository(ctx context.Context, repo, token string) (int64, error) {
+	var out githubRepo
+	if err := g.call(ctx, "GET", g.api+"/repos/"+repo, token, nil, &out); err != nil {
+		return 0, err
+	}
+	if out.ID <= 0 {
+		return 0, errDenied
+	}
+	return out.ID, nil
+}
+
 func (g *githubClient) Exchange(ctx context.Context, code, verifier string) (string, time.Time, error) {
 	form := url.Values{"client_id": {g.clientID}, "client_secret": {g.secret}, "code": {code}, "code_verifier": {verifier}, "redirect_uri": {"https://reports.stoop.build/auth/callback"}}
 	req, err := http.NewRequestWithContext(ctx, "POST", g.oauth+"/login/oauth/access_token", strings.NewReader(form.Encode()))
