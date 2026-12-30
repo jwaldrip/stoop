@@ -27,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const HELP: &str = "stoop plan --ci [--workflow PATH] [--plan-job ID] [--matrix JOB=FILE]... [--runner LABEL=PLATFORM]... [--neutral-setup ID]... [--setup-input PATH]... [--budget SECS] [--max-age DUR] [--format text|json|github] [--output FILE]\nOnly a verified prior run with matching command proofs and evidence can skip. Declare tracked setup files or directories with --setup-input for jobs using --neutral-setup.";
+const HELP: &str = "stoop plan --ci [--workflow PATH] [--plan-job ID] [--matrix JOB=FILE]... [--runner LABEL=PLATFORM]... [--neutral-setup ID]... [--setup-input PATH]... [--sparse-env NAME] [--budget SECS] [--max-age DUR] [--format text|json|github] [--output FILE]\nOnly a verified prior run with matching command proofs and evidence can skip. Declare tracked setup files or directories with --setup-input for jobs using --neutral-setup.";
 const PREFIX: &str = "stoop: ci-pass-v1 ";
 const PREFIX_V2: &str = "stoop: ci-pass-v2 ";
 const REUSE_PREFIX: &str = "stoop: ci-reuse-v1 ";
@@ -106,6 +106,7 @@ struct Options {
     runners: BTreeMap<String, String>,
     neutral: BTreeSet<String>,
     setup_inputs: BTreeSet<String>,
+    sparse_env: Option<String>,
     argv: Vec<String>,
 }
 
@@ -155,6 +156,12 @@ fn options(args: &[OsString]) -> Result<Options, String> {
             }
             Some("--matrix") => {
                 model::add_matrix(&mut opts.matrices, next()?)?;
+            }
+            Some("--sparse-env") => {
+                let name = next()?;
+                if !model::valid_id(name) || opts.sparse_env.replace(name.to_owned()).is_some() {
+                    return Err("expected one environment variable name for --sparse-env".into());
+                }
             }
             _ => return Err(HELP.into()),
         }
@@ -224,6 +231,7 @@ fn wired(w: &Workflow, entries: &[Entry], plan: &str, argv: &[String]) -> bool {
                     .is_some_and(|v| v.bytes().all(|c| c.is_ascii_digit())) => {}
             "--neutral-setup" if iter.next().is_some_and(model::valid_id) => {}
             "--setup-input" if iter.next().is_some_and(valid_setup_input) => {}
+            "--sparse-env" if iter.next().is_some_and(model::valid_id) => {}
             "--runner"
                 if iter.next().is_some_and(|v| {
                     v.split_once('=').is_some_and(|(label, platform)| {

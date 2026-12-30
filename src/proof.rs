@@ -612,12 +612,31 @@ pub(crate) fn pathset_view(
     obs: &mut crate::input::Observations,
     abandoned: &dyn Fn() -> bool,
 ) -> Option<PathsetView> {
+    pathset_view_with(root, paths, ignore, obs, abandoned, &mut |_| None)
+}
+
+/// `pathset_view` of a checkout that answers `observed` for some entries and this
+/// disk for the rest.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn pathset_view_with(
+    root: &Path,
+    paths: &[crate::pass::PathEntry],
+    ignore: &crate::ignore::Ignore,
+    obs: &mut crate::input::Observations,
+    abandoned: &dyn Fn() -> bool,
+    observed: &mut dyn FnMut(&crate::pass::PathEntry) -> Option<String>,
+) -> Option<PathsetView> {
     let mut choices: Vec<Vec<String>> = Vec::with_capacity(paths.len());
+    let rules = ignore.patterns().join("\n");
     for entry in paths {
         if abandoned() {
             return None;
         }
-        match crate::input::entry_ids(root, entry, ignore, obs) {
+        if let Some(id) = observed(entry) {
+            choices.push(vec![id]);
+            continue;
+        }
+        match obs.ids(root, entry, ignore, &rules) {
             crate::input::EntryIds::Unknown => return Some(PathsetView::Unknown),
             // A failed read of the index leaves an id out for a reason that is not the disk's.
             crate::input::EntryIds::Ids(ids) if ids.is_empty() => {

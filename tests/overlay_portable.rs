@@ -162,6 +162,40 @@ fn an_allowed_package_version_may_be_read_but_not_written() {
 }
 
 #[test]
+fn a_report_allows_the_known_native_families_and_lists_what_was_read() {
+    let Some(_serial) = serial() else { return };
+    let w = Workspace::new();
+    let report = w.0.join("report");
+    let allow = fs::read_to_string(w.0.join("allow")).unwrap();
+    fs::write(
+        w.0.join("allow"),
+        format!("{allow}report {}\n", report.display()),
+    )
+    .unwrap();
+    let package = w.0.join("repo/node_modules/@esbuild/darwin-arm64");
+    fs::create_dir_all(package.join("bin")).unwrap();
+    fs::copy("/usr/bin/true", package.join("bin/esbuild")).unwrap();
+    fs::write(
+        package.join("package.json"),
+        r#"{"name":"@esbuild/darwin-arm64","version":"0.28.1"}"#,
+    )
+    .unwrap();
+
+    let read = "cat node_modules/@esbuild/darwin-arm64/bin/esbuild >/dev/null\n";
+    let (status, _, stderr, proofs) = w.sh(read, true);
+    assert_eq!(status, 0, "{stderr}");
+    assert!(!stderr.contains(REFUSED) && !proofs.is_empty(), "{stderr}");
+    let listed = fs::read_to_string(&report).unwrap();
+    assert!(
+        listed
+            .lines()
+            .all(|line| line == "@esbuild/darwin-arm64@0.28.1")
+            && !listed.is_empty(),
+        "{listed}"
+    );
+}
+
+#[test]
 fn a_native_header_written_in_pieces_refuses() {
     let Some(_serial) = serial() else { return };
     let w = Workspace::new();
