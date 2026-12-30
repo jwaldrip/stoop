@@ -219,7 +219,7 @@ proof 1 (0s ago):
 <section class="lines" id="ci">
   <div class="body">
     <h2>Reuse a pass on a fresh runner.</h2>
-    <p>Use <a href="docs/getting-started.html#ci">GitHub Actions cache and artifacts</a> or <a href="docs/ci.html#shared-passes">run your own service</a> with Stoop 0.19.0 or later. Approved GitHub repositories can also use <a href="docs/ci.html#managed-passes">managed passes</a> without running a server.</p>
+    <p>Add Stoop, give CI <a href="docs/ci.html#ci-key">one key</a> and wrap your check. A check that passed on one branch can then skip on another, through Stoop's <a href="docs/ci.html#managed-passes">hosted pass service</a>. It admits approved projects for now; others use the local store. You can also <a href="docs/ci.html#shared-passes">run your own service</a>.</p>
     <div class="recipes" data-tabs>
       <div role="tablist" aria-label="CI provider">
         <button role="tab" id="r1" aria-controls="s1" aria-selected="true">GitHub Actions</button>
@@ -230,22 +230,22 @@ proof 1 (0s ago):
       <div class="panel" role="tabpanel" id="s1" aria-labelledby="r1">
         <h3 class="vh">GitHub Actions</h3>
         {{recipe:github}}
-        <p class="aside">The action installs Stoop. The relay requests a GitHub identity token for your service.</p>
+        <p class="aside">Create the key once with <code>stoop ci key | gh secret set STOOP_SECRET_KEY</code>. The action installs Stoop.</p>
       </div>
       <div class="panel" role="tabpanel" id="s2" aria-labelledby="r2">
         <h3 class="vh">GitLab CI</h3>
         {{recipe:gitlab}}
-        <p class="aside">The job installs Stoop in the Rust image. GitLab issues a token for your service.</p>
+        <p class="aside">Add the key from <code>stoop ci key</code> as a masked CI/CD variable. The include installs Stoop and declares the job's ID token.</p>
       </div>
       <div class="panel" role="tabpanel" id="s3" aria-labelledby="r3">
         <h3 class="vh">CircleCI</h3>
         {{recipe:circleci}}
-        <p class="aside">Use CircleCI's environment CLI to request a token for the service, rather than the default organization audience.</p>
+        <p class="aside">Add the key from <code>stoop ci key</code> as a project environment variable.</p>
       </div>
       <div class="panel" role="tabpanel" id="s4" aria-labelledby="r4">
         <h3 class="vh">Buildkite</h3>
         {{recipe:buildkite}}
-        <p class="aside">Install Stoop on the agent. The agent supplies a token for this pipeline.</p>
+        <p class="aside">Store the key from <code>stoop ci key</code> as a Buildkite secret. The agent supplies the job's identity.</p>
       </div>
     </div>
     <p><a href="docs/ci.html">Recipes for GitHub Actions, GitLab CI, CircleCI and Buildkite</a></p>
@@ -312,7 +312,7 @@ proof 1 (0s ago):
     <ol class="contents">
       <li><span class="n">i</span><a href="docs/getting-started.html">Getting started</a><p>Install, the first run, reading <code>explain</code>.</p></li>
       <li><span class="n">ii</span><a href="docs/how-it-works.html">How it works</a><p>The overlay, proofs, keys, and reasons a run may not be recorded.</p></li>
-      <li><span class="n">iii</span><a href="docs/ci.html">CI recipes</a><p>Connect GitHub Actions, GitLab CI, CircleCI and Buildkite to your pass service.</p></li>
+      <li><span class="n">iii</span><a href="docs/ci.html">CI recipes</a><p>Set up shared passes on GitHub Actions, GitLab CI, CircleCI and Buildkite.</p></li>
       <li><span class="n">iv</span><a href="docs/cli.html">CLI reference</a><p>Every command, flag, variable and exit code.</p></li>
       <li><span class="n">v</span><a href="docs/mcp.html">Agent plugin and MCP server</a><p>Install the skills for Claude Code, Codex or omp, or connect another MCP client.</p></li>
       <li><span class="n">vi</span><a href="docs/stoopignore.html">.stoopignore</a><p>Paths whose reads don't count.</p></li>

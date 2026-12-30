@@ -175,7 +175,7 @@ export function contentProblems(outputs, index) {
 
   const recipe = resultOf("get_ci_recipe");
   if (recipe) {
-    if (typeof recipe.code !== "string" || !recipe.code.includes("stoop sh {0}")) problems.push("get_ci_recipe github lacks the defaults shell line");
+    if (typeof recipe.code !== "string" || !recipe.code.includes("stoop run -- cargo test")) problems.push("get_ci_recipe github lacks the wrapped check");
     if (recipe.total_chars !== index.recipes.github.code.length) problems.push("get_ci_recipe total_chars is not the recipe length");
   }
   return problems;

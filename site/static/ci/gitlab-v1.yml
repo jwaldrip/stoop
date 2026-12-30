@@ -1,0 +1,22 @@
+# Stoop for GitLab CI. Include this file and extend .stoop:
+#
+#   include: [{ remote: "https://stoop.build/ci/gitlab-v1.yml" }]
+#   test:
+#     extends: .stoop
+#     image: rust:1
+#     script: [stoop run -- cargo test]
+#
+# Add STOOP_SECRET_KEY as a masked CI/CD variable to share passes.
+# A job with its own before_script must keep these lines:
+#   before_script: [!reference [.stoop, before_script], ./setup.sh]
+#
+# Projects include this file by URL, so v1 only changes in compatible ways.
+.stoop:
+  id_tokens:
+    STOOP_PASS_TOKEN:
+      aud: https://passes.stoop.build
+    STOOP_REPORT_TOKEN:
+      aud: https://reports.stoop.build/v1/jobs
+  before_script:
+    - (unset STOOP_PASS_TOKEN STOOP_REPORT_TOKEN; curl -fsSL https://stoop.build/install.sh | sh)
+    - export PATH="$HOME/.local/bin:$PATH"

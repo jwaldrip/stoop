@@ -116,12 +116,14 @@ jobs:
       - uses: jwaldrip/stoop@v0
         with:
           scope: test
+        env:
+          STOOP_SECRET_KEY: ${{ secrets.STOOP_SECRET_KEY }}
       - run: cargo test
 ```
 
 The `v0` tag moves to each verified v0 release. For stricter supply-chain control, pin the commit SHA behind a specific release tag instead.
 
-The action installs stoop and manages the job's cache:
+The key shares passes through the [hosted pass service](#proofs-across-refs). Without it, or for a repository the service has not admitted, the action installs stoop and manages the job's cache:
 
 - A job that can write the Actions cache uses the record role, whatever its ref or event: it restores the scoped store, skips matching commands, records eligible runs, and saves the store.
 - A job that cannot write the cache, such as one with a read-only cache mode, uses the check role: it uses existing proofs and runs misses without recording.
@@ -134,13 +136,21 @@ See [CI recipes](https://stoop.build/docs/ci.html) for planning, trust limits an
 
 ### Proofs across refs
 
-The [managed passes pilot](https://stoop.build/docs/ci.html#managed-passes) is limited to approved GitHub repositories. Your runners encrypt saved outputs, replay logs and job receipts before upload. Stoop's service receives metadata but can't read those objects without your repository's CI key. The planner looks up each command by key and job environment, then verifies its recorded inputs and checks for a contest. It does not query GitHub run history. Push and merge-group runs can establish environment witnesses; pull-request runners can reuse passes but do not establish witnesses.
+Stoop runs a [hosted pass service](https://stoop.build/docs/ci.html#managed-passes) for GitHub Actions, GitLab CI, CircleCI and Buildkite. A pass from one branch lets a clean job on another skip and replay its output. There is no URL to set and no relay to start: create a key once, save it as a CI secret and keep your `stoop run` commands.
+
+```sh
+stoop ci key | gh secret set STOOP_SECRET_KEY
+```
+
+On GitHub, pass that secret to the action step as `env: STOOP_SECRET_KEY`. The [CI recipes](https://stoop.build/docs/ci.html) have the setup for each provider. The hosted service admits approved projects for now; other projects use the local store, and on GitHub the Action uses the Actions cache, plus artifacts if the job grants `actions: read`. You can also [run your own pass service](https://stoop.build/docs/ci.html#shared-passes).
+
+Your runners encrypt saved outputs, replay logs and job receipts before upload. Stoop's service receives metadata but can't read those objects without your project's CI key. On GitHub, the planner looks up each command by key and job environment, then verifies its recorded inputs and checks for a contest. It does not query GitHub run history. Push and merge-group runs can establish environment witnesses; pull-request runners can reuse passes but do not establish witnesses.
 
 With the artifact relay, a merge queue can use the pass a pull request just earned. In a private repository the Action shares a successful command through a GitHub artifact as soon as it records the proof. There is no minimum run time. The same command on another branch can skip if its inputs still match, even in a different job or workflow. A changed source file, relevant environment variable or probe still runs the command.
 
 If two copies race, a Linux command running in its own overlay PID namespace can exit early and use the winner's verified result. A command with consumable stdin or other shared I/O, or one that has printed or started writing, finishes normally. Missing logs or outputs never count as a successful handoff.
 
-Reading artifacts needs `permissions: actions: read`. An artifact-relay pass includes command lines, paths, logs and captured outputs, up to 8 MiB, kept for one day by default. Anyone who can read the repository's artifacts can read these too. Public repositories must opt in with `relay: on`. Set `relay: off` to disable artifact sharing. Managed mode disables the artifact relay and Actions cache rather than falling back to plaintext.
+Reading artifacts needs `permissions: actions: read`. An artifact-relay pass includes command lines, paths, logs and captured outputs, up to 8 MiB, kept for one day by default. Anyone who can read the repository's artifacts can read these too. Public repositories must opt in with `relay: on`. Set `relay: off` to disable artifact sharing. Hosted passes disable the artifact relay and Actions cache rather than falling back to plaintext.
 
 ## Restore what a run created
 
