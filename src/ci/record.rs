@@ -308,10 +308,9 @@ impl Clean {
         args.root = repo.clone();
         std::env::set_current_dir(&repo).map_err(|e| e.to_string())?;
         let preparation = scratch.0.join("prepare");
-        if session.policy.prepare.inventory.is_empty() {
-            derive::inventory(&workflow, &args, &repo, &preparation)?;
-        } else {
-            prepare(&session.policy.prepare.inventory, &repo, &preparation)?;
+        match &session.policy.prepare.inventory {
+            Some(commands) => prepare(commands, &repo, &preparation)?,
+            None => derive::inventory(&workflow, &args, &repo, &preparation)?,
         }
         reseal(&repo, &sha, &origin, "")?;
         let mut matrices = BTreeMap::new();
@@ -751,12 +750,13 @@ impl Recording<'_> {
             (_, false) => Vec::new(),
         };
         let (os, arch) = host();
-        // What the overlay let through, which only it can write.
-        let native: BTreeSet<String> = fs::read_to_string(dir.join(NATIVE_REPORT))
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_owned)
-            .collect();
+        // What the overlay let through, which only it can write. It creates the
+        // file with the first package.
+        let native: BTreeSet<String> = match fs::read_to_string(dir.join(NATIVE_REPORT)) {
+            Ok(text) => text.lines().map(str::to_owned).collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
+            Err(error) => return Err(format!("cannot read the native package report: {error}")),
+        };
         let statement = Statement {
             schema: Statement::schema(),
             repository: policy.repository.clone(),
@@ -882,11 +882,12 @@ fn record(args: &RecordArgs) -> Result<bool, String> {
             })
             .collect();
         if checked.iter().flatten().any(Result::is_ok) {
-            if session.policy.prepare.setup.is_empty() {
-                let installs = derive::installs(&clone.workflow, &clone.repo, &legs);
-                prepare(&installs, &clone.repo, &preparation)?;
-            } else {
-                prepare(&session.policy.prepare.setup, &clone.repo, &preparation)?;
+            match &session.policy.prepare.setup {
+                Some(commands) => prepare(commands, &clone.repo, &preparation)?,
+                None => {
+                    let installs = derive::installs(&clone.workflow, &clone.repo, &legs);
+                    prepare(&installs, &clone.repo, &preparation)?;
+                }
             }
         }
         let origin = format!("https://github.com/{}", session.policy.repository);

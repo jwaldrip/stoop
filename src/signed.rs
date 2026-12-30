@@ -76,9 +76,9 @@ pub(crate) struct Policy {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Prepare {
     #[serde(default)]
-    pub inventory: Vec<Vec<String>>,
+    pub inventory: Option<Vec<Vec<String>>>,
     #[serde(default)]
-    pub setup: Vec<Vec<String>>,
+    pub setup: Option<Vec<Vec<String>>>,
 }
 
 #[derive(Debug, Deserialize)]

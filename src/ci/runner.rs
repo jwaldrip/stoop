@@ -543,11 +543,11 @@ pub(super) fn installed(
             }
             let script = crate::gha::matrix::render(run, &leg.value)
                 .map_err(|_| "a setup script cannot be read")?;
-            let versions = asserted_versions(&script);
-            if certain && !versions.is_empty() && stops_on_failure(workflow, job, step, &script) {
+            let (versions, all_checked) = added_to_path(&script);
+            if certain && all_checked && stops_on_failure(workflow, job, step, &script) {
                 found.tools.extend(versions);
             } else {
-                for (name, _) in &versions {
+                for (name, _, _) in &asserted_versions(&script) {
                     found.tools.remove(name);
                 }
                 let step = step["name"].as_str().unwrap_or("a setup step");
@@ -605,35 +605,75 @@ fn action_version(
     Ok(text.and_then(|text| portable::exact_version(&text)))
 }
 
-/// The versions a script asserts: a `test` or `[` line, whose failure nothing
-/// swallows, comparing `TOOL --version` with one exact version.
-fn asserted_versions(script: &str) -> Vec<(String, String)> {
+/// The tools a script puts on `PATH` at a version it checks, and whether every
+/// folder it adds is one a tool was checked in.
+fn added_to_path(script: &str) -> (Vec<(String, String)>, bool) {
+    let asserted = asserted_versions(script);
+    let mut found = Vec::new();
+    let mut all_checked = true;
+    for line in script.lines().map(str::trim) {
+        if line.starts_with('#') || !line.contains("GITHUB_PATH") {
+            continue;
+        }
+        // `echo DIR >> "$GITHUB_PATH"` or `printf '%s\n' DIR >> "$GITHUB_PATH"`.
+        let folder = line.split_once(">>").and_then(|(command, _)| {
+            let words = command.trim();
+            words
+                .strip_prefix("echo ")
+                .or_else(|| words.strip_prefix(r"printf '%s\n' "))
+                .map(|folder| folder.trim().trim_matches(['"', '\'']))
+        });
+        let tools: Vec<_> = asserted
+            .iter()
+            .filter(|(_, at, _)| Some(at.as_str()) == folder)
+            .map(|(name, _, version)| (name.clone(), version.clone()))
+            .collect();
+        all_checked &= !tools.is_empty();
+        found.extend(tools);
+    }
+    (found, all_checked)
+}
+
+/// The versions a script asserts as `(tool, folder, version)`: a `test` or `[`
+/// line, whose failure nothing swallows, comparing `FOLDER/TOOL --version` for
+/// equality with one exact version.
+fn asserted_versions(script: &str) -> Vec<(String, String, String)> {
     let mut found = Vec::new();
     for line in script.lines().map(str::trim) {
         if !(line.starts_with("test ") || line.starts_with("[ ") || line.starts_with("[[ "))
             || ["||", "&&", "!"].iter().any(|op| line.contains(op))
+            || !(line.contains(" = ") || line.contains(" == "))
         {
             continue;
         }
         let words: Vec<&str> = line
-            .split(|c: char| c.is_whitespace() || "\"'()$=[];|<>".contains(c))
+            .split(|c: char| c.is_whitespace() || "\"'()=[];|<>".contains(c))
+            .map(|word| word.trim_start_matches('$'))
             .filter(|word| !word.is_empty())
             .collect();
-        let asked = words.windows(2).find_map(|pair| {
-            let program = pair[0].rsplit('/').next().unwrap_or_default();
-            match (program, pair[1]) {
-                ("node" | "pnpm" | "bun", "--version") => Some(program),
-                ("python" | "python3", "--version") => Some("python"),
-                ("go", "version") => Some("go"),
-                _ => None,
-            }
-        });
+        // Split on `$(`, so keep the `$` of a variable inside a folder.
+        let asked = line
+            .split(|c: char| c.is_whitespace() || "\"'()=[];|<>".contains(c))
+            .filter(|word| !word.is_empty() && *word != "$")
+            .collect::<Vec<_>>()
+            .windows(2)
+            .find_map(|pair| {
+                let (folder, program) = pair[0].rsplit_once('/')?;
+                let name = match (program, pair[1]) {
+                    ("node" | "pnpm" | "bun", "--version") => program,
+                    ("python" | "python3", "--version") => "python",
+                    ("go", "version") => "go",
+                    _ => return None,
+                };
+                Some((name.to_owned(), folder.to_owned()))
+            });
         let versions: BTreeSet<String> = words
             .iter()
             .filter_map(|word| portable::exact_version(word))
             .collect();
-        if let (Some(name), 1, Some(version)) = (asked, versions.len(), versions.first()) {
-            found.push((name.to_owned(), version.clone()));
+        if let (Some((name, folder)), 1, Some(version)) = (asked, versions.len(), versions.first())
+        {
+            found.push((name, folder, version.clone()));
         }
     }
     found
@@ -826,6 +866,8 @@ mod tests {
         };
         let checked = json!({"name": "Set up Node", "shell": "bash -e {0}", "run":
             "set -euo pipefail\ntar -xzf n.tar.gz -C \"$dir\"\ntest \"$(\"$dir/bin/node\" --version)\" = v22.24.0\nprintf '%s\\n' \"$dir/bin\" >> \"$GITHUB_PATH\""});
+        let check = r#"test "$("$dir/bin/node" --version)" = v22.24.0"#;
+        let add = r#"echo "$dir/bin" >> "$GITHUB_PATH""#;
         let pnpm = json!({"uses": "pnpm/action-setup@0123", "with": {"version": "10.25.0"}});
         let node = |found: &str| (vec![found.to_owned()], false);
         assert_eq!(read(json!([checked])), node("node@22.24.0"));
@@ -836,16 +878,20 @@ mod tests {
         let unproven = (Vec::new(), true);
         for script in [
             // A comment or a printed line asserts nothing.
-            "# test \"$(node --version)\" = v22.24.0\necho \"$dir\" >> \"$GITHUB_PATH\"",
-            "echo \"node --version is v22.24.0\" >> \"$GITHUB_PATH\"",
-            // A swallowed failure asserts nothing.
-            "test \"$(node --version)\" = v22.24.0 || true\necho x >> \"$GITHUB_PATH\"",
-            "set +e\ntest \"$(node --version)\" = v22.24.0\necho x >> \"$GITHUB_PATH\"",
+            format!("# {check}\n{add}"),
+            "echo \"node --version is v22.24.0\" >> \"$GITHUB_PATH\"".to_owned(),
+            // A swallowed failure or an inequality asserts nothing.
+            format!("{check} || true\n{add}"),
+            format!("set +e\n{check}\n{add}"),
+            format!("{}\n{add}", check.replace(" = ", " != ")),
+            // Checking one binary says nothing about another folder.
+            format!("{check}\necho \"$other/bin\" >> \"$GITHUB_PATH\""),
+            format!("{check}\n{add}\necho \"$other\" >> \"$GITHUB_PATH\""),
+            format!("test \"$(node --version)\" = v22.24.0\n{add}"),
         ] {
             assert_eq!(read(json!([{"run": script}])), unproven, "{script}");
         }
-        let no_errexit = json!({"shell": "bash {0}", "run":
-            "test \"$(node --version)\" = v22.24.0\necho x >> \"$GITHUB_PATH\""});
+        let no_errexit = json!({"shell": "bash {0}", "run": format!("{check}\n{add}")});
         assert_eq!(read(json!([no_errexit])), unproven);
         let mut unsure = checked.clone();
         unsure["if"] = json!("env.NEW == '1'");
