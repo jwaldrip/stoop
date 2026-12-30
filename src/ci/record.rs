@@ -52,6 +52,33 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
         .map_err(|_| "git printed bytes that are not UTF-8".into())
 }
 
+/// What a fresh checkout does not have, untracked and ignored, each collapsed to its topmost
+/// folder.
+fn untracked(repo: &Path) -> Result<BTreeSet<String>, String> {
+    Ok(git(repo, &["ls-files", "-z", "--others", "--directory"])?
+        .split_terminator('\0')
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Puts the clone back as setup left it, so no leg reads what the inventory or an earlier leg
+/// wrote and a CI job would not have.
+fn restore(repo: &Path, after_setup: &BTreeSet<String>) -> Result<(), String> {
+    git(repo, &["update-index", "-q", "--refresh"])?;
+    git(repo, &["reset", "--quiet", "--hard"])?;
+    for path in untracked(repo)?.difference(after_setup) {
+        let path = repo.join(path);
+        // A link is removed itself: `symlink_metadata` does not follow it.
+        match fs::symlink_metadata(&path) {
+            Ok(found) if found.is_dir() => fs::remove_dir_all(&path),
+            Ok(_) => fs::remove_file(&path),
+            Err(_) => continue,
+        }
+        .map_err(|e| format!("cannot restore the clone: {e}"))?;
+    }
+    Ok(())
+}
+
 /// `owner/name` from the last two parts of a remote URL, in any of Git's forms.
 fn repository_of(url: &str) -> Result<String, String> {
     let url = url.trim_end_matches('/');
@@ -291,6 +318,8 @@ impl Clean {
             &args.runners,
             &args.neutral,
         )?;
+        // The inventory's files exist only where the plan job runs, never where a leg does.
+        git(&repo, &["clean", "--quiet", "--force", "-d"])?;
         let setup = environment::tree_entries(&repo, &sha, &setup_paths)
             .ok_or("setup inputs unavailable")?;
         // The overlay cannot mount over a folder this process is working in.
@@ -474,6 +503,9 @@ impl Recording<'_> {
             let path = path.to_str().ok_or("a tool path is not UTF-8")?;
             list.push_str(&format!("{kind} {path}\n"));
         }
+        for package in policy.native_packages() {
+            list.push_str(&format!("native {package}\n"));
+        }
         let file = dir.join("allowed");
         fs::write(&file, list).map_err(|e| e.to_string())?;
         Ok(file)
@@ -587,6 +619,11 @@ impl Recording<'_> {
             arch: arch.into(),
             portable: self.portable(),
             tools: self.versions.clone(),
+            native: if self.portable() {
+                policy.native_packages()
+            } else {
+                Vec::new()
+            },
             proof_version: crate::trace::version::PROOF_VERSION,
             proof_blake3: blake3::hash(&bytes).to_hex().to_string(),
             commit: self.clone.sha.clone(),
@@ -650,9 +687,11 @@ fn record(wanted: &BTreeSet<String>, all: bool, publish: bool) -> Result<bool, S
         prepare(&session.policy.prepare.setup, &clone.repo, &preparation)?;
         let origin = format!("https://github.com/{}", session.policy.repository);
         reseal(&clone.repo, &clone.sha, &origin, "")?;
+        let after_setup = untracked(&clone.repo)?;
         let mut skipped = 0;
         let mut commands = 0;
         for (job, leg) in &legs {
+            restore(&clone.repo, &after_setup)?;
             let environments = environment::for_leg(
                 &clone.workflow,
                 &clone.args,

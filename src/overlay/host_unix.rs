@@ -1279,7 +1279,7 @@ impl Host for UnixHost {
             let mut head = [0; super::portable::HEAD];
             let length = fd.read_at(&mut head, 0)?;
             if let Some(alias) = entry.aliases.first() {
-                self.refuse_native("read", &alias.path, &head[..length]);
+                self.refuse_native("read", alias, &head[..length]);
             }
         }
         entry.content_read = true;
@@ -1447,7 +1447,7 @@ impl Host for UnixHost {
                         .read_at(&mut head, 0)
                 });
                 match length {
-                    Ok(length) => self.refuse_native("wrote", &alias.path, &head[..length]),
+                    Ok(length) => self.refuse_native("wrote", alias, &head[..length]),
                     Err(_) => self.refuse("a written file's header cannot be read"),
                 }
             }
@@ -3729,10 +3729,47 @@ impl UnixHost {
             .veto(format!("{}{reason}", super::portable::REFUSED));
     }
 
-    fn refuse_native(&self, used: &str, path: &Path, head: &[u8]) {
-        if let Some(reason) = super::portable::native_reason(used, path, head) {
+    /// Refuses the proof for a native binary, unless it is only read and belongs to a package
+    /// version the recording allows.
+    fn refuse_native(&self, used: &str, alias: &Alias, head: &[u8]) {
+        if super::portable::native_reason(used, &alias.path, head, None).is_none() {
+            return;
+        }
+        let package = Self::installed_package(alias);
+        if used == "read"
+            && package
+                .as_deref()
+                .is_some_and(super::portable::native_allowed)
+        {
+            return;
+        }
+        if let Some(reason) =
+            super::portable::native_reason(used, &alias.path, head, package.as_deref())
+        {
             self.refuse(reason);
         }
+    }
+
+    /// `name@version` of the installed package holding `alias`, read from its `package.json`
+    /// through the folder descriptor, since the path itself may be mounted over.
+    fn installed_package(alias: &Alias) -> Option<String> {
+        const LIMIT: u64 = 1024 * 1024;
+        let (folder, below) = super::portable::package_of(&alias.path)?;
+        let manifest = CString::new(format!("{}package.json", "../".repeat(below))).ok()?;
+        let fd = unsafe {
+            libc::openat(
+                alias.parent.as_raw_fd(),
+                manifest.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(file, LIMIT), &mut bytes).ok()?;
+        super::portable::package_version(&folder, &bytes)
     }
 
     /// The stored name of the entry `alias` reaches, when it is not the name asked for.

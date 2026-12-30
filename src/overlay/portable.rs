@@ -29,6 +29,8 @@ pub(crate) const HEAD: usize = 64;
 /// The allowed executables, and what the command may read and write when the list confines it.
 struct Config {
     allowed: Vec<PathBuf>,
+    /// `name@version` of each package whose native binaries may be read.
+    native: Vec<String>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     confine: Option<Confine>,
 }
@@ -58,7 +60,8 @@ pub(crate) fn active() -> bool {
 }
 
 /// One absolute executable path per line. `read PATH` and `write PATH` lines also confine the
-/// command's files to the system folders and those paths.
+/// command's files to the system folders and those paths. `native NAME@VERSION` lines allow
+/// reading that package's native binaries.
 fn load(list: &Path) -> Result<Config, String> {
     if !cfg!(target_os = "macos") {
         return Err("portable recording is only supported on macOS".into());
@@ -72,7 +75,12 @@ fn load(list: &Path) -> Result<Config, String> {
         .map_err(|e| format!("cannot read the allowed list {}: {e}", list.display()))?;
     let mut allowed = Vec::new();
     let mut confine: Option<Confine> = None;
+    let mut native = Vec::new();
     for line in text.lines().filter(|line| !line.is_empty()) {
+        if let Some(package) = line.strip_prefix("native ") {
+            native.push(package.to_owned());
+            continue;
+        }
         let (kind, text) = if let Some(path) = line.strip_prefix("read ") {
             (Some(false), path)
         } else if let Some(path) = line.strip_prefix("write ") {
@@ -97,7 +105,42 @@ fn load(list: &Path) -> Result<Config, String> {
                 .push(real),
         }
     }
-    Ok(Config { allowed, confine })
+    Ok(Config {
+        allowed,
+        native,
+        confine,
+    })
+}
+
+/// The installed package a file belongs to: the folder after the last `node_modules` in its
+/// path (two for a scope), and how many folders lie between that folder and the file.
+pub(crate) fn package_of(path: &Path) -> Option<(String, usize)> {
+    let parts: Vec<&str> = path
+        .components()
+        .map(|part| part.as_os_str().to_str())
+        .collect::<Option<_>>()?;
+    let first = parts.iter().rposition(|part| *part == "node_modules")? + 1;
+    let length = if parts.get(first)?.starts_with('@') {
+        2
+    } else {
+        1
+    };
+    // The file itself follows the package folder.
+    let below = parts.len().checked_sub(first + length + 1)?;
+    Some((parts[first..first + length].join("/"), below))
+}
+
+/// `name@version` from a package's `package.json`, when the folder is that package.
+pub(crate) fn package_version(folder: &str, manifest: &[u8]) -> Option<String> {
+    let manifest: serde_json::Value = serde_json::from_slice(manifest).ok()?;
+    let name = manifest["name"].as_str()?;
+    let version = manifest["version"].as_str()?;
+    (name == folder).then(|| format!("{name}@{version}"))
+}
+
+/// Whether the list allows reading this package's native binaries.
+pub(crate) fn native_allowed(package: &str) -> bool {
+    matches!(CONFIG.get(), Some(Some(Ok(config))) if config.native.iter().any(|p| p == package))
 }
 
 /// What a file that starts with `head` is, when it only runs on one platform.
@@ -124,8 +167,14 @@ fn native_format(head: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Why a file the command used refuses the proof. `head` is its first bytes.
-pub(crate) fn native_reason(used: &str, path: &Path, head: &[u8]) -> Option<String> {
+/// Why a file the command used refuses the proof. `head` is its first bytes, `package` the
+/// installed package it belongs to.
+pub(crate) fn native_reason(
+    used: &str,
+    path: &Path,
+    head: &[u8],
+    package: Option<&str>,
+) -> Option<String> {
     let what = if path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("node"))
@@ -138,7 +187,8 @@ pub(crate) fn native_reason(used: &str, path: &Path, head: &[u8]) -> Option<Stri
             _ => "Mach-O binary",
         }
     };
-    Some(format!("it {used} a {what}: {}", path.display()))
+    let of = package.map_or_else(String::new, |package| format!(" of {package}"));
+    Some(format!("it {used} a {what}{of}: {}", path.display()))
 }
 
 /// Whether the file system stores `path`, resolved from `dir`, under exactly `name`. A false answer

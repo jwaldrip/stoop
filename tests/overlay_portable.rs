@@ -124,6 +124,44 @@ fn reading_a_native_binary_refuses_and_names_it() {
 }
 
 #[test]
+fn an_allowed_package_version_may_be_read_but_not_written() {
+    let Some(_serial) = serial() else { return };
+    let w = Workspace::new();
+    let allow = fs::read_to_string(w.0.join("allow")).unwrap();
+    fs::write(
+        w.0.join("allow"),
+        format!("{allow}native @tool/darwin@1.2.3\n"),
+    )
+    .unwrap();
+    let package = w.0.join("repo/node_modules/@tool/darwin");
+    fs::create_dir_all(package.join("bin")).unwrap();
+    fs::copy("/usr/bin/true", package.join("bin/tool")).unwrap();
+    let install = |version: &str| {
+        fs::write(
+            package.join("package.json"),
+            format!(r#"{{"name":"@tool/darwin","version":"{version}"}}"#),
+        )
+        .unwrap();
+    };
+    let read = "cat node_modules/@tool/darwin/bin/tool >/dev/null\n";
+
+    install("1.2.3");
+    let (status, _, stderr, proofs) = w.sh(read, true);
+    assert_eq!(status, 0, "{stderr}");
+    assert!(!stderr.contains(REFUSED) && !proofs.is_empty(), "{stderr}");
+
+    let write = "printf '\\177ELF\\002\\001\\001\\000' >node_modules/@tool/darwin/bin/new\n";
+    let (_, _, stderr, proofs) = w.sh(write, true);
+    assert!(stderr.contains(REFUSED) && proofs.is_empty(), "{stderr}");
+
+    install("1.2.4");
+    let (status, _, stderr, proofs) = w.sh(read, true);
+    assert_eq!(status, 0, "{stderr}");
+    assert!(stderr.contains("@tool/darwin@1.2.4"), "{stderr}");
+    assert!(proofs.is_empty(), "{stderr}");
+}
+
+#[test]
 fn a_native_header_written_in_pieces_refuses() {
     let Some(_serial) = serial() else { return };
     let w = Workspace::new();

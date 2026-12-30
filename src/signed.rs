@@ -50,6 +50,10 @@ pub(crate) struct Policy {
     /// Legs a machine of another platform may prove, by `job/leg`.
     #[serde(default)]
     pub portable: BTreeMap<String, Portable>,
+    /// Native binaries a portable recording may read: npm package name to the
+    /// exact versions allowed. Any other native file still refuses the recording.
+    #[serde(default)]
+    pub native: BTreeMap<String, Vec<String>>,
 }
 
 /// Commands the recorder runs in its clean clone before recording.
@@ -191,6 +195,18 @@ impl Policy {
                 return Err(format!("portable leg {leg} names unknown tool {tool}"));
             }
         }
+        for (package, versions) in &policy.native {
+            if !package_name(package) || versions.is_empty() {
+                return Err(format!(
+                    "native {package} needs a package name and at least one version"
+                ));
+            }
+            if let Some(version) = versions.iter().find(|version| !exact_version(version)) {
+                return Err(format!(
+                    "native {package}: {version} is not one exact version"
+                ));
+            }
+        }
         if policy
             .tools
             .values()
@@ -221,6 +237,18 @@ impl Policy {
         Ok(age)
     }
 
+    /// The allowed native packages as `name@version`, the form a statement carries.
+    pub(crate) fn native_packages(&self) -> Vec<String> {
+        self.native
+            .iter()
+            .flat_map(|(package, versions)| {
+                versions
+                    .iter()
+                    .map(move |version| format!("{package}@{version}"))
+            })
+            .collect()
+    }
+
     pub(crate) fn recipient(&self) -> Result<[u8; 32], String> {
         public_key(&self.recipient, "x25519:")
             .ok_or_else(|| "pass policy needs an x25519: recipient".into())
@@ -236,6 +264,26 @@ impl Policy {
             })
             .collect()
     }
+}
+
+/// `name` or `@scope/name`, as npm spells a package.
+fn package_name(text: &str) -> bool {
+    let part = |part: &str| name(part) && !part.starts_with('.');
+    match text.strip_prefix('@') {
+        Some(scoped) => scoped
+            .split_once('/')
+            .is_some_and(|(scope, rest)| part(scope) && part(rest)),
+        None => part(text),
+    }
+}
+
+/// A single version such as `1.2.3` or `1.2.3-rc.1`, not a range.
+fn exact_version(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_digit())
+        && text.len() <= 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
 }
 
 /// A leg pattern is exact, or ends in `*`.
@@ -268,6 +316,9 @@ pub(crate) struct Statement {
     pub portable: bool,
     /// Versions the listed tools printed on the recording machine.
     pub tools: BTreeMap<String, String>,
+    /// `name@version` of each native package the recording was allowed to read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native: Vec<String>,
     pub proof_version: u32,
     pub proof_blake3: String,
     pub commit: String,
@@ -492,6 +543,7 @@ mod tests {
             arch: "aarch64".into(),
             portable: true,
             tools: BTreeMap::new(),
+            native: Vec::new(),
             proof_version: 1,
             proof_blake3: blake3::hash(proof).to_hex().to_string(),
             commit: "c".repeat(40),
@@ -558,7 +610,25 @@ mod tests {
         assert!(leg_matches(&policy.signers["dev"].legs, "test/unit"));
         assert!(!leg_matches(&policy.signers["dev"].legs, "lint/unit"));
         assert!(Policy::parse(base.as_bytes(), "owner/other").is_err());
+        let native = parse(&format!(
+            "{base}[native]\n'@esbuild/linux-x64'=['0.28.1', '0.23.1']\nesbuild=['0.28.1-rc.1']\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            native.native_packages(),
+            [
+                "@esbuild/linux-x64@0.28.1",
+                "@esbuild/linux-x64@0.23.1",
+                "esbuild@0.28.1-rc.1"
+            ]
+        );
         for bad in [
+            format!("{base}[native]\nesbuild=['^0.28.1']\n"),
+            format!("{base}[native]\nesbuild=['0.28.1 || 1.0.0']\n"),
+            format!("{base}[native]\nesbuild=['latest']\n"),
+            format!("{base}[native]\nesbuild=[]\n"),
+            format!("{base}[native]\n'@esbuild/*'=['0.28.1']\n"),
+            format!("{base}[native]\n'../esbuild'=['0.28.1']\n"),
             base.replace("version=1", "version=2"),
             base.replace("ed25519:", "rsa:"),
             format!("max_age='30d'\n{base}"),
