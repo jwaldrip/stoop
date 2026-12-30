@@ -1077,15 +1077,15 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
             {"secret_key_ref": [{"secret": "stoop-reports-bitbucket-secret", "version": "1"}]}]})
         result = check("runtime", signing)
         self.assertEqual(result.returncode, 0, result.stderr)
-        # Issuing identities takes the switch and the signing key's mount.
+        # A positive JWKS cache alone cannot withdraw a compromised key.
         issuing, env = candidate()
         issuing["variables"]["reports_issuer"] = {"value": True}
         env.append({"name": "REPORTS_ISSUER", "value": "true"})
-        self.assertNotEqual(check("runtime", issuing).returncode, 0)
         env.append({"name": "REPORTS_SIGNING_KEY", "value_source": [
             {"secret_key_ref": [{"secret": "stoop-reports-signing-key", "version": "1"}]}]})
         result = check("runtime", issuing)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("signing-key deny", result.stderr)
 
     def test_hosting_log_exclusion_is_scoped_to_reports(self):
         candidate = plan("bootstrap", existing=True)

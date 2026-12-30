@@ -1955,11 +1955,15 @@ fn a_logged_in_machine_shares_its_repositorys_passes_and_ci_tokens_are_managed_t
     );
     assert_eq!(
         serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap(),
-        json!({"hosts":{"gitlab.example.com":"stoop_lt1_fresh"}})
+        json!({"hosts":{"gitlab.example.com/group/app":"stoop_lt1_fresh"}})
     );
     assert_eq!(
         service.identity.lock().unwrap()[0].2["host"],
         "gitlab.example.com"
+    );
+    assert_eq!(
+        service.identity.lock().unwrap()[0].2["repository"],
+        "gitlab.example.com/group/app"
     );
     service.identity.lock().unwrap().clear();
 

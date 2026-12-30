@@ -339,8 +339,10 @@ func (h gitlabCodeHost) project(ctx context.Context, _ publicrepo.Check, stored 
 		Archived   bool   `json:"archived"`
 	}
 	err := h.g.get(ctx, h.host, "", "/projects/"+url.PathEscape(stored.Tenant[strings.LastIndexByte(stored.Tenant, ':')+1:]), &live)
+	// A private or inaccessible project cannot be checked anonymously. Do not
+	// exchange its token while archived, moved or deleted status is unknown.
 	if errors.Is(err, errDenied) || errors.Is(err, errUnauthorized) {
-		return false, nil
+		return false, errDenied
 	}
 	switch {
 	case err != nil:

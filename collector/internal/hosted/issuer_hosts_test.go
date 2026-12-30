@@ -57,7 +57,11 @@ func TestGitLabAccessIsReadFromMembership(t *testing.T) {
 	for now, want := range map[string]bool{"private": false, "internal": false, "public": true} {
 		visibility = now
 		got, err := host.project(context.Background(), nil, stored)
-		if err != nil || got != want {
+		if now != "public" {
+			if !errors.Is(err, errDenied) {
+				t.Errorf("%s must fail closed: %v", now, err)
+			}
+		} else if err != nil || got != want {
 			t.Errorf("%s: %v %v", now, got, err)
 		}
 	}
@@ -152,6 +156,17 @@ func TestFirestoreKeepsIssuerRecords(t *testing.T) {
 	docs, ctx := NewDocuments(hostedDatabase(t)), context.Background()
 	id, err := randomValue(12)
 	if err != nil {
+		t.Fatal(err)
+	}
+	scope := login{Host: "github.com", Repository: "github.com/Org/Repo", Tenant: "42", Source: "github.com/Org/Repo", ExpireAt: time.Now().Add(time.Hour).UTC().Truncate(time.Second)}
+	if err := docs.create(ctx, loginDocs, id, scope); err != nil {
+		t.Fatal(err)
+	}
+	var loaded login
+	if err := docs.get(ctx, loginDocs, id, &loaded); err != nil || loaded.Repository != scope.Repository || loaded.Tenant != scope.Tenant || loaded.Source != scope.Source {
+		t.Fatalf("scoped grant: %+v %v", loaded, err)
+	}
+	if err := docs.remove(ctx, loginDocs, id); err != nil {
 		t.Fatal(err)
 	}
 	stored := projectToken{Key: id, ID: "a", Tenant: "tenant-" + id, Name: "jenkins", Created: time.Now().UTC().Truncate(time.Second)}

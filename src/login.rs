@@ -59,7 +59,7 @@ fn valid_token(token: &str) -> bool {
 }
 
 /// What this run signs in with: `STOOP_TOKEN` wherever it is set, else, outside
-/// CI Stoop knows, the login for the origin's host.
+/// CI Stoop knows, the login for this repository.
 pub(crate) fn credential() -> Option<&'static Result<Credential, &'static str>> {
     static CREDENTIAL: LazyLock<Option<Result<Credential, &'static str>>> = LazyLock::new(resolve);
     CREDENTIAL.as_ref()
@@ -89,8 +89,10 @@ fn resolve() -> Option<Result<Credential, &'static str>> {
         .map(|logins| logins.hosts)
         .filter(|hosts| !hosts.is_empty())?;
     let repository = repository()?;
-    let host = repository.split('/').next()?;
-    let token = logins.get(host).filter(|token| valid_token(token))?.clone();
+    let token = logins
+        .get(&repository)
+        .filter(|token| valid_token(token))?
+        .clone();
     Some(Ok(Credential {
         token,
         repository: Some(repository),
@@ -125,7 +127,7 @@ fn repository() -> Option<String> {
 /// What the user's login file holds.
 #[derive(Default, Deserialize, Serialize)]
 struct Logins {
-    /// One token a code host.
+    /// One token per repository.
     #[serde(default)]
     hosts: BTreeMap<String, String>,
     /// Tokens signed out here that the service has not confirmed it dropped.
@@ -300,7 +302,16 @@ fn chosen_host(args: &[OsString]) -> Result<String, String> {
 
 fn sign_in(host: &str) -> Result<(), String> {
     let mut logins = read_logins()?;
-    let started = post("/v1/login/start", "", &json!({"host": host})).map_err(|error| {
+    let repository = repository().ok_or("run this in a repository with an origin remote")?;
+    if repository.split('/').next() != Some(host) {
+        return Err("the selected host does not match this repository".into());
+    }
+    let started = post(
+        "/v1/login/start",
+        "",
+        &json!({"host": host, "repository": repository}),
+    )
+    .map_err(|error| {
         if error == refused(404, "") {
             format!("the sign-in service does not offer {host}")
         } else {
@@ -339,7 +350,7 @@ fn sign_in(host: &str) -> Result<(), String> {
             .and_then(Value::as_str)
             .filter(|token| valid_token(token) && token.starts_with(LOGIN_TOKEN))
         {
-            if let Some(previous) = logins.hosts.insert(host.to_owned(), token.to_owned()) {
+            if let Some(previous) = logins.hosts.insert(repository.clone(), token.to_owned()) {
                 logins.revoke.push(previous);
             }
             write_logins(&logins)?;
@@ -369,7 +380,11 @@ fn revoke(logins: &mut Logins) -> Result<bool, String> {
 
 fn sign_out(host: &str) -> Result<(), String> {
     let mut logins = read_logins()?;
-    let held = logins.hosts.remove(host);
+    let repository = repository().ok_or("run this in a repository with an origin remote")?;
+    if repository.split('/').next() != Some(host) {
+        return Err("the selected host does not match this repository".into());
+    }
+    let held = logins.hosts.remove(&repository);
     if held.is_none() && logins.revoke.is_empty() {
         eprintln!("Not signed in to {host}.");
         return Ok(());
@@ -421,11 +436,10 @@ pub(crate) fn token_cmd(args: &[OsString]) -> i32 {
 /// The signed-in user's token and repository.
 fn maintainer() -> Result<(String, String), String> {
     let repository = repository().ok_or("run this in a repository with an origin remote")?;
-    let host = repository.split('/').next().unwrap_or_default();
     let token = read_logins()?
         .hosts
-        .remove(host)
-        .ok_or_else(|| format!("run `stoop login` first to sign in to {host}"))?;
+        .remove(&repository)
+        .ok_or_else(|| format!("run `stoop login` first to sign in to {repository}"))?;
     Ok((token, repository))
 }
 

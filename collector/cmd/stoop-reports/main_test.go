@@ -34,16 +34,9 @@ func TestIssuerConfiguration(t *testing.T) {
 		t.Fatalf("issuer on without configuration: %v", err)
 	}
 	t.Setenv("REPORTS_ISSUER", "true")
-	if _, err = readConfig(); err == nil {
-		t.Fatal("issuer without a signing key")
-	}
 	t.Setenv("REPORTS_SIGNING_KEY", "pem")
-	if cfg, err = readConfig(); err != nil || !cfg.issue || cfg.signingKey != "pem" {
-		t.Fatalf("issuer: %v", err)
-	}
-	t.Setenv("VIEWS_ACCEPTED", "false")
 	if _, err = readConfig(); err == nil {
-		t.Fatal("issuer without views")
+		t.Fatal("issuer enabled without independent signing-key withdrawal")
 	}
 }
 

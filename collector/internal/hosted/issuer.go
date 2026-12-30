@@ -64,7 +64,10 @@ var (
 )
 
 type loginRequest struct {
-	Host string `firestore:"host"`
+	Host       string `firestore:"host"`
+	Repository string `firestore:"repository"`
+	Tenant     string `firestore:"tenant,omitempty"`
+	Source     string `firestore:"source,omitempty"`
 	// Secret is the hash of the half of the device code only the CLI holds.
 	Secret string `firestore:"secret"`
 	// Account is the name of the user who signed in, shown before consent.
@@ -81,8 +84,11 @@ type loginRequest struct {
 }
 
 type login struct {
-	Host string `firestore:"host"`
-	User string `firestore:"user"`
+	Host       string `firestore:"host"`
+	User       string `firestore:"user"`
+	Repository string `firestore:"repository"`
+	Tenant     string `firestore:"tenant"`
+	Source     string `firestore:"source"`
 	// The code host's tokens, sealed with a key derived from the session key.
 	Access        string    `firestore:"access"`
 	Refresh       string    `firestore:"refresh"`
@@ -373,9 +379,15 @@ func (i *issuer) request(ctx context.Context, code string) (loginRequest, error)
 func (h *Handler) loginStart(w http.ResponseWriter, r *http.Request) {
 	i := h.issuer
 	var body struct {
-		Host string `json:"host"`
+		Host       string `json:"host"`
+		Repository string `json:"repository"`
 	}
 	if !readJSON(r, &body) {
+		fail(w, http.StatusBadRequest)
+		return
+	}
+	name, path, ok := strings.Cut(body.Repository, "/")
+	if !ok || name != body.Host || !validProjectPath(path) {
 		fail(w, http.StatusBadRequest)
 		return
 	}
@@ -393,7 +405,7 @@ func (h *Handler) loginStart(w http.ResponseWriter, r *http.Request) {
 		secret, err = randomValue(32)
 	}
 	if err == nil {
-		err = i.docs.create(r.Context(), requestDocs, code, loginRequest{Host: body.Host, Secret: secretHash(secret), ExpireAt: i.now().Add(requestTTL)})
+		err = i.docs.create(r.Context(), requestDocs, code, loginRequest{Host: body.Host, Repository: body.Repository, Secret: secretHash(secret), ExpireAt: i.now().Add(requestTTL)})
 	}
 	if err != nil {
 		fail(w, http.StatusServiceUnavailable)
@@ -454,7 +466,7 @@ func (h *Handler) loginPoll(w http.ResponseWriter, r *http.Request) {
 		token = loginPrefix + token
 	}
 	if err == nil {
-		err = i.docs.create(ctx, loginDocs, secretHash(token), login{Host: req.Host, User: req.User, Access: req.Access, Refresh: req.Refresh, AccessExpiry: req.AccessExpiry, ExpireAt: i.now().Add(loginTTL)})
+		err = i.docs.create(ctx, loginDocs, secretHash(token), login{Host: req.Host, User: req.User, Repository: req.Repository, Tenant: req.Tenant, Source: req.Source, Access: req.Access, Refresh: req.Refresh, AccessExpiry: req.AccessExpiry, ExpireAt: i.now().Add(loginTTL)})
 	}
 	if err != nil {
 		fail(w, http.StatusServiceUnavailable)
@@ -485,8 +497,8 @@ var devicePages = template.Must(template.New("").Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Stoop login</title></head><body>
 {{if .Done}}<h1>Approved</h1><p>Return to your terminal. You can close this page.</p>
 {{else if .Account}}<h1>Approve stoop login</h1>
-<p>You are signing in to {{.Host}} as <strong>{{.Account}}</strong>, for the computer showing the code <strong>{{.Code}}</strong>.</p>
-<p>Approving lets it share passes for every repository you can push to on {{.Host}}, and manage project tokens where you are a maintainer. Continue only if you just ran <code>stoop login</code> yourself.</p>
+<p>You are signing in to {{.Host}} as <strong>{{.Account}}</strong> for <strong>{{.Repository}}</strong>, for the computer showing the code <strong>{{.Code}}</strong>.</p>
+<p>Approving lets it share passes and, if you are a maintainer, manage project tokens for this repository. Continue only if you just ran <code>stoop login</code> yourself.</p>
 <form method="post" action="/auth/device/approve"><input type="hidden" name="code" value="{{.Code}}"><button>Approve</button></form>
 {{else}}<h1>Sign in with stoop login</h1>
 <p>Type the code your terminal shows. Never enter a code someone sent you.</p>
@@ -496,8 +508,8 @@ var devicePages = template.Must(template.New("").Parse(`<!doctype html>
 `))
 
 type devicePageData struct {
-	Code, Host, Account string
-	Unknown, Done       bool
+	Code, Host, Account, Repository string
+	Unknown, Done                   bool
 }
 
 func renderDevice(w http.ResponseWriter, status int, data devicePageData) {
@@ -526,7 +538,7 @@ func (h *Handler) devicePage(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusServiceUnavailable)
 		return
 	}
-	renderDevice(w, http.StatusOK, devicePageData{Code: shownCode(cookie.Device), Host: req.Host, Account: req.Account})
+	renderDevice(w, http.StatusOK, devicePageData{Code: shownCode(cookie.Device), Host: req.Host, Account: req.Account, Repository: req.Repository})
 }
 
 // ownForm reports whether a POST came from this site's own page, and bounds it.
@@ -602,6 +614,16 @@ func (h *Handler) deviceSigned(w http.ResponseWriter, r *http.Request, state ses
 		fail(w, http.StatusForbidden)
 		return
 	}
+	_, path, _ := strings.Cut(req.Repository, "/")
+	repo, err := host.repository(ctx, account.access, account.user, path)
+	if err != nil {
+		hostFailure(w, err)
+		return
+	}
+	if !repo.Push || repo.Archived {
+		refuseReport(w, http.StatusForbidden, "push")
+		return
+	}
 	access, err := i.seal(account.access)
 	var refresh, browser string
 	if err == nil {
@@ -615,6 +637,10 @@ func (h *Handler) deviceSigned(w http.ResponseWriter, r *http.Request, state ses
 			if req.Approved {
 				return ErrNotFound
 			}
+			if req.Taken || !req.ExpireAt.After(i.now()) {
+				return ErrNotFound
+			}
+			req.Tenant, req.Source = repo.Tenant, repo.Source
 			req.Browser, req.User, req.Account, req.Access, req.Refresh, req.AccessExpiry = browser, account.user, account.name, access, refresh, account.expiry.Unix()
 			return nil
 		})
@@ -732,6 +758,10 @@ func (h *Handler) loginRepository(w http.ResponseWriter, r *http.Request, token,
 		fail(w, http.StatusTooManyRequests)
 		return l, repoAccess{}, false
 	}
+	if l.Repository == "" || l.Tenant == "" || l.Source == "" || repository != l.Repository {
+		refuseReport(w, http.StatusForbidden, "repository")
+		return l, repoAccess{}, false
+	}
 	name, path, _ := strings.Cut(repository, "/")
 	host := i.hosts[l.Host]
 	if host == nil || !strings.EqualFold(name, l.Host) {
@@ -749,6 +779,10 @@ func (h *Handler) loginRepository(w http.ResponseWriter, r *http.Request, token,
 	}
 	if err != nil {
 		hostFailure(w, err)
+		return l, repoAccess{}, false
+	}
+	if repo.Tenant != l.Tenant || repo.Source != l.Source {
+		refuseReport(w, http.StatusForbidden, "repository")
 		return l, repoAccess{}, false
 	}
 	return l, repo, true

@@ -551,8 +551,7 @@ def report_provider_env(plan):
         env["REPORTS_BITBUCKET_CLIENT_ID"] = client
     issuer = variable(plan, "reports_issuer")
     require(type(issuer) is bool, "reports_issuer must be a known boolean")
-    if issuer:
-        env["REPORTS_ISSUER"] = "true"
+    require(not issuer, "reports issuer is disabled until signing-key deny is implemented")
     projects = variable(plan, "reports_projects")
     require(isinstance(projects, list) and all(
         isinstance(t, str) and re.fullmatch(TENANT, t) and ":" in t for t in projects),

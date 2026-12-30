@@ -129,6 +129,7 @@ type codeHostFake struct {
 	revoked, archived bool
 	// name is what the repository with ID 42 is called now.
 	name                  string
+	repositoryID          int
 	accessSeconds, issued int
 	refreshes             int
 	access, refresh       string
@@ -161,12 +162,18 @@ func (f *codeHostFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"id": 5, "login": "octo-person"})
+	case "/repos/Other/Repo/installation":
+		writeJSON(w, 200, map[string]any{"id": 7})
+	case "/repos/Other/Repo":
+		writeJSON(w, 200, map[string]any{"id": 43, "full_name": "Other/Repo", "visibility": f.visibility, "owner": map[string]any{"id": 9}})
+	case "/repos/Other/Repo/collaborators/octo-person/permission":
+		writeJSON(w, 200, map[string]any{"permission": f.permission, "role_name": f.role})
 	case "/repos/Org/Repo/installation":
 		writeJSON(w, 200, map[string]any{"id": 7})
 	case "/app/installations/7/access_tokens":
 		writeJSON(w, 201, map[string]any{"token": "installation"})
 	case "/repos/Org/Repo":
-		writeJSON(w, 200, map[string]any{"id": 42, "full_name": "Org/Repo", "archived": f.archived, "visibility": f.visibility, "owner": map[string]any{"id": 9}})
+		writeJSON(w, 200, map[string]any{"id": f.repositoryID, "full_name": "Org/Repo", "archived": f.archived, "visibility": f.visibility, "owner": map[string]any{"id": 9}})
 	case "/repositories/42":
 		writeJSON(w, 200, map[string]any{"id": 42, "full_name": f.name, "archived": f.archived, "visibility": f.visibility, "owner": map[string]any{"id": 9}})
 	case "/repos/Org/Repo/collaborators/octo-person/permission":
@@ -186,7 +193,7 @@ type issuerFixture struct {
 
 func newIssuerFixture(t *testing.T) *issuerFixture {
 	t.Helper()
-	f := &issuerFixture{t: t, docs: &memoryDocuments{}, github: &codeHostFake{permission: "write", role: "write", visibility: "private", name: "Org/Repo", accessSeconds: 8 * 3600}}
+	f := &issuerFixture{t: t, docs: &memoryDocuments{}, github: &codeHostFake{permission: "write", role: "write", visibility: "private", name: "Org/Repo", repositoryID: 42, accessSeconds: 8 * 3600}}
 	server := httptest.NewServer(f.github)
 	t.Cleanup(server.Close)
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -252,7 +259,7 @@ func (f *issuerFixture) answer(w *httptest.ResponseRecorder, status int) map[str
 // signIn runs `stoop login` through the browser and returns the CLI's token.
 func (f *issuerFixture) signIn() string {
 	f.t.Helper()
-	started := f.answer(f.do("POST", "/v1/login/start", "", `{"host":"github.com"}`), 200)
+	started := f.answer(f.do("POST", "/v1/login/start", "", `{"host":"github.com","repository":"github.com/Org/Repo"}`), 200)
 	device, code := started["device_code"].(string), started["user_code"].(string)
 	poll := fmt.Sprintf(`{"device_code":%q}`, device)
 	if f.answer(f.do("POST", "/v1/login/poll", "", poll), 200)["pending"] != true {
@@ -281,7 +288,7 @@ func (f *issuerFixture) signIn() string {
 	}
 	// Consent names the account and the code.
 	page := f.do("GET", "/auth/device", "", "").Body.String()
-	for _, shown := range []string{"<button>Approve</button>", "<strong>octo-person</strong>", "<strong>" + code + "</strong>"} {
+	for _, shown := range []string{"<button>Approve</button>", "<strong>octo-person</strong>", "<strong>github.com/Org/Repo</strong>", "<strong>" + code + "</strong>"} {
 		if !strings.Contains(page, shown) {
 			f.t.Fatalf("approval page lacks %s: %s", shown, page)
 		}
@@ -386,12 +393,40 @@ func TestLoginSharesTheRepositorysTenant(t *testing.T) {
 		t.Fatalf("identity %+v", id)
 	}
 	for name, body := range map[string]string{
-		"another host":     `{"audience":"https://passes.stoop.build","repository":"gitlab.com/Org/Repo"}`,
-		"another audience": `{"audience":"https://reports.stoop.build/v1/jobs","repository":"github.com/Org/Repo"}`,
+		"another repository": `{"audience":"https://passes.stoop.build","repository":"github.com/Other/Repo"}`,
+		"another host":       `{"audience":"https://passes.stoop.build","repository":"gitlab.com/Org/Repo"}`,
+		"another audience":   `{"audience":"https://reports.stoop.build/v1/jobs","repository":"github.com/Org/Repo"}`,
 	} {
 		if w := f.do("POST", "/v1/exchange", login, body); w.Code != 403 && w.Code != 400 {
 			t.Errorf("%s: %d", name, w.Code)
 		}
+	}
+}
+
+func TestLoginCannotAuthorizeOtherRepositoriesOrLegacyUnscopedGrants(t *testing.T) {
+	f := newIssuerFixture(t)
+	f.github.permission, f.github.role = "admin", "admin"
+	token := f.signIn()
+	other := `{"repository":"github.com/Other/Repo"}`
+	if got := f.answer(f.do("POST", "/v1/tokens", token, other), 403)["refusal"]; got != "repository" {
+		t.Fatal(got)
+	}
+	if got := f.answer(f.do("POST", "/v1/exchange", token, `{"audience":"https://passes.stoop.build","repository":"github.com/Other/Repo"}`), 403)["refusal"]; got != "repository" {
+		t.Fatal(got)
+	}
+	// A new repository at the consented path is not the same grant.
+	f.github.repositoryID = 44
+	if got := f.answer(f.do("POST", "/v1/exchange", token, exchangeRepository), 403)["refusal"]; got != "repository" {
+		t.Fatal(got)
+	}
+	f.github.repositoryID = 42
+	// Existing unscoped credentials never inherit broader rights.
+	var old login
+	if err := f.docs.update(context.Background(), loginDocs, secretHash(token), &old, func() error { old.Repository = ""; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.answer(f.do("POST", "/v1/exchange", token, exchangeRepository), 403)["refusal"]; got != "repository" {
+		t.Fatal(got)
 	}
 }
 
@@ -471,7 +506,7 @@ func TestLoginRenewsAnExpiringSignInAndLogsOut(t *testing.T) {
 
 func TestOnlyATypedCodeStartsASignInAndOnlyThatBrowserApproves(t *testing.T) {
 	f := newIssuerFixture(t)
-	code := f.answer(f.do("POST", "/v1/login/start", "", `{"host":"github.com"}`), 200)["user_code"].(string)
+	code := f.answer(f.do("POST", "/v1/login/start", "", `{"host":"github.com","repository":"github.com/Org/Repo"}`), 200)["user_code"].(string)
 	// No link starts a sign-in, and no other site's form does.
 	f.answer(f.do("GET", "/auth/device/login?code="+code, "", ""), 404)
 	forged := httptest.NewRequest("POST", reportsOrigin+"/auth/device", strings.NewReader("code="+code))
@@ -486,7 +521,7 @@ func TestOnlyATypedCodeStartsASignInAndOnlyThatBrowserApproves(t *testing.T) {
 	f.answer(f.do("POST", "/auth/device/approve", "", "code="+code), 403)
 	f.h.issuer.now = func() time.Time { return time.Now().Add(requestTTL + time.Second) }
 	f.answer(f.do("POST", "/auth/device", "", "code="+code), 404)
-	f.answer(f.do("POST", "/v1/login/start", "", `{"host":"gitlab.com"}`), 404)
+	f.answer(f.do("POST", "/v1/login/start", "", `{"host":"gitlab.com","repository":"gitlab.com/group/app"}`), 404)
 }
 
 func TestAnArchivedOrMovedRepositoryGetsNoIdentity(t *testing.T) {
