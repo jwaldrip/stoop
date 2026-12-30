@@ -93,6 +93,8 @@ var (
 	// key, which cannot hold a slash.
 	circleSource = regexp.MustCompile(`^[a-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9_.-]+)+$`)
 	circleKey    = regexp.MustCompile(`^[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+$`)
+	// stoopKeyID is the form of the key IDs the reports service publishes.
+	stoopKeyID = regexp.MustCompile(`^[A-Za-z0-9_-]{22}$`)
 )
 
 // CircleTenant is the key of one CircleCI project building one source. A
@@ -135,6 +137,9 @@ type Config struct {
 	Bitbucket bool
 	// Stoop accepts the reports service's own tokens.
 	Stoop bool
+	// StoopDeniedKeys lists IDs of Stoop signing keys refused outright,
+	// whatever the cached or published key set says.
+	StoopDeniedKeys []string
 }
 
 // CircleCIConfig accepts root issuer tokens. An OrgID restricts them to that
@@ -183,6 +188,11 @@ func New(cfg Config, github *oidc.Verifier) (*Verifier, error) {
 	}
 	if cfg.CircleCI != nil && cfg.CircleCI.OrgID != "" && !uuid.MatchString(cfg.CircleCI.OrgID) {
 		return nil, errors.New("invalid CircleCI organization")
+	}
+	for _, kid := range cfg.StoopDeniedKeys {
+		if !stoopKeyID.MatchString(kid) {
+			return nil, errors.New("invalid denied Stoop key")
+		}
 	}
 	return &Verifier{cfg: cfg, github: github, client: &http.Client{Timeout: 1500 * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, now: time.Now, caches: map[string]*keyCache{}}, nil
 }
@@ -382,6 +392,9 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 	}
 	kid, e := str(h, "kid")
 	if e != nil || len(kid) > 128 {
+		return zero, oidc.ErrInvalid
+	}
+	if provider == stoopSigned && slices.Contains(v.cfg.StoopDeniedKeys, kid) {
 		return zero, oidc.ErrInvalid
 	}
 	if !v.audienceNamed(provider, f["aud"]) {
@@ -912,7 +925,11 @@ func ParseProviders(raw, audience string) (Config, error) {
 			}
 			c.Bitbucket = true
 		case "stoop":
-			if len(f) != 0 {
+			if raw, ok := f["denied_keys"]; ok {
+				if len(f) != 1 || json.Unmarshal(raw, &c.StoopDeniedKeys) != nil {
+					return c, errors.New("invalid providers")
+				}
+			} else if len(f) != 0 {
 				return c, errors.New("invalid providers")
 			}
 			c.Stoop = true

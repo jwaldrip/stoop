@@ -186,9 +186,11 @@ func readConfig() (config, error) {
 		}
 	}
 	if c.issue {
-		// No independent signing-key deny mechanism exists yet. Refuse startup
-		// rather than enable identities that cannot be promptly withdrawn.
-		return config{}, errors.New("issuer disabled until signing-key deny is implemented")
+		// Sign-in returns to the report routes, so those must be served.
+		c.signingKey = os.Getenv("REPORTS_SIGNING_KEY")
+		if c.signingKey == "" || !c.views {
+			return config{}, errors.New("the issuer requires a signing key and views")
+		}
 	}
 	return c, nil
 }

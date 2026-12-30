@@ -278,6 +278,20 @@ run "stoop_identities_turn_on_when_named" {
   }
 }
 
+run "a_denied_stoop_key_reaches_the_pass_service" {
+  command = plan
+  variables {
+    passes_provisioned      = true
+    project_number          = "123456"
+    passes_session_accepted = true
+    passes_ci_issuers       = { stoop = { denied_keys = ["AAAAAAAAAAAAAAAAAAAAAA"] } }
+  }
+  assert {
+    condition     = jsondecode(module.passes[0].environment["PASSES_PROVIDERS"]) == jsondecode("{\"stoop\":{\"denied_keys\":[\"AAAAAAAAAAAAAAAAAAAAAA\"]}}")
+    error_message = "A denied signing key must reach the pass service."
+  }
+}
+
 run "passes_open_limits_and_key_release" {
   command = plan
   variables {

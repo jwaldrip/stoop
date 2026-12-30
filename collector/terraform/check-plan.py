@@ -325,6 +325,11 @@ def check_providers(providers, tenants):
             "invalid passes CircleCI organization")
     require(providers.get("buildkite") in (None, {}), "invalid passes Buildkite settings")
     require(providers.get("bitbucket") in (None, {}), "invalid passes Bitbucket settings")
+    stoop = providers.get("stoop") or {}
+    denied = stoop.get("denied_keys", [])
+    require(set(stoop) <= {"denied_keys"} and isinstance(denied, list)
+            and all(isinstance(k, str) and re.fullmatch(r"[A-Za-z0-9_-]{22}", k) for k in denied),
+            "invalid passes Stoop settings")
     for tenant in tenants:
         parts = tenant.split(":")
         if parts[0] == "gitlab":
@@ -551,7 +556,8 @@ def report_provider_env(plan):
         env["REPORTS_BITBUCKET_CLIENT_ID"] = client
     issuer = variable(plan, "reports_issuer")
     require(type(issuer) is bool, "reports_issuer must be a known boolean")
-    require(not issuer, "reports issuer is disabled until signing-key deny is implemented")
+    if issuer:
+        env["REPORTS_ISSUER"] = "true"
     projects = variable(plan, "reports_projects")
     require(isinstance(projects, list) and all(
         isinstance(t, str) and re.fullmatch(TENANT, t) and ":" in t for t in projects),

@@ -418,7 +418,7 @@ variable "passes_ci_issuers" {
     circleci  = optional(object({ org_id = optional(string) }))
     buildkite = optional(object({}))
     bitbucket = optional(object({}))
-    stoop     = optional(object({}))
+    stoop     = optional(object({ denied_keys = optional(list(string)) }))
   })
   default = {
     gitlab    = { issuers = ["https://gitlab.com"] }

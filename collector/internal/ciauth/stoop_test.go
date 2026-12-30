@@ -2,8 +2,10 @@ package ciauth
 
 import (
 	"context"
+	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -18,6 +20,59 @@ import (
 type transport func(*http.Request) (*http.Response, error)
 
 func (f transport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A denied signing key is refused even while its published copy is cached, and
+// without asking for the key set.
+func TestADeniedStoopKeyIsRefused(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const kid = "AAAAAAAAAAAAAAAAAAAAAA"
+	sign := func() string {
+		enc := base64.RawURLEncoding
+		now := time.Now().Unix()
+		head, err := json.Marshal(map[string]any{"alg": "RS256", "kid": kid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		claims, err := json.Marshal(map[string]any{
+			"iss": stoopIssuer, "aud": "https://passes.invalid", "sub": "project token", "iat": now, "exp": now + 300,
+			"provider": "github", "tenant": "42", "source": "github.com/acme/app", "visibility": "private",
+			"owner_id": "7", "run_id": "11111111-1111-4111-8111-111111111111",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		message := enc.EncodeToString(head) + "." + enc.EncodeToString(claims)
+		sum := sha256.Sum256([]byte(message))
+		sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return message + "." + enc.EncodeToString(sig)
+	}
+	for _, denied := range [][]string{nil, {kid}} {
+		v, err := New(Config{Audience: "https://passes.invalid", Stoop: true, StoopDeniedKeys: denied}, oidc.New("https://passes.invalid"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		v.client.Transport = transport(func(*http.Request) (*http.Response, error) {
+			t.Fatal("fetched a key set")
+			return nil, nil
+		})
+		v.caches[stoopIssuer] = &keyCache{keys: map[string]*rsa.PublicKey{kid: &key.PublicKey}, expires: time.Now().Add(time.Hour)}
+		if _, err := v.Verify(context.Background(), sign()); (err == nil) != (denied == nil) {
+			t.Fatalf("denied %v: %v", denied, err)
+		}
+	}
+	if _, err := New(Config{Audience: "https://passes.invalid", Stoop: true, StoopDeniedKeys: []string{"mistyped"}}, oidc.New("https://passes.invalid")); err == nil {
+		t.Error("a key ID the issuer cannot publish was accepted")
+	}
+	if c, err := ParseProviders(`{"stoop":{"denied_keys":["`+kid+`"]}}`, "https://passes.invalid"); err != nil || !c.Stoop || len(c.StoopDeniedKeys) != 1 {
+		t.Errorf("denied keys not read: %+v %v", c, err)
+	}
+}
 
 // Withdrawing Stoop's signing key has to take effect in minutes, and no one
 // may name Stoop's issuer as their own.

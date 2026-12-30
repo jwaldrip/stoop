@@ -61,12 +61,16 @@ variable "ci_issuers" {
     circleci  = optional(object({ org_id = optional(string) }))
     buildkite = optional(object({}))
     bitbucket = optional(object({}))
-    stoop     = optional(object({}))
+    stoop     = optional(object({ denied_keys = optional(list(string)) }))
   })
   default = {}
   validation {
     condition     = var.ci_issuers.gitlab == null ? true : (var.ci_issuers.gitlab.issuer == null) != (var.ci_issuers.gitlab.issuers == null)
     error_message = "Set exactly one of the GitLab issuer and issuers."
+  }
+  validation {
+    condition     = alltrue([for kid in try(coalesce(var.ci_issuers.stoop.denied_keys, []), []) : can(regex("^[A-Za-z0-9_-]{22}$", kid))])
+    error_message = "A denied Stoop key is named by the 22 character ID in the reports service's published key set."
   }
 }
 variable "job_audience" {

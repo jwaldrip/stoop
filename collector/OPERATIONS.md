@@ -231,6 +231,12 @@ Buildkite refuses builds whose branch holds a colon, which is how it names fork 
 
 Rows are kept for 90 days. A project's source cannot change once set, except that a renamed GitLab project follows its signed path. A moved CircleCI repository has a new project key, so list that one. To reset a Buildkite project after a repository move, delete the Firestore document `repos/p-<SHA-256 of the project key>` in the `reports` database. To withdraw a project, remove it from `reports_projects` and deploy.
 
+### Stoop-issued identities and the signing key
+
+Project tokens and `stoop login` are off until `reports_issuer` is true and `passes_ci_issuers` names `stoop`. Turning the issuer on mounts version 1 of the secret `stoop-reports-signing-key`, a PEM RSA private key of at least 2048 bits, which the reports runtime account must be able to read. The reports service publishes the public half at `https://reports.stoop.build/.well-known/jwks.json`; its `kid` names the key.
+
+The pass service caches that key set for five minutes. To refuse a key that leaked, whatever the cache or the published set says, add its `kid` to `passes_ci_issuers` as `stoop = { denied_keys = ["<kid>"] }` and deploy. Refusal starts when the new pass service revision takes traffic, and every Stoop-issued identity is refused until a new key is in use. Then add a new secret version and move the pinned version, in `collector/terraform/reports/main.tf` and `collector/terraform/check-plan.py`, in the same pull request or the next. Leave the old `kid` denied.
+
 ## Trust and deployment gates
 
 The provider accepts only push runs on `main` from repository ID `1461965814`, owner ID `43164`, through `.github/workflows/collector.yml` and `.github/workflows/collector-deploy.yml`. It maps the immutable subject to:

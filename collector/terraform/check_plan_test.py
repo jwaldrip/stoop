@@ -806,6 +806,7 @@ class PassesPlanGuardTest(unittest.TestCase):
             (lambda c: c["variables"]["passes_deny"].update(value=["x"]), "deny list"),
             (lambda c: c["variables"]["passes_ci_issuers"]["value"].update(jenkins={}), "CI issuers"),
             (lambda c: c["variables"]["passes_ci_issuers"]["value"].update(bitbucket={"workspace": "acme"}), "Bitbucket settings"),
+            (lambda c: c["variables"]["passes_ci_issuers"]["value"].update(stoop={"denied_keys": ["mistyped"]}), "Stoop settings"),
             (lambda c: c["variables"]["passes_ci_issuers"]["value"]["circleci"].update(org_id="mine"), "CircleCI organization"),
             (lambda c: c["variables"]["passes_ci_issuers"]["value"]["gitlab"].update(issuers=[]), "GitLab issuers"),
             (lambda c: c["variables"]["passes_ci_issuers"]["value"]["gitlab"].update(issuers=["https://gitlab.com/"]), "GitLab issuers"),
@@ -1077,15 +1078,15 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
             {"secret_key_ref": [{"secret": "stoop-reports-bitbucket-secret", "version": "1"}]}]})
         result = check("runtime", signing)
         self.assertEqual(result.returncode, 0, result.stderr)
-        # A positive JWKS cache alone cannot withdraw a compromised key.
+        # The issuer takes its signing key's mount.
         issuing, env = candidate()
         issuing["variables"]["reports_issuer"] = {"value": True}
         env.append({"name": "REPORTS_ISSUER", "value": "true"})
+        self.assertIn("names must match", check("runtime", issuing).stderr)
         env.append({"name": "REPORTS_SIGNING_KEY", "value_source": [
             {"secret_key_ref": [{"secret": "stoop-reports-signing-key", "version": "1"}]}]})
         result = check("runtime", issuing)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("signing-key deny", result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_hosting_log_exclusion_is_scoped_to_reports(self):
         candidate = plan("bootstrap", existing=True)
