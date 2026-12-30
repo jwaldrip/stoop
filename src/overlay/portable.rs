@@ -214,13 +214,25 @@ pub(crate) fn allow_native(package: &str, path: &Path, file: &std::fs::File) -> 
 /// Hash the observed descriptor without changing the command's file position.
 #[cfg(unix)]
 fn native_hash(file: &std::fs::File) -> io::Result<blake3::Hash> {
-    use std::os::unix::fs::FileExt;
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    let before = file.metadata()?;
     let mut hasher = blake3::Hasher::new();
     let mut buffer = [0; 64 * 1024];
     let mut offset = 0_u64;
     loop {
         let count = file.read_at(&mut buffer, offset)?;
         if count == 0 {
+            let after = file.metadata()?;
+            if before.dev() != after.dev()
+                || before.ino() != after.ino()
+                || before.len() != after.len()
+                || before.mtime() != after.mtime()
+                || before.mtime_nsec() != after.mtime_nsec()
+                || before.ctime() != after.ctime()
+                || before.ctime_nsec() != after.ctime_nsec()
+            {
+                return Err(io::Error::other("native file changed while hashing"));
+            }
             return Ok(hasher.finalize());
         }
         hasher.update(&buffer[..count]);

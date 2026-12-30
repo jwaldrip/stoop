@@ -1,7 +1,6 @@
 //! What stoop knows by itself about a pass that crosses platforms. Everything a
 //! repository once had to declare about such a pass lives here or is read from
 //! the leg's job.
-use crate::gittree::{Entry, GitTree};
 
 /// Bumped whenever the programs, native families or platform names below change,
 /// so a planner refuses a pass recorded under other guards.
@@ -92,46 +91,6 @@ fn os_arch(name: &str) -> bool {
         && parts.next().is_none()
 }
 
-/// Whether the committed lockfile installs `package` at `version`, so CI gets
-/// the same release of the program the recording read.
-pub(super) fn locked(tree: &mut GitTree, package: &str, version: &str) -> Result<bool, String> {
-    for lockfile in ["pnpm-lock.yaml", "package-lock.json"] {
-        let Some(Entry::Blob { oid, .. }) = tree.entry(lockfile) else {
-            continue;
-        };
-        let oid = oid.clone();
-        tree.ensure_present(std::slice::from_ref(&oid))
-            .map_err(|e| e.0)?;
-        let bytes = tree.blob_bounded(&oid, MAX_LOCKFILE).map_err(|e| e.0)?;
-        let found = if lockfile == "pnpm-lock.yaml" {
-            pnpm_locks(&String::from_utf8_lossy(&bytes), package, version)
-        } else {
-            serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|lock| {
-                lock["packages"][format!("node_modules/{package}")]["version"] == version
-            })
-        };
-        if found {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-const MAX_LOCKFILE: u64 = 64 * 1024 * 1024;
-
-/// A package key of a pnpm lockfile, `'@scope/name@1.0.0':` or `name@1.0.0:`,
-/// with or without the leading `/` of older formats.
-fn pnpm_locks(text: &str, package: &str, version: &str) -> bool {
-    let wanted = format!("{package}@{version}");
-    text.lines().any(|line| {
-        let Some(key) = line.strip_prefix("  ").and_then(|l| l.strip_suffix(':')) else {
-            return false;
-        };
-        let key = key.trim_matches('\'');
-        key.strip_prefix('/').unwrap_or(key) == wanted
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,16 +129,5 @@ mod tests {
                 "{package}"
             );
         }
-        assert!(pnpm_locks(
-            "packages:\n\n  '@esbuild/linux-x64@0.28.1':\n",
-            "@esbuild/linux-x64",
-            "0.28.1"
-        ));
-        assert!(pnpm_locks("  /esbuild@0.28.1:\n", "esbuild", "0.28.1"));
-        assert!(!pnpm_locks(
-            "  '@esbuild/linux-x64@0.28.10':\n",
-            "@esbuild/linux-x64",
-            "0.28.1"
-        ));
     }
 }

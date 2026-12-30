@@ -233,8 +233,7 @@ impl Admission<'_> {
         Ok(proof)
     }
 
-    /// Another platform's pass counts only when it was recorded under this
-    /// planner's guards and used nothing that differs between platforms.
+    /// Another platform's pass requires matching guards and verified native packages.
     fn portable(
         &self,
         tree: &mut GitTree,
@@ -257,31 +256,6 @@ impl Admission<'_> {
                 index,
                 statement,
             )?;
-            return Err(
-                "native package provenance cannot be verified; portable pass refused".into(),
-            );
-        }
-        let allowed = self.policy.native_packages();
-        let platform = leg
-            .platform
-            .as_deref()
-            .ok_or("the leg's platform is not known")?;
-        for native in &statement.native {
-            if allowed.contains(native) {
-                continue;
-            }
-            let (package, version) = native
-                .rsplit_once('@')
-                .filter(|(package, _)| !package.is_empty())
-                .ok_or("its native package list is malformed")?;
-            let sibling = portable::sibling(package, platform).ok_or_else(|| {
-                format!("it read the native package {native}, which stoop cannot vouch for")
-            })?;
-            if !portable::locked(tree, &sibling, version)? {
-                return Err(format!(
-                    "it read {native}, and no committed lockfile installs {sibling}@{version} for CI"
-                ));
-            }
         }
         // An overlay proof cannot say whether the network was used; the recording
         // sandbox is what keeps a portable run off it.

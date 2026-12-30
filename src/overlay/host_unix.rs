@@ -325,6 +325,8 @@ struct Table {
 /// A host and its recorder live for one command. Roots are opened before any mount.
 pub(crate) struct UnixHost {
     table: Mutex<Table>,
+    /// Inodes are shared across exports, even though their table entries are not.
+    native_reads: Mutex<HashSet<(u64, u64)>>,
     recorder: Recorder,
     /// Set by a frontend that sends no opens: its by-name data paths may use the owner override.
     owner_override: AtomicBool,
@@ -499,6 +501,7 @@ impl UnixHost {
         let stop = super::stop::current();
         Ok(Self {
             table: Mutex::new(table),
+            native_reads: Mutex::new(HashSet::new()),
             recorder: Recorder::new(root),
             owner_override: AtomicBool::new(false),
             portable: false,
@@ -1285,6 +1288,9 @@ impl Host for UnixHost {
                 entry.native_read =
                     super::portable::native_reason("read", &alias.path, &head[..length], None)
                         .is_some();
+                if entry.native_read {
+                    self.native_reads.lock().unwrap().insert(entry.identity);
+                }
                 self.refuse_native("read", alias, &head[..length], Some(&fd));
             }
         }
@@ -1386,7 +1392,7 @@ impl Host for UnixHost {
         if entry.kind != Kind::File {
             return Err(errno(libc::EINVAL));
         }
-        if self.portable && entry.native_read {
+        if self.portable && self.native_reads.lock().unwrap().contains(&entry.identity) {
             self.refuse("a native file was written after it was read");
             return Err(errno(libc::EPERM));
         }
@@ -1556,7 +1562,10 @@ impl Host for UnixHost {
         let permit = self.admit_node_mutation(node)?;
         let table = self.table.lock().unwrap();
         let entry = table.get(node)?;
-        if self.portable && entry.native_read && set.size.is_some() {
+        if self.portable
+            && set.size.is_some()
+            && self.native_reads.lock().unwrap().contains(&entry.identity)
+        {
             self.refuse("a native file was truncated after it was read");
             return Err(errno(libc::EPERM));
         }
@@ -2085,6 +2094,26 @@ mod host_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn portable_native_read_blocks_write_through_another_export() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.0.join("other")).unwrap();
+        let mut bytes = vec![0; 256];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        std::fs::write(f.0.join("binary"), &bytes).unwrap();
+        hard_link(f.0.join("binary"), f.0.join("other/alias")).unwrap();
+        let mut host = UnixHost::new(&[f.0.clone(), f.0.join("other")], []).unwrap();
+        host.portable = true;
+        let (first, _) = host.lookup(host.root(0), OsStr::new("binary")).unwrap();
+        let (second, _) = host.lookup(host.root(1), OsStr::new("alias")).unwrap();
+        host.read(first, 0, &mut [0; 4]).unwrap();
+        assert_eq!(
+            host.write(second, 128, b"x").unwrap_err().raw_os_error(),
+            Some(libc::EPERM)
+        );
+        assert_eq!(std::fs::read(f.0.join("binary")).unwrap(), bytes);
     }
 
     #[test]

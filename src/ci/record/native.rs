@@ -102,13 +102,10 @@ pub(super) fn verify(
             .ok_or("unsupported native target")?;
         pnpm_relationship(lock, relative, package, &host, &target, version)?;
         let target_entry = &lock["packages"][format!("{target}@{version}").as_str()];
-        let target_integrity = target_entry["resolution"]["integrity"]
+        target_entry["resolution"]["integrity"]
             .as_str()
-            .filter(|value| value.starts_with("sha512-"))
+            .filter(|value| valid_integrity(value))
             .ok_or("native target has no supported integrity")?;
-        if target_integrity.len() != "sha512-".len() + 88 {
-            return Err("invalid native target integrity".into());
-        }
         let arch = match leg.platform.as_deref() {
             Some("linux/x86_64") => "x64",
             Some("linux/aarch64") => "arm64",
@@ -233,11 +230,10 @@ pub(in crate::ci) fn revalidate(
         }
         let target_key = format!("{target}@{version}");
         let target_entry = &lock["packages"][target_key.as_str()];
-        let digest = target_entry["resolution"]["integrity"]
+        target_entry["resolution"]["integrity"]
             .as_str()
-            .filter(|digest| digest.starts_with("sha512-") && digest.len() == 95)
+            .filter(|value| valid_integrity(value))
             .ok_or("native target has no supported integrity")?;
-        let _ = digest;
         let arch = match target_platform {
             "linux/x86_64" => "x64",
             "linux/aarch64" => "arm64",
@@ -255,11 +251,24 @@ pub(in crate::ci) fn revalidate(
     Ok(())
 }
 
+fn valid_integrity(value: &str) -> bool {
+    let Some(encoded) = value.strip_prefix("sha512-") else {
+        return false;
+    };
+    let Some(unpadded) = encoded.strip_suffix("==") else {
+        return false;
+    };
+    let urlsafe = unpadded.replace('+', "-").replace('/', "_");
+    crate::pass::decode_chunk(&urlsafe)
+        .is_ok_and(|bytes| bytes.len() == 64 && crate::signed::base64(&bytes) == encoded)
+}
+
 fn unsupported_config(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    lower.contains("supportedarchitectures")
-        || lower.contains("optional=false")
-        || lower.contains("omit")
+    let compact: String = lower.chars().filter(|ch| !ch.is_whitespace()).collect();
+    compact.contains("supportedarchitectures")
+        || compact.contains("optional=false")
+        || compact.contains("omit")
 }
 
 /// Admit only an unconditionally executed root pnpm install with a small set of
@@ -323,7 +332,15 @@ fn root_install(
                 "--frozen-lockfile" | "-r" | "--ignore-scripts" | "--prefer-offline"
                 | "--offline" | "--silent" | "--no-audit" | "--no-fund" => {}
                 "--filter" | "-F" => {
-                    return Err("native install filter reachability is not established".into());
+                    let filter = words.next().ok_or("missing native install filter")?;
+                    if filter.is_empty()
+                        || !filter.bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(b, b'@' | b'/' | b'*' | b'.' | b'_' | b'-')
+                        })
+                    {
+                        return Err("unsupported native install filter".into());
+                    }
                 }
                 _ => return Err("unsupported native install option".into()),
             }
@@ -458,6 +475,84 @@ mod tests {
     }
 
     #[test]
+    fn planner_revalidates_signed_native_integrity_and_parent() {
+        use serde_json::json;
+        use std::process::Command;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "stoop-native-plan-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let git = |args: &[&str]| {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        let integrity = format!("sha512-{}", crate::signed::base64(&[0; 64]));
+        let lock = format!("lockfileVersion: '9.0'\nimporters:\n  .: {{}}\npackages:\n  '@esbuild/darwin-arm64@1.2.3':\n    resolution: {{integrity: {integrity}}}\n  '@esbuild/linux-x64@1.2.3':\n    resolution: {{integrity: {integrity}}}\n    os: [linux]\n    cpu: [x64]\nsnapshots:\n  esbuild@1.2.3:\n    optionalDependencies:\n      '@esbuild/darwin-arm64': 1.2.3\n      '@esbuild/linux-x64': 1.2.3\n");
+        std::fs::write(dir.join("pnpm-lock.yaml"), &lock).unwrap();
+        git(&["add", "pnpm-lock.yaml"]);
+        git(&["commit", "-qm", "fixture"]);
+        let leg = crate::ci::model::Leg {
+            key: String::new(),
+            commands: vec!["command".into()],
+            unresolved: None,
+            digest: None,
+            platform: Some("linux/x86_64".into()),
+            name: String::new(),
+            dimension: None,
+            value: json!({}),
+            runner: String::new(),
+            declared_runner_class: None,
+            steps: vec!["Test".into()],
+            identities: vec![],
+            directories: vec![],
+            max_ages: vec![],
+            ignores: vec![],
+            restore_safe: false,
+            scripts: vec![],
+        };
+        let workflow = json!({"jobs":{"test":{"steps":[{"run":"pnpm install --frozen-lockfile"},{"name":"Test","run":"stoop sh -- echo ok"}]}}});
+        let mut statement = crate::signed::Statement {
+            schema: String::new(), repository: String::new(), workflow: String::new(),
+            recipient: String::new(), public_key: String::new(), signer: String::new(),
+            leg: String::new(), key: String::new(), environment: String::new(),
+            os: "macos".into(), arch: "aarch64".into(), guards: None, tools: Default::default(),
+            native: vec![format!("native\t{}\tesbuild@1.2.3\tnode_modules/.pnpm/esbuild@1.2.3/node_modules/esbuild/bin/esbuild\t{integrity}", "a".repeat(64))],
+            proof_version: 0, proof_blake3: String::new(), commit: String::new(),
+            started_ns: 0, finished_ns: 0, passed: true,
+        };
+        let mut tree = crate::gittree::GitTree::load(&dir, "HEAD").unwrap();
+        assert!(revalidate(&mut tree, &workflow, "test", &leg, 0, &statement).is_ok());
+        let original = statement.native[0].clone();
+        statement.native[0] = statement.native[0].replace(
+            &integrity,
+            &format!("sha512-{}", crate::signed::base64(&[1; 64])),
+        );
+        assert!(revalidate(&mut tree, &workflow, "test", &leg, 0, &statement).is_err());
+        statement.native[0] =
+            original.replace("\tesbuild@1.2.3\t", "\t@rollup/rollup-darwin-arm64@1.2.3\t");
+        assert!(revalidate(&mut tree, &workflow, "test", &leg, 0, &statement).is_err());
+    }
+
+    #[test]
     fn root_install_rejects_unsupported_options_and_configuration() {
         use serde_json::{json, Value};
         let leg = crate::ci::model::Leg {
@@ -485,7 +580,7 @@ mod tests {
         };
         assert!(check("pnpm install --frozen-lockfile", json!({})).is_ok());
         assert!(check("pnpm install --no-optional", json!({})).is_err());
-        assert!(check("pnpm install --filter web", json!({})).is_err());
+        assert!(check("pnpm install --filter web", json!({})).is_ok());
         assert!(check("pnpm install --dir elsewhere", json!({})).is_err());
         assert!(check(
             "pnpm install --frozen-lockfile",
@@ -497,6 +592,7 @@ mod tests {
             "supportedArchitectures:\n  os: [current, linux]"
         ));
         assert!(unsupported_config("optional=false"));
+        assert!(unsupported_config("optional = false"));
         assert!(unsupported_config("omit=optional"));
     }
 
