@@ -33,7 +33,7 @@ UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 # A CircleCI key also names the source it builds, with ~ for each slash.
 CIRCLE = rf"circleci:{UUID}:{UUID}"
 TENANT = (r"(?:[1-9][0-9]{0,19}|gitlab:[a-z0-9.-]+(?::[0-9]+)?:[1-9][0-9]{0,19}|"
-          rf"buildkite:{UUID}:{UUID}|{CIRCLE}:[a-z0-9.-]+(?::[0-9]+)?(?:~[A-Za-z0-9_.-]+)+)")
+          rf"(?:buildkite|bitbucket):{UUID}:{UUID}|{CIRCLE}:[a-z0-9.-]+(?::[0-9]+)?(?:~[A-Za-z0-9_.-]+)+)")
 # The server also takes a deny entry naming a whole CircleCI project.
 DENY = rf"(?:{TENANT}|{CIRCLE})"
 ISSUER = r"https://[a-z0-9.-]+(?::[0-9]+)?"
@@ -316,13 +316,20 @@ def check_providers(providers, tenants):
         issuers = [gitlab["issuer"]] if "issuer" in gitlab else gitlab["issuers"]
         require(isinstance(issuers, list) and issuers and all(
             isinstance(i, str) and re.fullmatch(ISSUER, i) and not i.startswith("https://oidc.circleci.com")
-            and i not in ("https://token.actions.githubusercontent.com", "https://agent.buildkite.com")
+            and i not in ("https://token.actions.githubusercontent.com", "https://agent.buildkite.com",
+                          "https://reports.stoop.build")
             for i in issuers) and len(set(issuers)) == len(issuers), "invalid passes GitLab issuers")
     circle = providers.get("circleci")
     require(circle is None or circle == {} or set(circle) == {"org_id"}
             and isinstance(circle["org_id"], str) and re.fullmatch(UUID, circle["org_id"]),
             "invalid passes CircleCI organization")
     require(providers.get("buildkite") in (None, {}), "invalid passes Buildkite settings")
+    require(providers.get("bitbucket") in (None, {}), "invalid passes Bitbucket settings")
+    stoop = providers.get("stoop") or {}
+    denied = stoop.get("denied_keys", [])
+    require(set(stoop) <= {"denied_keys"} and isinstance(denied, list)
+            and all(isinstance(k, str) and re.fullmatch(r"[A-Za-z0-9_-]{22}", k) for k in denied),
+            "invalid passes Stoop settings")
     for tenant in tenants:
         parts = tenant.split(":")
         if parts[0] == "gitlab":
@@ -330,7 +337,7 @@ def check_providers(providers, tenants):
         elif parts[0] == "circleci":
             served = circle is not None and circle.get("org_id", parts[1]) == parts[1]
         else:
-            served = parts[0] != "buildkite" or "buildkite" in providers
+            served = parts[0] not in ("buildkite", "bitbucket") or parts[0] in providers
         require(served, "passes repository names a provider that is off")
 
 
@@ -379,14 +386,14 @@ def pass_settings(plan, enabled, project):
     require(type(release) is bool, "passes_key_release must be a known boolean")
     released = variable(plan, "passes_key_release_providers")
     require(isinstance(released, list) and released and len(set(released)) == len(released)
-            and set(released) <= {"github", "gitlab", "circleci", "buildkite"},
+            and set(released) <= {"github", "gitlab", "circleci", "buildkite", "bitbucket"},
             "invalid passes key release providers")
     require(session or not release, "passes key release requires the session")
     deny = variable(plan, "passes_deny")
     require(isinstance(deny, list) and all(isinstance(t, str) and re.fullmatch(DENY, t) for t in deny),
             "invalid passes deny list")
     issuers = variable(plan, "passes_ci_issuers")
-    require(isinstance(issuers, dict) and set(issuers) <= {"gitlab", "circleci", "buildkite"}
+    require(isinstance(issuers, dict) and set(issuers) <= {"gitlab", "circleci", "buildkite", "bitbucket", "stoop"}
             and all(value is None or isinstance(value, dict) for value in issuers.values()),
             "invalid passes CI issuers")
     providers = {name: {key: value for key, value in settings.items() if value is not None}
@@ -489,6 +496,7 @@ def check_hosted_reports_run(after, change, project, switches, plan):
     if repositories:
         expected["REPORTS_REPOSITORIES"] = repositories
     providers = report_provider_env(plan)
+    require(views or "REPORTS_ISSUER" not in providers, "the reports issuer requires accepted views")
     gitlab = providers.pop("REPORTS_GITLAB", None)
     expected.update(providers)
     secrets = {
@@ -496,6 +504,10 @@ def check_hosted_reports_run(after, change, project, switches, plan):
         "OAUTH_SECRET": "stoop-reports-oauth-secret",
         "SESSION_KEY": "stoop-reports-session-key",
     }
+    if "REPORTS_BITBUCKET_CLIENT_ID" in providers:
+        secrets["REPORTS_BITBUCKET_CLIENT_SECRET"] = "stoop-reports-bitbucket-secret"
+    if "REPORTS_ISSUER" in providers:
+        secrets["REPORTS_SIGNING_KEY"] = "stoop-reports-signing-key"
     env = container.get("env")
     require(isinstance(env, list) and all(isinstance(e, dict) and isinstance(e.get("name"), str) for e in env),
             "invalid reports environment")
@@ -533,11 +545,20 @@ def report_provider_env(plan):
     env = {}
     if gitlab:
         env["REPORTS_GITLAB"] = gitlab
-    for name in ("circleci", "buildkite"):
+    for name in ("circleci", "buildkite", "bitbucket"):
         enabled = variable(plan, f"reports_{name}")
         require(type(enabled) is bool, f"reports_{name} must be a known boolean")
         if enabled:
             env[f"REPORTS_{name.upper()}"] = "true"
+    client = variable(plan, "reports_bitbucket_client_id")
+    require(isinstance(client, str) and re.fullmatch(r"[A-Za-z0-9_.-]{0,128}", client),
+            "invalid reports Bitbucket consumer")
+    if client:
+        env["REPORTS_BITBUCKET_CLIENT_ID"] = client
+    issuer = variable(plan, "reports_issuer")
+    require(type(issuer) is bool, "reports_issuer must be a known boolean")
+    if issuer:
+        env["REPORTS_ISSUER"] = "true"
     projects = variable(plan, "reports_projects")
     require(isinstance(projects, list) and all(
         isinstance(t, str) and re.fullmatch(TENANT, t) and ":" in t for t in projects),
@@ -690,7 +711,7 @@ def check_after(kind, after, change, project, switches, plan):
         database, collection, field = after.get("database"), after.get("collection"), after.get("field")
         require(after.get("project") == project and (
             (database == "(default)" and collection in {"jobs", "projects", "passes", "pathsets", "reservations"} and field == "expire_at")
-            or (database == "reports" and collection in {"repos", "names", "runs", "login_states"} and field == "expire_at")
+            or (database == "reports" and collection in {"repos", "names", "runs", "login_states", "login_requests", "logins"} and field == "expire_at")
             or (database == "reports" and collection == "runs" and field == "record")
         ), "incorrect Firestore field")
         mask = change.get("after_unknown") or {}
@@ -898,6 +919,7 @@ def check_plan(root, plan):
                 "reports substrate must include its database, rules, site, domain and logging exclusions")
         require(reports_fields == ({("repos", "expire_at"), ("names", "expire_at"),
                                    ("runs", "expire_at"), ("login_states", "expire_at"),
+                                   ("login_requests", "expire_at"), ("logins", "expire_at"),
                                    ("runs", "record")} if reports_enabled else set()),
                 "reports Firestore fields must match the retention and index contract")
     return count, first_plan, switches

@@ -644,6 +644,7 @@ class PassesPlanGuardTest(unittest.TestCase):
                                       passes_max_instances={"value": 1}, passes_key_release={"value": True},
                                       passes_key_release_providers={"value": ["github", "gitlab", "circleci", "buildkite"]},
                                       reports_buildkite={"value": False},
+                                      reports_bitbucket={"value": False},
                                       passes_ci_issuers={"value": {"buildkite": {}, "circleci": {"org_id": None},
                                           "gitlab": {"issuer": None, "issuers": ["https://gitlab.com"]}}})
         candidate["variables"]["passes_repositories"] = {"value": {
@@ -801,12 +802,15 @@ class PassesPlanGuardTest(unittest.TestCase):
             (lambda c: c["variables"]["passes_max_instances"].update(value=4), "instance cap"),
             (lambda c: c["variables"]["passes_open_ceilings"].update(value={"daily_operations": 9_000_001}), "open ceilings"),
             (lambda c: c["variables"]["passes_open_ceilings"].update(value={"max_age_days": 8}), "open ceilings"),
-            (lambda c: c["variables"]["passes_key_release_providers"].update(value=["bitbucket"]), "key release providers"),
+            (lambda c: c["variables"]["passes_key_release_providers"].update(value=["jenkins"]), "key release providers"),
             (lambda c: c["variables"]["passes_deny"].update(value=["x"]), "deny list"),
-            (lambda c: c["variables"]["passes_ci_issuers"]["value"].update(bitbucket={}), "CI issuers"),
+            (lambda c: c["variables"]["passes_ci_issuers"]["value"].update(jenkins={}), "CI issuers"),
+            (lambda c: c["variables"]["passes_ci_issuers"]["value"].update(bitbucket={"workspace": "acme"}), "Bitbucket settings"),
+            (lambda c: c["variables"]["passes_ci_issuers"]["value"].update(stoop={"denied_keys": ["mistyped"]}), "Stoop settings"),
             (lambda c: c["variables"]["passes_ci_issuers"]["value"]["circleci"].update(org_id="mine"), "CircleCI organization"),
             (lambda c: c["variables"]["passes_ci_issuers"]["value"]["gitlab"].update(issuers=[]), "GitLab issuers"),
             (lambda c: c["variables"]["passes_ci_issuers"]["value"]["gitlab"].update(issuers=["https://gitlab.com/"]), "GitLab issuers"),
+            (lambda c: c["variables"]["passes_ci_issuers"]["value"]["gitlab"].update(issuers=["https://reports.stoop.build"]), "GitLab issuers"),
             (lambda c: c["variables"]["passes_repositories"]["value"].update(
                 {"gitlab:gitlab.example:42": {"quota_bytes": None}}), "a provider that is off"),
         ):
@@ -873,6 +877,7 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
             "reports_repositories": repositories,
             "commit_sha": "a" * 40, "image": image,
             "reports_gitlab": {}, "reports_circleci": False, "reports_buildkite": False, "reports_projects": [],
+            "reports_bitbucket": False, "reports_bitbucket_client_id": "", "reports_issuer": False,
         }
         candidate["variables"].update({key: {"value": value} for key, value in values.items()})
         env_values = {
@@ -1039,8 +1044,8 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
         self.assertNotEqual(check("runtime", candidate).returncode, 0)
 
     def test_reports_providers_must_match_their_variables(self):
-        def candidate():
-            result = self.candidate()
+        def candidate(**switches):
+            result = self.candidate(**switches)
             circle = "circleci:%s:%s:github.com~acme~app" % ("1" * 8 + "-1111-4111-8111-" + "1" * 12, "2" * 8 + "-2222-4222-8222-" + "2" * 12)
             values = {"reports_gitlab": {"gitlab.com": "app-id"}, "reports_circleci": True,
                       "reports_projects": ["gitlab:gitlab.com:42", circle]}
@@ -1063,6 +1068,28 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
         unconfigured, env = candidate()
         env.append({"name": "REPORTS_BUILDKITE", "value": "true"})
         self.assertNotEqual(check("runtime", unconfigured).returncode, 0)
+        # Sign-in with Bitbucket takes its consumer key and the secret's mount.
+        signing, env = candidate()
+        signing["variables"].update(reports_bitbucket={"value": True}, reports_bitbucket_client_id={"value": "consumer"})
+        env.extend([{"name": "REPORTS_BITBUCKET", "value": "true"},
+                    {"name": "REPORTS_BITBUCKET_CLIENT_ID", "value": "consumer"}])
+        self.assertIn("names must match", check("runtime", signing).stderr)
+        env.append({"name": "REPORTS_BITBUCKET_CLIENT_SECRET", "value_source": [
+            {"secret_key_ref": [{"secret": "stoop-reports-bitbucket-secret", "version": "1"}]}]})
+        result = check("runtime", signing)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # The issuer takes its signing key's mount, and signs in through views.
+        dark, env = candidate()
+        dark["variables"]["reports_issuer"] = {"value": True}
+        self.assertIn("requires accepted views", check("runtime", dark).stderr)
+        issuing, env = candidate(views=True, actions=["update"])
+        issuing["variables"]["reports_issuer"] = {"value": True}
+        env.append({"name": "REPORTS_ISSUER", "value": "true"})
+        self.assertIn("names must match", check("runtime", issuing).stderr)
+        env.append({"name": "REPORTS_SIGNING_KEY", "value_source": [
+            {"secret_key_ref": [{"secret": "stoop-reports-signing-key", "version": "1"}]}]})
+        result = check("runtime", issuing)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_hosting_log_exclusion_is_scoped_to_reports(self):
         candidate = plan("bootstrap", existing=True)
@@ -1087,7 +1114,7 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
                 "filter": 'resource.type="cloud_run_revision" AND resource.labels.service_name="stoop-reports" AND log_id("run.googleapis.com/requests")',
             }),
         ])
-        for collection in ("repos", "names", "runs", "login_states"):
+        for collection in ("repos", "names", "runs", "login_states", "login_requests", "logins"):
             candidate["resource_changes"].append(change("google_firestore_field", {
                 "project": PROJECT, "database": "reports", "collection": collection, "field": "expire_at",
                 "ttl_config": [{}], "index_config": [{"indexes": []}],

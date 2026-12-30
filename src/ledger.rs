@@ -122,7 +122,10 @@ pub(crate) fn directory() -> Option<PathBuf> {
     {
         return None;
     }
-    crate::hosted::job_temp().map(|temp| temp.join("stoop"))
+    // A signed-in run's directory serves many runs, so it keeps no job ledger.
+    crate::hosted::job_temp()
+        .filter(|temp| Some(temp.as_path()) != crate::hosted::signed_in())
+        .map(|temp| temp.join("stoop"))
 }
 
 #[cfg(unix)]

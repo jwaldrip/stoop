@@ -157,12 +157,20 @@ func TestReadConfigLoadsRepositoryAllowances(t *testing.T) {
 	if err != nil || cfg.openQuotaBytes != 2048 || cfg.openRequestsPerSecond != 5 || len(cfg.release) != 4 || !cfg.release["buildkite"] {
 		t.Fatalf("limits and release: %+v err=%v", cfg, err)
 	}
+	// Bitbucket is given keys only when named.
+	if cfg.release["bitbucket"] {
+		t.Fatalf("release providers: %+v", cfg.release)
+	}
+	t.Setenv("PASSES_KEY_RELEASE_PROVIDERS", "github,bitbucket")
+	if cfg, err = readConfig(); err != nil || len(cfg.release) != 2 || !cfg.release["bitbucket"] {
+		t.Fatalf("release providers: %+v err=%v", cfg.release, err)
+	}
 	t.Setenv("PASSES_KEY_RELEASE_PROVIDERS", "github,gitlab")
 	if cfg, err = readConfig(); err != nil || len(cfg.release) != 2 || cfg.release["buildkite"] {
 		t.Fatalf("release providers: %+v err=%v", cfg.release, err)
 	}
 	for name, value := range map[string]string{
-		"PASSES_KEY_RELEASE_PROVIDERS":    "github,bitbucket",
+		"PASSES_KEY_RELEASE_PROVIDERS":    "github,jenkins",
 		"PASSES_SEALED":                   "false",
 		"PASSES_JOB_AUDIENCE":             "",
 		"PASSES_OPEN_QUOTA_BYTES":         "0",

@@ -227,10 +227,11 @@ pub(crate) fn validate_identity_name(name: &str) -> Result<(), String> {
 
 /// Parallel shards run the same command and pick their share from these variables, which
 /// are not inputs otherwise. A job split in more than one keys on its index and total.
-const SHARD_VARIABLES: [(&str, &str); 3] = [
+const SHARD_VARIABLES: [(&str, &str); 4] = [
     ("CI_NODE_INDEX", "CI_NODE_TOTAL"),
     ("CIRCLE_NODE_INDEX", "CIRCLE_NODE_TOTAL"),
     ("BUILDKITE_PARALLEL_JOB", "BUILDKITE_PARALLEL_JOB_COUNT"),
+    ("BITBUCKET_PARALLEL_STEP", "BITBUCKET_PARALLEL_STEP_COUNT"),
 ];
 
 /// The matrix identity of a parallel shard, or `None` for a job that is not split.

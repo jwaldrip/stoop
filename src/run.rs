@@ -171,6 +171,7 @@ static ID_TOKEN_ENV: OnceLock<[Option<OsString>; 2]> = OnceLock::new();
 static PASS_TOKEN_ENV: OnceLock<Option<OsString>> = OnceLock::new();
 static SECRET_KEY_ENV: OnceLock<Option<OsString>> = OnceLock::new();
 static REPORT_TOKEN_ENV: OnceLock<Option<OsString>> = OnceLock::new();
+static STOOP_TOKEN_ENV: OnceLock<Option<OsString>> = OnceLock::new();
 
 /// Called before any thread or child exists. The journal retains the values,
 /// but every subprocess inherits an environment without them.
@@ -180,7 +181,11 @@ pub fn capture_id_token_env() {
     let _ = PASS_TOKEN_ENV.set(std::env::var_os("STOOP_PASS_TOKEN"));
     let _ = SECRET_KEY_ENV.set(std::env::var_os("STOOP_SECRET_KEY"));
     let _ = REPORT_TOKEN_ENV.set(std::env::var_os("STOOP_REPORT_TOKEN"));
+    let _ = STOOP_TOKEN_ENV.set(std::env::var_os("STOOP_TOKEN"));
     std::env::remove_var("STOOP_PASS_TOKEN");
+    while std::env::var_os("STOOP_TOKEN").is_some() {
+        std::env::remove_var("STOOP_TOKEN");
+    }
     std::env::remove_var("STOOP_REPORT_TOKEN");
     while std::env::var_os("STOOP_SECRET_KEY").is_some() {
         std::env::remove_var("STOOP_SECRET_KEY");
@@ -207,6 +212,14 @@ pub(crate) fn secret_key_value() -> Option<OsString> {
     match SECRET_KEY_ENV.get() {
         Some(value) => value.clone(),
         None => std::env::var_os("STOOP_SECRET_KEY"),
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn stoop_token_value() -> Option<OsString> {
+    match STOOP_TOKEN_ENV.get() {
+        Some(value) => value.clone(),
+        None => std::env::var_os("STOOP_TOKEN"),
     }
 }
 

@@ -196,6 +196,31 @@ variable "reports_buildkite" {
   nullable    = false
 }
 
+variable "reports_bitbucket" {
+  description = "Accept Bitbucket Pipelines job reports and serve them."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "reports_bitbucket_client_id" {
+  description = "Bitbucket OAuth consumer key. Empty leaves sign-in with Bitbucket off. Setting it mounts stoop-reports-bitbucket-secret version 1."
+  type        = string
+  default     = ""
+  nullable    = false
+  validation {
+    condition     = var.reports_bitbucket_client_id == "" || can(regex("^[A-Za-z0-9_.-]{1,128}$", var.reports_bitbucket_client_id))
+    error_message = "Supply the Bitbucket OAuth consumer key, or leave it empty."
+  }
+}
+
+variable "reports_issuer" {
+  description = "Issue Stoop identities for project tokens and stoop login. Setting it mounts stoop-reports-signing-key version 1."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
 variable "reports_projects" {
   description = "Tenant keys of the projects outside GitHub that may publish reports."
   type        = list(string)
@@ -209,8 +234,8 @@ variable "reports_projects" {
   ]
   nullable = false
   validation {
-    condition     = alltrue([for id in var.reports_projects : can(regex("^(gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|buildkite:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|circleci:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+)$", id))])
-    error_message = "Report projects must be GitLab, CircleCI or Buildkite tenant identifiers."
+    condition     = alltrue([for id in var.reports_projects : can(regex("^(gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|(buildkite|bitbucket):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|circleci:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+)$", id))])
+    error_message = "Report projects must be GitLab, CircleCI, Buildkite or Bitbucket tenant identifiers."
   }
 }
 
@@ -293,7 +318,7 @@ variable "passes_repositories" {
   validation {
     condition = length(var.passes_repositories) > 0 && alltrue([
       for id, repo in var.passes_repositories :
-      can(regex("^([1-9][0-9]{0,19}|gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|buildkite:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|circleci:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+)$", id)) && (repo.quota_bytes == null ? true : (
+      can(regex("^([1-9][0-9]{0,19}|gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|(buildkite|bitbucket):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|circleci:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+)$", id)) && (repo.quota_bytes == null ? true : (
         repo.quota_bytes > 0 && repo.quota_bytes <= 9223372036854775807 &&
         floor(repo.quota_bytes) == repo.quota_bytes
       ))
@@ -392,6 +417,8 @@ variable "passes_ci_issuers" {
     gitlab    = optional(object({ issuer = optional(string), issuers = optional(list(string)) }))
     circleci  = optional(object({ org_id = optional(string) }))
     buildkite = optional(object({}))
+    bitbucket = optional(object({}))
+    stoop     = optional(object({ denied_keys = optional(list(string)) }))
   })
   default = {
     gitlab    = { issuers = ["https://gitlab.com"] }

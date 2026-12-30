@@ -41,7 +41,7 @@ variable "repositories" {
     quota_bytes = optional(number)
   }))
   validation {
-    condition     = alltrue([for id in keys(var.repositories) : can(regex("^[1-9][0-9]{0,19}$", id)) || can(regex("^gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}$", id)) || can(regex("^(buildkite:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|circleci:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+)$", id))])
+    condition     = alltrue([for id in keys(var.repositories) : can(regex("^[1-9][0-9]{0,19}$", id)) || can(regex("^gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}$", id)) || can(regex("^((buildkite|bitbucket):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|circleci:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+)$", id))])
     error_message = "Repository keys must be valid provider-scoped tenant identifiers."
   }
   validation {
@@ -60,11 +60,17 @@ variable "ci_issuers" {
     gitlab    = optional(object({ issuer = optional(string), issuers = optional(list(string)) }))
     circleci  = optional(object({ org_id = optional(string) }))
     buildkite = optional(object({}))
+    bitbucket = optional(object({}))
+    stoop     = optional(object({ denied_keys = optional(list(string)) }))
   })
   default = {}
   validation {
     condition     = var.ci_issuers.gitlab == null ? true : (var.ci_issuers.gitlab.issuer == null) != (var.ci_issuers.gitlab.issuers == null)
     error_message = "Set exactly one of the GitLab issuer and issuers."
+  }
+  validation {
+    condition     = alltrue([for kid in try(coalesce(var.ci_issuers.stoop.denied_keys, []), []) : can(regex("^[A-Za-z0-9_-]{22}$", kid))])
+    error_message = "A denied Stoop key is named by the 22 character ID in the reports service's published key set."
   }
 }
 variable "job_audience" {
@@ -122,7 +128,7 @@ variable "deny" {
   default     = []
   nullable    = false
   validation {
-    condition     = alltrue([for id in var.deny : can(regex("^([1-9][0-9]{0,19}|gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|buildkite:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|circleci:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(:[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+)?)$", id))])
+    condition     = alltrue([for id in var.deny : can(regex("^([1-9][0-9]{0,19}|gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|(buildkite|bitbucket):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|circleci:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(:[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+)?)$", id))])
     error_message = "Deny entries must be tenant identifiers."
   }
 }
@@ -169,8 +175,8 @@ variable "key_release_providers" {
   default     = ["github", "gitlab", "circleci", "buildkite"]
   nullable    = false
   validation {
-    condition     = length(var.key_release_providers) > 0 && alltrue([for name in var.key_release_providers : contains(["github", "gitlab", "circleci", "buildkite"], name)])
-    error_message = "Key release providers are github, gitlab, circleci and buildkite."
+    condition     = length(var.key_release_providers) > 0 && alltrue([for name in var.key_release_providers : contains(["github", "gitlab", "circleci", "buildkite", "bitbucket"], name)])
+    error_message = "Key release providers are github, gitlab, circleci, buildkite and bitbucket."
   }
 }
 

@@ -34,6 +34,9 @@ type config struct {
 	providers                                 hosted.Providers
 	// pins is the pass service's /v1/pins address.
 	pins string
+	// issue turns on project tokens and `stoop login`, signed with signingKey.
+	issue      bool
+	signingKey string
 }
 
 const uuidPattern = `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`
@@ -43,7 +46,7 @@ var (
 	clientPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
 	pinsPattern   = regexp.MustCompile(`^https://[a-z0-9.-]+/v1/pins$`)
 	// GitHub repositories are admitted by owner and repository ID instead.
-	projectPattern = regexp.MustCompile(`^(gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|buildkite:` + uuidPattern + `:` + uuidPattern +
+	projectPattern = regexp.MustCompile(`^(gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|(buildkite|bitbucket):` + uuidPattern + `:` + uuidPattern +
 		`|circleci:` + uuidPattern + `:` + uuidPattern + `:[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+)$`)
 )
 
@@ -61,7 +64,7 @@ func readProviders() (hosted.Providers, error) {
 			}
 		}
 	}
-	for name, dest := range map[string]*bool{"REPORTS_CIRCLECI": &p.CircleCI, "REPORTS_BUILDKITE": &p.Buildkite} {
+	for name, dest := range map[string]*bool{"REPORTS_CIRCLECI": &p.CircleCI, "REPORTS_BUILDKITE": &p.Buildkite, "REPORTS_BITBUCKET": &p.Bitbucket} {
 		if value := os.Getenv(name); value != "" {
 			on, err := strconv.ParseBool(value)
 			if err != nil {
@@ -69,6 +72,12 @@ func readProviders() (hosted.Providers, error) {
 			}
 			*dest = on
 		}
+	}
+	// Bitbucket sign-in is off without a consumer. Bitbucket has no public
+	// clients, so it takes the consumer's secret too.
+	p.BitbucketClientID, p.BitbucketClientSecret = os.Getenv("REPORTS_BITBUCKET_CLIENT_ID"), os.Getenv("REPORTS_BITBUCKET_CLIENT_SECRET")
+	if (p.BitbucketClientID == "") != (p.BitbucketClientSecret == "") || (p.BitbucketClientID != "" && !clientPattern.MatchString(p.BitbucketClientID)) {
+		return hosted.Providers{}, invalid
 	}
 	if raw := os.Getenv("REPORTS_PROJECTS"); raw != "" {
 		p.Projects = map[string]bool{}
@@ -170,6 +179,19 @@ func readConfig() (config, error) {
 	if err != nil {
 		return config{}, err
 	}
+	if value := os.Getenv("REPORTS_ISSUER"); value != "" {
+		c.issue, err = strconv.ParseBool(value)
+		if err != nil {
+			return config{}, errors.New("invalid issuer switch")
+		}
+	}
+	if c.issue {
+		// Sign-in returns to the report routes, so those must be served.
+		c.signingKey = os.Getenv("REPORTS_SIGNING_KEY")
+		if c.signingKey == "" || !c.views {
+			return config{}, errors.New("the issuer requires a signing key and views")
+		}
+	}
 	return c, nil
 }
 
@@ -207,6 +229,11 @@ func run() error {
 		}
 		if e := reports.EnableProviders(cfg.providers, hosted.NewProjectStore(db)); e != nil {
 			return errors.New("invalid report providers")
+		}
+		if cfg.issue {
+			if e := reports.EnableIssuer(cfg.signingKey, cfg.key, hosted.NewDocuments(db), cfg.providers.Public); e != nil {
+				return errors.New("invalid issuer configuration")
+			}
 		}
 		handler = reports
 	}

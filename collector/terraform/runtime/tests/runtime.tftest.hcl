@@ -212,6 +212,87 @@ run "passes_hosted_settings" {
   }
 }
 
+run "bitbucket_stays_off_until_named" {
+  command = plan
+  variables {
+    passes_provisioned       = true
+    project_number           = "123456"
+    passes_session_accepted  = true
+    passes_key_release       = true
+    reports_provisioned      = true
+    reports_github_app_id    = "123"
+    reports_github_client_id = "Iv1.example"
+    reports_owners           = "9999999999999999"
+  }
+  assert {
+    condition     = !contains(keys(jsondecode(module.passes[0].environment["PASSES_PROVIDERS"])), "bitbucket") && !strcontains(module.passes[0].environment["PASSES_KEY_RELEASE_PROVIDERS"], "bitbucket") && !contains(keys(module.hosted_reports[0].environment), "REPORTS_BITBUCKET") && !contains(keys(module.hosted_reports[0].environment), "REPORTS_BITBUCKET_CLIENT_ID")
+    error_message = "Bitbucket must be off by default."
+  }
+}
+
+run "bitbucket_turns_on_when_named" {
+  command = plan
+  variables {
+    passes_provisioned           = true
+    project_number               = "123456"
+    passes_session_accepted      = true
+    passes_key_release           = true
+    passes_key_release_providers = ["github", "bitbucket"]
+    passes_ci_issuers            = { bitbucket = {} }
+    reports_provisioned          = true
+    reports_github_app_id        = "123"
+    reports_github_client_id     = "Iv1.example"
+    reports_owners               = "9999999999999999"
+    reports_bitbucket            = true
+    reports_bitbucket_client_id  = "consumer"
+  }
+  assert {
+    condition     = jsondecode(module.passes[0].environment["PASSES_PROVIDERS"]) == jsondecode("{\"bitbucket\":{}}") && module.passes[0].environment["PASSES_KEY_RELEASE_PROVIDERS"] == "github,bitbucket"
+    error_message = "A named Bitbucket must reach the pass service."
+  }
+  assert {
+    condition     = module.hosted_reports[0].environment["REPORTS_BITBUCKET"] == "true" && module.hosted_reports[0].environment["REPORTS_BITBUCKET_CLIENT_ID"] == "consumer"
+    error_message = "Bitbucket reports and sign-in must reach the reports service."
+  }
+}
+
+run "stoop_identities_turn_on_when_named" {
+  command = plan
+  variables {
+    passes_provisioned       = true
+    project_number           = "123456"
+    passes_session_accepted  = true
+    passes_ci_issuers        = { stoop = {} }
+    reports_provisioned      = true
+    reports_github_app_id    = "123"
+    reports_github_client_id = "Iv1.example"
+    reports_owners           = "9999999999999999"
+    reports_issuer           = true
+  }
+  assert {
+    condition     = jsondecode(module.passes[0].environment["PASSES_PROVIDERS"]) == jsondecode("{\"stoop\":{}}")
+    error_message = "The pass service must accept Stoop identities when named."
+  }
+  assert {
+    condition     = module.hosted_reports[0].environment["REPORTS_ISSUER"] == "true"
+    error_message = "The reports service must issue identities when named."
+  }
+}
+
+run "a_denied_stoop_key_reaches_the_pass_service" {
+  command = plan
+  variables {
+    passes_provisioned      = true
+    project_number          = "123456"
+    passes_session_accepted = true
+    passes_ci_issuers       = { stoop = { denied_keys = ["AAAAAAAAAAAAAAAAAAAAAA"] } }
+  }
+  assert {
+    condition     = jsondecode(module.passes[0].environment["PASSES_PROVIDERS"]) == jsondecode("{\"stoop\":{\"denied_keys\":[\"AAAAAAAAAAAAAAAAAAAAAA\"]}}")
+    error_message = "A denied signing key must reach the pass service."
+  }
+}
+
 run "passes_open_limits_and_key_release" {
   command = plan
   variables {

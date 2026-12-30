@@ -34,6 +34,7 @@ type Handler struct {
 	Repositories                   map[string]string // repository ID to owner ID
 	metrics                        *metricsReader
 	providers                      *providers // Nil unless a provider beyond GitHub is on.
+	issuer                         *issuer    // Nil unless Stoop issues its own identity.
 	sources                        githubSources
 	mu                             sync.Mutex
 	limits                         map[string]window
@@ -78,6 +79,9 @@ func headers(w http.ResponseWriter) {
 func fail(w http.ResponseWriter, status int) { http.Error(w, http.StatusText(status), status) }
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	headers(w)
+	if h.issuer != nil && h.serveIssuer(w, r) {
+		return
+	}
 	if r.URL.Path == "/v1/runs" {
 		if !h.PublishAccepted {
 			fail(w, 410)
@@ -115,6 +119,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "/auth/gitlab/login":
 			if r.Method == http.MethodGet {
 				h.gitlabLogin(w, r)
+				return
+			}
+		case "/auth/bitbucket/login":
+			if r.Method == http.MethodGet && h.providers.BitbucketClientID != "" {
+				h.bitbucketLogin(w, r)
+				return
+			}
+		case bitbucketCallbackPath:
+			if r.Method == http.MethodGet && h.providers.BitbucketClientID != "" {
+				h.bitbucketFinish(w, r)
 				return
 			}
 		}
@@ -215,26 +229,32 @@ func (h *Handler) permitPublicView(id string) bool { return h.permit(id, 200) }
 func (h *Handler) permit(id string, limit int) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.limits == nil {
-		h.limits = map[string]window{}
+	return permitIn(&h.limits, id, limit)
+}
+
+// permitIn counts one request against limits, whose lock the caller holds. A
+// full table refuses new keys only, so callers already counted stay served.
+func permitIn(limits *map[string]window, id string, limit int) bool {
+	if *limits == nil {
+		*limits = map[string]window{}
 	}
 	now := time.Now()
-	if len(h.limits) > 10000 {
-		for k, v := range h.limits {
+	v, held := (*limits)[id]
+	if !held && len(*limits) > 10000 {
+		for k, v := range *limits {
 			if now.Sub(v.start) >= time.Minute {
-				delete(h.limits, k)
+				delete(*limits, k)
 			}
 		}
-		if len(h.limits) > 10000 {
+		if len(*limits) > 10000 {
 			return false
 		}
 	}
-	v := h.limits[id]
 	if now.Sub(v.start) >= time.Minute {
 		v = window{start: now}
 	}
 	v.count++
-	h.limits[id] = v
+	(*limits)[id] = v
 	return v.count <= limit
 }
 
@@ -888,6 +908,10 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) callback(w http.ResponseWriter, r *http.Request) {
 	s, code, ok := h.takeState(w, r, "")
 	if !ok {
+		return
+	}
+	if s.Device != "" {
+		h.deviceSigned(w, r, s, code)
 		return
 	}
 	if !h.githubReturn(s.Return) {

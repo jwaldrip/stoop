@@ -20,10 +20,31 @@ func productionEnv(t *testing.T) {
 	}
 	t.Setenv("REPORTS_OWNERS", "")
 	t.Setenv("REPORTS_REPOSITORIES", "")
-	for _, name := range []string{"REPORTS_GITLAB", "REPORTS_CIRCLECI", "REPORTS_BUILDKITE", "REPORTS_PROJECTS"} {
+	for _, name := range []string{"REPORTS_GITLAB", "REPORTS_CIRCLECI", "REPORTS_BUILDKITE", "REPORTS_BITBUCKET", "REPORTS_BITBUCKET_CLIENT_ID", "REPORTS_BITBUCKET_CLIENT_SECRET", "REPORTS_PROJECTS", "REPORTS_ISSUER", "REPORTS_SIGNING_KEY"} {
 		t.Setenv(name, "")
 	}
 	t.Setenv("PORT", "8080")
+}
+
+func TestIssuerConfiguration(t *testing.T) {
+	enabledEnv(t)
+	t.Setenv("VIEWS_ACCEPTED", "true")
+	cfg, err := readConfig()
+	if err != nil || cfg.issue {
+		t.Fatalf("issuer on without configuration: %v", err)
+	}
+	t.Setenv("REPORTS_ISSUER", "true")
+	if _, err = readConfig(); err == nil {
+		t.Fatal("issuer without a signing key")
+	}
+	t.Setenv("REPORTS_SIGNING_KEY", "pem")
+	if cfg, err = readConfig(); err != nil || !cfg.issue || cfg.signingKey != "pem" {
+		t.Fatalf("issuer: %v", err)
+	}
+	t.Setenv("VIEWS_ACCEPTED", "false")
+	if _, err = readConfig(); err == nil {
+		t.Fatal("issuer without views")
+	}
 }
 
 func TestProviderConfiguration(t *testing.T) {
@@ -41,10 +62,21 @@ func TestProviderConfiguration(t *testing.T) {
 	if err != nil || p.GitLab["gitlab.com"] != "app-id" || !p.CircleCI || p.Buildkite || !p.Projects["gitlab:gitlab.com:42"] || !p.Projects[circle] {
 		t.Fatalf("providers: %v %+v", err, p)
 	}
+	bitbucket := "bitbucket:11111111-1111-4111-8111-111111111111:22222222-2222-4222-8222-222222222222"
+	t.Setenv("REPORTS_BITBUCKET", "true")
+	t.Setenv("REPORTS_BITBUCKET_CLIENT_ID", "consumer")
+	t.Setenv("REPORTS_BITBUCKET_CLIENT_SECRET", "consumer-secret")
+	t.Setenv("REPORTS_PROJECTS", bitbucket)
+	cfg, err = readConfig()
+	if p = cfg.providers; err != nil || !p.Bitbucket || p.BitbucketClientID != "consumer" || p.BitbucketClientSecret != "consumer-secret" || !p.Projects[bitbucket] {
+		t.Fatalf("Bitbucket: %v %+v", err, p)
+	}
 	for name, value := range map[string]string{
-		"REPORTS_GITLAB":   `{"github.com":"app-id"}`,
-		"REPORTS_CIRCLECI": "yes",
-		"REPORTS_PROJECTS": "github:acme/app",
+		"REPORTS_GITLAB":                  `{"github.com":"app-id"}`,
+		"REPORTS_CIRCLECI":                "yes",
+		"REPORTS_PROJECTS":                "github:acme/app",
+		"REPORTS_BITBUCKET_CLIENT_SECRET": "", // A consumer needs its secret.
+		"REPORTS_BITBUCKET_CLIENT_ID":     "a b",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(name, value)

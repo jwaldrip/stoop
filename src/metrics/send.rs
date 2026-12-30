@@ -195,7 +195,7 @@ pub(crate) fn token_with_curl(
         crate::http::quote(&url),
         crate::http::quote(&format!("Authorization: Bearer {}", credentials.token))
     );
-    let (response, output) = curl(&config, false, deadline, true, executable);
+    let (response, output) = curl(&config, false, deadline, 2.0, true, executable);
     match response {
         Response::Http(200..=299) => {
             let value = serde_json::from_slice::<serde_json::Value>(&output)
@@ -221,6 +221,23 @@ pub(crate) fn post(
     deadline: Instant,
 ) -> Response {
     send(url, loopback_http, body, token, deadline, false).0
+}
+
+/// A call to Stoop's sign-in service, which asks a code host before answering
+/// and so may take longer than a report upload.
+pub(crate) fn post_identity(
+    url: &str,
+    loopback_http: bool,
+    body: &str,
+    token: &str,
+    deadline: Instant,
+    executable: &std::path::Path,
+) -> (Response, Vec<u8>) {
+    let config = format!("url = {}\nheader = \"Content-Type: application/json\"\nheader = {}\nuser-agent = \"stoop\"\ndata-binary = {}\n",
+        crate::http::quote(url),
+        crate::http::quote(&format!("Authorization: Bearer {token}")),
+        crate::http::quote(body));
+    curl(&config, loopback_http, deadline, 10.0, true, executable)
 }
 
 /// [`post`] that also returns the response body.
@@ -250,6 +267,7 @@ fn send(
         &config,
         loopback_http,
         deadline,
+        2.0,
         capture_body,
         std::path::Path::new("curl"),
     )
@@ -259,6 +277,7 @@ fn curl(
     config: &str,
     loopback_http: bool,
     deadline: Instant,
+    seconds: f64,
     capture_body: bool,
     executable: &std::path::Path,
 ) -> (Response, Vec<u8>) {
@@ -267,7 +286,7 @@ fn curl(
     let remaining = deadline
         .saturating_duration_since(Instant::now())
         .as_secs_f64()
-        .min(2.0);
+        .min(seconds);
     if remaining <= 0.0 {
         return (Response::Timeout, Vec::new());
     }

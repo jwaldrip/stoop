@@ -64,7 +64,8 @@ func reportsCaller(c config) func(context.Context, string) error {
 }
 
 // Providers whose public projects may be given a hosted key, unless
-// PASSES_KEY_RELEASE_PROVIDERS names fewer.
+// PASSES_KEY_RELEASE_PROVIDERS names others. Bitbucket is only given one when
+// named there.
 const releaseProviders = "github,gitlab,circleci,buildkite"
 
 // readRelease reads the hosted key release switch. Keys reach only hosted,
@@ -90,7 +91,7 @@ func readRelease(c *config) error {
 	}
 	c.release = map[ciauth.Provider]bool{}
 	for name := range strings.SplitSeq(list, ",") {
-		if !slices.Contains(strings.Split(releaseProviders, ","), name) {
+		if name != string(ciauth.Bitbucket) && !slices.Contains(strings.Split(releaseProviders, ","), name) {
 			return errors.New("invalid key release providers")
 		}
 		c.release[ciauth.Provider(name)] = true
@@ -102,7 +103,7 @@ const uuidPattern = `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 
 // A deny entry is checked for shape alone, so it survives its provider being
 // turned off.
-var tenantPattern = regexp.MustCompile(`^([1-9][0-9]{0,19}|gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|buildkite:` + uuidPattern + `:` + uuidPattern +
+var tenantPattern = regexp.MustCompile(`^([1-9][0-9]{0,19}|gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|(buildkite|bitbucket):` + uuidPattern + `:` + uuidPattern +
 	`|circleci:` + uuidPattern + `:` + uuidPattern + `(:[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+)?)$`)
 
 func validAudience(raw string) bool {

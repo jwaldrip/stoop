@@ -32,7 +32,40 @@ const (
 	GitLab    Provider = "gitlab"
 	CircleCI  Provider = "circleci"
 	Buildkite Provider = "buildkite"
+	Bitbucket Provider = "bitbucket"
+	// stoopSigned marks a token Stoop issued itself. No Identity carries it:
+	// the token names the code host whose repository it is for.
+	stoopSigned Provider = "stoop"
 )
+
+// stoopIssuer signs identities for CI without OIDC and for laptops.
+const stoopIssuer = "https://reports.stoop.build"
+
+// Each Bitbucket workspace is its own issuer, so a token names one that no
+// configuration lists. The host is fixed here, and only a bounded number of
+// workspaces' keys are held.
+const maxBitbucketKeys = 512
+
+// Discovery runs before a signature can be checked, so requests naming
+// workspaces that have never signed anything get a small share of the cache
+// and of each minute's fetches.
+const (
+	maxUnprovenKeys = 64
+	coldPerMinute   = 60
+)
+
+// Stoop's own tokens live ten minutes, and its keys are read again soon enough
+// that withdrawing one takes effect in minutes.
+const (
+	stoopLifetime = 600
+	stoopKeyCache = 5 * time.Minute
+)
+
+var bitbucketIssuer = regexp.MustCompile(`^https://api\.bitbucket\.org/2\.0/workspaces/[A-Za-z0-9_-]{1,128}/pipelines-config/identity/oidc$`)
+
+// A Bitbucket step has one token for every audience it declares, so a step that
+// shares passes and publishes history names both of these in it.
+var stoopAudiences = []string{"https://passes.stoop.build", "https://reports.stoop.build/v1/jobs"}
 
 const (
 	githubIssuer    = "https://token.actions.githubusercontent.com"
@@ -60,6 +93,8 @@ var (
 	// key, which cannot hold a slash.
 	circleSource = regexp.MustCompile(`^[a-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9_.-]+)+$`)
 	circleKey    = regexp.MustCompile(`^[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+$`)
+	// stoopKeyID is the form of the key IDs the reports service publishes.
+	stoopKeyID = regexp.MustCompile(`^[A-Za-z0-9_-]{22}$`)
 )
 
 // CircleTenant is the key of one CircleCI project building one source. A
@@ -99,6 +134,12 @@ type Config struct {
 	GitLab    []string
 	CircleCI  *CircleCIConfig
 	Buildkite bool
+	Bitbucket bool
+	// Stoop accepts the reports service's own tokens.
+	Stoop bool
+	// StoopDeniedKeys lists IDs of Stoop signing keys refused outright,
+	// whatever the cached or published key set says.
+	StoopDeniedKeys []string
 }
 
 // CircleCIConfig accepts root issuer tokens. An OrgID restricts them to that
@@ -111,6 +152,8 @@ type (
 		failed        bool
 		invalid       bool
 		pending       chan struct{} // Closed when the fetch in flight ends.
+		proven        bool          // A token of this issuer has verified.
+		added         time.Time
 	}
 )
 
@@ -123,6 +166,9 @@ type Verifier struct {
 	now    func() time.Time
 	mu     sync.Mutex
 	caches map[string]*keyCache
+	// Workspaces first asked about in the minute that began at coldSince.
+	coldSince time.Time
+	cold      int
 }
 
 func validIssuer(raw string) bool {
@@ -136,12 +182,17 @@ func New(cfg Config, github *oidc.Verifier) (*Verifier, error) {
 		return nil, errors.New("invalid authentication configuration")
 	}
 	for i, issuer := range cfg.GitLab {
-		if !validIssuer(issuer) || issuer == githubIssuer || issuer == buildkiteIssuer || strings.HasPrefix(issuer, circleIssuer) || slices.Contains(cfg.GitLab[:i], issuer) {
+		if !validIssuer(issuer) || issuer == githubIssuer || issuer == buildkiteIssuer || issuer == stoopIssuer || strings.HasPrefix(issuer, circleIssuer) || slices.Contains(cfg.GitLab[:i], issuer) {
 			return nil, errors.New("invalid GitLab issuer")
 		}
 	}
 	if cfg.CircleCI != nil && cfg.CircleCI.OrgID != "" && !uuid.MatchString(cfg.CircleCI.OrgID) {
 		return nil, errors.New("invalid CircleCI organization")
+	}
+	for _, kid := range cfg.StoopDeniedKeys {
+		if !stoopKeyID.MatchString(kid) {
+			return nil, errors.New("invalid denied Stoop key")
+		}
 	}
 	return &Verifier{cfg: cfg, github: github, client: &http.Client{Timeout: 1500 * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, now: time.Now, caches: map[string]*keyCache{}}, nil
 }
@@ -161,7 +212,7 @@ func (v *Verifier) ValidTenant(s string) bool {
 	case p[0] == "circleci" && v.cfg.CircleCI != nil:
 		p = strings.SplitN(s, ":", 4)
 		return len(p) == 4 && uuid.MatchString(p[1]) && (v.cfg.CircleCI.OrgID == "" || p[1] == v.cfg.CircleCI.OrgID) && uuid.MatchString(p[2]) && circleKey.MatchString(p[3])
-	case len(p) == 3 && p[0] == "buildkite" && v.cfg.Buildkite:
+	case len(p) == 3 && (p[0] == "buildkite" && v.cfg.Buildkite || p[0] == "bitbucket" && v.cfg.Bitbucket):
 		return uuid.MatchString(p[1]) && uuid.MatchString(p[2])
 	}
 	return false
@@ -325,6 +376,10 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		provider = CircleCI
 	case v.cfg.Buildkite && iss == buildkiteIssuer:
 		provider = Buildkite
+	case v.cfg.Bitbucket && bitbucketIssuer.MatchString(iss):
+		provider = Bitbucket
+	case v.cfg.Stoop && iss == stoopIssuer:
+		provider = stoopSigned
 	default:
 		return zero, oidc.ErrInvalid
 	}
@@ -339,8 +394,10 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 	if e != nil || len(kid) > 128 {
 		return zero, oidc.ErrInvalid
 	}
-	aud, e := str(f, "aud")
-	if e != nil || (aud != v.cfg.Audience && (v.cfg.JobAudience == "" || aud != v.cfg.JobAudience)) {
+	if provider == stoopSigned && slices.Contains(v.cfg.StoopDeniedKeys, kid) {
+		return zero, oidc.ErrInvalid
+	}
+	if !v.audienceNamed(provider, f["aud"]) {
 		return zero, oidc.ErrInvalid
 	}
 	exp, e := num(f, "exp")
@@ -352,7 +409,7 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		return zero, e
 	}
 	now := v.now().Unix()
-	if exp <= now-60 || iat > now+60 {
+	if exp <= now-60 || iat > now+60 || provider == stoopSigned && (exp <= iat || exp-iat > stoopLifetime) {
 		return zero, oidc.ErrInvalid
 	}
 	if _, ok := f["nbf"]; ok {
@@ -443,6 +500,40 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		}
 		id.Tenant = "buildkite:" + org + ":" + project
 		id.RunID = strconv.FormatInt(run, 10)
+	case Bitbucket:
+		workspace, e := bitbucketUUID(f, "workspaceUuid")
+		if e != nil {
+			return zero, e
+		}
+		repository, e := bitbucketUUID(f, "repositoryUuid")
+		if e != nil {
+			return zero, e
+		}
+		step, e := bitbucketUUID(f, "stepUuid")
+		if e != nil {
+			return zero, e
+		}
+		run, e := bitbucketUUID(f, "pipelineRunUuid")
+		if _, ok := f["pipelineRunUuid"]; !ok {
+			run, e = bitbucketUUID(f, "pipelineUuid")
+		}
+		if e != nil {
+			return zero, e
+		}
+		id.OwnerID = workspace
+		id.Tenant = "bitbucket:" + workspace + ":" + repository
+		id.RunID = run
+		id.JobID = step
+		// The token names no repository path. Bitbucket serves a repository
+		// by the two IDs it does sign.
+		id.Source = BitbucketSource(workspace, repository)
+		if id.Visibility, e = bitbucketVisibility(f["isPrivateRepository"]); e != nil {
+			return zero, e
+		}
+	case stoopSigned:
+		if e := v.stoopClaims(f, &id); e != nil {
+			return zero, e
+		}
 	}
 	fields := map[string]*string{}
 	switch provider {
@@ -452,6 +543,8 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		fields = map[string]*string{"oidc.circleci.com/job-id": &id.JobID, "oidc.circleci.com/checkout-ref": &id.Ref}
 	case Buildkite:
 		fields = map[string]*string{"build_branch": &id.Ref, "build_commit": &id.SHA, "job_id": &id.JobID, "build_source": &id.Event}
+	case Bitbucket:
+		fields = map[string]*string{"branchName": &id.Ref, "commitSha": &id.SHA}
 	}
 	for k, dst := range fields {
 		*dst, e = optional(f, k)
@@ -472,10 +565,111 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 	if rsa.VerifyPKCS1v15(key, crypto.SHA256, sum[:], sig) != nil {
 		return zero, oidc.ErrInvalid
 	}
+	if provider == Bitbucket {
+		v.prove(iss)
+	}
 	if outsider {
 		return zero, ErrUntrusted
 	}
 	return id, nil
+}
+
+// stoopClaims reads a Stoop-issued token. Its tenant and source take the
+// forms that the code host's own CI tokens give, so both share one tenant, and
+// only hosts this service is configured for are accepted.
+func (v *Verifier) stoopClaims(f map[string]json.RawMessage, id *Identity) error {
+	var provider, run string
+	for claim, dst := range map[string]*string{"provider": &provider, "tenant": &id.Tenant, "source": &id.Source, "visibility": &id.Visibility, "owner_id": &id.OwnerID, "run_id": &run} {
+		value, e := str(f, claim)
+		if e != nil {
+			return e
+		}
+		*dst = value
+	}
+	source, ok := Source(id.Source)
+	if !ok || source != id.Source || !uuid.MatchString(run) || !slices.Contains([]string{"public", "private", "internal"}, id.Visibility) {
+		return oidc.ErrInvalid
+	}
+	id.Provider, id.RunID = Provider(provider), run
+	host, path, _ := strings.Cut(source, "/")
+	switch id.Provider {
+	case GitHub:
+		ok = host == "github.com" && decimal.MatchString(id.Tenant)
+		id.Repository = path
+	case GitLab:
+		project, found := strings.CutPrefix(id.Tenant, "gitlab:"+host+":")
+		ok = found && decimal.MatchString(project) && slices.Contains(v.cfg.GitLab, "https://"+host)
+	case Bitbucket:
+		parts := strings.Split(id.Tenant, ":")
+		ok = v.cfg.Bitbucket && len(parts) == 3 && parts[0] == "bitbucket" && uuid.MatchString(parts[1]) && uuid.MatchString(parts[2]) && source == BitbucketSource(parts[1], parts[2])
+	default:
+		ok = false
+	}
+	if !ok {
+		return oidc.ErrInvalid
+	}
+	return nil
+}
+
+// audienceNamed reports whether a token is addressed to this service and to
+// no one but Stoop and Bitbucket besides, so no one else can replay it here.
+// Bitbucket puts a step's custom audiences beside its own workspace audience.
+func (v *Verifier) audienceNamed(provider Provider, raw json.RawMessage) bool {
+	ours := func(aud string) bool {
+		return aud != "" && (aud == v.cfg.Audience || aud == v.cfg.JobAudience)
+	}
+	var one string
+	if json.Unmarshal(raw, &one) == nil {
+		return ours(one)
+	}
+	var many []string
+	if provider != Bitbucket || json.Unmarshal(raw, &many) != nil {
+		return false
+	}
+	named := false
+	for _, aud := range many {
+		switch {
+		case ours(aud):
+			named = true
+		case !strings.HasPrefix(aud, "ari:cloud:bitbucket::workspace/") && !slices.Contains(stoopAudiences, aud):
+			return false
+		}
+	}
+	return named
+}
+
+// bitbucketUUID reads a claim Bitbucket writes as {uuid}.
+func bitbucketUUID(f map[string]json.RawMessage, claim string) (string, error) {
+	raw, err := str(f, claim)
+	if err != nil {
+		return "", err
+	}
+	inner, open := strings.CutPrefix(strings.ToLower(raw), "{")
+	inner, closed := strings.CutSuffix(inner, "}")
+	if !open || !closed || !uuid.MatchString(inner) {
+		return "", oidc.ErrInvalid
+	}
+	return inner, nil
+}
+
+// BitbucketSource is the host/path at which Bitbucket serves a repository
+// named by its workspace and repository IDs.
+func BitbucketSource(workspace, repository string) string {
+	return "bitbucket.org/{" + workspace + "}/{" + repository + "}"
+}
+
+// bitbucketVisibility reads isPrivateRepository, which Atlassian's discovery
+// document lists without a type. A token without it states no visibility.
+func bitbucketVisibility(raw json.RawMessage) (string, error) {
+	switch string(raw) {
+	case "", "null":
+		return "", nil
+	case "true", `"true"`:
+		return "private", nil
+	case "false", `"false"`:
+		return "public", nil
+	}
+	return "", oidc.ErrInvalid
 }
 
 type jwk struct{ Kty, Kid, Alg, Use, N, E string }
@@ -508,7 +702,10 @@ func (v *Verifier) key(ctx context.Context, issuer, kid string) (*rsa.PublicKey,
 	defer v.mu.Unlock()
 	c := v.caches[issuer]
 	if c == nil {
-		c = &keyCache{}
+		if bitbucketIssuer.MatchString(issuer) && !v.roomForWorkspace() {
+			return nil, oidc.ErrUnavailable
+		}
+		c = &keyCache{added: v.now()}
 		v.caches[issuer] = c
 	}
 	for {
@@ -544,6 +741,60 @@ func (v *Verifier) key(ctx context.Context, issuer, kid string) (*rsa.PublicKey,
 	}
 }
 
+// roomForWorkspace admits a workspace seen for the first time, evicting what
+// it must. Workspaces that have signed a token are never evicted for one that
+// has not while their keys are current. The caller holds mu.
+func (v *Verifier) roomForWorkspace() bool {
+	now := v.now()
+	if now.Sub(v.coldSince) >= time.Minute {
+		v.coldSince, v.cold = now, 0
+	}
+	if v.cold >= coldPerMinute {
+		return false
+	}
+	held, unproven, oldest := 0, 0, ""
+	for issuer, c := range v.caches {
+		if !bitbucketIssuer.MatchString(issuer) {
+			continue
+		}
+		held++
+		if !c.proven {
+			unproven++
+			if c.pending == nil && (oldest == "" || c.added.Before(v.caches[oldest].added)) {
+				oldest = issuer
+			}
+		}
+	}
+	if unproven >= maxUnprovenKeys {
+		if oldest == "" {
+			return false
+		}
+		delete(v.caches, oldest)
+		held--
+	}
+	if held >= maxBitbucketKeys {
+		for issuer, c := range v.caches {
+			if c.pending == nil && !now.Before(c.expires) && bitbucketIssuer.MatchString(issuer) {
+				delete(v.caches, issuer)
+				held--
+			}
+		}
+	}
+	if held >= maxBitbucketKeys {
+		return false
+	}
+	v.cold++
+	return true
+}
+
+func (v *Verifier) prove(issuer string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if c := v.caches[issuer]; c != nil {
+		c.proven = true
+	}
+}
+
 func (v *Verifier) refresh(issuer string, c *keyCache) {
 	// Bound discovery and key retrieval together, not each independently.
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
@@ -554,7 +805,11 @@ func (v *Verifier) refresh(issuer string, c *keyCache) {
 	c.invalid = errors.Is(err, oidc.ErrInvalid)
 	c.failed = err != nil
 	if err == nil {
-		c.keys, c.expires = keys, v.now().Add(time.Hour)
+		hold := time.Hour
+		if issuer == stoopIssuer {
+			hold = stoopKeyCache
+		}
+		c.keys, c.expires = keys, v.now().Add(hold)
 	}
 	close(c.pending)
 	c.pending = nil
@@ -664,6 +919,20 @@ func ParseProviders(raw, audience string) (Config, error) {
 				return c, errors.New("invalid providers")
 			}
 			c.Buildkite = true
+		case "bitbucket":
+			if len(f) != 0 {
+				return c, errors.New("invalid providers")
+			}
+			c.Bitbucket = true
+		case "stoop":
+			if raw, ok := f["denied_keys"]; ok {
+				if len(f) != 1 || json.Unmarshal(raw, &c.StoopDeniedKeys) != nil {
+					return c, errors.New("invalid providers")
+				}
+			} else if len(f) != 0 {
+				return c, errors.New("invalid providers")
+			}
+			c.Stoop = true
 		default:
 			return c, fmt.Errorf("invalid provider %q", k)
 		}

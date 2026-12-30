@@ -33,6 +33,8 @@ mod ledger;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod log;
 #[cfg(unix)]
+mod login;
+#[cfg(unix)]
 mod mcp;
 mod metrics;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -129,6 +131,8 @@ USAGE
     --key-only --write --repository OWNER/REPO  initialize its managed key without editing workflows
   stoop ci verify --needs FILE                 verify the plan and required job coverage
   stoop ci key                                 print a new STOOP_SECRET_KEY (private projects)
+  stoop ci token [--name NAME]|list|revoke ID  manage STOOP_TOKEN values for CI without OIDC
+  stoop login|logout [--host HOST]             share passes from this machine
   stoop pass record JOB/LEG... [--publish]      record a CI leg here and publish a signed pass
   stoop check keygen                            create a local signing key and print its public key
   stoop check run NAME [--publish]              run a pinned container on the committed tree
@@ -569,7 +573,7 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         Some(
             c @ ("run" | "explain" | "sh" | "ls" | "forget" | "pull" | "prune" | "plan" | "mcp"
             | "summary" | "store" | "stats" | "report" | "badge" | "gha" | "ci" | "doctor"
-            | "relay" | "outputs" | "check" | "pass"),
+            | "relay" | "outputs" | "check" | "pass" | "login" | "logout"),
         ) => {
             let c = c.to_string();
             args.remove(0);
@@ -625,6 +629,19 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
     }
     if cmd == "ci" {
         return ci::cmd(&args);
+    }
+    if cmd == "login" || cmd == "logout" {
+        #[cfg(unix)]
+        return if cmd == "login" {
+            login::login_cmd(&args)
+        } else {
+            login::logout_cmd(&args)
+        };
+        #[cfg(not(unix))]
+        {
+            eprintln!("stoop: {cmd} requires Unix");
+            return 2;
+        }
     }
     if cmd == "pass" {
         #[cfg(unix)]

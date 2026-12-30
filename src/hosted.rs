@@ -35,6 +35,7 @@ pub(crate) enum Provider {
     GitLab,
     CircleCi,
     Buildkite,
+    Bitbucket,
 }
 
 /// The CI provider whose job identity the hosted service accepts.
@@ -44,6 +45,7 @@ pub(crate) fn provider() -> Option<Provider> {
         ("GITLAB_CI", Provider::GitLab),
         ("CIRCLECI", Provider::CircleCi),
         ("BUILDKITE", Provider::Buildkite),
+        ("BITBUCKET_BUILD_NUMBER", Provider::Bitbucket),
     ]
     .into_iter()
     .find(|(marker, _)| env_flag(marker))
@@ -59,6 +61,9 @@ pub(crate) fn job_temp() -> Option<PathBuf> {
         .find(|value| !value.is_empty());
     if let Some(given) = given {
         return Some(given.into());
+    }
+    if let Some(directory) = SIGNED_IN.get() {
+        return Some(directory.clone());
     }
     let (provider, host, job) = match provider()? {
         // GitHub always sets `RUNNER_TEMP`.
@@ -78,9 +83,41 @@ pub(crate) fn job_temp() -> Option<PathBuf> {
             "buildkite.com".into(),
             env_str("BUILDKITE_JOB_ID")?,
         ),
+        Provider::Bitbucket => (
+            "bitbucket",
+            "bitbucket.org".into(),
+            env_str("BITBUCKET_STEP_UUID")?,
+        ),
     };
+    private_directory(&[provider, &host, &job])
+}
+
+/// The job directory of a run that no CI system names: its repository, token
+/// and key, so runs share one relay only while all three match.
+static SIGNED_IN: OnceLock<PathBuf> = OnceLock::new();
+
+/// The job directory of a signed-in run, which its relay must be told.
+pub(crate) fn signed_in() -> Option<&'static Path> {
+    SIGNED_IN.get().map(PathBuf::as_path)
+}
+
+fn signed_in_directory(credential: &crate::login::Credential) {
+    let key = crate::run::secret_key_value().unwrap_or_default();
+    let fields = [
+        "stoop-token",
+        credential.repository.as_deref().unwrap_or_default(),
+        &credential.token,
+        &key.to_string_lossy(),
+    ];
+    if let Some(directory) = private_directory(&fields) {
+        let _ = SIGNED_IN.set(directory);
+    }
+}
+
+/// A directory under `TMPDIR` for this user and these fields.
+fn private_directory(fields: &[&str]) -> Option<PathBuf> {
     let mut hash = blake3::Hasher::new();
-    for field in [provider, &host, &job] {
+    for field in fields {
         hash.update(&(field.len() as u64).to_le_bytes());
         hash.update(field.as_bytes());
     }
@@ -150,6 +187,10 @@ pub(crate) fn untrusted(provider: Provider, automatic: bool) -> Option<&'static 
                         .is_none_or(|base| repository_path(&head) != repository_path(&base))
                 })
         }
+        // A pull request from a fork runs no pipeline in the repository it targets, and a
+        // fork's own pipelines carry the fork's repository ID:
+        // https://support.atlassian.com/bitbucket-cloud/docs/pipeline-start-conditions/
+        Provider::Bitbucket => false,
     };
     fork.then_some(FORK)
 }
@@ -191,7 +232,8 @@ pub(crate) struct CliMint {
 }
 
 /// Job credentials a relay must not hold in its environment.
-pub(crate) const JOB_CREDENTIALS: [&str; 6] = [
+pub(crate) const JOB_CREDENTIALS: [&str; 7] = [
+    "BITBUCKET_STEP_OIDC_TOKEN",
     "BUILDKITE_AGENT_ACCESS_TOKEN",
     "CIRCLE_OIDC_TOKEN",
     "CIRCLE_OIDC_TOKEN_V2",
@@ -208,7 +250,7 @@ pub(crate) fn cli_mint(provider: Provider, audience: &str) -> Option<Result<CliM
             &["run", "oidc", "get", "--v2", "--root-issuer", "--aud"],
         ),
         Provider::Buildkite => ("buildkite-agent", &["oidc", "request-token", "--audience"]),
-        Provider::GitHub | Provider::GitLab => return None,
+        Provider::GitHub | Provider::GitLab | Provider::Bitbucket => return None,
     };
     let Some(program) = find_program(name) else {
         return Some(Err(format!(
@@ -267,6 +309,14 @@ pub(crate) fn is_keyless(directory: &Path) -> bool {
 /// Whether a job token names the hosted pass or report service as its audience, which makes it
 /// theirs alone.
 pub(crate) fn for_stoop(token: &str) -> bool {
+    names_audience(token, |audience| {
+        let audience = audience.trim_end_matches('/');
+        audience == PASS_AUDIENCE || audience == REPORT_AUDIENCE
+    })
+}
+
+/// Whether a job token's audience, or one of them, satisfies `wanted`.
+fn names_audience(token: &str, wanted: impl Fn(&str) -> bool) -> bool {
     let Some(claims) = token
         .split('.')
         .nth(1)
@@ -275,15 +325,22 @@ pub(crate) fn for_stoop(token: &str) -> bool {
     else {
         return false;
     };
-    let hosted = |value: &serde_json::Value| {
-        value.as_str().is_some_and(|audience| {
-            let audience = audience.trim_end_matches('/');
-            audience == PASS_AUDIENCE || audience == REPORT_AUDIENCE
-        })
-    };
+    let named = |value: &serde_json::Value| value.as_str().is_some_and(&wanted);
     claims
         .get("aud")
-        .is_some_and(|aud| hosted(aud) || aud.as_array().is_some_and(|all| all.iter().any(hosted)))
+        .is_some_and(|aud| named(aud) || aud.as_array().is_some_and(|all| all.iter().any(named)))
+}
+
+/// The token Bitbucket gave this step, if the step addressed it to `audience`. One
+/// addressed elsewhere is never sent.
+fn bitbucket_token(audience: &str) -> Result<String, String> {
+    let token = env_str("BITBUCKET_STEP_OIDC_TOKEN")
+        .filter(|token| valid_token(token))
+        .ok_or("BITBUCKET_STEP_OIDC_TOKEN is not set; the step needs `oidc`")?;
+    if !names_audience(&token, |named| named == audience) {
+        return Err(format!("add {audience} to the step's `oidc` audiences"));
+    }
+    Ok(token)
 }
 
 /// Whether a value has the shape of a compact JWT that fits in a header.
@@ -354,7 +411,8 @@ impl CliMint {
 }
 
 /// This job's identity token for `audience`. GitHub, CircleCI and Buildkite mint it; GitLab
-/// declares its tokens in the pipeline file, so each audience has its own variable.
+/// declares its tokens in the pipeline file, so each audience has its own variable. A
+/// Bitbucket step has one token, addressed to every audience the step declares.
 pub(crate) fn job_token(audience: &str) -> Result<String, String> {
     let provider = provider().ok_or("this is not a supported CI job")?;
     let deadline = Instant::now() + TOKEN_TIMEOUT;
@@ -379,6 +437,7 @@ pub(crate) fn job_token(audience: &str) -> Result<String, String> {
         Provider::CircleCi | Provider::Buildkite => cli_mint(provider, audience)
             .ok_or("this provider has no token command")??
             .mint(deadline),
+        Provider::Bitbucket => bitbucket_token(audience),
     }
 }
 
@@ -500,8 +559,24 @@ fn attach(may_start: bool, quiet: bool) -> Option<Attached> {
     }
     let url = env_str("STOOP_PASS_URL");
     let provider = provider();
-    if url.is_none() && provider.is_none() {
+    // A customer's own service takes no Stoop sign-in.
+    let signed = match url {
+        Some(_) => None,
+        None => crate::login::credential(),
+    };
+    if url.is_none() && provider.is_none() && signed.is_none() {
         return None;
+    }
+    let credential = match signed.map(Result::as_ref) {
+        Some(Ok(credential)) => Some(credential),
+        Some(Err(reason)) => {
+            say_once(None, reason, quiet);
+            return None;
+        }
+        None => None,
+    };
+    if let (None, Some(credential), None) = (provider, credential, job_temp()) {
+        signed_in_directory(credential);
     }
     // Leave no job state behind when there is no relay here and none can be started.
     let name = automatic_socket(url.as_deref());
@@ -531,7 +606,11 @@ fn attach(may_start: bool, quiet: bool) -> Option<Attached> {
         }
     };
     let directory = state.directory_path();
-    if let Some(reason) = provider.and_then(|provider| untrusted(provider, true)) {
+    let outside = credential.and_then(|_| crate::login::outside_code());
+    if let Some(reason) = provider
+        .and_then(|provider| untrusted(provider, true))
+        .or(outside)
+    {
         say_once(Some(&directory), reason, quiet);
         return None;
     }
@@ -557,12 +636,17 @@ fn attach(may_start: bool, quiet: bool) -> Option<Attached> {
 
 /// The socket of the relay stoop starts for one target. Each service has its own, apart from
 /// the `relay.sock` of an explicit `relay start`, so a step never publishes through a relay
-/// another step pointed somewhere else.
+/// another step pointed somewhere else. So does each Stoop token or login, since its relay
+/// shares as that project.
 pub(crate) fn automatic_socket(url: Option<&str>) -> String {
-    url.map_or_else(
-        || "hosted.sock".into(),
-        |url| format!("url-{}.sock", &blake3::hash(url.as_bytes()).to_hex()[..12]),
-    )
+    let short = |value: &str| blake3::hash(value.as_bytes()).to_hex()[..12].to_owned();
+    if let Some(url) = url {
+        return format!("url-{}.sock", short(url));
+    }
+    match crate::login::credential() {
+        Some(Ok(credential)) => format!("hosted-{}.sock", short(&credential.token)),
+        _ => "hosted.sock".into(),
+    }
 }
 
 /// Start the job's relay, once across the steps that ask for it together. A service that
@@ -576,10 +660,15 @@ fn start_relay(directory: &Path, url: Option<&str>) -> Result<(), String> {
     // A step with a key may be admitted where one without it was refused.
     let refused = directory.join(format!(
         "refused-{}-{}",
-        &blake3::hash(url.unwrap_or_default().as_bytes()).to_hex()[..16],
+        &blake3::hash(automatic_socket(url).as_bytes()).to_hex()[..16],
         u8::from(has_key())
     ));
-    if let Ok(reason) = std::fs::read_to_string(&refused) {
+    // A signed-in directory outlives any one job, so a refusal there expires.
+    let stale = SIGNED_IN.get().is_some()
+        && std::fs::metadata(&refused)
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= IDLE));
+    if let Some(reason) = std::fs::read_to_string(&refused).ok().filter(|_| !stale) {
         return Err(reason);
     }
     let target = url.map_or(crate::relay::Target::Hosted, crate::relay::Target::Customer);
@@ -636,7 +725,8 @@ fn say_once(directory: Option<&Path>, reason: &str, quiet: bool) {
     if quiet {
         return;
     }
-    if let Some(directory) = directory {
+    // Once a job; a signed-in directory serves many, so each run is told.
+    if let Some(directory) = directory.filter(|_| SIGNED_IN.get().is_none()) {
         let marker = directory.join(format!(
             "said-{}",
             &blake3::hash(reason.as_bytes()).to_hex()[..16]

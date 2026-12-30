@@ -100,10 +100,11 @@ func TestSignedProviderTokensThroughPassHandler(t *testing.T) {
 	const gitlab = "https://gitlab.com"
 	const circle = "https://oidc.circleci.com/org/" + org
 	const buildkite = "https://agent.buildkite.com"
+	const bitbucket = "https://api.bitbucket.org/2.0/workspaces/acme/pipelines-config/identity/oidc"
 
 	// Keys are generated for this test only; the transport never contacts the network.
 	keys := map[string]*rsa.PrivateKey{}
-	for _, issuer := range []string{github, gitlab, circle, buildkite} {
+	for _, issuer := range []string{github, gitlab, circle, buildkite, bitbucket} {
 		key, err := rsa.GenerateKey(rand.Reader, 2048)
 		if err != nil {
 			t.Fatal(err)
@@ -120,11 +121,12 @@ func TestSignedProviderTokensThroughPassHandler(t *testing.T) {
 	addIssuer(gitlab, gitlab+"/oauth/discovery/keys")
 	addIssuer(circle, circle+"/.well-known/jwks-pub.json")
 	addIssuer(buildkite, buildkite+"/.well-known/jwks")
+	addIssuer(bitbucket, bitbucket+"/keys.json")
 	original := http.DefaultTransport
 	http.DefaultTransport = transport
 	t.Cleanup(func() { http.DefaultTransport = original })
 
-	cfg := ciauth.Config{Audience: audience, GitLab: []string{gitlab}, CircleCI: &ciauth.CircleCIConfig{OrgID: org}, Buildkite: true}
+	cfg := ciauth.Config{Audience: audience, GitLab: []string{gitlab}, CircleCI: &ciauth.CircleCIConfig{OrgID: org}, Buildkite: true, Bitbucket: true}
 	verifier, err := ciauth.New(cfg, oidc.New(audience))
 	if err != nil {
 		t.Fatal(err)
@@ -134,6 +136,7 @@ func TestSignedProviderTokensThroughPassHandler(t *testing.T) {
 		"gitlab:gitlab.com:42": "gitlab-proof",
 		"circleci:" + org + ":" + project + ":github.com~owner~repo": "circleci-proof",
 		"buildkite:" + org + ":" + project:                           "buildkite-proof",
+		"bitbucket:" + org + ":" + project:                           "bitbucket-proof",
 	}
 	index := &pathIndex{contents: contents}
 	allowlist := map[string]*int64{}
@@ -164,6 +167,15 @@ func TestSignedProviderTokensThroughPassHandler(t *testing.T) {
 	bk["organization_id"] = org
 	bk["pipeline_id"] = project
 	bk["build_number"] = 123
+	// A step's custom audience rides beside Bitbucket's own, in one token.
+	bb := claims(bitbucket)
+	// The same token may also name the report service.
+	bb["aud"] = []string{"ari:cloud:bitbucket::workspace/" + org, audience, "https://reports.stoop.build/v1/jobs"}
+	bb["workspaceUuid"] = "{" + org + "}"
+	bb["repositoryUuid"] = "{" + project + "}"
+	bb["pipelineUuid"] = "{" + workflow + "}"
+	bb["pipelineRunUuid"] = "{" + workflow + "}"
+	bb["stepUuid"] = "{" + workflow + "}"
 	request := func(bearer string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(http.MethodPost, "/v1/pathsets", strings.NewReader(`{"key":"sample"}`))
 		r.Header.Set("Authorization", "Bearer "+bearer)
@@ -175,7 +187,11 @@ func TestSignedProviderTokensThroughPassHandler(t *testing.T) {
 		name, issuer, tenant string
 		claims               map[string]any
 	}{
-		{"github", github, "42", gh}, {"gitlab", gitlab, "gitlab:gitlab.com:42", gl}, {"circleci", circle, "circleci:" + org + ":" + project + ":github.com~owner~repo", cc}, {"buildkite", buildkite, "buildkite:" + org + ":" + project, bk},
+		{"github", github, "42", gh},
+		{"gitlab", gitlab, "gitlab:gitlab.com:42", gl},
+		{"circleci", circle, "circleci:" + org + ":" + project + ":github.com~owner~repo", cc},
+		{"buildkite", buildkite, "buildkite:" + org + ":" + project, bk},
+		{"bitbucket", bitbucket, "bitbucket:" + org + ":" + project, bb},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := request(token(t, keys[tc.issuer], tc.claims, "RS256"))
@@ -213,6 +229,16 @@ func TestSignedProviderTokensThroughPassHandler(t *testing.T) {
 	}
 	h.Verifier = verifier
 
+	// What the service learns of a Bitbucket repository comes from its IDs.
+	for claim, visibility := range map[any]string{nil: "", true: "private", "false": "public"} {
+		bb["isPrivateRepository"] = claim
+		id, err := verifier.Verify(context.Background(), token(t, keys[bitbucket], bb, "RS256"))
+		if err != nil || id.Source != "bitbucket.org/{"+org+"}/{"+project+"}" || id.Visibility != visibility || id.OwnerID != org || id.JobID != workflow || !id.Trusted {
+			t.Fatalf("claim %v: identity=%+v error=%v", claim, id, err)
+		}
+	}
+	delete(bb, "isPrivateRepository")
+
 	copyClaims := func(m map[string]any) map[string]any {
 		out := map[string]any{}
 		for k, v := range m {
@@ -240,6 +266,23 @@ func TestSignedProviderTokensThroughPassHandler(t *testing.T) {
 	delete(missingProject, "pipeline_id")
 	wrongBuildNumber := copyClaims(bk)
 	wrongBuildNumber["build_number"] = "123"
+	// A token also addressed to someone else could be replayed by them.
+	shared := copyClaims(bb)
+	shared["aud"] = []string{audience, "https://vault.example"}
+	unnamed := copyClaims(bb)
+	unnamed["aud"] = []string{"ari:cloud:bitbucket::workspace/" + org}
+	otherHost := copyClaims(bb)
+	otherHost["iss"] = "https://api.bitbucket.example/2.0/workspaces/acme/pipelines-config/identity/oidc"
+	otherPath := copyClaims(bb)
+	otherPath["iss"] = "https://api.bitbucket.org/2.0/workspaces/../pipelines-config/identity/oidc"
+	listedElsewhere := copyClaims(gl)
+	listedElsewhere["aud"] = []string{audience}
+	unbraced := copyClaims(bb)
+	unbraced["repositoryUuid"] = project
+	noStep := copyClaims(bb)
+	delete(noStep, "stepUuid")
+	oddVisibility := copyClaims(bb)
+	oddVisibility["isPrivateRepository"] = "maybe"
 	for _, tc := range []struct {
 		name, issuer, alg string
 		claims            map[string]any
@@ -253,6 +296,14 @@ func TestSignedProviderTokensThroughPassHandler(t *testing.T) {
 		{"wrong claim type", buildkite, "RS256", wrongBuildNumber, keys[buildkite]},
 		{"wrong algorithm", gitlab, "HS256", gl, keys[gitlab]},
 		{"wrong signature", gitlab, "RS256", gl, keys[github]},
+		{"another audience", bitbucket, "RS256", shared, keys[bitbucket]},
+		{"not addressed here", bitbucket, "RS256", unnamed, keys[bitbucket]},
+		{"another Bitbucket host", bitbucket, "RS256", otherHost, keys[bitbucket]},
+		{"another Bitbucket path", bitbucket, "RS256", otherPath, keys[bitbucket]},
+		{"audience list elsewhere", gitlab, "RS256", listedElsewhere, keys[gitlab]},
+		{"unbraced repository", bitbucket, "RS256", unbraced, keys[bitbucket]},
+		{"missing step", bitbucket, "RS256", noStep, keys[bitbucket]},
+		{"unreadable visibility", bitbucket, "RS256", oddVisibility, keys[bitbucket]},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := len(index.accessed)
