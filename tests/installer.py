@@ -82,6 +82,14 @@ with tempfile.TemporaryDirectory(prefix='stoop-installer-test-') as temp:
                 check('provenance verification skipped' in result.stdout and 'Add ' in result.stdout, result.stdout)
                 check((dest / 'stoop').read_bytes() == binary, 'install bytes')
                 check(run(shell, SCRIPT, env).returncode == 0, 'repeat install')
+                # A later CircleCI step is a new shell that loads BASH_ENV, so it must find the binary.
+                quoted_dest = root / shell / "it's a $(dir)"
+                bash_env = root / shell / 'bash-env'
+                circle = dict(env, CIRCLECI='true', BASH_ENV=str(bash_env), STOOP_INSTALL_DIR=str(quoted_dest))
+                result = run(shell, SCRIPT, circle)
+                check(result.returncode == 0 and 'for later steps' in result.stdout, result.stdout + result.stderr)
+                later = run(shell, '. "$BASH_ENV"; command -v stoop', circle)
+                check(later.stdout.strip() == str(quoted_dest / 'stoop'), 'CircleCI PATH: ' + later.stdout + later.stderr)
                 check(run(shell, SCRIPT, env, '--uninstall').returncode == 0 and not (dest / 'stoop').exists(), 'uninstall')
                 check(run(shell, SCRIPT, env, '--dry-run').returncode == 0 and not (dest / 'stoop').exists(), 'dry run')
                 check(run(shell, SCRIPT, env, '--help').returncode == 0, 'help')
