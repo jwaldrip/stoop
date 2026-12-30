@@ -134,7 +134,7 @@ impl Admission<'_> {
             return Err("its times are not possible".into());
         }
         if !statement.passed {
-            return Err("it records a failure".into());
+            return Err("it invalidates an earlier pass".into());
         }
         if statement.environment != environment.digest {
             return Err("the job environment differs".into());

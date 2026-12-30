@@ -795,6 +795,8 @@ impl Recording<'_> {
         };
         let verdict = if passed {
             self.verdict(earlier, &statement, &bytes, dir)
+        } else if self.portable() {
+            Err("the command or sandbox failed; earlier passes are invalidated".into())
         } else {
             Err("the command failed".into())
         };
@@ -806,8 +808,8 @@ impl Recording<'_> {
             Ok(_) => eprintln!("stoop: {name}: CI would skip this command"),
             Err(reason) => eprintln!("stoop: {name}: CI would run it: {}", run::safe(reason)),
         }
-        // A failure is published too: it cancels this signer's earlier passes.
-        // A failure only cancels this key's earlier passes, so without one it says
+        // A failed or ambiguous launch invalidates this signer's earlier passes.
+        // An invalidation only cancels this key's earlier passes, so without one it says
         // nothing anyone needs. A listing that fails must not lose a cancellation.
         let cancels = || {
             self.session
