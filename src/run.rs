@@ -169,6 +169,7 @@ pub const ID_TOKEN_VARS: [&str; 2] = [
 static ID_TOKEN_ENV: OnceLock<[Option<OsString>; 2]> = OnceLock::new();
 static PASS_TOKEN_ENV: OnceLock<Option<OsString>> = OnceLock::new();
 static SECRET_KEY_ENV: OnceLock<Option<OsString>> = OnceLock::new();
+static REPORT_TOKEN_ENV: OnceLock<Option<OsString>> = OnceLock::new();
 
 /// Called before any thread or child exists. The journal retains the values,
 /// but every subprocess inherits an environment without them.
@@ -177,7 +178,9 @@ pub fn capture_id_token_env() {
     let _ = ID_TOKEN_ENV.set(values);
     let _ = PASS_TOKEN_ENV.set(std::env::var_os("STOOP_PASS_TOKEN"));
     let _ = SECRET_KEY_ENV.set(std::env::var_os("STOOP_SECRET_KEY"));
+    let _ = REPORT_TOKEN_ENV.set(std::env::var_os("STOOP_REPORT_TOKEN"));
     std::env::remove_var("STOOP_PASS_TOKEN");
+    std::env::remove_var("STOOP_REPORT_TOKEN");
     while std::env::var_os("STOOP_SECRET_KEY").is_some() {
         std::env::remove_var("STOOP_SECRET_KEY");
     }
@@ -203,6 +206,14 @@ pub(crate) fn secret_key_value() -> Option<OsString> {
     match SECRET_KEY_ENV.get() {
         Some(value) => value.clone(),
         None => std::env::var_os("STOOP_SECRET_KEY"),
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn report_token_value() -> Option<OsString> {
+    match REPORT_TOKEN_ENV.get() {
+        Some(value) => value.clone(),
+        None => std::env::var_os("STOOP_REPORT_TOKEN"),
     }
 }
 
@@ -3153,29 +3164,43 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
             let preflight = client
                 .preflight(&preflight_key, probe_deadline())
                 .map_err(|error| (error.code, error.message));
-            if let Err((code, _)) = &preflight {
-                RUNTIME.with(|runtime| {
-                    let mut runtime = runtime.borrow_mut();
-                    runtime.pass_unauthenticated = true;
-                    runtime.report.record = false;
-                    runtime.report.reason = "pass store unavailable or unauthenticated".into();
-                    runtime.report.reason_code = "pass-store-unavailable";
+            let reason = preflight
+                .as_ref()
+                .err()
+                .map(|(code, _)| match code.as_str() {
+                    "rate_limited" => "rate limited",
+                    "unauthenticated" => "unauthenticated",
+                    _ => "unavailable",
                 });
-                if !o.quiet {
-                    let reason = match code.as_str() {
-                        "rate_limited" => "rate limited",
-                        "unauthenticated" => "unauthenticated",
-                        _ => "unavailable",
-                    };
-                    eprintln!("stoop: pass store unavailable or unauthenticated (preflight: {reason}); running without a proof");
+            match reason {
+                // Sharing stoop set up on its own never stops the local record.
+                Some(reason) if crate::hosted::optional() => {
+                    crate::hosted::drop_sharing(&format!("the pass service is {reason}"));
+                }
+                reason => {
+                    if let Some(reason) = reason {
+                        RUNTIME.with(|runtime| {
+                            let mut runtime = runtime.borrow_mut();
+                            runtime.pass_unauthenticated = true;
+                            runtime.report.record = false;
+                            runtime.report.reason =
+                                "pass store unavailable or unauthenticated".into();
+                            runtime.report.reason_code = "pass-store-unavailable";
+                        });
+                        if !o.quiet {
+                            eprintln!("stoop: pass store unavailable or unauthenticated (preflight: {reason}); running without a proof");
+                        }
+                    }
+                    RUNTIME.with(|runtime| {
+                        let mut runtime = runtime.borrow_mut();
+                        runtime.pass_preflight_started = Some(preflight_started);
+                        runtime.pass_preflight = Some((preflight_key, preflight));
+                    });
                 }
             }
-            RUNTIME.with(|runtime| {
-                let mut runtime = runtime.borrow_mut();
-                runtime.pass_preflight_started = Some(preflight_started);
-                runtime.pass_preflight = Some((preflight_key, preflight));
-            });
-        } else if std::env::var("STOOP_PASS_MODE").as_deref() == Ok("on") {
+        } else if std::env::var("STOOP_PASS_MODE").as_deref() == Ok("on")
+            && !env_switch("STOOP_PASS_FINALIZER", false)
+        {
             RUNTIME.with(|runtime| {
                 let mut runtime = runtime.borrow_mut();
                 runtime.pass_unauthenticated = true;
@@ -5631,7 +5656,11 @@ fn publish_shared(
     let too_large = || {
         SharedPublishError::LocalOnly("shared object exceeds 64 MiB and is not shared yet".into())
     };
-    let limit = if env_str("STOOP_PASS_SEALED").as_deref() == Some("1") {
+    #[cfg(unix)]
+    let sealed = crate::hosted::sealed();
+    #[cfg(not(unix))]
+    let sealed = false;
+    let limit = if sealed || env_str("STOOP_PASS_SEALED").as_deref() == Some("1") {
         crate::pass::MAX_BLOB_SIZE - crate::seal::OVERHEAD
     } else {
         crate::pass::MAX_BLOB_SIZE
@@ -6918,8 +6947,15 @@ fn lookup_worker(
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        unauthenticated = error.code == "unauthenticated";
-                        unavailable = !unauthenticated;
+                        if crate::hosted::optional() {
+                            // Carry on with what this machine recorded.
+                            crate::hosted::drop_sharing(&format!(
+                                "the pass service failed: {error}"
+                            ));
+                        } else {
+                            unauthenticated = error.code == "unauthenticated";
+                            unavailable = !unauthenticated;
+                        }
                         if unavailable && !o.quiet {
                             eprintln!(
                                 "stoop: pass store unavailable: {}",
@@ -7847,6 +7883,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             });
             let digest = proof.digest();
             #[cfg(unix)]
+            // A relay that exited while the command ran is started again here.
             let shared_proof = if hook.is_none() && !explain {
                 crate::pass::Client::configured().map(|client| (client, proof.clone()))
             } else {

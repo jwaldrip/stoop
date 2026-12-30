@@ -886,17 +886,32 @@ impl CandidateRead {
     }
 }
 
+/// The socket of the relay stoop attached to by itself, set by the commands that share passes.
+/// A function, so this protocol module depends on nothing else in the program.
+#[cfg(unix)]
+pub(crate) static ATTACHED_RELAY: std::sync::OnceLock<fn() -> Option<std::path::PathBuf>> =
+    std::sync::OnceLock::new();
+
+/// Set when this process gave up on optional sharing: no relay is configured after that.
+#[cfg(unix)]
+pub(crate) static SHARING_DROPPED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(unix)]
 impl Client {
+    /// The relay `STOOP_PASS_MODE=on` names, or the one stoop attached to by itself.
     pub(crate) fn configured() -> Option<Self> {
-        if std::env::var("STOOP_PASS_MODE").as_deref() != Ok("on") {
+        if SHARING_DROPPED.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
-        std::env::var_os("STOOP_PASS")
-            .filter(|path| !path.is_empty())
-            .map(|socket| Self {
-                socket: socket.into(),
-            })
+        let socket = if std::env::var("STOOP_PASS_MODE").as_deref() == Ok("on") {
+            std::env::var_os("STOOP_PASS")
+                .filter(|path| !path.is_empty())
+                .map(std::path::PathBuf::from)
+        } else {
+            ATTACHED_RELAY.get().and_then(|attached| attached())
+        };
+        socket.map(|socket| Self { socket })
     }
 
     #[cfg(test)]
@@ -1651,6 +1666,40 @@ fn require_same_uid(peer: PeerCredentials) -> io::Result<()> {
     }
 }
 
+/// Where the socket named by `path` really is. A Unix socket path holds about 100 bytes, which a
+/// job directory under macOS's `TMPDIR` can pass, so a longer one is served from a short
+/// directory in `/tmp` named for the long path's directory. The relay and its clients agree on
+/// it from the path alone.
+#[cfg(unix)]
+pub(crate) fn socket_location(path: &std::path::Path) -> std::borrow::Cow<'_, std::path::Path> {
+    use std::borrow::Cow;
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: zero is a valid initial representation of sockaddr_un.
+    let address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path.as_os_str().len() < address.sun_path.len() {
+        return Cow::Borrowed(path);
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Cow::Borrowed(path);
+    };
+    // Two spellings of one directory, as with macOS's `/var`, have one socket.
+    let parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let hash = blake3::hash(parent.as_os_str().as_bytes()).to_hex();
+    Cow::Owned(std::path::PathBuf::from(format!("/tmp/stoop-{uid}-s{}", &hash[..16])).join(name))
+}
+
+/// Whether `directory` is this user's own, closed to everyone else.
+#[cfg(unix)]
+pub(crate) fn private_to_this_user(directory: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(directory).is_ok_and(|meta| {
+        // SAFETY: geteuid has no preconditions.
+        meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0
+    })
+}
+
 #[cfg(unix)]
 pub(crate) fn connect_until(
     path: &std::path::Path,
@@ -1659,7 +1708,15 @@ pub(crate) fn connect_until(
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::UnixStream;
-    let bytes = path.as_os_str().as_bytes();
+    let location = socket_location(path);
+    // `/tmp` is everyone's: a short directory someone else made is not the relay's.
+    if location.as_ref() != path && !location.parent().is_some_and(private_to_this_user) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no relay serves this socket path",
+        ));
+    }
+    let bytes = location.as_os_str().as_bytes();
     // SAFETY: zero is a valid initial representation of sockaddr_un.
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     if bytes.is_empty() || bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {

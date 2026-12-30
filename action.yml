@@ -6,8 +6,9 @@ inputs:
     required: false
     default: ''
   scope:
-    description: Store family shared by jobs that should reuse the same proofs
-    required: true
+    description: Store family shared by jobs that should reuse the same proofs. Defaults to the job ID
+    required: false
+    default: ''
   matrix:
     description: JSON identity for this matrix leg, such as toJSON(matrix.leg.id) or toJSON(matrix)
     required: false
@@ -37,7 +38,7 @@ inputs:
     required: false
     default: ''
   shared-passes:
-    description: Set to managed to use encrypted managed passes in trusted jobs
+    description: Empty shares through the hosted service when it admits the job and the cache otherwise. managed keeps passes out of the cache. A public project needs no key; a private one sets STOOP_SECRET_KEY
     required: false
     default: ''
   github-token:

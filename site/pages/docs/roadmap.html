@@ -16,7 +16,12 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.28.1</h2>
+<h2 id="shipped">Released in 0.29.0</h2>
+<p><strong>Hosted passes by default (public beta).</strong> <code>stoop run</code> shares passes through Stoop's hosted service on GitHub Actions, GitLab CI, CircleCI and Buildkite, with no pass URL, relay commands or <code>STOOP_PASS*</code> variables. A public project needs no secret, and a private one adds <code>STOOP_SECRET_KEY</code>. A missing key never fails a command: it runs, records locally and says why once. For now the hosted service admits approved projects only.</p>
+<p><strong>Private reports off GitHub.</strong> GitLab CI, CircleCI and Buildkite jobs that use hosted passes send their job totals to a private report. <code>STOOP_HISTORY=off</code> stops that.</p>
+<p><strong>Parallel shards keep their own passes.</strong> On GitLab CI, CircleCI and Buildkite, parallel shards running the same command shared one key before. Each now has its own.</p>
+
+<h2 id="release-0-28-1">Released in 0.28.1</h2>
 <p><strong><code>--sparse-env</code> works.</strong> The planner now accepts <code>--sparse-env</code> in its own workflow step. In 0.28.0 a workflow passing the flag had every leg run.</p>
 
 <h2 id="release-0-28-0">Released in 0.28.0</h2>

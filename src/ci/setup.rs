@@ -324,7 +324,22 @@ fn secret_missing(repo: &str) -> Result<bool, String> {
     Err("unable to establish whether STOOP_SECRET_KEY exists".into())
 }
 
+/// Whether GitHub says the repository is public. An answer it cannot give is not one.
+fn public_repository(repo: &str) -> bool {
+    Command::new("gh")
+        .args(["api", &format!("repos/{repo}"), "--jq", ".private"])
+        .output()
+        .is_ok_and(|result| {
+            result.status.success() && String::from_utf8_lossy(&result.stdout).trim() == "false"
+        })
+}
+
 fn ensure_managed_secret(repo: &str) -> Result<(), String> {
+    // A public project shares with no secret of its own.
+    if public_repository(repo) {
+        eprintln!("stoop ci setup: {repo} is public, so it needs no STOOP_SECRET_KEY");
+        return Ok(());
+    }
     if !secret_missing(repo)? {
         return Ok(());
     }
@@ -398,8 +413,12 @@ fn run(args: &[OsString]) -> Result<i32, String> {
                 {
                     continue;
                 }
-                let scope = step["with"]["scope"].as_str().unwrap_or("").trim();
-                if !scope.contains("${{") {
+                // Without the input the Action uses the job ID.
+                let Some(scope) = step["with"].get("scope") else {
+                    continue;
+                };
+                let scope = scope.as_str().unwrap_or("").trim();
+                if !scope.is_empty() && !scope.contains("${{") {
                     crate::attest::validate_store_scope(scope).map_err(|e| {
                         format!("{rel}: {id}: managed sharing requires with.scope: {e}")
                     })?;

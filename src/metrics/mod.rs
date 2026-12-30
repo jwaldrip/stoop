@@ -1,6 +1,8 @@
 pub(crate) mod badge;
 pub(crate) mod exclusion;
 pub(crate) mod format;
+#[cfg(unix)]
+pub(crate) mod history;
 #[cfg(any(unix, test))]
 pub(crate) mod identity;
 #[cfg(unix)]

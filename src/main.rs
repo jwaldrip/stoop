@@ -20,6 +20,8 @@ mod gitprobe;
 mod gittree;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod guard_diag;
+#[cfg(unix)]
+mod hosted;
 mod http;
 mod ignore;
 mod input;
@@ -126,6 +128,7 @@ USAGE
     --shared-passes managed                     use encrypted storage on an admitted GitHub repo
     --key-only --write --repository OWNER/REPO  initialize its managed key without editing workflows
   stoop ci verify --needs FILE                 verify the plan and required job coverage
+  stoop ci key                                 print a new STOOP_SECRET_KEY (private projects)
   stoop pass record JOB/LEG... [--publish]      record a CI leg here and publish a signed pass
   stoop check keygen                            create a local signing key and print its public key
   stoop check run NAME [--publish]              run a pinned container on the committed tree
@@ -217,8 +220,12 @@ ENVIRONMENT
   STOOP_CAPTURE_ALLOW  paths whose outputs the secret guard does not check, one pattern per line
   STOOP_SECRET_ENV  extra variable names whose values must not be captured (comma- or space-separated)
   STOOP_OUTPUTS_STORE  default for --outputs-store
-  STOOP_PASS_MODE=on   check and publish through your pass relay
+  STOOP_PASS_MODE      unset: share through the hosted service in GitHub Actions, GitLab,
+                    CircleCI and Buildkite; on: use the relay at STOOP_PASS; off:
+                    share nothing
+  STOOP_SECRET_KEY     seals shared passes; a private project needs one
   STOOP_PASS           Unix socket of the job's pass relay
+  STOOP_PASS_URL       a pass service you run; stoop starts the relay itself
   STOOP_JOB_TEMP       private job directory when RUNNER_TEMP is not set
   STOOP_PASS_TOKEN     job OIDC token for relay startup outside GitHub Actions
   STOOP_OUTPUTS_RELAY  socket of an outputs relay that supplies output bundles missing from the
@@ -236,6 +243,10 @@ ENVIRONMENT
   STOOP_REPORT=on   send job totals after checks; end defers to `stoop report`
                     defaults to end on github.com Actions, otherwise off; off disables it
   STOOP_REPORT_URL  report endpoint, HTTPS or HTTP to loopback only
+  STOOP_HISTORY     GitLab, CircleCI and Buildkite job reports on reports.stoop.build. Unset:
+                    a job sharing through the hosted service reports its totals, private;
+                    off: send nothing; private or public: report whether or not it shares
+                    (GitLab needs STOOP_REPORT_TOKEN; DO_NOT_TRACK=1 also stops it)
   DO_NOT_TRACK=1    disable reporting; setting or clearing it re-records proofs
 
   The reported project ID is an unsalted hash of the repository host, owner,
@@ -926,7 +937,12 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
                 eprintln!("stoop: sh needs a script path");
                 return 2;
             };
-            shell_mode(&mut o, script, &rest[1..], started)
+            #[cfg(unix)]
+            hosted::begin(true, o.quiet);
+            let status = shell_mode(&mut o, script, &rest[1..], started);
+            #[cfg(unix)]
+            hosted::finish();
+            status
         }
         c => {
             o.argv = rest;
@@ -943,7 +959,12 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
             if c == "run" {
                 set_panic_intent(PanicIntent::Run);
             }
-            match o.status_fd.take() {
+            // `explain` reads a relay the job already has; only a run starts one.
+            #[cfg(unix)]
+            if c == "run" || c == "explain" {
+                hosted::begin(c == "run", o.quiet);
+            }
+            let status = match o.status_fd.take() {
                 Some(fd) if c == "run" => report_run(o, fd, started),
                 _ if c == "explain" => {
                     let store = metrics::stats::store_path(&o);
@@ -960,7 +981,12 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
                     outcome.status
                 }
                 _ => run_and_record(o, true, started),
+            };
+            #[cfg(unix)]
+            if c == "run" {
+                hosted::finish();
             }
+            status
         }
     }
 }
@@ -2503,13 +2529,12 @@ fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
     }
     // Enabled sharing checks admission before reading hook records, including a missing socket.
     #[cfg(unix)]
-    let precheck_hook = std::env::var("STOOP_PASS_MODE").as_deref() != Ok("on");
+    let precheck_hook = !always
+        && std::env::var("STOOP_PASS_MODE").as_deref() != Ok("on")
+        && pass::Client::configured().is_none();
     #[cfg(not(unix))]
-    let precheck_hook = true;
-    if let Some(error) = (precheck_hook && !always)
-        .then(|| run::hook_refusal(&o))
-        .flatten()
-    {
+    let precheck_hook = !always;
+    if let Some(error) = precheck_hook.then(|| run::hook_refusal(&o)).flatten() {
         eprintln!("stoop: {error}");
         emit_decision(
             fd,

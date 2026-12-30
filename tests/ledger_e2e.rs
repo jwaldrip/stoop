@@ -245,7 +245,9 @@ fn ledger_one_row_for_run_sh_and_default_no_rows_for_explain_or_non_actions() {
     success(&run(other
         .cmd()
         .args(["run", "--", shell(), "-c", "exit 0"])
+        // Outside CI there is no ledger; every CI keeps one.
         .env_remove("GITHUB_ACTIONS")
+        .env_remove("CI")
         .env("STOOP_OFF", "1")));
     assert!(!other.0.join("stoop/ledger-v1.jsonl").exists());
 }
