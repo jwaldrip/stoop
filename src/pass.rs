@@ -892,10 +892,18 @@ impl CandidateRead {
 pub(crate) static ATTACHED_RELAY: std::sync::OnceLock<fn() -> Option<std::path::PathBuf>> =
     std::sync::OnceLock::new();
 
+/// Set when this process gave up on optional sharing: no relay is configured after that.
+#[cfg(unix)]
+pub(crate) static SHARING_DROPPED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(unix)]
 impl Client {
     /// The relay `STOOP_PASS_MODE=on` names, or the one stoop attached to by itself.
     pub(crate) fn configured() -> Option<Self> {
+        if SHARING_DROPPED.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
         let socket = if std::env::var("STOOP_PASS_MODE").as_deref() == Ok("on") {
             std::env::var_os("STOOP_PASS")
                 .filter(|path| !path.is_empty())

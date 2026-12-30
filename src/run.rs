@@ -3170,7 +3170,7 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
                 });
             match reason {
                 // Sharing stoop set up on its own never stops the local record.
-                Some(reason) if crate::hosted::attached() => {
+                Some(reason) if crate::hosted::optional() => {
                     crate::hosted::drop_sharing(&format!("the pass service is {reason}"));
                 }
                 reason => {
@@ -3194,7 +3194,9 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
                     });
                 }
             }
-        } else if std::env::var("STOOP_PASS_MODE").as_deref() == Ok("on") {
+        } else if std::env::var("STOOP_PASS_MODE").as_deref() == Ok("on")
+            && !env_switch("STOOP_PASS_FINALIZER", false)
+        {
             RUNTIME.with(|runtime| {
                 let mut runtime = runtime.borrow_mut();
                 runtime.pass_unauthenticated = true;
@@ -6941,7 +6943,7 @@ fn lookup_worker(
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        if crate::hosted::attached() {
+                        if crate::hosted::optional() {
                             // Carry on with what this machine recorded.
                             crate::hosted::drop_sharing(&format!(
                                 "the pass service failed: {error}"

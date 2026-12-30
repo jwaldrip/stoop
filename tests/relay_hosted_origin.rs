@@ -122,7 +122,14 @@ fn a_forks_job_cannot_start_the_hosted_relay() {
             "git://github.com/outsider/app.git",
         ),
     ];
-    for job in [&github[..], &gitlab, &circleci, &buildkite] {
+    let buildkite_branch = [("BUILDKITE", "true"), ("BUILDKITE_BRANCH", "outsider:main")];
+    for job in [
+        &github[..],
+        &gitlab,
+        &circleci,
+        &buildkite,
+        &buildkite_branch,
+    ] {
         let stoop = |args: &[&str], key: &str| {
             support::stoop()
                 .args(args)

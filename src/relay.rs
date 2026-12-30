@@ -39,6 +39,10 @@ const MAX_DEPENDENCY_SLOTS: usize = pass::MAX_PUBLISH_HASHES_PER_PAGE * pass::MA
 const MAX_TRACKED_BLOBS: usize = MAX_DEPENDENCY_SLOTS;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+/// The socket of a relay a step starts with `relay start`.
+const EXPLICIT_SOCKET: &str = "relay.sock";
+const EXPLICIT_SOCKET_C: &std::ffi::CStr = c"relay.sock";
+
 #[derive(Serialize, Deserialize)]
 struct Startup {
     service_url: String,
@@ -51,6 +55,8 @@ struct Startup {
     session: Option<Session>,
     /// Exit after this long with no `stoop` holding the job's lease.
     idle_ms: Option<u64>,
+    /// The socket's name in the job state directory.
+    socket: String,
 }
 
 /// Where the job's token comes from.
@@ -178,7 +184,7 @@ fn publish_job_receipt(deadline: Instant) {
 
 fn socket_path() -> Result<PathBuf, String> {
     let root = crate::hosted::job_temp().ok_or("RUNNER_TEMP or STOOP_JOB_TEMP is not set")?;
-    Ok(root.join("stoop/relay.sock"))
+    Ok(root.join("stoop").join(EXPLICIT_SOCKET))
 }
 
 fn command_start(target: Target<'_>) -> Result<(), String> {
@@ -322,6 +328,7 @@ fn hosted_startup() -> Result<Startup, StartError> {
         secret_key,
         session: Some(Session { source }),
         idle_ms: None,
+        socket: EXPLICIT_SOCKET.into(),
     })
 }
 
@@ -341,14 +348,28 @@ fn url_startup(url: &str, sealed: bool) -> Result<Startup, StartError> {
             .ok()
             .map(AuthSpec::Cli)
     };
+    // A token made for the hosted service or its reports never goes anywhere else.
+    let mut fixed = fixed_auth();
+    let hosted_token = !sealed
+        && matches!(&fixed, Some(AuthSpec::Fixed(token)) if crate::hosted::for_stoop(token));
+    if hosted_token {
+        fixed = None;
+    }
+    let auth = github_auth().or(fixed).or_else(minted);
+    if hosted_token && auth.is_none() {
+        return Err(StartError::Setup(
+            "STOOP_PASS_TOKEN is for the hosted service; mint one for your pass service".into(),
+        ));
+    }
     Ok(Startup {
         service_url: origin.to_owned(),
         curl: resolve_curl()?,
         audience: origin.to_owned(),
-        auth: github_auth().or_else(fixed_auth).or_else(minted),
+        auth,
         secret_key,
         session: None,
         idle_ms: None,
+        socket: EXPLICIT_SOCKET.into(),
     })
 }
 
@@ -360,6 +381,13 @@ pub(crate) fn start(target: Target<'_>, idle: Option<Duration>) -> Result<(), St
         Target::Sealed(url) => url_startup(url, true)?,
     };
     startup.idle_ms = idle.map(|idle| u64::try_from(idle.as_millis()).unwrap_or(u64::MAX));
+    // Only a relay stoop starts by itself idles out.
+    if idle.is_some() {
+        startup.socket = crate::hosted::automatic_socket(match target {
+            Target::Customer(url) => Some(url),
+            _ => None,
+        });
+    }
     let url = startup.service_url.clone();
     let wait = ready_timeout(&startup);
     let secrets: Vec<&str> = match &startup.auth {
@@ -498,7 +526,7 @@ pub(crate) fn flush_at(socket: &Path, deadline: Duration) -> Option<pass::FlushS
 fn control(request: Request, timeout: Duration) -> Result<(), String> {
     let state = crate::journal::JobState::open()?;
     let directory = state.relay_directory()?;
-    let stat = match socket_stat(&directory).map_err(|_| "relay unavailable")? {
+    let stat = match socket_stat(&directory, EXPLICIT_SOCKET_C).map_err(|_| "relay unavailable")? {
         Some(stat) => stat,
         // `relay start` declined a job with no key, so there is nothing to flush or stop.
         None if crate::hosted::is_keyless(&state.directory_path()) => return Ok(()),
@@ -574,7 +602,7 @@ fn wait_socket_removed(
     deadline: Instant,
 ) -> Result<(), String> {
     loop {
-        match socket_stat(directory).map_err(|_| "cannot verify relay stop")? {
+        match socket_stat(directory, EXPLICIT_SOCKET_C).map_err(|_| "cannot verify relay stop")? {
             None => return Ok(()),
             Some(stat) if socket_identity(&stat) == expected && is_owned_socket(&stat) => {}
             Some(_) => return Err("relay socket changed during stop".into()),
@@ -667,7 +695,8 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
     let lease_directory = state.directory_path();
     let guard = state.lock()?;
     let directory = state.relay_directory()?;
-    let (listener, socket_id) = bind_socket(&directory)?;
+    let name = std::ffi::CString::new(startup.socket).map_err(|_| "invalid relay socket name")?;
+    let (listener, socket_id) = bind_socket(&directory, &name)?;
     listener
         .set_nonblocking(true)
         .map_err(|_| "cannot start relay socket")?;
@@ -768,19 +797,23 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
         }
     }
     if let Ok(_guard) = state.lock() {
-        if socket_stat(&server.directory)
+        if socket_stat(&server.directory, &name)
             .ok()
             .flatten()
             .is_some_and(|stat| socket_identity(&stat) == socket_id && is_owned_socket(&stat))
         {
             // SAFETY: the directory descriptor and NUL-terminated name are valid.
-            unsafe { libc::unlinkat(server.directory.as_raw_fd(), c"relay.sock".as_ptr(), 0) };
+            unsafe { libc::unlinkat(server.directory.as_raw_fd(), name.as_ptr(), 0) };
         }
     }
     Ok(())
 }
 
-fn bind_socket(directory: &File) -> Result<(UnixListener, (u64, u64)), String> {
+fn bind_socket(
+    directory: &File,
+    name: &std::ffi::CStr,
+) -> Result<(UnixListener, (u64, u64)), String> {
+    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(name.to_bytes()));
     let original = File::open(".").map_err(|_| "cannot preserve relay working directory")?;
     // Startup occurs before the listener or worker threads exist in this daemon.
     // SAFETY: both descriptors refer to open directories.
@@ -788,14 +821,14 @@ fn bind_socket(directory: &File) -> Result<(UnixListener, (u64, u64)), String> {
         return Err("cannot enter job state directory".into());
     }
     let result = (|| {
-        remove_stale_socket(directory)?;
+        remove_stale_socket(directory, name)?;
         // This fresh daemon has not started workers; no other thread creates files here.
         // SAFETY: umask changes only this process's file creation mask.
         let previous = unsafe { libc::umask(0o177) };
-        let listener = UnixListener::bind("relay.sock");
+        let listener = UnixListener::bind(path);
         unsafe { libc::umask(previous) };
         let listener = listener.map_err(|_| "cannot bind relay socket")?;
-        let stat = socket_stat(directory)
+        let stat = socket_stat(directory, name)
             .map_err(|_| "cannot inspect relay socket")?
             .ok_or("relay socket disappeared")?;
         if !is_owned_socket(&stat) || stat.st_mode & 0o7777 != 0o600 {
@@ -810,13 +843,13 @@ fn bind_socket(directory: &File) -> Result<(UnixListener, (u64, u64)), String> {
     result
 }
 
-fn socket_stat(directory: &File) -> std::io::Result<Option<libc::stat>> {
+fn socket_stat(directory: &File, name: &std::ffi::CStr) -> std::io::Result<Option<libc::stat>> {
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: the directory descriptor, name and output storage are valid.
     if unsafe {
         libc::fstatat(
             directory.as_raw_fd(),
-            c"relay.sock".as_ptr(),
+            name.as_ptr(),
             stat.as_mut_ptr(),
             libc::AT_SYMLINK_NOFOLLOW,
         )
@@ -841,18 +874,19 @@ fn socket_identity(stat: &libc::stat) -> (u64, u64) {
     (stat.st_dev as u64, stat.st_ino as u64)
 }
 
-fn remove_stale_socket(directory: &File) -> Result<(), String> {
-    let Some(stat) = socket_stat(directory).map_err(|_| "cannot inspect relay socket")? else {
+fn remove_stale_socket(directory: &File, name: &std::ffi::CStr) -> Result<(), String> {
+    let Some(stat) = socket_stat(directory, name).map_err(|_| "cannot inspect relay socket")?
+    else {
         return Ok(());
     };
     if !is_owned_socket(&stat) {
         return Err("relay socket path is occupied".into());
     }
-    match UnixStream::connect("relay.sock") {
+    match UnixStream::connect(std::ffi::OsStr::from_bytes(name.to_bytes())) {
         Ok(_) => Err("relay is already running".into()),
         Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
             // SAFETY: the directory descriptor and NUL-terminated name are valid.
-            if unsafe { libc::unlinkat(directory.as_raw_fd(), c"relay.sock".as_ptr(), 0) } == 0 {
+            if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } == 0 {
                 Ok(())
             } else {
                 Err("cannot remove stale relay socket".into())

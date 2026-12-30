@@ -8,9 +8,10 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -141,10 +142,14 @@ pub(crate) fn untrusted(provider: Provider, automatic: bool) -> Option<&'static 
         Provider::CircleCi => {
             env_str("CIRCLE_PR_REPONAME").is_some() || env_str("CIRCLE_PR_USERNAME").is_some()
         }
-        Provider::Buildkite => env_str("BUILDKITE_PULL_REQUEST_REPO").is_some_and(|head| {
-            env_str("BUILDKITE_REPO")
-                .is_none_or(|base| repository_path(&head) != repository_path(&base))
-        }),
+        // Buildkite names a fork's branch `owner:branch`.
+        Provider::Buildkite => {
+            env_str("BUILDKITE_BRANCH").is_some_and(|branch| branch.contains(':'))
+                || env_str("BUILDKITE_PULL_REQUEST_REPO").is_some_and(|head| {
+                    env_str("BUILDKITE_REPO")
+                        .is_none_or(|base| repository_path(&head) != repository_path(&base))
+                })
+        }
     };
     fork.then_some(FORK)
 }
@@ -259,6 +264,28 @@ pub(crate) fn is_keyless(directory: &Path) -> bool {
     directory.join(KEYLESS).exists()
 }
 
+/// Whether a job token names the hosted pass or report service as its audience, which makes it
+/// theirs alone.
+pub(crate) fn for_stoop(token: &str) -> bool {
+    let Some(claims) = token
+        .split('.')
+        .nth(1)
+        .and_then(|payload| crate::attest::b64url(payload).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    else {
+        return false;
+    };
+    let hosted = |value: &serde_json::Value| {
+        value.as_str().is_some_and(|audience| {
+            let audience = audience.trim_end_matches('/');
+            audience == PASS_AUDIENCE || audience == REPORT_AUDIENCE
+        })
+    };
+    claims
+        .get("aud")
+        .is_some_and(|aud| hosted(aud) || aud.as_array().is_some_and(|all| all.iter().any(hosted)))
+}
+
 /// Whether a value has the shape of a compact JWT that fits in a header.
 pub(crate) fn valid_token(value: &str) -> bool {
     value.len() <= 8192
@@ -280,6 +307,8 @@ impl CliMint {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            // Its own group, so the deadline also ends whatever it started.
+            .process_group(0)
             .spawn()
             .map_err(|_| "cannot run the identity token command")?;
         let output = child
@@ -293,12 +322,25 @@ impl CliMint {
             let _ = sender.send(read.map(|_| bytes));
         });
         let bytes = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));
-        if bytes.is_err() {
-            let _ = child.kill();
-        }
-        let status = child
-            .wait()
-            .map_err(|_| "the identity token command failed")?;
+        // Closing stdout is not exiting: the same deadline covers both.
+        let status = loop {
+            if bytes.is_err() {
+                break None;
+            }
+            match child.try_wait() {
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(status) => break status,
+                Err(_) => break None,
+            }
+        };
+        let Some(status) = status else {
+            // SAFETY: the child leads its group and is not yet reaped, so the id is still its.
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+            let _ = child.wait();
+            return Err("the identity token command did not answer in time".into());
+        };
         let bytes = bytes
             .map_err(|_| "the identity token command did not answer in time")?
             .map_err(|_| "cannot read the identity token")?;
@@ -353,7 +395,6 @@ struct Attached {
 /// Set by a command that runs checks: whether it may start a relay, and whether it is quiet.
 static SESSION: OnceLock<(bool, bool)> = OnceLock::new();
 static ATTACHED: OnceLock<Option<Attached>> = OnceLock::new();
-static DROPPED: AtomicBool = AtomicBool::new(false);
 
 /// Let this process share passes. Nothing happens until a pass is looked up or published.
 /// `start` is false for a command that only reads a relay the job already has.
@@ -365,7 +406,7 @@ pub(crate) fn begin(start: bool, quiet: bool) {
 /// The socket of the job's relay when stoop shares on its own. It starts the relay the
 /// first time, and again if the relay has gone by the time a pass is published.
 fn socket() -> Option<PathBuf> {
-    if DROPPED.load(Ordering::Acquire) {
+    if crate::pass::SHARING_DROPPED.load(Ordering::Acquire) {
         return None;
     }
     let &(start, quiet) = SESSION.get()?;
@@ -384,7 +425,14 @@ fn socket() -> Option<PathBuf> {
 
 /// Whether this process shares through a relay it attached to by itself.
 pub(crate) fn attached() -> bool {
-    !DROPPED.load(Ordering::Acquire) && matches!(ATTACHED.get(), Some(Some(_)))
+    !crate::pass::SHARING_DROPPED.load(Ordering::Acquire) && matches!(ATTACHED.get(), Some(Some(_)))
+}
+
+/// Whether sharing through this process's relay is extra, so losing it never costs the local
+/// record: stoop attached it itself, or the Action set it up and waits for it in its post step.
+pub(crate) fn optional() -> bool {
+    !crate::pass::SHARING_DROPPED.load(Ordering::Acquire)
+        && (attached() || env_flag("STOOP_PASS_FINALIZER"))
 }
 
 /// Whether the attached relay seals what it stores.
@@ -394,7 +442,7 @@ pub(crate) fn sealed() -> bool {
 
 /// Stop sharing for the rest of this process: the command runs as if sharing were off.
 pub(crate) fn drop_sharing(reason: &str) {
-    DROPPED.store(true, Ordering::Release);
+    crate::pass::SHARING_DROPPED.store(true, Ordering::Release);
     let quiet = SESSION.get().is_some_and(|session| session.1);
     let directory = match ATTACHED.get() {
         Some(Some(attached)) => Some(attached.directory.as_path()),
@@ -456,7 +504,8 @@ fn attach(may_start: bool, quiet: bool) -> Option<Attached> {
         return None;
     }
     // Leave no job state behind when there is no relay here and none can be started.
-    let running = job_temp().is_some_and(|temp| temp.join("stoop/relay.sock").exists());
+    let name = automatic_socket(url.as_deref());
+    let running = job_temp().is_some_and(|temp| temp.join("stoop").join(&name).exists());
     if !running {
         if !may_start {
             return None;
@@ -486,7 +535,7 @@ fn attach(may_start: bool, quiet: bool) -> Option<Attached> {
         return None;
     }
     let lease = lock_file(&directory, "lease", libc::LOCK_SH)?;
-    let socket = directory.join("relay.sock");
+    let socket = directory.join(&name);
     if !connectable(&socket) {
         if !may_start {
             return None;
@@ -505,12 +554,22 @@ fn attach(may_start: bool, quiet: bool) -> Option<Attached> {
     })
 }
 
+/// The socket of the relay stoop starts for one target. Each service has its own, apart from
+/// the `relay.sock` of an explicit `relay start`, so a step never publishes through a relay
+/// another step pointed somewhere else.
+pub(crate) fn automatic_socket(url: Option<&str>) -> String {
+    url.map_or_else(
+        || "hosted.sock".into(),
+        |url| format!("url-{}.sock", &blake3::hash(url.as_bytes()).to_hex()[..12]),
+    )
+}
+
 /// Start the job's relay, once across the steps that ask for it together. A service that
 /// refused or could not be reached is not asked again in this job.
 fn start_relay(directory: &Path, url: Option<&str>) -> Result<(), String> {
     let _start =
         lock_file(directory, "relay.start", libc::LOCK_EX).ok_or("cannot lock the job state")?;
-    if connectable(&directory.join("relay.sock")) {
+    if connectable(&directory.join(automatic_socket(url))) {
         return Ok(());
     }
     // A step with a key may be admitted where one without it was refused.
@@ -598,6 +657,18 @@ fn say_once(directory: Option<&Path>, reason: &str, quiet: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_command_that_closes_stdout_and_stays_is_killed_at_the_deadline() {
+        let command = CliMint {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "exec >&-; sleep 30".into()],
+            env: Vec::new(),
+        };
+        let started = Instant::now();
+        assert!(command.mint(started + Duration::from_millis(200)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
 
     #[test]
     fn one_repository_has_one_path_and_a_fork_has_another() {

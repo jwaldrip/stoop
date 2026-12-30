@@ -78,6 +78,8 @@ pub(crate) fn publish(quiet: bool) {
     if provider == Provider::GitHub && !asked {
         return;
     }
+    // A job that runs someone else's code gets no token, asked or not.
+    let untrusted = crate::hosted::untrusted(provider, true);
     let Some(directory) = crate::ledger::directory() else {
         return;
     };
@@ -94,6 +96,12 @@ pub(crate) fn publish(quiet: bool) {
     }
     if provider == Provider::GitHub {
         return job.say("job history off: GitHub jobs publish with jwaldrip/stoop/ci-report");
+    }
+    if let Some(reason) = untrusted {
+        if asked {
+            job.say(&format!("job history off: {reason}"));
+        }
+        return;
     }
     let refused = directory.join(format!("history-off-{mode}"));
     if refused.exists() {
@@ -154,17 +162,12 @@ pub(crate) fn publish(quiet: bool) {
     let permanent = matches!(response, Response::Http(400 | 401 | 403 | 404 | 410 | 422));
     let reason = match response {
         Response::Http(200) => {
-            if let Some(url) =
-                field("url").filter(|url| url.starts_with("https://reports.stoop.build/"))
-            {
-                let stop = if asked {
-                    ""
-                } else {
-                    " (STOOP_HISTORY=off stops it)"
-                };
-                job.say(&format!("job history: {url}{stop}"));
-            }
-            return;
+            // Never the server's own words: a log must not carry what a response holds.
+            return job.say(if asked {
+                "job history sent to reports.stoop.build"
+            } else {
+                "job history sent to reports.stoop.build (STOOP_HISTORY=off stops it)"
+            });
         }
         Response::Http(403) => match field("refusal").as_deref() {
             Some("untrusted") => "the report service does not trust this job".to_owned(),
