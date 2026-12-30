@@ -255,8 +255,14 @@ fn workflow(command: &str, shell: &str) -> String {
 }
 
 fn policy(recipient: &str, signer: &str, run: &str, prepare: &str) -> String {
+    // A policy that lists no runner variables is one `record` will not vouch for.
+    let listed = if prepare.contains("runner_variables") {
+        ""
+    } else {
+        "runner_variables = [\"CI\"]\n"
+    };
     format!(
-        "version = 1\nrepository = \"owner/repo\"\nrecipient = \"{recipient}\"\nworkflow = \".github/workflows/check.yml\"\n{prepare}[signers.dev]\nkey = \"{signer}\"\nlegs = [\"unit/*\"]\n[portable.\"unit/unit\"]\nrun = '{run}'\nhost_tools = [\"bash\", \"cat\"]\nreason = \"reads one repository file\"\n"
+        "version = 1\nrepository = \"owner/repo\"\nrecipient = \"{recipient}\"\nworkflow = \".github/workflows/check.yml\"\n{listed}{prepare}[signers.dev]\nkey = \"{signer}\"\nlegs = [\"unit/*\"]\n[portable.\"unit/unit\"]\nrun = '{run}'\nhost_tools = [\"bash\", \"cat\"]\nreason = \"reads one repository file\"\n"
     )
 }
 
@@ -420,6 +426,38 @@ fn recording_isolates_preparation_and_keeps_the_jobs_environment() {
     assert_eq!(world.plan("push").0, ",unit,");
 }
 
+/// A leg that runs past `--limit` is stopped with everything it started, and
+/// publishes nothing.
+#[test]
+fn a_recording_stops_at_its_time_limit() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let command = "sleep 4711";
+    let (world, recipient, signer) = World::new("limit", &workflow(command, "stoop sh {0}"));
+    let policy =
+        policy(&recipient, &signer, command, "").replace("\"cat\"]", "\"cat\", \"sleep\"]");
+    fs::write(world.dir.join("dev/.stoop-passes.toml"), policy).unwrap();
+    world.commit("policy");
+
+    let out = world
+        .command(STOOP)
+        .current_dir(world.dir.join("dev"))
+        .args(["pass", "record", "unit/unit", "--publish", "--limit", "3s"])
+        .output()
+        .unwrap();
+    let log = text(&out);
+    assert!(!out.status.success(), "{log}");
+    assert!(log.contains("past the time limit"), "{log}");
+    assert!(!log.contains("published refs/"), "{log}");
+    let left = world
+        .command("pgrep")
+        .args(["-f", "^sleep 4711$"])
+        .output()
+        .unwrap();
+    assert!(!left.status.success(), "still running: {}", text(&left));
+}
+
 /// A command that may see something only the runner has is run there: a
 /// variable its files name, or the path of the runner's checkout.
 #[test]
@@ -443,7 +481,36 @@ fn a_pass_that_may_depend_on_the_runner_is_refused() {
         log.contains("IMAGE_FEATURE is set only on the runner and input names it"),
         "{log}"
     );
+    // The plan names what the policy lacks, and once listed the recording machine
+    // refuses the pass itself.
+    assert!(
+        log.lines()
+            .any(|line| line.contains("add these to runner_variables")
+                && line.contains("IMAGE_FEATURE")),
+        "{log}"
+    );
     assert_eq!(world.plan("push").0, ",unit,");
+    fs::write(
+        dev.join(".stoop-passes.toml"),
+        policy(
+            &recipient,
+            &signer,
+            "cat input",
+            "runner_variables = [\"IMAGE_FEATURE\"]\n",
+        ),
+    )
+    .unwrap();
+    world.commit("list the variable");
+    let recorded = String::from_utf8_lossy(&world.try_record().stderr).into_owned();
+    assert!(
+        recorded.contains("IMAGE_FEATURE is set only on the runner"),
+        "{recorded}"
+    );
+    fs::write(
+        dev.join(".stoop-passes.toml"),
+        policy(&recipient, &signer, "cat input", ""),
+    )
+    .unwrap();
 
     // A name every GitHub runner sets is refused already when recording.
     fs::write(dev.join("input"), "branch $GITHUB_REF_NAME\n").unwrap();
