@@ -1,6 +1,7 @@
 //! `stoop pass`: run a CI leg's commands in a clean clone of the current commit,
 //! sign what they observed and publish it for the planner.
 mod derive;
+mod native;
 
 use super::{
     environment::{self, CommandEnvironment},
@@ -417,9 +418,6 @@ fn needs(
     let installed = runner::installed(workflow, job, leg, i, tree)?;
     let (os, arch) = host();
     let cross = leg.platform != Some(format!("{os}/{arch}"));
-    if !cross {
-        return Err("same-platform recording does not establish the effective executables".into());
-    }
     let mut needs = Needs::default();
     if let Some(entry) = vouched {
         for name in &entry.tools {
@@ -771,6 +769,10 @@ impl Recording<'_> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
             Err(error) => return Err(format!("cannot read the native package report: {error}")),
         };
+        if passed && self.portable() && !native.is_empty() {
+            native::verify(&self.clone.repo, &native, self.leg.platform.as_deref())?;
+        }
+
         let statement = Statement {
             schema: Statement::schema(),
             repository: policy.repository.clone(),

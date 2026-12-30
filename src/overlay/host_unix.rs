@@ -287,6 +287,8 @@ struct Entry {
     export: u32,
     kind: Kind,
     content_read: bool,
+    /// Native bytes observed during portable recording may not subsequently change.
+    native_read: bool,
     /// FUSE opens not yet released. A file holds a descriptor only while this is nonzero.
     opens: u32,
     /// The names the inode had before the run changed any of them, as the host first saw them. A name the run
@@ -629,6 +631,7 @@ impl Table {
                 kind: kind(&stat)?,
                 export,
                 content_read: false,
+                native_read: false,
                 opens: 0,
                 created: false,
             },
@@ -1279,7 +1282,10 @@ impl Host for UnixHost {
             let mut head = [0; super::portable::HEAD];
             let length = fd.read_at(&mut head, 0)?;
             if let Some(alias) = entry.aliases.first() {
-                self.refuse_native("read", alias, &head[..length]);
+                entry.native_read =
+                    super::portable::native_reason("read", &alias.path, &head[..length], None)
+                        .is_some();
+                self.refuse_native("read", alias, &head[..length], Some(&fd));
             }
         }
         entry.content_read = true;
@@ -1380,6 +1386,10 @@ impl Host for UnixHost {
         if entry.kind != Kind::File {
             return Err(errno(libc::EINVAL));
         }
+        if self.portable && entry.native_read {
+            self.refuse("a native file was written after it was read");
+            return Err(errno(libc::EPERM));
+        }
         let current = self.current(entry);
         // A file FUSE opened is written through the descriptor it holds, so a file replaced or
         // unlinked after the open still takes the write.
@@ -1447,7 +1457,7 @@ impl Host for UnixHost {
                         .read_at(&mut head, 0)
                 });
                 match length {
-                    Ok(length) => self.refuse_native("wrote", alias, &head[..length]),
+                    Ok(length) => self.refuse_native("wrote", alias, &head[..length], None),
                     Err(_) => self.refuse("a written file's header cannot be read"),
                 }
             }
@@ -1546,6 +1556,10 @@ impl Host for UnixHost {
         let permit = self.admit_node_mutation(node)?;
         let table = self.table.lock().unwrap();
         let entry = table.get(node)?;
+        if self.portable && entry.native_read && set.size.is_some() {
+            self.refuse("a native file was truncated after it was read");
+            return Err(errno(libc::EPERM));
+        }
         // The pin is the file the command opened. Mode, size, owner, group and times go through it
         // whether or not the name still exists, as the native calls do on an open file. A file with
         // no pin is reached by its name alone.
@@ -2071,6 +2085,40 @@ mod host_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn portable_native_read_blocks_later_write_and_truncate() {
+        let f = Fixture::new();
+        let mut bytes = vec![0; 256];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        std::fs::write(f.0.join("binary"), &bytes).unwrap();
+        hard_link(f.0.join("binary"), f.0.join("alias")).unwrap();
+        let mut host = f.host();
+        host.portable = true;
+        let root = host.root(0);
+        let (node, _) = host.lookup(root, OsStr::new("binary")).unwrap();
+        let (alias, _) = host.lookup(root, OsStr::new("alias")).unwrap();
+        let mut read = [0; 4];
+        host.read(node, 0, &mut read).unwrap();
+        assert_eq!(&read, b"\x7fELF");
+        assert_eq!(
+            host.write(alias, 128, b"x").unwrap_err().raw_os_error(),
+            Some(libc::EPERM)
+        );
+        assert_eq!(
+            host.setattr(
+                node,
+                &SetAttr {
+                    size: Some(1),
+                    ..Default::default()
+                }
+            )
+            .unwrap_err()
+            .raw_os_error(),
+            Some(libc::EPERM)
+        );
+        assert_eq!(std::fs::read(f.0.join("binary")).unwrap(), bytes);
     }
 
     #[test]
@@ -3731,15 +3779,15 @@ impl UnixHost {
 
     /// Refuses the proof for a native binary, unless it is only read and belongs to a package
     /// version the recording allows.
-    fn refuse_native(&self, used: &str, alias: &Alias, head: &[u8]) {
+    fn refuse_native(&self, used: &str, alias: &Alias, head: &[u8], file: Option<&File>) {
         if super::portable::native_reason(used, &alias.path, head, None).is_none() {
             return;
         }
         let package = Self::installed_package(alias);
         if used == "read"
-            && package
-                .as_deref()
-                .is_some_and(super::portable::allow_native)
+            && package.as_deref().is_some_and(|package| {
+                file.is_some_and(|file| super::portable::allow_native(package, &alias.path, file))
+            })
         {
             return;
         }

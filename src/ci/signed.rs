@@ -184,11 +184,6 @@ impl Admission<'_> {
             .and_then(Option::as_ref)
             .ok_or("not a shell command")?;
         let cross = Some(format!("{}/{}", statement.os, statement.arch)) != leg.platform;
-        if !cross {
-            return Err(
-                "same-platform recording does not establish the effective executables".into(),
-            );
-        }
         // An override entry vouches for this exact command on any platform.
         let vouched = policy
             .portable

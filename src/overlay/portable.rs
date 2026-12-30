@@ -172,7 +172,8 @@ pub(crate) fn package_version(folder: &str, manifest: &[u8]) -> Option<String> {
 
 /// Whether the list allows reading the native binaries of this `name@version`. One that is let
 /// through is reported first, when a report is wanted.
-pub(crate) fn allow_native(package: &str) -> bool {
+#[cfg(unix)]
+pub(crate) fn allow_native(package: &str, path: &Path, file: &std::fs::File) -> bool {
     let Some(Some(Ok(config))) = CONFIG.get() else {
         return false;
     };
@@ -185,14 +186,48 @@ pub(crate) fn allow_native(package: &str) -> bool {
             .rsplit_once('@')
             .is_some_and(|(name, _)| crate::ci::portable::sibling(name, "linux/x86_64").is_some())
     };
-    (listed || family())
-        && !package.contains(char::is_control)
-        && std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(report)
-            .and_then(|mut file| io::Write::write_all(&mut file, format!("{package}\n").as_bytes()))
-            .is_ok()
+    if !(listed || family()) || package.contains(char::is_control) {
+        return false;
+    }
+    let Some(path) = path
+        .to_str()
+        .filter(|path| !path.contains(char::is_control))
+    else {
+        return false;
+    };
+    let Ok(hash) = native_hash(file) else {
+        return false;
+    };
+    std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(report)
+        .and_then(|mut file| {
+            io::Write::write_all(
+                &mut file,
+                format!("native\t{hash}\t{package}\t{path}\n").as_bytes(),
+            )
+        })
+        .is_ok()
+}
+
+/// Hash the observed descriptor without changing the command's file position.
+#[cfg(unix)]
+fn native_hash(file: &std::fs::File) -> io::Result<blake3::Hash> {
+    use std::os::unix::fs::FileExt;
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = [0; 64 * 1024];
+    let mut offset = 0_u64;
+    loop {
+        let count = file.read_at(&mut buffer, offset)?;
+        if count == 0 {
+            return Ok(hasher.finalize());
+        }
+        hasher.update(&buffer[..count]);
+        offset = offset
+            .checked_add(count as u64)
+            .ok_or_else(|| io::Error::other("native file is too large"))?;
+    }
 }
 
 /// What a file that starts with `head` is, when it only runs on one platform.
@@ -429,6 +464,22 @@ fn profile(config: &Config, roots: &[PathBuf]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn native_hash_uses_all_bytes_without_changing_position() {
+        use std::io::{Seek, SeekFrom, Write};
+        let path = std::env::temp_dir().join(format!("stoop-native-hash-{}", std::process::id()));
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        file.write_all(&vec![7; 100_000]).unwrap();
+        drop(file);
+        let mut file = std::fs::File::open(&path).unwrap();
+        file.seek(SeekFrom::Start(5)).unwrap();
+        assert_eq!(native_hash(&file).unwrap(), blake3::hash(&vec![7; 100_000]));
+        assert_eq!(file.stream_position().unwrap(), 5);
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn native_binaries_are_told_from_files_that_only_look_like_them() {
