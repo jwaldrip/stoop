@@ -20,6 +20,17 @@ pub(crate) struct PassRemote {
     policy_limit: u64,
 }
 
+struct Listed {
+    signer: String,
+    key: String,
+    time: u64,
+    name: String,
+    id: String,
+}
+
+/// `(signer, command key)` to its records as `(seconds, full ref, object id)`.
+type ByKey = BTreeMap<(String, String), Vec<(u64, String, String)>>;
+
 /// `<seconds>-<16 hex>`.
 fn leaf_time(leaf: &str) -> Option<u64> {
     let (time, unique) = leaf.split_once('-')?;
@@ -76,8 +87,8 @@ impl PassRemote {
         output(&self.remote, op, self.until.get(), args, max)
     }
 
-    /// A file at the tip of the remote's default branch.
-    pub(crate) fn default_branch_file(&self, path: &str) -> Result<Vec<u8>, String> {
+    /// A file at the tip of the remote's default branch; `None` when it has none.
+    pub(crate) fn default_branch_file(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
         let url = self.remote.remote.as_str();
         let head = self.read(
             Operation::LsRemote,
@@ -110,6 +121,9 @@ impl PassRemote {
             &["ls-tree", "-z", "FETCH_HEAD", "--", path],
             512,
         )?;
+        if entry.is_empty() {
+            return Ok(None);
+        }
         let blob = std::str::from_utf8(&entry)
             .ok()
             .and_then(|entry| entry.strip_suffix('\0'))
@@ -117,7 +131,7 @@ impl PassRemote {
             .filter(|(_, name)| *name == path)
             .and_then(|(header, _)| header.strip_prefix("100644 blob "))
             .filter(|id| oid(id))
-            .ok_or_else(|| format!("the default branch has no regular {path}"))?
+            .ok_or_else(|| format!("the default branch's {path} is not a regular file"))?
             .to_owned();
         // A server that ignored the filter already sent it.
         if self
@@ -144,11 +158,12 @@ impl PassRemote {
             &["cat-file", "blob", &blob],
             MAX_POLICY as u64,
         )
+        .map(Some)
     }
 
-    /// One signer's refs as `(command key, seconds, full ref, object id)`.
-    fn listed(&self, signer: &str) -> Result<Vec<(String, u64, String, String)>, String> {
-        let prefix = format!("{REF_ROOT}{signer}/");
+    /// The refs under `prefix`, `REF_ROOT` or one signer's below it, as
+    /// `(signer, command key, seconds, full ref, object id)`.
+    fn listed(&self, prefix: &str) -> Result<Vec<Listed>, String> {
         let listing = self.read(
             Operation::LsRemote,
             &[
@@ -165,42 +180,65 @@ impl PassRemote {
             .lines()
             .filter_map(|line| {
                 let (id, name) = line.split_once('\t')?;
-                let (key, leaf) = name.strip_prefix(&prefix)?.split_once('/')?;
+                let mut parts = name.strip_prefix(REF_ROOT)?.split('/');
+                let (signer, key, leaf) = (parts.next()?, parts.next()?, parts.next()?);
                 let time = leaf_time(leaf)?;
-                oid(id).then(|| (key.to_owned(), time, name.to_owned(), id.to_owned()))
+                (oid(id) && parts.next().is_none()).then(|| Listed {
+                    signer: signer.to_owned(),
+                    key: key.to_owned(),
+                    time,
+                    name: name.to_owned(),
+                    id: id.to_owned(),
+                })
             })
             .collect())
     }
 
     pub(crate) fn count(&self, signer: &str) -> Result<usize, String> {
-        self.listed(signer).map(|refs| refs.len())
+        self.listed(&format!("{REF_ROOT}{signer}/"))
+            .map(|refs| refs.len())
     }
 
-    /// The newest records of the wanted command keys from trusted signers only,
-    /// none older than `oldest`.
+    /// Whether this signer has published a record of this command.
+    pub(crate) fn recorded(&self, signer: &str, key: &str) -> Result<bool, String> {
+        self.renew();
+        self.listed(&format!("{REF_ROOT}{signer}/{key}/"))
+            .map(|refs| !refs.is_empty())
+    }
+
+    /// The newest records of the wanted command keys, `per_key` of each signer,
+    /// none older than `oldest`. `signers` is asked only when some ref matches,
+    /// and limits them when it names any.
     pub(crate) fn records(
         &self,
-        signers: &[&str],
         wanted: &BTreeSet<String>,
         oldest: u64,
         per_key: usize,
+        signers: impl FnOnce() -> Result<Option<BTreeSet<String>>, String>,
     ) -> Result<Vec<(String, Vec<u8>)>, String> {
+        let mut found = self.listed(REF_ROOT)?;
+        found.retain(|r| r.time >= oldest && wanted.contains(&r.key));
+        if found.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(signers) = signers()? {
+            found.retain(|r| signers.contains(&r.signer));
+        }
+        let mut by_key = ByKey::new();
+        for r in found {
+            by_key
+                .entry((r.signer, r.key))
+                .or_default()
+                .push((r.time, r.name, r.id));
+        }
         let mut selected = BTreeMap::new();
-        for signer in signers {
-            let mut by_key: BTreeMap<String, Vec<(u64, String, String)>> = BTreeMap::new();
-            for (key, time, name, id) in self.listed(signer)? {
-                if time >= oldest && wanted.contains(&key) {
-                    by_key.entry(key).or_default().push((time, name, id));
-                }
-            }
-            for mut refs in by_key.into_values() {
-                refs.sort_by(|a, b| b.cmp(a));
-                selected.extend(
-                    refs.into_iter()
-                        .take(per_key)
-                        .map(|(_, name, id)| (name, id)),
-                );
-            }
+        for mut refs in by_key.into_values() {
+            refs.sort_by(|a, b| b.cmp(a));
+            selected.extend(
+                refs.into_iter()
+                    .take(per_key)
+                    .map(|(_, name, id)| (name, id)),
+            );
         }
         let names: Vec<String> = selected.keys().cloned().collect();
         let snapshot = Snapshot {
@@ -253,11 +291,11 @@ impl PassRemote {
     pub(crate) fn prune(&self, signer: &str, older_than: u64) -> Result<(), String> {
         self.renew();
         let stale: Vec<String> = self
-            .listed(signer)?
+            .listed(&format!("{REF_ROOT}{signer}/"))?
             .into_iter()
-            .filter(|(_, time, _, _)| *time < older_than)
+            .filter(|r| r.time < older_than)
             .take(50)
-            .map(|(_, _, name, _)| format!(":{name}"))
+            .map(|r| format!(":{}", r.name))
             .collect();
         if stale.is_empty() {
             return Ok(());
@@ -318,9 +356,10 @@ mod tests {
         assert!(remote.default_branch_file("policy").is_err());
         let remote = PassRemote::open(&url, None, Duration::from_secs(30)).unwrap();
         assert_eq!(
-            remote.default_branch_file("policy").unwrap(),
-            b"version = 1\n"
+            remote.default_branch_file("policy").unwrap().as_deref(),
+            Some(&b"version = 1\n"[..])
         );
+        assert_eq!(remote.default_branch_file("absent").unwrap(), None);
     }
 
     #[test]

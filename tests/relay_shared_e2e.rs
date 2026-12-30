@@ -8,6 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -59,6 +61,14 @@ struct FakeService {
     collide: Arc<AtomicBool>,
     run_id: Arc<Mutex<String>>,
     receipts: Arc<Mutex<Vec<Value>>>,
+    /// Every request, and the body of each session request among them.
+    requests: Arc<AtomicU64>,
+    sessions: Arc<Mutex<Vec<Value>>>,
+    /// 0 admits the job, 403 refuses its custody and anything else refuses the tenant.
+    session_status: Arc<AtomicU16>,
+    /// Every job report sent to the report service, and what it answers (0 accepts).
+    job_reports: Arc<Mutex<Vec<Value>>>,
+    job_report_status: Arc<AtomicU16>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -116,6 +126,16 @@ impl FakeService {
         let server_run_id = Arc::clone(&run_id);
         let receipts = Arc::new(Mutex::new(Vec::<Value>::new()));
         let server_receipts = Arc::clone(&receipts);
+        let requests = Arc::new(AtomicU64::new(0));
+        let server_requests = Arc::clone(&requests);
+        let sessions = Arc::new(Mutex::new(Vec::new()));
+        let server_sessions = Arc::clone(&sessions);
+        let session_status = Arc::new(AtomicU16::new(0));
+        let server_session_status = Arc::clone(&session_status);
+        let job_reports = Arc::new(Mutex::new(Vec::new()));
+        let server_job_reports = Arc::clone(&job_reports);
+        let job_report_status = Arc::new(AtomicU16::new(0));
+        let server_job_report_status = Arc::clone(&job_report_status);
         let thread = thread::spawn(move || {
             let mut staged = HashMap::<String, Vec<u8>>::new();
             let mut blobs = HashMap::<String, Vec<u8>>::new();
@@ -136,14 +156,50 @@ impl FakeService {
                 let Some((method, path, headers, body)) = read_request(&mut stream) else {
                     continue;
                 };
+                server_requests.fetch_add(1, Ordering::AcqRel);
                 let authenticated = headers.lines().any(|line| {
                     line.eq_ignore_ascii_case("authorization: Bearer header.payload.signature")
                 });
+                if path == "/v1/jobs" {
+                    server_job_reports
+                        .lock()
+                        .unwrap()
+                        .push(serde_json::from_slice(&body).unwrap());
+                    match server_job_report_status.load(Ordering::Acquire) {
+                        0 => reply(
+                            &mut stream,
+                            200,
+                            br#"{"url":"https://reports.stoop.build/?echo=report.job.token"}"#,
+                        ),
+                        status => reply(&mut stream, status, b""),
+                    }
+                    continue;
+                }
                 if path.starts_with("/v1/") && !authenticated {
                     reply(&mut stream, 401, b"");
                     continue;
                 }
                 let parsed = || serde_json::from_slice::<Value>(&body).unwrap();
+                if path == "/v1/session" {
+                    let request = parsed();
+                    server_sessions.lock().unwrap().push(request.clone());
+                    match server_session_status.load(Ordering::Acquire) {
+                        0 => {
+                            let mut answer = json!({"tenant":"gitlab:gitlab.example:1"});
+                            answer["custody"] = if request["custody"] == "none" {
+                                // A public project: the service holds its key.
+                                answer["key"] = json!(service_held_key());
+                                json!("stoop")
+                            } else {
+                                json!("customer")
+                            };
+                            reply(&mut stream, 200, &serde_json::to_vec(&answer).unwrap());
+                        }
+                        403 => reply(&mut stream, 403, br#"{"refusal":"custody"}"#),
+                        status => reply(&mut stream, status, br#"{"refusal":"tenant"}"#),
+                    }
+                    continue;
+                }
                 if sealed {
                     for private in [
                         "stoopsk1_",
@@ -520,6 +576,11 @@ impl FakeService {
             collide,
             run_id,
             receipts,
+            requests,
+            sessions,
+            session_status,
+            job_reports,
+            job_report_status,
             thread: Some(thread),
         }
     }
@@ -1580,6 +1641,549 @@ fn hosted_winner_wakes_cold_peers_without_trusting_notification() {
         fs::read(different.root.join("out/value")).unwrap(),
         b"different"
     );
+}
+
+fn service_held_key() -> String {
+    format!("stoopsk1_{}A", "B".repeat(42))
+}
+
+/// A GitLab job as stoop sees one: provider variables, the project's key and the job token.
+/// Nothing names a relay or a service; `STOOP_TEST_HOSTED_ORIGIN` stands in for the origin
+/// a release build compiles in.
+struct GitLabJobs {
+    root: PathBuf,
+    origin: String,
+    key: String,
+}
+
+impl GitLabJobs {
+    fn new(service: &FakeService) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "stoop-hosted-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        for checkout in ["a", "b"] {
+            fs::create_dir(root.join(checkout)).unwrap();
+            fs::write(root.join(checkout).join("input"), b"same bytes").unwrap();
+        }
+        Self {
+            root,
+            origin: service.origin.clone(),
+            key: format!("stoopsk1_{}", "A".repeat(43)),
+        }
+    }
+
+    fn command(&self, job: &str, checkout: &str) -> Command {
+        let mut command = support::stoop();
+        command.clear_stoop_env();
+        for (name, _) in std::env::vars_os() {
+            let text = name.to_string_lossy();
+            if ["GITHUB_", "ACTIONS_", "RUNNER_", "CI_"]
+                .iter()
+                .any(|prefix| text.starts_with(prefix))
+            {
+                command.env_remove(&name);
+            }
+        }
+        command
+            .current_dir(self.root.join(checkout))
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &self.root)
+            .env("TMPDIR", &self.root)
+            .env("STOOP_REPORT", "off")
+            .env("STOOP_LEARN_VOLATILE", "0")
+            .env("CI", "true")
+            .env("GITLAB_CI", "true")
+            .env("CI_SERVER_HOST", "gitlab.example")
+            .env("CI_PROJECT_ID", "1")
+            .env("CI_JOB_ID", job)
+            .env("STOOP_SECRET_KEY", &self.key)
+            .env("STOOP_PASS_TOKEN", "header.payload.signature")
+            .env("STOOP_TEST_HOSTED_ORIGIN", &self.origin)
+            .env("STOOP_TEST_HISTORY_URL", format!("{}/v1/jobs", self.origin))
+            .env("STOOP_TEST_RELAY_IDLE_MS", "500");
+        command
+    }
+
+    fn run(&self, job: &str, checkout: &str, script: &str) -> Output {
+        self.command(job, checkout)
+            .args(["run", "--root", ".", "--", "sh", "-c", script])
+            .output()
+            .unwrap()
+    }
+
+    fn sockets(&self) -> Vec<PathBuf> {
+        fs::read_dir(&self.root)
+            .unwrap()
+            .filter_map(|entry| {
+                let state = entry.ok()?.path().join("stoop");
+                [short_socket_directory(&state)?, state]
+                    .into_iter()
+                    .filter_map(|directory| fs::read_dir(directory).ok())
+                    .flatten()
+                    .filter_map(|file| Some(file.ok()?.path()))
+                    .find(|path| path.extension().is_some_and(|found| found == "sock"))
+            })
+            .collect()
+    }
+
+    fn wait_for_relays_to_exit(&self) {
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while !self.sockets().is_empty() {
+            assert!(
+                std::time::Instant::now() < end,
+                "an idle relay stayed up: {:?}",
+                self.sockets()
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for GitLabJobs {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Where stoop serves the sockets of a state directory whose path is too long for one. `None`
+/// when there is no state directory.
+fn short_socket_directory(state: &Path) -> Option<PathBuf> {
+    let state = fs::canonicalize(state).ok()?;
+    let uid = fs::metadata(&state).ok()?.uid();
+    let hash = blake3::hash(state.as_os_str().as_bytes()).to_hex();
+    Some(PathBuf::from(format!("/tmp/stoop-{uid}-s{}", &hash[..16])))
+}
+
+fn goes_away(path: &Path) -> bool {
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    while path.exists() {
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+/// A directory deep enough that no socket under it fits in a Unix socket address.
+fn long_directory(root: &Path) -> PathBuf {
+    let directory = root.join("t".repeat(60)).join("u".repeat(60));
+    fs::create_dir_all(&directory).unwrap();
+    directory
+}
+
+#[test]
+fn a_job_path_too_long_for_a_socket_still_serves_a_relay() {
+    let service = FakeService::with_sealing(true);
+    let jobs = GitLabJobs::new(&service);
+    let temp = long_directory(&jobs.root);
+    let relay = |action: &str| {
+        let output = jobs
+            .command("950", "a")
+            .env("STOOP_JOB_TEMP", &temp)
+            .args(["relay", action])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{action}: {}",
+            text(&output.stderr)
+        );
+        text(&output.stderr)
+    };
+    relay("start");
+    let short = short_socket_directory(&temp.join("stoop")).unwrap();
+    assert!(short.join("relay.sock").exists());
+    assert_eq!(
+        fs::metadata(&short).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    relay("flush");
+    relay("stop");
+    assert!(goes_away(&short), "an empty socket directory was left");
+}
+
+#[test]
+fn a_long_temporary_directory_still_shares() {
+    let service = FakeService::with_sealing(true);
+    let jobs = GitLabJobs::new(&service);
+    let temp = long_directory(&jobs.root);
+    let script = "cat input >/dev/null; printf ran";
+    let run = |job: &str, checkout: &str| {
+        let output = jobs
+            .command(job, checkout)
+            .env("TMPDIR", &temp)
+            .args(["run", "--root", ".", "--", "sh", "-c", script])
+            .output()
+            .unwrap();
+        let stderr = text(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(!stderr.contains("shared passes off"), "{stderr}");
+        stderr
+    };
+    let first = run("960", "a");
+    assert_eq!(service.published_passes.lock().unwrap().len(), 1, "{first}");
+    let second = run("961", "b");
+    assert!(second.contains("stoop: skip"), "{second}");
+    // The relays idle out and take their short directories with them.
+    for job in fs::read_dir(&temp).unwrap() {
+        let state = job.unwrap().path().join("stoop");
+        let short = short_socket_directory(&state).unwrap();
+        assert!(goes_away(&short), "{}", short.display());
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[test]
+fn a_job_sharing_through_the_hosted_service_reports_privately_unless_told_otherwise() {
+    let service = FakeService::with_sealing(true);
+    let jobs = GitLabJobs::new(&service);
+    let run = |job: &str, extra: &[(&str, &str)]| {
+        let mut command = jobs.command(job, "a");
+        command.env("STOOP_REPORT_TOKEN", "report.job.token");
+        command.envs(extra.iter().copied());
+        let output = command
+            .args([
+                "run",
+                "--root",
+                ".",
+                "--",
+                "sh",
+                "-c",
+                "cat input >/dev/null",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        jobs.wait_for_relays_to_exit();
+        text(&output.stderr)
+    };
+    let modes = || {
+        std::mem::take(&mut *service.job_reports.lock().unwrap())
+            .into_iter()
+            .map(|report| report["mode"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    let stderr = run("600", &[]);
+    assert_eq!(modes(), ["private"], "{stderr}");
+    assert!(stderr.contains("(STOOP_HISTORY=off stops it)"), "{stderr}");
+    assert!(!stderr.contains("report.job.token"), "{stderr}");
+    run("601", &[("STOOP_HISTORY", "public")]);
+    assert_eq!(modes(), ["public"]);
+    run("602", &[("STOOP_HISTORY", "off")]);
+    run("603", &[("STOOP_PASS_MODE", "off")]);
+    let fork = [
+        ("CI_MERGE_REQUEST_SOURCE_PROJECT_ID", "2"),
+        ("STOOP_HISTORY", "private"),
+    ];
+    run("606", &fork);
+    assert!(modes().is_empty());
+
+    service.job_report_status.store(410, Ordering::Release);
+    let stderr = run("604", &[]);
+    assert_eq!(modes(), ["private"]);
+    assert!(!stderr.contains("job history"), "{stderr}");
+
+    service.session_status.store(403, Ordering::Release);
+    run("605", &[]);
+    assert!(modes().is_empty(), "a refused job reported");
+}
+
+#[test]
+fn a_customer_relay_never_carries_a_hosted_step_or_its_token() {
+    let service = FakeService::with_sealing(true);
+    let customer = FakeService::with_sealing(false);
+    let jobs = GitLabJobs::new(&service);
+    let ok = |command: &mut Command| {
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        text(&output.stderr)
+    };
+    let run = [
+        "run",
+        "--root",
+        ".",
+        "--",
+        "sh",
+        "-c",
+        "cat input >/dev/null",
+    ];
+
+    // `{"aud":"https://passes.stoop.build"}`: the token the GitLab template mints.
+    let hosted = "e30.eyJhdWQiOiJodHRwczovL3Bhc3Nlcy5zdG9vcC5idWlsZCJ9.signature";
+    let stderr = ok(jobs
+        .command("700", "a")
+        .env("STOOP_PASS_URL", &customer.origin)
+        .env("STOOP_PASS_TOKEN", hosted)
+        .args(run));
+    assert!(stderr.contains("is for the hosted service"), "{stderr}");
+    assert_eq!(customer.requests.load(Ordering::Acquire), 0);
+    jobs.wait_for_relays_to_exit();
+
+    // Another step of one job pointed its own relay at a customer service.
+    ok(jobs
+        .command("701", "a")
+        .args(["relay", "start", "--url", &customer.origin]));
+    let used = customer.requests.load(Ordering::Acquire);
+    // The other checkout, which holds no local recording to skip from.
+    ok(jobs.command("701", "b").args(run));
+    assert_eq!(service.published_passes.lock().unwrap().len(), 1);
+    assert_eq!(customer.requests.load(Ordering::Acquire), used);
+    ok(jobs.command("701", "a").args(["relay", "stop"]));
+    jobs.wait_for_relays_to_exit();
+}
+
+#[test]
+fn a_lost_action_relay_still_records_on_this_machine() {
+    let service = FakeService::with_sealing(true);
+    let jobs = GitLabJobs::new(&service);
+    let run = || {
+        let output = jobs
+            .command("800", "a")
+            .env("STOOP_PASS_MODE", "on")
+            .env("STOOP_PASS", jobs.root.join("gone.sock"))
+            .env("STOOP_PASS_FINALIZER", "1")
+            .args(["run", "--root", ".", "--", "sh", "-c"])
+            .arg("cat input >/dev/null; printf ran")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        text(&output.stderr)
+    };
+    let first = run();
+    assert!(first.contains("passes stay local"), "{first}");
+    let second = run();
+    assert!(second.contains("stoop: skip"), "{second}");
+}
+
+#[test]
+fn a_run_shares_by_itself_and_a_later_job_skips_and_replays() {
+    let service = FakeService::with_sealing(true);
+    let jobs = GitLabJobs::new(&service);
+    let script = "cat input >/dev/null; printf ran";
+    let first = jobs.run("100", "a", script);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    assert_eq!(first.stdout, b"ran");
+    // `stoop run` waited for its own publication.
+    assert_eq!(
+        service.published_passes.lock().unwrap().len(),
+        1,
+        "{}",
+        text(&first.stderr)
+    );
+    jobs.wait_for_relays_to_exit();
+
+    let second = jobs.run("101", "b", script);
+    let stderr = text(&second.stderr);
+    assert!(second.status.success(), "{stderr}");
+    assert!(stderr.contains("stoop: skip"), "{stderr}");
+    assert_eq!(second.stdout, b"ran", "{stderr}");
+    assert_eq!(
+        *service.sessions.lock().unwrap(),
+        vec![json!({"custody":"customer"}); 2]
+    );
+    jobs.wait_for_relays_to_exit();
+}
+
+#[test]
+fn a_public_project_shares_with_no_key_and_never_writes_the_one_it_gets() {
+    let service = FakeService::with_sealing(true);
+    let jobs = GitLabJobs::new(&service);
+    let run = |job: &str, checkout: &str| {
+        jobs.command(job, checkout)
+            .env_remove("STOOP_SECRET_KEY")
+            .args(["run", "--root", ".", "--", "sh", "-c"])
+            .arg("cat input >/dev/null; printf ran")
+            .output()
+            .unwrap()
+    };
+    let first = run("400", "a");
+    let stderr = text(&first.stderr);
+    assert!(first.status.success(), "{stderr}");
+    assert_eq!(
+        service.published_passes.lock().unwrap().len(),
+        1,
+        "{stderr}"
+    );
+    jobs.wait_for_relays_to_exit();
+
+    let second = run("401", "b");
+    let stderr = text(&second.stderr);
+    assert!(second.status.success(), "{stderr}");
+    assert!(stderr.contains("stoop: skip"), "{stderr}");
+    assert_eq!(second.stdout, b"ran", "{stderr}");
+    assert_eq!(
+        *service.sessions.lock().unwrap(),
+        vec![json!({"custody":"none"}); 2]
+    );
+    jobs.wait_for_relays_to_exit();
+
+    let key = service_held_key();
+    let mut directories = vec![jobs.root.clone()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                directories.push(path);
+            } else if let Ok(bytes) = fs::read(&path) {
+                assert!(
+                    !bytes.windows(key.len()).any(|w| w == key.as_bytes()),
+                    "{}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_session_key_answers_for_signed_passes_as_a_project_key_does() {
+    let service = FakeService::with_sealing(true);
+    let jobs = GitLabJobs::new(&service);
+    let recipient = |job: &str, key: Option<String>| {
+        // A short path, so the test can connect to the socket itself on macOS too.
+        let temp = PathBuf::from(format!("/tmp/stoop-rcpt-{}-{job}", std::process::id()));
+        fs::create_dir(&temp).unwrap();
+        let relay = |action: &str| {
+            let mut command = jobs.command(job, "a");
+            command
+                .env("STOOP_JOB_TEMP", &temp)
+                .env_remove("STOOP_SECRET_KEY")
+                .args(["relay", action]);
+            if let Some(key) = &key {
+                command.env("STOOP_SECRET_KEY", key);
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{}", text(&output.stderr));
+        };
+        relay("start");
+        let mut stream = UnixStream::connect(temp.join("stoop/relay.sock")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let body = br#"{"op":"signed_recipient"}"#;
+        stream
+            .write_all(&(body.len() as u32).to_be_bytes())
+            .unwrap();
+        stream.write_all(body).unwrap();
+        let mut size = [0u8; 4];
+        stream.read_exact(&mut size).unwrap();
+        let mut response = vec![0; u32::from_be_bytes(size) as usize];
+        stream.read_exact(&mut response).unwrap();
+        drop(stream);
+        relay("stop");
+        fs::remove_dir_all(&temp).unwrap();
+        serde_json::from_slice::<Value>(&response).unwrap()
+    };
+    // No secret: the session hands the relay the project's key.
+    let held = recipient("900", None);
+    assert_eq!(held["type"], "signed_recipient", "{held}");
+    assert_eq!(held, recipient("901", Some(service_held_key())));
+}
+
+#[test]
+fn a_private_project_with_no_key_records_locally_and_nothing_fails() {
+    let service = FakeService::with_sealing(true);
+    service.session_status.store(403, Ordering::Release);
+    let jobs = GitLabJobs::new(&service);
+    let keyless = |args: &[&str]| {
+        jobs.command("500", "a")
+            .env_remove("STOOP_SECRET_KEY")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let start = keyless(&["relay", "start"]);
+    let stderr = text(&start.stderr);
+    assert_eq!(start.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("needs a STOOP_SECRET_KEY secret"),
+        "{stderr}"
+    );
+    for args in [&["relay", "flush"][..], &["relay", "stop"]] {
+        let output = keyless(args);
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    }
+
+    let first = keyless(&[
+        "run",
+        "--root",
+        ".",
+        "--",
+        "sh",
+        "-c",
+        "cat input >/dev/null",
+    ]);
+    let stderr = text(&first.stderr);
+    assert_eq!(first.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("needs a STOOP_SECRET_KEY secret"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("stoop: recorded "), "{stderr}");
+    let failed = keyless(&["run", "--root", ".", "--", "sh", "-c", "exit 3"]);
+    assert_eq!(failed.status.code(), Some(3), "{}", text(&failed.stderr));
+    assert!(service.published_passes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_refused_job_records_locally_and_keeps_the_exit_status() {
+    let service = FakeService::with_sealing(true);
+    service.session_status.store(404, Ordering::Release);
+    let jobs = GitLabJobs::new(&service);
+    let first = jobs.run("200", "a", "cat input >/dev/null");
+    let stderr = text(&first.stderr);
+    assert!(first.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("shared passes off: this project is not admitted"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("stoop: recorded "), "{stderr}");
+
+    let second = jobs.run("200", "a", "cat input >/dev/null");
+    let stderr = text(&second.stderr);
+    assert!(second.status.success(), "{stderr}");
+    assert!(stderr.contains("stoop: skip"), "{stderr}");
+    assert!(!stderr.contains("shared passes off"), "{stderr}");
+
+    let failed = jobs.run("200", "a", "exit 3");
+    assert_eq!(failed.status.code(), Some(3), "{}", text(&failed.stderr));
+    // The refusal is remembered for the job.
+    assert_eq!(service.sessions.lock().unwrap().len(), 1);
+    assert_eq!(service.requests.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn a_fork_job_makes_no_request() {
+    let service = FakeService::with_sealing(true);
+    let jobs = GitLabJobs::new(&service);
+    let output = jobs
+        .command("300", "a")
+        .env("CI_MERGE_REQUEST_SOURCE_PROJECT_ID", "2")
+        .args([
+            "run",
+            "--root",
+            ".",
+            "--",
+            "sh",
+            "-c",
+            "cat input >/dev/null",
+        ])
+        .output()
+        .unwrap();
+    let stderr = text(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("fork's code"), "{stderr}");
+    assert!(stderr.contains("stoop: recorded "), "{stderr}");
+    assert_eq!(service.requests.load(Ordering::Acquire), 0);
 }
 
 #[test]

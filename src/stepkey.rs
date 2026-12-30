@@ -225,6 +225,29 @@ pub(crate) fn validate_identity_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Parallel shards run the same command and pick their share from these variables, which
+/// are not inputs otherwise. A job split in more than one keys on its index and total.
+const SHARD_VARIABLES: [(&str, &str); 3] = [
+    ("CI_NODE_INDEX", "CI_NODE_TOTAL"),
+    ("CIRCLE_NODE_INDEX", "CIRCLE_NODE_TOTAL"),
+    ("BUILDKITE_PARALLEL_JOB", "BUILDKITE_PARALLEL_JOB_COUNT"),
+];
+
+/// The matrix identity of a parallel shard, or `None` for a job that is not split.
+pub(crate) fn shard_matrix(value: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let mut shard = serde_json::Map::new();
+    for (index_name, total_name) in SHARD_VARIABLES {
+        let split = value(total_name)
+            .and_then(|total| total.trim().parse::<u64>().ok())
+            .filter(|total| *total > 1);
+        if let (Some(total), Some(index)) = (split, value(index_name)) {
+            shard.insert(index_name.into(), index.trim().into());
+            shard.insert(total_name.into(), total.to_string().into());
+        }
+    }
+    (!shard.is_empty()).then(|| serde_json::Value::Object(shard).to_string())
+}
+
 /// Resolve only declared values. The returned identity never contains raw environment data.
 pub(crate) fn runtime_identity(names: &[String]) -> Result<Option<String>, String> {
     let matrix = match std::env::var("STOOP_MATRIX") {
@@ -232,6 +255,8 @@ pub(crate) fn runtime_identity(names: &[String]) -> Result<Option<String>, Strin
         Err(std::env::VarError::NotPresent) => None,
         Err(_) => return Err("STOOP_MATRIX is not valid UTF-8".into()),
     };
+    // An explicit matrix already says which leg this is.
+    let matrix = matrix.or_else(|| shard_matrix(|name| std::env::var(name).ok()));
     let mut vars = std::collections::BTreeMap::new();
     let declarations = match std::env::var("STOOP_IDENTITY_ENV") {
         Ok(value) => value,

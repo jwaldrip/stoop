@@ -7,6 +7,9 @@ pub(crate) mod environment;
 mod model;
 #[cfg(unix)]
 pub(crate) mod plan;
+// The recorder and admission are Unix only; the overlay needs `sibling` everywhere.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) mod portable;
 #[cfg(unix)]
 mod record;
 #[cfg(unix)]
@@ -79,13 +82,35 @@ pub(crate) fn cmd(args: &[std::ffi::OsString]) -> i32 {
     match args.split_first() {
         Some((sub, rest)) if sub == "setup" => setup::cmd(rest),
         Some((sub, rest)) if sub == "verify" => verify::cmd(rest),
+        Some((sub, rest)) if sub == "key" && rest.is_empty() => key_cmd(),
         Some((sub, _)) if sub == "--help" || sub == "-h" => {
-            println!("stoop ci setup [--write|--check] [--workflow PATH] [--shared-passes managed] [--format text|json]\nstoop ci setup --shared-passes managed --key-only --write --repository OWNER/REPO\nstoop ci verify --needs FILE [--plan-job ID] [--workflow PATH] [--matrix ID=FILE]... [--format text|json]");
+            println!("stoop ci setup [--write|--check] [--workflow PATH] [--shared-passes managed] [--format text|json]\nstoop ci setup --shared-passes managed --key-only --write --repository OWNER/REPO\nstoop ci verify --needs FILE [--plan-job ID] [--workflow PATH] [--matrix ID=FILE]... [--format text|json]\nstoop ci key    print a new STOOP_SECRET_KEY for a private project");
             0
         }
         _ => {
-            eprintln!("stoop ci: expected setup or verify (see stoop ci --help)");
+            eprintln!("stoop ci: expected setup, verify or key (see stoop ci --help)");
             2
+        }
+    }
+}
+
+/// Print a new sealing key, for `stoop ci key | gh secret set STOOP_SECRET_KEY` or the same
+/// with another provider's tool. A public project needs none.
+fn key_cmd() -> i32 {
+    use std::io::{IsTerminal, Write};
+    let written = crate::seal::new_key().and_then(|key| {
+        let mut stdout = std::io::stdout().lock();
+        // A pipe gets the key alone: some tools store a trailing newline with it.
+        let end = if stdout.is_terminal() { "\n" } else { "" };
+        write!(stdout, "{key}{end}")
+            .and_then(|()| stdout.flush())
+            .map_err(|_| "cannot write the key".into())
+    });
+    match written {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("stoop ci key: {error}");
+            1
         }
     }
 }

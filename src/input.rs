@@ -1183,14 +1183,54 @@ pub fn verify_with(
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct Observations {
     names: std::sync::OnceLock<Result<TrackedNames, String>>,
+    /// Entry ids already read, by ignore rules and then entry, when the disk cannot
+    /// change while this is held.
+    seen: Option<std::collections::HashMap<String, std::collections::HashMap<EntryKey, EntryIds>>>,
 }
+
+/// A path list entry's path and its `listed` and `presence` flags.
+#[cfg_attr(not(unix), allow(dead_code))]
+type EntryKey = (String, bool, bool);
 
 #[cfg_attr(not(unix), allow(dead_code))]
 impl Observations {
     pub(crate) fn new() -> Self {
         Self {
             names: std::sync::OnceLock::new(),
+            seen: None,
         }
+    }
+
+    /// For a planner: it reads each entry only once, since planning changes nothing
+    /// on disk, and allows for what it never installs. Only a view reads this way.
+    pub(crate) fn planning() -> Self {
+        Self {
+            seen: Some(Default::default()),
+            ..Self::new()
+        }
+    }
+
+    /// `entry_ids` under `rules`, the patterns of `ignore`.
+    pub(crate) fn ids(
+        &mut self,
+        root: &Path,
+        entry: &crate::pass::PathEntry,
+        ignore: &crate::ignore::Ignore,
+        rules: &str,
+    ) -> EntryIds {
+        let key = (entry.path.clone(), entry.listed, entry.presence);
+        if let Some(seen) = &self.seen {
+            if let Some(ids) = seen.get(rules).and_then(|seen| seen.get(&key)) {
+                return ids.clone();
+            }
+        }
+        let ids = entry_ids(root, entry, ignore, self);
+        if let Some(seen) = &mut self.seen {
+            seen.entry(rules.to_owned())
+                .or_default()
+                .insert(key, ids.clone());
+        }
+        ids
     }
 
     /// Whether an entry needed the Git index and it could not be read. Every entry that needed it then
@@ -1202,6 +1242,7 @@ impl Observations {
 
 /// The ids one entry of a path list can have, as `entry_ids` answers.
 #[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Clone)]
 pub(crate) enum EntryIds {
     /// Every id `pathset_matches` would accept for the entry now, in order and without repeats. Empty when
     /// it would refuse the entry whatever the recording held.
@@ -1245,7 +1286,7 @@ pub(crate) fn entry_ids(
                 .flatten(),
         ]
     } else if crate::capture_guard::protected_input(path) {
-        return protected_entry_ids(root, path, &abs);
+        return protected_entry_ids(root, path, &abs, obs.seen.is_some());
     } else {
         let now = identify(&abs, inside, false);
         vec![absent_adjust(root, path, now.clone(), names), now]
@@ -1257,7 +1298,7 @@ pub(crate) fn entry_ids(
 /// directory witnessed by its name and permission bits. A link or any other kind of file at a
 /// protected name is an observation this reading does not decide.
 #[cfg_attr(not(unix), allow(dead_code))]
-fn protected_entry_ids(root: &Path, path: &str, abs: &Path) -> EntryIds {
+fn protected_entry_ids(root: &Path, path: &str, abs: &Path, planning: bool) -> EntryIds {
     match fs::symlink_metadata(abs) {
         Ok(metadata) if metadata.is_dir() => match protected_dir_now(root, path) {
             Some(id) if protected_dir_mode(&id).is_some() => EntryIds::Ids(vec![id]),
@@ -1274,7 +1315,19 @@ fn protected_entry_ids(root: &Path, path: &str, abs: &Path) -> EntryIds {
                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
             ) =>
         {
-            EntryIds::Ids(vec!["n".to_owned()])
+            // A planner installs nothing, so what an install made is missing here. The
+            // planner takes it on trust, so no pass is ruled out by it.
+            if planning && crate::capture_guard::installed_key_material(path) {
+                return EntryIds::Unknown;
+            }
+            let mut ids = vec!["n".to_owned()];
+            if planning
+                && path.split('/').any(|part| part == "node_modules")
+                && protected_dir_allowed(path)
+            {
+                ids.extend([protected_dir_id(0o755), protected_dir_id(0o775)]);
+            }
+            EntryIds::Ids(ids)
         }
         _ => EntryIds::Unknown,
     }
@@ -2110,6 +2163,31 @@ mod protected_directory_tests {
         ] {
             assert_eq!(protection_matches(path, id), expected, "{path} {id}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_view_keeps_a_pass_with_an_installed_directory_that_is_not_installed_here() {
+        let root = tmp("uninstalled");
+        let ignore = crate::ignore::Ignore::new(&[], None, &[]);
+        let mut obs = Observations::planning();
+        let mut ids = |path: &str| {
+            let entry = crate::pass::PathEntry {
+                path: path.into(),
+                listed: false,
+                presence: false,
+            };
+            match entry_ids(&root, &entry, &ignore, &mut obs) {
+                EntryIds::Ids(ids) => ids,
+                EntryIds::Unknown => panic!("{path}"),
+            }
+        };
+        assert_eq!(
+            ids("node_modules/sdk/lib/credentials"),
+            ["n", "pd:0755", "pd:0775"]
+        );
+        assert_eq!(ids("lib/credentials"), ["n"]);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

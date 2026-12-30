@@ -31,6 +31,9 @@ struct Config {
     allowed: Vec<PathBuf>,
     /// `name@version` of each package whose native binaries may be read.
     native: Vec<String>,
+    /// Where each package let through is listed. With it, the families stoop knows may be read
+    /// too: whoever reads the list checks them.
+    report: Option<PathBuf>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     confine: Option<Confine>,
 }
@@ -61,7 +64,8 @@ pub(crate) fn active() -> bool {
 
 /// One absolute executable path per line. `read PATH` and `write PATH` lines also confine the
 /// command's files to the system folders and those paths. `native NAME@VERSION` lines allow
-/// reading that package's native binaries.
+/// reading that package's native binaries. A `report PATH` line also allows the native families
+/// stoop knows and appends every package let through to that file.
 fn load(list: &Path) -> Result<Config, String> {
     if !cfg!(target_os = "macos") {
         return Err("portable recording is only supported on macOS".into());
@@ -76,9 +80,18 @@ fn load(list: &Path) -> Result<Config, String> {
     let mut allowed = Vec::new();
     let mut confine: Option<Confine> = None;
     let mut native = Vec::new();
+    let mut report = None;
     for line in text.lines().filter(|line| !line.is_empty()) {
         if let Some(package) = line.strip_prefix("native ") {
             native.push(package.to_owned());
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("report ") {
+            let path = PathBuf::from(path);
+            if !path.is_absolute() {
+                return Err(format!("the allowed list has a relative path: {line}"));
+            }
+            report = Some(path);
             continue;
         }
         let (kind, text) = if let Some(path) = line.strip_prefix("read ") {
@@ -108,6 +121,7 @@ fn load(list: &Path) -> Result<Config, String> {
     Ok(Config {
         allowed,
         native,
+        report,
         confine,
     })
 }
@@ -138,9 +152,29 @@ pub(crate) fn package_version(folder: &str, manifest: &[u8]) -> Option<String> {
     (name == folder).then(|| format!("{name}@{version}"))
 }
 
-/// Whether the list allows reading this package's native binaries.
-pub(crate) fn native_allowed(package: &str) -> bool {
-    matches!(CONFIG.get(), Some(Some(Ok(config))) if config.native.iter().any(|p| p == package))
+/// Whether the list allows reading the native binaries of this `name@version`. One that is let
+/// through is reported first, when a report is wanted.
+pub(crate) fn allow_native(package: &str) -> bool {
+    let Some(Some(Ok(config))) = CONFIG.get() else {
+        return false;
+    };
+    let listed = config.native.iter().any(|p| p == package);
+    let Some(report) = &config.report else {
+        return listed;
+    };
+    let family = || {
+        package
+            .rsplit_once('@')
+            .is_some_and(|(name, _)| crate::ci::portable::sibling(name, "linux/x86_64").is_some())
+    };
+    (listed || family())
+        && !package.contains(char::is_control)
+        && std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(report)
+            .and_then(|mut file| io::Write::write_all(&mut file, format!("{package}\n").as_bytes()))
+            .is_ok()
 }
 
 /// What a file that starts with `head` is, when it only runs on one platform.

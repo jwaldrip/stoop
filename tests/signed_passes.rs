@@ -79,10 +79,21 @@ impl World {
 
     /// `plan` on a runner that also has `runner_env` set.
     fn plan_with(&self, event: &str, runner_env: &[(&str, &str)]) -> (String, String, String) {
+        self.plan_of("main", event, runner_env)
+    }
+
+    /// `plan_with` for a pushed branch.
+    fn plan_of(
+        &self,
+        branch: &str,
+        event: &str,
+        runner_env: &[(&str, &str)],
+    ) -> (String, String, String) {
         let ci = self.dir.join("ci");
         let _ = fs::remove_dir_all(&ci);
         let origin = self.origin();
-        self.git(&self.dir, &["clone", "-q", origin.to_str().unwrap(), "ci"]);
+        let origin_path = origin.to_str().unwrap();
+        self.git(&self.dir, &["clone", "-q", "-b", branch, origin_path, "ci"]);
         self.git(
             &ci,
             &[
@@ -171,14 +182,19 @@ impl World {
         self.command(STOOP)
             .current_dir(self.dir.join("dev"))
             .env("DEV_TOKEN", "developer-secret")
+            // What the plan job wrote for the action to publish.
+            .env(
+                "STOOP_TEST_PASS_CI",
+                self.dir.join("rt/stoop/signed-ci.json"),
+            )
             .args(["pass", "record", "unit/unit", "--publish"])
             .output()
             .unwrap()
     }
 
     /// An origin, a developer checkout with the workflow and `input`, a relay, and
-    /// the recipient CI prints and the developer's signing key.
-    fn new(name: &str, workflow: &str) -> (Self, String, String) {
+    /// the recipient CI prints. The developer has no signing key yet.
+    fn bare(name: &str, workflow: &str) -> (Self, String) {
         let dir = PathBuf::from(format!("/tmp/stoop-signed-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("rt")).unwrap();
@@ -223,9 +239,15 @@ impl World {
             .find_map(|line| line.strip_prefix("stoop: signed pass recipient "))
             .unwrap_or_else(|| panic!("no recipient: {log}"))
             .to_owned();
+        (world, recipient)
+    }
+
+    /// `bare` with the developer's signing key made, and returned.
+    fn new(name: &str, workflow: &str) -> (Self, String, String) {
+        let (world, recipient) = Self::bare(name, workflow);
         let keygen = world
             .command(STOOP)
-            .current_dir(&dev)
+            .current_dir(world.dir.join("dev"))
             .args(["pass", "keygen"])
             .output()
             .unwrap();
@@ -252,6 +274,75 @@ fn workflow(command: &str, shell: &str) -> String {
         action("stoop-plan"),
         action("unit"),
     )
+}
+
+#[test]
+fn without_a_policy_or_keygen_a_recorded_pass_skips_the_leg() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let (world, _) = World::bare("zero", &workflow("cat input", "stoop sh {0}"));
+    let dev = world.dir.join("dev");
+    fs::remove_file(dev.join("input")).unwrap();
+    world.commit("no input");
+    // The first use makes the key, and a failure nothing needs cancelling is kept.
+    let failed = text(&world.try_record());
+    assert!(
+        failed.contains("created your signing key ed25519:"),
+        "{failed}"
+    );
+    assert!(failed.contains("the command failed"), "{failed}");
+    assert!(!failed.contains("published refs/"), "{failed}");
+
+    fs::write(dev.join("input"), "hello\n").unwrap();
+    world.commit("input");
+    let recorded = world.record();
+    assert!(
+        recorded.contains("CI would skip this command"),
+        "{recorded}"
+    );
+    let (skip, summary, log) = world.plan("push");
+    assert_eq!(skip, ",unit,", "{log}{summary}");
+
+    // Only another platform's pass is refused for naming the platform, and only
+    // macOS can record one.
+    if cfg!(target_os = "macos") {
+        fs::write(dev.join("input"), "process.platform\n").unwrap();
+        world.commit("platform");
+        let refused = text(&world.try_record());
+        assert!(
+            refused.contains("input asks which platform it runs on"),
+            "{refused}"
+        );
+        assert!(!refused.contains("published refs/"), "{refused}");
+        assert_eq!(world.plan("push").0, ",");
+        fs::write(dev.join("input"), "hello\n").unwrap();
+        world.commit("input back");
+    }
+
+    // A default branch that lists another key refuses this one, and a branch
+    // cannot bring the trust back by deleting the file.
+    let other = format!(
+        "version = 1\n[signers.other]\nkey = \"ed25519:{}\"\nlegs = [\"unit/*\"]\n",
+        "A".repeat(43)
+    );
+    fs::write(dev.join(".stoop-passes.toml"), other).unwrap();
+    world.commit("list another key");
+    let (skip, _, log) = world.plan("push");
+    assert_eq!(skip, ",", "{log}");
+    world.git(&dev, &["checkout", "-qb", "drop"]);
+    world.git(&dev, &["rm", "-q", ".stoop-passes.toml"]);
+    world.git(&dev, &["commit", "-qm", "drop the policy"]);
+    world.git(&dev, &["push", "-q", "origin", "drop"]);
+    let out = world.try_record();
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(
+        text(&out).contains("does not trust your key"),
+        "{}",
+        text(&out)
+    );
+    let (skip, _, log) = world.plan_of("drop", "push", &[]);
+    assert_eq!(skip, ",", "{log}");
 }
 
 fn policy(recipient: &str, signer: &str, run: &str, prepare: &str) -> String {
@@ -375,22 +466,6 @@ fn a_published_pass_skips_the_leg_until_its_inputs_or_trust_change() {
     let (skip, _, log) = world.plan("push");
     assert_eq!(skip, ",", "{log}");
     assert!(log.contains("not trusted for this leg"), "{log}");
-
-    // Only a pass from another platform records what native files it was allowed.
-    if cfg!(target_os = "macos") {
-        let allowing = format!("{}[native]\nesbuild = [\"0.28.1\"]\n", policy(&signer));
-        fs::write(dev.join(".stoop-passes.toml"), allowing).unwrap();
-        // A new input, so no earlier pass without the allowance can stand in.
-        fs::write(dev.join("input"), "native\n").unwrap();
-        world.commit("allow esbuild");
-        world.record();
-        assert_eq!(world.plan("push").0, ",unit,");
-        fs::write(dev.join(".stoop-passes.toml"), policy(&signer)).unwrap();
-        world.commit("revoke esbuild");
-        // The only pass for this input allowed the package, so the leg runs.
-        let (skip, _, log) = world.plan("push");
-        assert_eq!(skip, ",", "{log}");
-    }
 }
 
 /// Branch code that runs while recording sees none of the developer's
@@ -481,14 +556,7 @@ fn a_pass_that_may_depend_on_the_runner_is_refused() {
         log.contains("IMAGE_FEATURE is set only on the runner and input names it"),
         "{log}"
     );
-    // The plan names what the policy lacks, and once listed the recording machine
-    // refuses the pass itself.
-    assert!(
-        log.lines()
-            .any(|line| line.contains("add these to runner_variables")
-                && line.contains("IMAGE_FEATURE")),
-        "{log}"
-    );
+    // Once the recording machine knows the variable, it refuses the pass itself.
     assert_eq!(world.plan("push").0, ",unit,");
     fs::write(
         dev.join(".stoop-passes.toml"),

@@ -23,6 +23,10 @@ const args = process.argv.slice(2);
 fs.appendFileSync(process.env.TRACE_FILE, JSON.stringify({args, store: process.env.STOOP_STORE, outputs: process.env.STOOP_OUTPUTS_STORE, key: !!process.env.STOOP_SECRET_KEY}) + String.fromCharCode(10));
 if (args[0] === '--version') console.log('stoop 1.2.3');
 if (args[0] === 'summary') console.log('stoop: totals {"failed":0}');
+if (args[0] === 'relay' && args[1] === 'start') {
+  fs.mkdirSync(process.env.RUNNER_TEMP + '/stoop', {recursive: true});
+  fs.writeFileSync(process.env.RUNNER_TEMP + '/stoop/relay.sock', '');
+}
 `}`);
   await chmod(binary, 0o755);
   const core = {vars: {}, state: {}};

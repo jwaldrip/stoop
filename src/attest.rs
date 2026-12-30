@@ -982,7 +982,7 @@ fn number(claims: &Value, name: &str) -> Result<String, String> {
 
 /// Strict base64url without padding. Non-canonical trailing bits are refused, so each
 /// token has exactly one encoding.
-fn b64url(text: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn b64url(text: &str) -> Result<Vec<u8>, String> {
     if text.len() % 4 == 1 {
         return Err(MALFORMED.into());
     }

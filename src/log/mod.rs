@@ -301,8 +301,11 @@ impl Body {
 }
 
 /// Whether stoop can capture this process's stdout and stderr: both exist and neither is a
-/// terminal. A terminal run keeps its colors and progress bars and records no log; its proof is
-/// not skippable by a run that requires one.
+/// terminal somebody is watching. A terminal run keeps its colors and progress bars and records no
+/// log; its proof is not skippable by a run that requires one.
+///
+/// CircleCI and Buildkite run a job's commands under a pseudo-terminal nobody watches, so those
+/// are captured like the pipes other CI services give.
 pub(crate) fn capturable() -> bool {
     #[cfg(unix)]
     {
@@ -314,7 +317,13 @@ pub(crate) fn capturable() -> bool {
                 libc::fstat(fd, &mut stat) == 0
             }
         };
-        open(1) && open(2) && !std::io::stdout().is_terminal() && !std::io::stderr().is_terminal()
+        let ci_terminal = ["CIRCLECI", "BUILDKITE"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| value == "true"));
+        open(1)
+            && open(2)
+            && (ci_terminal
+                || (!std::io::stdout().is_terminal() && !std::io::stderr().is_terminal()))
     }
     #[cfg(not(unix))]
     {

@@ -672,7 +672,8 @@ test('attest and verify use the exact declared scope from the cache key', async 
 
 test('cache scope enforces its exact 128-byte boundary', async () => {
   for (const [scope, accepted] of [
-    ['', false], ['x'.repeat(128), true], ['x'.repeat(129), false],
+    // Without a scope input the job ID names the store family.
+    ['', true], ['x'.repeat(128), true], ['x'.repeat(129), false],
     ['scope.with.dots', false], ['123_scope-name', true],
   ]) {
     const ctx = await context();

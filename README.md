@@ -180,7 +180,7 @@ See the [restore limits](https://stoop.build/docs/cli.html#opt-restore) and the 
 
 ### Captured logs
 
-On Unix, when neither stdout nor stderr is a terminal, a successful observed run also records its log. A matching skip replays it; if the required log is missing, refused or unreachable, the command runs again.
+On Unix, when neither stdout nor stderr is a terminal, or the job runs on CircleCI or Buildkite, whose terminals nobody watches, a successful observed run also records its log. A matching skip replays it; if the required log is missing, refused or unreachable, the command runs again.
 
 Proofs recorded before log capture, in a terminal, or with `--no-outputs` have no log, so a CI run requiring a log reruns those steps. `--no-outputs` and `STOOP_NO_OUTPUTS=1` disable log capture. Windows neither captures nor requires logs.
 
@@ -194,7 +194,7 @@ stoop refuses logs containing NUL, a workflow add-mask command, or detected secr
 
 Replay preserves recorded chunk order across stdout and stderr, though separate pipes make their interleaving approximate. It neutralizes GitHub workflow commands, strips control characters and escape sequences other than color, and does not recreate annotations or groups.
 
-Captured commands see pipes even when their original destination was a file or `/dev/null`; both streams were already non-terminals. `STOOP_DEBUG` messages emitted during the capture are included.
+Captured commands see pipes even when their original destination was a file or `/dev/null`; their `isatty` results are false. On CircleCI and Buildkite that means a command loses the colors it would print to the job's terminal. `STOOP_DEBUG` messages emitted during the capture are included.
 
 ## Experimental job planning
 

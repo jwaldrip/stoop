@@ -317,6 +317,47 @@ function identityNames(raw) {
   return [...new Set(names)].sort().join('\n');
 }
 
+async function exists(file) {
+  return access(file).then(() => true, () => false);
+}
+
+/** Creates a directory only this job's user can read, refusing one somebody else made. */
+async function privateDirectory(directory, supported) {
+  await mkdir(directory, {mode: 0o700}).catch((error) => {
+    if (error.code !== 'EEXIST') throw error;
+  });
+  if (!supported) return;
+  const stat = await lstat(directory);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid()) {
+    throw new Error('stoop managed directory is not owned by the runner');
+  }
+  await chmod(directory, 0o700);
+}
+
+/**
+ * Starts the relay to the hosted pass service. A job with no key is admitted when the service
+ * holds its project's key, and otherwise the relay says why in one line and starts nothing.
+ * Nothing here fails the step. `--managed` is the hosted default by the name every released
+ * binary understands.
+ * @returns {Promise<boolean>} whether a relay is listening
+ */
+async function startHosted({file, env, key, base}) {
+  const options = {timeout: COMMAND_TIMEOUT_MS, windowsHide: true, maxBuffer: 4 * 1024 * 1024};
+  try {
+    echo(await runBinary(file, ['relay', 'start', '--managed'], {
+      ...options, env: {...childEnv(env, {oidc: true}), ...(key ? {STOOP_SECRET_KEY: key} : {})},
+    }));
+    if (await exists(path.join(base, 'relay.sock'))) return true;
+  } catch (error) {
+    // A binary that needs a key to start says so here; without one there is nothing to report.
+    if (key) echo(error);
+  }
+  try {
+    await runBinary(file, ['relay', 'stop'], {...options, env: childEnv(env)});
+  } catch {}
+  return false;
+}
+
 /** Exports the store, the switches, and the store state for the later steps of this job. */
 function exportEnvironment(coreApi, env, state) {
   const set = (name, value) => {
@@ -324,11 +365,18 @@ function exportEnvironment(coreApi, env, state) {
     coreApi.exportVariable(name, value);
   };
   if (state.managed) {
+    const on = state.managedStarted || state.relayShared;
     set('STOOP_OUTPUTS_RELAY', '');
     set('STOOP_PEER_RELAY', '');
-    set('STOOP_PASS_SEALED', '1');
-    set('STOOP_PASS_MODE', state.managedStarted ? 'on' : 'off');
-    set('STOOP_PASS', state.managedStarted ? path.join(state.base, 'relay.sock') : '');
+    // A job that shares through git keeps it beside the hosted service.
+    set('STOOP_PASS_SEALED', state.gitSync ? '' : '1');
+    set('STOOP_PASS_MODE', on ? 'on' : 'off');
+    set('STOOP_PASS', on ? path.join(state.base, 'relay.sock') : '');
+    // `stoop run` leaves the wait for its publications to the post step.
+    set('STOOP_PASS_FINALIZER', on ? '1' : '');
+  } else if (state.passOff) {
+    // Later steps must not start a relay of their own after this step decided against one.
+    set('STOOP_PASS_MODE', 'off');
   }
   set('STOOP_STORE', state.store);
   set('STOOP_SCOPE', state.scope);
@@ -360,8 +408,11 @@ export async function setup(options) {
     coreApi.exportVariable('STOOP_PLAN_PROTECTED_FROM_GIT', '1');
   }
   const managed = options.inputSharedPasses === 'managed';
-  const key = env.STOOP_SECRET_KEY;
+  // An unset secret reaches the step as an empty variable.
+  const key = env.STOOP_SECRET_KEY?.trim() ? env.STOOP_SECRET_KEY : undefined;
   delete env.STOOP_SECRET_KEY;
+  // A job that already says how it shares is left alone.
+  const passOff = !env.STOOP_PASS_MODE && !env.STOOP_PASS_URL;
   if (options.inputSharedPasses && !managed) {
     const error = new Error('shared-passes must be empty or managed');
     error.managedConfiguration = true;
@@ -395,7 +446,7 @@ export async function setup(options) {
       coreApi.exportVariable(name, value);
     }
   }
-  const scope = options.inputScope ?? '';
+  const scope = options.inputScope || env.GITHUB_JOB || '';
   const resolved = resolveMode(inputMode, scope);
   if (resolved.warning) warn(coreApi, resolved.warning);
   let matrix, identityEnv;
@@ -418,22 +469,18 @@ export async function setup(options) {
     resolved.mode = 'off';
   }
   const active = managed && supported && resolved.mode !== 'off';
-  const payload = active ? (options.payload ?? await eventPayload(env)) : undefined;
-  let trusted = active && ownRun(env, payload);
-  if (trusted && !validManagedKey(key)) {
-    // Dependabot runs receive Dependabot secrets, not Actions secrets.
-    if (key || !/^dependabot(\[bot\])?$/i.test(env.GITHUB_ACTOR ?? '')) {
-      const error = new Error('managed shared passes require a valid STOOP_SECRET_KEY');
-      error.managedConfiguration = true;
-      throw error;
-    }
-    coreApi.notice('stoop: no STOOP_SECRET_KEY for Dependabot; add it to Dependabot secrets to share passes');
-    trusted = false;
+  let payload = active ? (options.payload ?? await eventPayload(env)) : undefined;
+  const trusted = active && ownRun(env, payload);
+  if (trusted && key && !validManagedKey(key)) {
+    const error = new Error('shared-passes: managed needs a valid STOOP_SECRET_KEY, or none at all');
+    error.managedConfiguration = true;
+    throw error;
   }
   const role = resolveRole(env);
   if (trusted) role.role = 'record';
   const common = {mode: resolved.mode, ...role, base, binDir, store, storeState: 'none', fingerprint: '',
-    managed, managedStarted: false, matrix, identityEnv, postOutputsStore: env.STOOP_OUTPUTS_STORE || '',
+    managed, managedStarted: false, relayShared: false, passOff, gitSync: false,
+    matrix, identityEnv, postOutputsStore: env.STOOP_OUTPUTS_STORE || '',
     lookupTimeout: /^\d+$/.test(lookupTimeout) && Number(lookupTimeout) >= 1 && Number(lookupTimeout) <= 300 ? lookupTimeout : '300'};
   if (env.RUNNER_OS !== 'Windows' && process.platform !== 'win32') {
     await mkdir(base, {mode: 0o700}).catch((error) => {
@@ -451,16 +498,7 @@ export async function setup(options) {
   }
   if (managed) {
     if (!supported) await mkdir(base, {recursive: true});
-    await mkdir(managedDir, {mode: 0o700}).catch((error) => {
-      if (error.code !== 'EEXIST') throw error;
-    });
-    if (supported) {
-      const stat = await lstat(managedDir);
-      if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid()) {
-        throw new Error('stoop managed directory is not owned by the runner');
-      }
-      await chmod(managedDir, 0o700);
-    }
+    await privateDirectory(managedDir, supported);
   }
   // No prior step's files may be exposed through STOOP_STORE, even if no restore is attempted.
   await clearStore(store);
@@ -477,7 +515,34 @@ export async function setup(options) {
     }
     const keys = cacheKeys(installed.version ?? 'unreleased', env, scope, installed.cacheGeneration);
     state = {...common, ...installed, ...keys};
-    if (!validScope(keys.scope) && resolved.mode !== 'off') {
+    // Without the input, the repository's own run shares through the hosted service whenever
+    // it admits the job, and uses the cache when it does not.
+    let hosted = false;
+    if (!managed && supported && resolved.mode !== 'off' && !installed.shim && validScope(keys.scope)
+        && env.ACTIONS_ID_TOKEN_REQUEST_URL && /^https:\/\/github\.com\/?$/i.test(env.GITHUB_SERVER_URL ?? '')) {
+      payload = options.payload ?? await eventPayload(env);
+      const socket = path.join(base, 'relay.sock');
+      // An earlier step of this job may have started the relay; its post step ends it.
+      const running = env.STOOP_PASS_MODE === 'on' && env.STOOP_PASS === socket && await exists(socket);
+      if (ownRun(env, payload) && (running || passOff)) {
+        const private_ = path.join(managedDir, 'store');
+        await privateDirectory(managedDir, supported);
+        const sealed = {...state, managed: true, role: 'record', store: private_,
+          outputs: {store: path.join(managedDir, 'outputs')}, gitSync: Boolean(env.STOOP_SYNC),
+          managedStarted: !running, relayShared: running};
+        // Save cleanup state before startup in case the action is interrupted.
+        saveState(coreApi, sealed);
+        if (running || await startHosted({file: installed.file, env, key, base})) {
+          hosted = true;
+          state = sealed;
+          await clearStore(private_);
+          await rm(state.outputs.store, {recursive: true, force: true});
+        }
+      }
+    }
+    if (hosted) {
+      // The sealed stores stay out of the cache and the artifacts.
+    } else if (!validScope(keys.scope) && resolved.mode !== 'off') {
       await clearStore(store);
       state.storeState = 'untrusted';
       if (managed) {
@@ -491,7 +556,9 @@ export async function setup(options) {
         beforePublish: options.beforePublish}));
     }
     let cacheFingerprint;
-    if (managed) {
+    if (hosted) {
+      // Nothing to restore or share: the passes come from the service.
+    } else if (managed) {
       const outputStore = path.join(managedDir, 'outputs');
       await rm(outputStore, {recursive: true, force: true});
       state.outputs = {store: outputStore};
@@ -499,19 +566,13 @@ export async function setup(options) {
         // Save cleanup state before startup in case the action is interrupted.
         state.managedStarted = true;
         saveState(coreApi, state);
-        try {
-          await runBinary(installed.file, ['relay', 'start', '--managed'], {
-            env: {...childEnv(env, {oidc: true}), STOOP_SECRET_KEY: key},
-            timeout: COMMAND_TIMEOUT_MS, windowsHide: true, maxBuffer: 4 * 1024 * 1024,
-          });
-        } catch {
+        if (!await startHosted({file: installed.file, env, key, base})) {
           state.managedStarted = false;
-          try {
-            await runBinary(installed.file, ['relay', 'stop'], {
-              env: childEnv(env), timeout: COMMAND_TIMEOUT_MS, windowsHide: true,
-            });
-          } catch {}
           console.log('stoop: managed relay unavailable; commands run locally');
+          // Dependabot runs receive Dependabot secrets, not Actions secrets.
+          if (!key && /^dependabot(\[bot\])?$/i.test(env.GITHUB_ACTOR ?? '')) {
+            coreApi.notice('stoop: no STOOP_SECRET_KEY for Dependabot; add it to Dependabot secrets to share passes');
+          }
         }
       }
     } else if (!installed.shim && resolved.mode !== 'off' && validScope(keys.scope)) {

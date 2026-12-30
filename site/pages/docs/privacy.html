@@ -22,7 +22,7 @@
   <dt>Explicit end-of-job reporting</dt>
   <dd>With <code>STOOP_REPORT=end</code>, run <code>stoop report</code> yourself. Setting the variable disables the Action's automatic post step for reporting.</dd>
   <dt>Everywhere else</dt>
-  <dd>Stoop sends nothing by default from developer machines, other CI providers, GitHub Enterprise Server, GHE.com or <code>act</code>. Explicit settings still apply.</dd>
+  <dd>Stoop sends no job counts by default from developer machines, other CI providers, GitHub Enterprise Server, GHE.com or <code>act</code>. Explicit settings still apply. In GitLab CI, CircleCI and Buildkite, a job that uses hosted passes also sends its job totals to Reports, visible only to people who can read the project. Set <code>STOOP_HISTORY=off</code> to stop.</dd>
 </dl>
 
 <h2 id="reporter">Jobs without a token</h2>

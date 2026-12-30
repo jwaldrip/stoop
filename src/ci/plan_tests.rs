@@ -54,6 +54,22 @@ fn partial_matrix_plan_keeps_only_unproven_legs() {
         .contains("matrix-unit={\"include\":[{\"shard\":\"two\"}]}"));
 }
 
+/// A flag the planner parses but `wired` does not know keeps every leg on a runner.
+#[test]
+fn every_planner_flag_stays_wired() {
+    let flags = "--format github --budget 300 --sparse-env WORKSPACE_SPARSE --runner custom=linux/x86_64 --neutral-setup unit --setup-input setup.sh";
+    let run = format!("stoop plan --ci {flags}");
+    let workflow = workflow::parse(
+        ".github/workflows/ci.yml",
+        &format!("on: push\njobs:\n  stoop-plan:\n    runs-on: ubuntu-latest\n    outputs:\n      skip: ${{{{ steps.plan.outputs.skip }}}}\n    steps:\n      - id: plan\n        shell: bash\n        run: {run}\n"),
+    )
+    .unwrap();
+    let argv: Vec<String> = flags.split(' ').map(str::to_owned).collect();
+    let args: Vec<OsString> = argv.iter().map(OsString::from).collect();
+    assert!(options(&args).is_ok());
+    assert!(wired(&workflow, &[], "stoop-plan", &argv));
+}
+
 #[test]
 fn planner_mode_never_treats_unknown_or_disabled_as_enabled() {
     assert!(mode_allows_planning(
