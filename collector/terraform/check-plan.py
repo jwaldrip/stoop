@@ -29,6 +29,9 @@ ALLOWED = {
         "google_firestore_index",
     },
 }
+UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+TENANT = (r"(?:[1-9][0-9]{0,19}|gitlab:[a-z0-9.-]+(?::[0-9]+)?:[1-9][0-9]{0,19}|"
+          rf"(?:circleci|buildkite):{UUID}:{UUID})")
 REPLACEABLE = {
     "google_cloud_run_v2_service",
     "google_firebase_hosting_version",
@@ -222,7 +225,7 @@ def check_pass_run(after, change, project, plan):
     require(isinstance(repositories, dict) and repositories, "passes repositories must be a nonempty map")
     quotas = {}
     for repo_id, config in repositories.items():
-        require(isinstance(repo_id, str) and re.fullmatch(r"[1-9][0-9]{0,19}", repo_id),
+        require(isinstance(repo_id, str) and re.fullmatch(TENANT, repo_id),
                 "passes repository ID is invalid")
         require(isinstance(config, dict) and set(config) == {"quota_bytes"},
                 "passes repository settings differ")
@@ -233,6 +236,7 @@ def check_pass_run(after, change, project, plan):
     # Pin the approved tenants with null allowances when enabled. Leave
     # disabled plans deployable for containment even if quotas change.
     encoded_quotas = json.dumps(quotas, sort_keys=True, separators=(",", ":"))
+    hosted, providers = pass_settings(plan, enabled)
     if enabled:
         require(hashlib.sha256(encoded_quotas.encode("utf-8")).hexdigest()
                 == "e33ed8cf32375b41c604ca458068e5732f7ed1688696ca329ee5604b15738fd3",
@@ -279,12 +283,55 @@ def check_pass_run(after, change, project, plan):
         "PASSES_IDLE_DAYS": "5",
         "PASSES_ENABLED": str(enabled).lower(),
         "PASSES_SEALED": "true",
+        **hosted,
     }
     by_name = {e["name"]: e for e in env}
-    require(len(env) == len(by_name) and set(by_name) == set(expected), "passes environment differs")
+    names = set(expected) | ({"PASSES_PROVIDERS"} if providers else set())
+    require(len(env) == len(by_name) and set(by_name) == names, "passes environment differs")
     for name, value in expected.items():
         require(by_name[name].get("value") == value and empty(by_name[name].get("value_source")),
                 f"incorrect passes environment value: {name}")
+    if providers:
+        entry = by_name["PASSES_PROVIDERS"]
+        try:
+            configured = json.loads(entry.get("value"))
+        except (TypeError, ValueError):
+            configured = None
+        require(configured == providers and empty(entry.get("value_source")),
+                "incorrect passes environment value: PASSES_PROVIDERS")
+
+
+def pass_settings(plan, enabled):
+    """Return the environment the hosted pass settings add, and the providers apart."""
+    session = variable(plan, "passes_session_accepted")
+    require(type(session) is bool, "passes_session_accepted must be a known boolean")
+    admission = variable(plan, "passes_admission")
+    require(admission in ("allowlist", "open"), "invalid passes admission")
+    require(not enabled or admission == "allowlist",
+            "open admission stays locked until a reviewed change removes this lock")
+    ceiling = variable(plan, "passes_open_daily_bytes")
+    require(type(ceiling) is int and ceiling >= 0, "invalid passes daily byte ceiling")
+    deny = variable(plan, "passes_deny")
+    require(isinstance(deny, list) and all(isinstance(t, str) and re.fullmatch(TENANT, t) for t in deny),
+            "invalid passes deny list")
+    issuers = variable(plan, "passes_ci_issuers")
+    require(isinstance(issuers, dict) and set(issuers) <= {"gitlab", "circleci", "buildkite"}
+            and all(value is None or isinstance(value, dict) for value in issuers.values()),
+            "invalid passes CI issuers")
+    providers = {name: {key: value for key, value in settings.items() if value is not None}
+                 for name, settings in issuers.items() if settings is not None}
+    # Only a session pins sources, which is what keeps a CircleCI fork build out.
+    require(session or not providers, "passes CI issuers require the session")
+    env = {}
+    if session:
+        env["PASSES_JOB_AUDIENCE"] = "https://passes.stoop.build"
+    if admission != "allowlist":
+        env["PASSES_ADMISSION"] = admission
+    if ceiling:
+        env["PASSES_OPEN_DAILY_BYTES"] = str(ceiling)
+    if deny:
+        env["PASSES_DENY"] = ",".join(deny)
+    return env, providers
 
 
 def check_hosted_reports_run(after, change, project, switches, plan):

@@ -37,7 +37,7 @@ Set `idle_days` in the passes module or `PASSES_IDLE_DAYS` directly on the servi
 
 ```hcl
 ci_issuers = {
-  gitlab    = { issuer = "https://gitlab.example.com" }
+  gitlab    = { issuer = "https://gitlab.example.com" } # or issuers = ["https://...", "https://..."]
   circleci  = { org_id = "12345678-1234-1234-1234-123456789abc" }
   buildkite = {}
 }
@@ -50,11 +50,21 @@ repositories = {
 }
 ```
 
-Keys are provider-scoped and must match the configured issuer or organization. Each key has its own storage namespace. All tokens must have an audience equal to `PASSES_ORIGIN`. GitLab jobs declare `id_tokens` with `aud: <origin>`. CircleCI's default token has the organization as its audience, so mint a custom audience with `circleci run oidc get --claims '{"aud":"<origin>"}'`. Buildkite jobs request one with `buildkite-agent oidc request-token --audience <origin>`. Put the token in `STOOP_PASS_TOKEN` for the relay, and do not print it. See the [GitLab ID token](https://docs.gitlab.com/ci/secrets/id_token_authentication/), [CircleCI custom claims](https://circleci.com/docs/guides/permissions-authentication/oidc-tokens-with-custom-claims/), and [Buildkite OIDC](https://buildkite.com/docs/agent/cli/reference/oidc/) references.
+Keys are provider-scoped and must match a configured issuer or organization. GitLab instances come only from this list, never from a token. `circleci = {}` accepts CircleCI's root issuer (`--root-issuer`) for any organization. With `org_id` it accepts that organization's tokens from either issuer. Each key has its own storage namespace. All tokens must have an audience equal to `PASSES_ORIGIN`. GitLab jobs declare `id_tokens` with `aud: <origin>`. CircleCI's default token has the organization as its audience, so mint a custom audience with `circleci run oidc get --claims '{"aud":"<origin>"}'`. Buildkite jobs request one with `buildkite-agent oidc request-token --audience <origin>`. Put the token in `STOOP_PASS_TOKEN` for the relay, and do not print it. See the [GitLab ID token](https://docs.gitlab.com/ci/secrets/id_token_authentication/), [CircleCI custom claims](https://circleci.com/docs/guides/permissions-authentication/oidc-tokens-with-custom-claims/), and [Buildkite OIDC](https://buildkite.com/docs/agent/cli/reference/oidc/) references.
+
+A token that verifies can still be refused with HTTP 403 `{"refusal":"untrusted"}`. GitHub jobs triggered by `pull_request_target`, `issue_comment` or `workflow_run` may read passes and may not write them. A GitLab job whose `job_project_id` or `source_project_id` differs from its `project_id` runs another project's code and gets nothing.
 
 The verifier accepts RS256 and discovers the provider's keys from its configured issuer. GitLab's [discovery document](https://gitlab.com/.well-known/openid-configuration) publishes `/oauth/discovery/keys`. CircleCI's organization-specific discovery document is at `https://oidc.circleci.com/org/<org-id>/.well-known/openid-configuration` and publishes an organization-scoped JWKS URL. [Buildkite's discovery document](https://agent.buildkite.com/.well-known/openid-configuration) publishes `/.well-known/jwks`. The existing GitHub verifier uses the key URL published in [GitHub's discovery document](https://token.actions.githubusercontent.com/.well-known/openid-configuration). These documents advertise RS256.
 
 Set `STOOP_PASS_URL` in CI to the exact `pass_origin` output. Cloud Run accepts requests at the public origin. The service checks the signed identity, audience and allowlist. An unauthenticated `POST /v1/pathsets` should return 410 before you enable it and 401 once enabled. For the first trusted check, look for a confirmed upload at flush, then run the same check on a clean runner and check for a shared hit and the original output. If you need to stop sharing, turn `enabled` off in your pipeline. Keep the bucket private even when the service is off.
+
+### Open admission, deny list and job sessions
+
+These settings are off unless you set them.
+
+- `admission = "open"` (`PASSES_ADMISSION`) also admits any project whose token verifies, without listing it. Each gets 1 GiB of uploads over the current and previous nine UTC dates and 10 requests per second. Listed keys keep their own terms. `open_daily_bytes` (`PASSES_OPEN_DAILY_BYTES`) is required with it and caps the uploads of all unlisted projects together per UTC date.
+- `deny` (`PASSES_DENY`, comma-separated keys) refuses a project even when it is listed, with the same 404 as an unlisted one.
+- `job_audience` (`PASSES_JOB_AUDIENCE`) accepts a second token audience and serves `POST /v1/session`, which the Stoop-hosted service uses. A session pins the project's source repository, stored in the Firestore document `tenants/<key>`. A later session naming another source gets 403 `{"refusal":"source"}`. While it is set, every CircleCI request must also come from the pinned checkout source, because a forked build carries the upstream project's identity. After a repository is renamed or moved, delete that document to pin it again. The service may use a cached pin for one minute.
 
 ## Stoop-hosted operations only
 
@@ -82,7 +92,20 @@ To disable sharing, set `STOOP_PASSES_ENABLED=false` and use the same deployment
 
 The service trusts the job. It cannot tell stoop from other code running as the job's user. Its boundaries include verified GitHub repository claims, cross-repository isolation, the pinned allowlist, object size, create-only writes, integrity verification and expiry. In sealed mode, saved outputs and replay logs are encrypted by the client with a repository secret unavailable to the service. A repository's own authorized jobs can publish or contest its passes.
 
-The managed service has no request or upload quota. The plan guard pins the same repository IDs, each with a `null` allowance, and requires the rate setting to be absent. Every upload still needs a signed reservation for a unique staging key. Each object must fit in 64 MiB.
+Listed repositories have no request or upload quota. The plan guard pins the same repository IDs, each with a `null` allowance, and requires the rate setting to be absent. Every upload still needs a signed reservation for a unique staging key. Each object must fit in 64 MiB.
+
+Hosted settings are Terraform variable defaults in `collector/terraform/runtime/variables.tf`, so each change is a reviewed pull request that deploys through the same path. All are off by default.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `passes_session_accepted` | `false` | Accepts the `https://passes.stoop.build` audience and serves `/v1/session` |
+| `passes_ci_issuers` | `{}` | Accepts GitLab, CircleCI or Buildkite jobs. The guard requires the session with it |
+| `passes_repositories` | the pilot | Admits listed keys. Changing the set needs the new digest in `check-plan.py` |
+| `passes_deny` | `[]` | Refuses keys |
+| `passes_admission` | `allowlist` | `open` is refused by `check-plan.py` while sharing is on. Opening needs a reviewed change to that lock |
+| `passes_open_daily_bytes` | `0` | Ceiling for open admission |
+
+Released clients use the `run.app` audience, which stays accepted whatever these settings are. To roll one back, revert it and deploy.
 
 On a self-hosted service, both controls are optional. To keep the former defaults on upgrade, set `requests_per_second = 10` and `quota_bytes = 1073741824` for each repository that needs a byte allowance. Omitting the rate or the allowance now removes that restriction.
 

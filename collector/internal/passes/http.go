@@ -26,7 +26,7 @@ var (
 	environmentPattern = regexp.MustCompile(`^je-[0-9a-f]{64}$`)
 )
 
-// Handler exposes only data belonging to the verified token's repository ID.
+// Handler exposes only data belonging to the verified token's tenant.
 type Handler struct {
 	Enabled    bool
 	Sealed     bool
@@ -35,11 +35,21 @@ type Handler struct {
 	Index      Index
 	Blobs      Blobs
 	Allowlist  map[string]*int64 // A present tenant with a nil limit has no byte quota.
+	Open       bool              // Admit unlisted tenants on the open terms.
+	Deny       map[string]bool   // Tenants refused even when listed.
+	Tenants    Tenants           // Serves /v1/session and pins sources when set.
 	Now        func() time.Time
 	pause      func(context.Context, time.Duration) error
 	mu         sync.Mutex
+	pins       map[string]pinned
 	waiters    int
 	proofSlots chan struct{}
+}
+
+// readRoutes are all that a read-only job may call.
+var readRoutes = map[string]bool{
+	sessionPath: true, "/v1/pathsets": true, "/v1/passes:candidates": true, batchCandidatesPath: true,
+	"/v1/passes:find": true, "/v1/blobs:get": true, receiptBatchPath: true,
 }
 
 func (h *Handler) now() time.Time {
@@ -80,11 +90,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
+	if errors.Is(err, ciauth.ErrUntrusted) {
+		refuse(w, http.StatusForbidden, "untrusted")
+		return
+	}
 	if err != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	quota, ok := h.Allowlist[id.Tenant]
+	quota, ok := h.terms(id.Tenant)
 	if !ok {
 		refuse(w, http.StatusNotFound, "tenant")
 		return
@@ -95,6 +109,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if id.RunAttempt <= 0 || id.RunID == "" {
 		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if !id.Trusted && !readRoutes[r.URL.Path] {
+		refuse(w, http.StatusForbidden, "untrusted")
 		return
 	}
 	// Decode before admission only where the body determines its cost or
@@ -155,6 +173,23 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(status)
 		return
 	}
+	if h.Tenants != nil {
+		if r.URL.Path == sessionPath {
+			h.session(ctx, w, r, id, now)
+			return
+		}
+		if id.Provider == ciauth.CircleCI {
+			ok, err := h.pinnedSource(ctx, id, now)
+			if err != nil {
+				replyError(w, err)
+				return
+			}
+			if !ok {
+				refuse(w, http.StatusForbidden, "source")
+				return
+			}
+		}
+	}
 	if isBatch {
 		h.batchCandidates(ctx, w, id.Tenant, entries, now)
 		return
@@ -198,7 +233,7 @@ func queueLimit(r *http.Request) time.Duration {
 		switch r.URL.Path {
 		case "/v1/contradictions":
 			return vetoWait
-		case "/v1/pathsets", "/v1/passes:candidates", batchCandidatesPath, "/v1/passes:find",
+		case sessionPath, "/v1/pathsets", "/v1/passes:candidates", batchCandidatesPath, "/v1/passes:find",
 			receiptPath, receiptBatchPath, "/v1/blobs:missing", "/v1/blobs:finalize", "/v1/blobs:get":
 			return ordinaryWait
 		}

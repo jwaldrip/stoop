@@ -628,7 +628,10 @@ class PassesPlanGuardTest(unittest.TestCase):
         candidate = plan("runtime", existing=True)
         candidate["variables"].update(project_number={"value": "123456"}, passes_provisioned={"value": True},
                                       passes_enabled={"value": False}, commit_sha={"value": "a"*40},
-                                      image={"value": f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics@sha256:{DIGEST}"})
+                                      image={"value": f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics@sha256:{DIGEST}"},
+                                      passes_session_accepted={"value": False}, passes_admission={"value": "allowlist"},
+                                      passes_open_daily_bytes={"value": 0}, passes_deny={"value": []},
+                                      passes_ci_issuers={"value": {"buildkite": None, "circleci": None, "gitlab": None}})
         candidate["variables"]["passes_repositories"] = {"value": {
             repo_id: {"quota_bytes": None} for repo_id in APPROVED_REPOSITORIES
         }}
@@ -746,6 +749,57 @@ class PassesPlanGuardTest(unittest.TestCase):
         candidate["variables"]["passes_enabled"]["value"] = False
         next(item for item in env if item["name"] == "PASSES_ENABLED")["value"] = "false"
         self.assertEqual(check("runtime", candidate).returncode, 0)
+
+    def test_hosted_settings_match_their_variables(self):
+        def enabled():
+            candidate = self.candidate()
+            candidate["variables"]["passes_enabled"]["value"] = True
+            candidate["resource_changes"][-1]["change"]["actions"] = ["update"]
+            next(e for e in self.env(candidate) if e["name"] == "PASSES_ENABLED")["value"] = "true"
+            return candidate
+
+        candidate = enabled()
+        deny = ["1044537650", "gitlab:gitlab.com:42"]
+        candidate["variables"].update(
+            passes_session_accepted={"value": True}, passes_deny={"value": deny},
+            passes_ci_issuers={"value": {"buildkite": {}, "circleci": {"org_id": None},
+                                         "gitlab": {"issuer": None, "issuers": ["https://gitlab.com"]}}})
+        providers = {"buildkite": {}, "circleci": {}, "gitlab": {"issuers": ["https://gitlab.com"]}}
+        settings = {"PASSES_JOB_AUDIENCE": "https://passes.stoop.build", "PASSES_DENY": ",".join(deny),
+                    "PASSES_PROVIDERS": json.dumps(providers)}
+        self.env(candidate).extend({"name": k, "value": v} for k, v in settings.items())
+        result = check("runtime", candidate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in settings:
+            with self.subTest(missing=name):
+                bad = copy.deepcopy(candidate)
+                self.env(bad).remove(next(e for e in self.env(bad) if e["name"] == name))
+                self.assertIn("passes environment differs", check("runtime", bad).stderr)
+            with self.subTest(changed=name):
+                bad = copy.deepcopy(candidate)
+                next(e for e in self.env(bad) if e["name"] == name)["value"] = "{}"
+                self.assertIn(f"incorrect passes environment value: {name}", check("runtime", bad).stderr)
+        for mutate, message in (
+            (lambda c: c["variables"]["passes_session_accepted"].update(value=False), "require the session"),
+            (lambda c: c["variables"]["passes_admission"].update(value="open"), "open admission stays locked"),
+            (lambda c: c["variables"]["passes_deny"].update(value=["x"]), "deny list"),
+            (lambda c: c["variables"]["passes_ci_issuers"]["value"].update(bitbucket={}), "CI issuers"),
+        ):
+            with self.subTest(message=message):
+                bad = copy.deepcopy(candidate)
+                mutate(bad)
+                self.assertIn(message, check("runtime", bad).stderr)
+        # An environment setting that no variable asked for is refused.
+        for name, value in (("PASSES_ADMISSION", "open"), ("PASSES_OPEN_DAILY_BYTES", "1"),
+                            ("PASSES_JOB_AUDIENCE", "https://passes.stoop.build"), ("PASSES_PROVIDERS", "{}")):
+            with self.subTest(unasked=name):
+                bad = enabled()
+                self.env(bad).append({"name": name, "value": value})
+                self.assertIn("passes environment differs", check("runtime", bad).stderr)
+
+    @staticmethod
+    def env(candidate):
+        return candidate["resource_changes"][-1]["change"]["after"]["template"][0]["containers"][0]["env"]
 
     def test_no_storage_resource_is_allowed_for_passes(self):
         for kind in ("google_storage_bucket", "google_storage_bucket_object", "google_storage_bucket_iam_member"):

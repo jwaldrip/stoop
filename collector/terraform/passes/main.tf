@@ -55,18 +55,71 @@ variable "repositories" {
   }
 }
 variable "ci_issuers" {
+  description = "Providers accepted beside GitHub. GitLab takes one issuer or a list of issuers. CircleCI without org_id accepts its root issuer for any organization."
   type = object({
-    gitlab    = optional(object({ issuer = string }))
-    circleci  = optional(object({ org_id = string }))
+    gitlab    = optional(object({ issuer = optional(string), issuers = optional(list(string)) }))
+    circleci  = optional(object({ org_id = optional(string) }))
     buildkite = optional(object({}))
   })
   default = {}
+  validation {
+    condition     = var.ci_issuers.gitlab == null ? true : (var.ci_issuers.gitlab.issuer == null) != (var.ci_issuers.gitlab.issuers == null)
+    error_message = "Set exactly one of the GitLab issuer and issuers."
+  }
+}
+variable "job_audience" {
+  description = "Second accepted token audience, for hosted clients. Setting it also serves /v1/session and pins each tenant's source."
+  type        = string
+  default     = null
+  validation {
+    condition     = var.job_audience == null ? true : can(regex("^https://[a-z0-9.-]+$", var.job_audience))
+    error_message = "The job audience must be an HTTPS origin."
+  }
+}
+variable "admission" {
+  description = "allowlist admits the listed repositories. open also admits any verified project, on fixed per-project limits."
+  type        = string
+  default     = "allowlist"
+  nullable    = false
+  validation {
+    condition     = contains(["allowlist", "open"], var.admission)
+    error_message = "Admission must be allowlist or open."
+  }
+}
+variable "open_daily_bytes" {
+  description = "Upload bytes all unlisted projects share per UTC date. Required for open admission."
+  type        = number
+  default     = null
+  validation {
+    condition     = var.open_daily_bytes == null ? true : var.open_daily_bytes > 0 && var.open_daily_bytes <= 9223372036854775807 && floor(var.open_daily_bytes) == var.open_daily_bytes
+    error_message = "The open daily byte ceiling must be a positive, integral 64-bit byte count."
+  }
+}
+variable "deny" {
+  description = "Tenant keys refused even when listed."
+  type        = list(string)
+  default     = []
+  nullable    = false
+  validation {
+    condition     = alltrue([for id in var.deny : can(regex("^([1-9][0-9]{0,19}|gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|(circleci|buildkite):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$", id))])
+    error_message = "Deny entries must be tenant identifiers."
+  }
 }
 
 locals {
   service_account = "stoop-metrics-passes-run@${var.project_id}.iam.gserviceaccount.com"
   origin          = "https://stoop-passes-${var.project_number}.us-central1.run.app"
-  ci_issuers      = { for name, provider in var.ci_issuers : name => provider if provider != null }
+  ci_issuers = {
+    for name, provider in var.ci_issuers : name => { for key, value in provider : key => value if value != null }
+    if provider != null
+  }
+  # Settings left at their default add no environment entry.
+  hosted_env = merge(
+    var.job_audience == null ? {} : { PASSES_JOB_AUDIENCE = var.job_audience },
+    var.admission == "allowlist" ? {} : { PASSES_ADMISSION = var.admission },
+    var.open_daily_bytes == null ? {} : { PASSES_OPEN_DAILY_BYTES = format("%.0f", var.open_daily_bytes) },
+    length(var.deny) == 0 ? {} : { PASSES_DENY = join(",", var.deny) },
+  )
 }
 
 resource "google_cloud_run_v2_service" "passes" {
@@ -79,6 +132,13 @@ resource "google_cloud_run_v2_service" "passes" {
   deletion_protection  = false
   labels = {
     stoop-commit = var.commit_sha
+  }
+
+  lifecycle {
+    precondition {
+      condition     = var.admission != "open" || var.open_daily_bytes != null
+      error_message = "Open admission requires a daily byte ceiling."
+    }
   }
 
   template {
@@ -142,6 +202,13 @@ resource "google_cloud_run_v2_service" "passes" {
           value = env.value
         }
       }
+      dynamic "env" {
+        for_each = local.hosted_env
+        content {
+          name  = env.key
+          value = env.value
+        }
+      }
       env {
         name  = "PASSES_ENABLED"
         value = tostring(var.enabled)
@@ -156,6 +223,9 @@ resource "google_cloud_run_v2_service" "passes" {
 
 output "uri" { value = google_cloud_run_v2_service.passes.uri }
 output "origin" { value = local.origin }
+output "environment" {
+  value = { for env in one(one(google_cloud_run_v2_service.passes.template).containers).env : env.name => env.value }
+}
 output "requests_per_second_env" {
   value = one([for env in one(one(google_cloud_run_v2_service.passes.template).containers).env : env.value if env.name == "PASSES_REQUESTS_PER_SECOND"])
 }

@@ -105,4 +105,33 @@ func TestReadConfigLoadsRepositoryAllowances(t *testing.T) {
 	if _, err := readConfig(); err == nil {
 		t.Fatal("accepted an unconfigured provider")
 	}
+
+	// Hosted settings are all off unless set.
+	t.Setenv("PASSES_REPOSITORIES", `{"42":null}`)
+	if cfg, err := readConfig(); err != nil || cfg.open || cfg.openDailyBytes != 0 || cfg.deny != nil || cfg.providers.JobAudience != "" {
+		t.Fatalf("hosted defaults: %+v err=%v", cfg, err)
+	}
+	for name, values := range map[string][]string{
+		"PASSES_ADMISSION":        {"closed", "open"}, // Open needs a ceiling.
+		"PASSES_OPEN_DAILY_BYTES": {"0", "-1", "1.5", "x"},
+		"PASSES_DENY":             {"0", "42,", "gitlab:42", "circleci:a:b", " 42"},
+		"PASSES_JOB_AUDIENCE":     {"http://passes.example", "https://passes.example/v1", "passes.example"},
+	} {
+		for _, value := range values {
+			t.Setenv(name, value)
+			if _, err := readConfig(); err == nil {
+				t.Errorf("accepted %s=%q", name, value)
+			}
+		}
+		t.Setenv(name, "")
+	}
+	t.Setenv("PASSES_ADMISSION", "open")
+	t.Setenv("PASSES_OPEN_DAILY_BYTES", "1000")
+	// A denied provider may be turned off without editing the list.
+	t.Setenv("PASSES_DENY", "43,gitlab:gitlab.example:42")
+	t.Setenv("PASSES_JOB_AUDIENCE", "https://passes.example")
+	cfg, err = readConfig()
+	if err != nil || !cfg.open || cfg.openDailyBytes != 1000 || !cfg.deny["43"] || !cfg.deny["gitlab:gitlab.example:42"] || cfg.providers.JobAudience != "https://passes.example" {
+		t.Fatalf("hosted settings: %+v err=%v", cfg, err)
+	}
 }

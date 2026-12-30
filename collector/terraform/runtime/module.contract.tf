@@ -33,4 +33,10 @@ module "passes" {
   sealed         = true
   idle_days      = 5
   repositories   = var.passes_repositories
+
+  job_audience     = var.passes_session_accepted ? "https://passes.stoop.build" : null
+  admission        = var.passes_admission
+  open_daily_bytes = var.passes_open_daily_bytes == 0 ? null : var.passes_open_daily_bytes
+  deny             = var.passes_deny
+  ci_issuers       = var.passes_ci_issuers
 }

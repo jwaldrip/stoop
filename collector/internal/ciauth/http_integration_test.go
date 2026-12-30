@@ -124,11 +124,7 @@ func TestSignedProviderTokensThroughPassHandler(t *testing.T) {
 	http.DefaultTransport = transport
 	t.Cleanup(func() { http.DefaultTransport = original })
 
-	cfg := ciauth.Config{Audience: audience, GitLab: &struct {
-		Issuer string `json:"issuer"`
-	}{gitlab}, CircleCI: &struct {
-		OrgID string `json:"org_id"`
-	}{org}, Buildkite: true}
+	cfg := ciauth.Config{Audience: audience, GitLab: []string{gitlab}, CircleCI: &ciauth.CircleCIConfig{OrgID: org}, Buildkite: true}
 	verifier, err := ciauth.New(cfg, oidc.New(audience))
 	if err != nil {
 		t.Fatal(err)
@@ -223,8 +219,18 @@ func TestSignedProviderTokensThroughPassHandler(t *testing.T) {
 		}
 		return out
 	}
+	// A fork's job running under another project is refused, not isolated.
+	fork := copyClaims(gl)
+	fork["source_project_id"] = "43"
+	before = len(index.accessed)
+	if w := request(token(t, keys[gitlab], fork, "RS256")); w.Code != http.StatusForbidden || strings.TrimSpace(w.Body.String()) != `{"refusal":"untrusted"}` || len(index.accessed) != before {
+		t.Fatalf("fork status=%d body=%s", w.Code, w.Body.String())
+	}
+
 	wrongAudience := copyClaims(gl)
 	wrongAudience["aud"] = "https://other.example"
+	unlistedHost := copyClaims(gl)
+	unlistedHost["iss"] = "https://gitlab.unlisted.example"
 	wrongOrg := copyClaims(cc)
 	wrongOrg["oidc.circleci.com/org-id"] = project
 	wrongIssuer := copyClaims(bk)
@@ -239,6 +245,7 @@ func TestSignedProviderTokensThroughPassHandler(t *testing.T) {
 		key               *rsa.PrivateKey
 	}{
 		{"wrong audience", gitlab, "RS256", wrongAudience, keys[gitlab]},
+		{"unlisted host", gitlab, "RS256", unlistedHost, keys[gitlab]},
 		{"wrong org", circle, "RS256", wrongOrg, keys[circle]},
 		{"wrong issuer", buildkite, "RS256", wrongIssuer, keys[buildkite]},
 		{"missing project", buildkite, "RS256", missingProject, keys[buildkite]},

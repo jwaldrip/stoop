@@ -169,6 +169,83 @@ run "passes_off_by_default_when_provisioned" {
     condition     = !var.passes_enabled && !output.passes_enabled && output.passes_origin == "https://stoop-passes-123456.us-central1.run.app"
     error_message = "A provisioned passes service must default to sharing off."
   }
+  assert {
+    condition = sort(keys(module.passes[0].environment)) == sort([
+      "GOOGLE_CLOUD_PROJECT", "FIRESTORE_DATABASE", "PASSES_BUCKET", "PASSES_ORIGIN", "PASSES_ACCOUNT",
+      "PASSES_REPOSITORIES", "PASSES_IDLE_DAYS", "PASSES_ENABLED", "PASSES_SEALED",
+    ])
+    error_message = "Default settings must leave the pass service environment as it was."
+  }
+}
+
+run "passes_hosted_settings" {
+  command = plan
+  variables {
+    passes_provisioned      = true
+    project_number          = "123456"
+    passes_session_accepted = true
+    passes_deny             = ["42", "gitlab:gitlab.com:42"]
+    passes_ci_issuers = {
+      gitlab    = { issuers = ["https://gitlab.com"] }
+      circleci  = {}
+      buildkite = {}
+    }
+  }
+  assert {
+    condition     = module.passes[0].environment["PASSES_JOB_AUDIENCE"] == "https://passes.stoop.build" && module.passes[0].environment["PASSES_DENY"] == "42,gitlab:gitlab.com:42"
+    error_message = "Hosted settings must reach the pass service."
+  }
+  assert {
+    condition     = jsondecode(module.passes[0].environment["PASSES_PROVIDERS"]) == jsondecode("{\"buildkite\":{},\"circleci\":{},\"gitlab\":{\"issuers\":[\"https://gitlab.com\"]}}")
+    error_message = "Providers must be encoded without unset attributes."
+  }
+}
+
+run "self_hosted_passes_open_admission" {
+  command = plan
+  module {
+    source = "../passes"
+  }
+  variables {
+    project_number   = "123456"
+    enabled          = true
+    repositories     = { "123" = {} }
+    admission        = "open"
+    open_daily_bytes = 10737418240
+    ci_issuers       = { gitlab = { issuer = "https://gitlab.example" } }
+  }
+  assert {
+    condition     = output.environment["PASSES_ADMISSION"] == "open" && output.environment["PASSES_OPEN_DAILY_BYTES"] == "10737418240" && output.environment["PASSES_PROVIDERS"] == "{\"gitlab\":{\"issuer\":\"https://gitlab.example\"}}"
+    error_message = "Open admission and a single issuer must reach the pass service."
+  }
+}
+
+run "reject_open_admission_without_ceiling" {
+  command = plan
+  module {
+    source = "../passes"
+  }
+  variables {
+    project_number = "123456"
+    enabled        = true
+    repositories   = { "123" = {} }
+    admission      = "open"
+  }
+  expect_failures = [google_cloud_run_v2_service.passes]
+}
+
+run "reject_two_gitlab_issuer_forms" {
+  command = plan
+  module {
+    source = "../passes"
+  }
+  variables {
+    project_number = "123456"
+    enabled        = true
+    repositories   = { "123" = {} }
+    ci_issuers     = { gitlab = { issuer = "https://gitlab.com", issuers = ["https://gitlab.com"] } }
+  }
+  expect_failures = [var.ci_issuers]
 }
 
 run "hosted_passes_without_usage_limits" {

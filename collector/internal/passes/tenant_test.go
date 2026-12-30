@@ -105,8 +105,8 @@ func TestSealedWireIsolation(t *testing.T) {
 		"42": {hexB: []byte("ciphertext"), hexC: []byte("ciphertext")},
 	}}
 	verifier := tenantVerifier{
-		"42": {Tenant: "42", RunID: "1", RunAttempt: 1, ExpiresAt: now.Add(time.Hour).Unix()},
-		"43": {Tenant: "43", RunID: "2", RunAttempt: 1, ExpiresAt: now.Add(time.Hour).Unix()},
+		"42": {Trusted: true, Tenant: "42", RunID: "1", RunAttempt: 1, ExpiresAt: now.Add(time.Hour).Unix()},
+		"43": {Trusted: true, Tenant: "43", RunID: "2", RunAttempt: 1, ExpiresAt: now.Add(time.Hour).Unix()},
 	}
 	h := &Handler{Enabled: true, Sealed: true, Verifier: verifier, Index: index, Blobs: blobs, Allowlist: map[string]*int64{"42": new(int64(500)), "43": nil}, Now: func() time.Time { return now }}
 	call := func(tenant, method, path string, body map[string]any) int {
@@ -242,7 +242,7 @@ func TestHandlerTenantIsolation(t *testing.T) {
 	verifier := tenantVerifier{}
 	allow := map[string]*int64{}
 	for _, name := range names {
-		verifier[name] = ciauth.Identity{Tenant: name, RunID: "1", RunAttempt: 1, ExpiresAt: now.Add(time.Hour).Unix()}
+		verifier[name] = ciauth.Identity{Trusted: true, Tenant: name, RunID: "1", RunAttempt: 1, ExpiresAt: now.Add(time.Hour).Unix()}
 		allow[name] = nil
 	}
 	index := &tenantIndex{}

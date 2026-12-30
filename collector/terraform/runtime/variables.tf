@@ -241,11 +241,58 @@ variable "passes_repositories" {
   validation {
     condition = length(var.passes_repositories) > 0 && alltrue([
       for id, repo in var.passes_repositories :
-      can(regex("^[1-9][0-9]{0,19}$", id)) && (repo.quota_bytes == null ? true : (
+      can(regex("^([1-9][0-9]{0,19}|gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|(circleci|buildkite):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$", id)) && (repo.quota_bytes == null ? true : (
         repo.quota_bytes > 0 && repo.quota_bytes <= 9223372036854775807 &&
         floor(repo.quota_bytes) == repo.quota_bytes
       ))
     ])
-    error_message = "Repositories must have numeric IDs and positive, integral 64-bit byte quotas when set."
+    error_message = "Repositories must have tenant identifiers and positive, integral 64-bit byte quotas when set."
   }
+}
+
+variable "passes_session_accepted" {
+  description = "Accept the https://passes.stoop.build job audience and serve /v1/session with pinned sources."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "passes_admission" {
+  description = "allowlist admits the listed tenants. The plan guard refuses open on an enabled service."
+  type        = string
+  default     = "allowlist"
+  nullable    = false
+  validation {
+    condition     = contains(["allowlist", "open"], var.passes_admission)
+    error_message = "Admission must be allowlist or open."
+  }
+}
+
+variable "passes_open_daily_bytes" {
+  description = "Upload bytes all unlisted tenants share per UTC date, or 0 while admission is closed."
+  type        = number
+  default     = 0
+  nullable    = false
+  validation {
+    condition     = var.passes_open_daily_bytes >= 0 && floor(var.passes_open_daily_bytes) == var.passes_open_daily_bytes
+    error_message = "The open daily byte ceiling must be a whole number of bytes."
+  }
+}
+
+variable "passes_deny" {
+  description = "Tenant keys refused even when listed."
+  type        = list(string)
+  default     = []
+  nullable    = false
+}
+
+variable "passes_ci_issuers" {
+  description = "Providers the hosted service accepts beside GitHub."
+  type = object({
+    gitlab    = optional(object({ issuer = optional(string), issuers = optional(list(string)) }))
+    circleci  = optional(object({ org_id = optional(string) }))
+    buildkite = optional(object({}))
+  })
+  default  = {}
+  nullable = false
 }
