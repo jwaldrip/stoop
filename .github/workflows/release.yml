@@ -152,9 +152,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Test release metadata generator
-        # Run directly: this checks the manifest that controls Stoop's own cache reuse.
-        run: python3 .github/test_release_commit.py
+      - name: Test release metadata and version boundaries
+        # stoop: unwrapped -- these tests exercise the release's own Git history and cache identity.
+        run: python3 -m unittest discover -s .github -p 'test_release_*.py'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
@@ -171,6 +171,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      pull-requests: read
       id-token: write
       attestations: write
     env:
@@ -179,6 +180,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
+          # Release tags live on metadata commits outside main's first-parent history.
+          fetch-depth: 0
       - name: Validate tag and source
         shell: bash
         run: |
@@ -197,6 +200,11 @@ jobs:
       - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: dist/*
+      - name: Generate and check notes against the previous published version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # Check the range before pushing an immutable tag. Keep notes out of dist and the shell.
+        run: python3 .github/release_notes.py "v$VERSION" "$RUNNER_TEMP/release-notes.md"
       - name: Commit and push release tag
         shell: bash
         run: |
@@ -214,11 +222,13 @@ jobs:
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "v$VERSION" dist/* --verify-tag --generate-notes --draft
-      - name: Publish release
+        run: gh release create "v$VERSION" dist/* --verify-tag --title "v$VERSION" --notes-file "$RUNNER_TEMP/release-notes.md" --draft
+      - name: Verify the draft and publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release edit "v$VERSION" --draft=false
+        run: |
+          python3 .github/release_notes.py "v$VERSION" "$RUNNER_TEMP/release-notes.md" --verify-draft
+          gh release edit "v$VERSION" --draft=false
   move-major-tag:
     name: Advance v0
     needs: [plan, publish]
