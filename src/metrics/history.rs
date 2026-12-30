@@ -1,10 +1,11 @@
-//! Job reports. With `STOOP_HISTORY=private|public`, each command sends the job's totals so far
-//! to the Stoop report service. A GitHub job publishes through `ci-report` instead. No pass key
-//! is involved, and nothing here fails a command.
+//! Job reports. A GitLab, CircleCI or Buildkite job that shares passes through the hosted service
+//! sends the job's totals so far to the Stoop report service after each command, privately.
+//! `STOOP_HISTORY=off` stops it; `private` or `public` asks for a report whether or not the job
+//! shares. A GitHub job publishes through `ci-report` instead. Nothing here fails a command.
 
 use super::send::{self, Response};
 use crate::hosted::{Provider, REPORT_AUDIENCE};
-use crate::run::{env_str, safe};
+use crate::run::{env_str, env_switch, safe};
 use crate::summary::JobTotals;
 use serde::Serialize;
 use std::os::unix::fs::OpenOptionsExt;
@@ -59,13 +60,24 @@ impl Job<'_> {
 }
 
 pub(crate) fn publish(quiet: bool) {
-    let Some(mode) = env_str("STOOP_HISTORY").filter(|mode| !mode.is_empty()) else {
-        return;
+    let set = env_str("STOOP_HISTORY").filter(|value| !value.is_empty());
+    // A report nobody asked for by name says nothing when it cannot be sent.
+    let (mode, asked) = match set.as_deref() {
+        Some("off") => return,
+        Some(mode) => (mode, true),
+        None if crate::hosted::sealed() => ("private", false),
+        None => return,
     };
+    if env_switch("DO_NOT_TRACK", true) {
+        return;
+    }
     // Outside CI there is no job to report.
     let Some(provider) = crate::hosted::provider() else {
         return;
     };
+    if provider == Provider::GitHub && !asked {
+        return;
+    }
     let Some(directory) = crate::ledger::directory() else {
         return;
     };
@@ -77,8 +89,8 @@ pub(crate) fn publish(quiet: bool) {
         directory: &directory,
         quiet,
     };
-    if !matches!(mode.as_str(), "private" | "public") {
-        return job.say("job history off: STOOP_HISTORY must be private or public");
+    if !matches!(mode, "private" | "public") {
+        return job.say("job history off: STOOP_HISTORY must be off, private or public");
     }
     if provider == Provider::GitHub {
         return job.say("job history off: GitHub jobs publish with jwaldrip/stoop/ci-report");
@@ -97,11 +109,16 @@ pub(crate) fn publish(quiet: bool) {
     };
     let token = match crate::hosted::job_token(REPORT_AUDIENCE) {
         Ok(token) => token,
-        Err(reason) => return job.say(&format!("job history not published: {reason}")),
+        Err(reason) => {
+            if asked {
+                job.say(&format!("job history not published: {reason}"));
+            }
+            return;
+        }
     };
     let report = Report {
         v: 1,
-        mode: &mode,
+        mode,
         // The ledger only grows, so more commands always means newer totals.
         seq: totals.commands,
         // CircleCI's parallel nodes share one job ID.
@@ -134,13 +151,18 @@ pub(crate) fn publish(quiet: bool) {
             .map(str::to_owned)
     };
     // A refusal stands for the whole job; do not ask again after every command.
-    let permanent = matches!(response, Response::Http(400 | 401 | 403 | 410 | 422));
+    let permanent = matches!(response, Response::Http(400 | 401 | 403 | 404 | 410 | 422));
     let reason = match response {
         Response::Http(200) => {
             if let Some(url) =
                 field("url").filter(|url| url.starts_with("https://reports.stoop.build/"))
             {
-                job.say(&format!("job history: {url}"));
+                let stop = if asked {
+                    ""
+                } else {
+                    " (STOOP_HISTORY=off stops it)"
+                };
+                job.say(&format!("job history: {url}{stop}"));
             }
             return;
         }
@@ -160,5 +182,7 @@ pub(crate) fn publish(quiet: bool) {
     if permanent {
         job.mark(&format!("history-off-{mode}"));
     }
-    job.say(&format!("job history not published: {reason}"));
+    if asked {
+        job.say(&format!("job history not published: {reason}"));
+    }
 }

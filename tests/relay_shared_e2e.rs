@@ -64,6 +64,9 @@ struct FakeService {
     sessions: Arc<Mutex<Vec<Value>>>,
     /// 0 admits the job, 403 refuses its custody and anything else refuses the tenant.
     session_status: Arc<AtomicU16>,
+    /// Every job report sent to the report service, and what it answers (0 accepts).
+    job_reports: Arc<Mutex<Vec<Value>>>,
+    job_report_status: Arc<AtomicU16>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -127,6 +130,10 @@ impl FakeService {
         let server_sessions = Arc::clone(&sessions);
         let session_status = Arc::new(AtomicU16::new(0));
         let server_session_status = Arc::clone(&session_status);
+        let job_reports = Arc::new(Mutex::new(Vec::new()));
+        let server_job_reports = Arc::clone(&job_reports);
+        let job_report_status = Arc::new(AtomicU16::new(0));
+        let server_job_report_status = Arc::clone(&job_report_status);
         let thread = thread::spawn(move || {
             let mut staged = HashMap::<String, Vec<u8>>::new();
             let mut blobs = HashMap::<String, Vec<u8>>::new();
@@ -151,6 +158,21 @@ impl FakeService {
                 let authenticated = headers.lines().any(|line| {
                     line.eq_ignore_ascii_case("authorization: Bearer header.payload.signature")
                 });
+                if path == "/v1/jobs" {
+                    server_job_reports
+                        .lock()
+                        .unwrap()
+                        .push(serde_json::from_slice(&body).unwrap());
+                    match server_job_report_status.load(Ordering::Acquire) {
+                        0 => reply(
+                            &mut stream,
+                            200,
+                            br#"{"url":"https://reports.stoop.build/-/gitlab/gitlab.example/a/b"}"#,
+                        ),
+                        status => reply(&mut stream, status, b""),
+                    }
+                    continue;
+                }
                 if path.starts_with("/v1/") && !authenticated {
                     reply(&mut stream, 401, b"");
                     continue;
@@ -555,6 +577,8 @@ impl FakeService {
             requests,
             sessions,
             session_status,
+            job_reports,
+            job_report_status,
             thread: Some(thread),
         }
     }
@@ -1677,6 +1701,7 @@ impl GitLabJobs {
             .env("STOOP_SECRET_KEY", &self.key)
             .env("STOOP_PASS_TOKEN", "header.payload.signature")
             .env("STOOP_TEST_HOSTED_ORIGIN", &self.origin)
+            .env("STOOP_TEST_HISTORY_URL", format!("{}/v1/jobs", self.origin))
             .env("STOOP_TEST_RELAY_IDLE_MS", "500");
         command
     }
@@ -1719,6 +1744,56 @@ impl Drop for GitLabJobs {
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[test]
+fn a_job_sharing_through_the_hosted_service_reports_privately_unless_told_otherwise() {
+    let service = FakeService::with_sealing(true);
+    let jobs = GitLabJobs::new(&service);
+    let run = |job: &str, extra: &[(&str, &str)]| {
+        let mut command = jobs.command(job, "a");
+        command.env("STOOP_REPORT_TOKEN", "report.job.token");
+        command.envs(extra.iter().copied());
+        let output = command
+            .args([
+                "run",
+                "--root",
+                ".",
+                "--",
+                "sh",
+                "-c",
+                "cat input >/dev/null",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        jobs.wait_for_relays_to_exit();
+        text(&output.stderr)
+    };
+    let modes = || {
+        std::mem::take(&mut *service.job_reports.lock().unwrap())
+            .into_iter()
+            .map(|report| report["mode"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    let stderr = run("600", &[]);
+    assert_eq!(modes(), ["private"], "{stderr}");
+    assert!(stderr.contains("(STOOP_HISTORY=off stops it)"), "{stderr}");
+    run("601", &[("STOOP_HISTORY", "public")]);
+    assert_eq!(modes(), ["public"]);
+    run("602", &[("STOOP_HISTORY", "off")]);
+    run("603", &[("STOOP_PASS_MODE", "off")]);
+    assert!(modes().is_empty());
+
+    service.job_report_status.store(410, Ordering::Release);
+    let stderr = run("604", &[]);
+    assert_eq!(modes(), ["private"]);
+    assert!(!stderr.contains("job history"), "{stderr}");
+
+    service.session_status.store(403, Ordering::Release);
+    run("605", &[]);
+    assert!(modes().is_empty(), "a refused job reported");
 }
 
 #[test]
