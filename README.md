@@ -121,7 +121,7 @@ jobs:
 
 The `v0` tag moves to each verified v0 release. For stricter supply-chain control, pin the commit SHA behind a specific release tag instead.
 
-Passes are shared through the [hosted pass service](#proofs-across-refs). When a job can't use it, such as in a private repository without `STOOP_SECRET_KEY`, the action installs stoop and manages the job's cache:
+Passes are shared through the [hosted pass service](#proofs-across-refs), now in public beta. When a job can't use it, such as in a private repository without `STOOP_SECRET_KEY`, the action installs stoop and manages the job's cache:
 
 - A job that can write the Actions cache uses the record role, whatever its ref or event: it restores the scoped store, skips matching commands, records eligible runs, and saves the store.
 - A job that cannot write the cache, such as one with a read-only cache mode, uses the check role: it uses existing proofs and runs misses without recording.
@@ -134,7 +134,7 @@ See [CI recipes](https://stoop.build/docs/ci.html) for planning, trust limits an
 
 ### Proofs across refs
 
-Stoop runs a [hosted pass service](https://stoop.build/docs/ci.html#managed-passes) for GitHub Actions, GitLab CI, CircleCI and Buildkite. A pass from one branch lets a clean job on another skip and replay its output. There is no URL to set and no relay to start: keep your `stoop run` commands.
+Stoop runs a [hosted pass service](https://stoop.build/docs/ci.html#managed-passes), in public beta, for GitHub Actions, GitLab CI, CircleCI and Buildkite. A project the service does not admit uses the local store. A pass from one branch lets a clean job on another skip and replay its output. There is no URL to set and no relay to start: keep your `stoop run` commands.
 
 A public project needs no secret: Stoop holds its key and can read its logs and outputs. A private project creates a key once and saves it as a CI secret, and only that key decrypts its passes:
 

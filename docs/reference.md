@@ -188,9 +188,9 @@ On Linux x86-64 and arm64, a container might lack user namespaces or `/dev/fuse`
 | `STOOP_PASS_MODE=off` | No sharing. |
 | `STOOP_PASS_MODE=on` with `STOOP_PASS` | Use the relay socket named by `STOOP_PASS`. The Action sets this for itself. |
 | `STOOP_PASS_URL` | Start a plaintext relay to a customer-run pass service. Stoop-operated origins are refused. |
-| None of these, in CI | Stoop's hosted pass service, sealed with `STOOP_SECRET_KEY` or, for a public project without one, a key Stoop holds. |
+| None of these, in CI | Stoop's hosted pass service (public beta), sealed with `STOOP_SECRET_KEY` or, for a public project without one, a key Stoop holds. |
 
-A public project needs no secret: the service holds its key, so Stoop can read its logs and outputs. A private project's passes are decrypted only by its `STOOP_SECRET_KEY`; without one Stoop shares nothing through the hosted service, says why once and records locally. The service limits each project to 1 GiB of uploads over ten UTC dates and 10 requests per second, with a daily ceiling across all projects. A refused or unreachable service never changes a command's exit status: Stoop prints one reason for the job and records locally. Source builds have no hosted origin and report it as unavailable.
+The hosted service is in public beta, and a project it does not admit uses the local store. A public project needs no secret: the service holds its key, so Stoop can read its logs and outputs. A private project's passes are decrypted only by its `STOOP_SECRET_KEY`; without one Stoop shares nothing through the hosted service, says why once and records locally. The service limits each project to 1 GiB of uploads over ten UTC dates and 10 requests per second, with a daily ceiling across all projects. A refused or unreachable service never changes a command's exit status: Stoop prints one reason for the job and records locally. Source builds have no hosted origin and report it as unavailable.
 
 `stoop ci key` prints a new key. For a private project, save it as a CI secret, for example `stoop ci key | gh secret set STOOP_SECRET_KEY`. Losing it makes earlier encrypted passes unreadable. Setups for GitHub Actions, GitLab CI, CircleCI and Buildkite are in the [CI recipes](https://stoop.build/docs/ci.html).
 

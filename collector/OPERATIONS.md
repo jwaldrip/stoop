@@ -4,7 +4,7 @@ The main-branch deployment rail runs for pushes that change collector inputs aft
 
 ## Shared passes setup
 
-For the closed [managed passes pilot](https://stoop.build/docs/ci.html#managed-passes), configure only the approved repository's GitHub Actions workflow and CI key. The following infrastructure steps are for operators running their own service.
+The [hosted pass service](https://stoop.build/docs/ci.html#managed-passes) is in public beta. To use it, configure only your CI; a project it does not admit uses the local store. The following infrastructure steps are for operators running their own service.
 
 Use a Google Cloud project you control. The service stores the pass index in Firestore and verified proofs, path lists, files and replay logs in a private Cloud Storage bucket. Use the service and CLI from the same release (0.19.0 or newer). You do not need the metrics collector or its repository setup script.
 
