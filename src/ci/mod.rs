@@ -7,6 +7,8 @@ pub(crate) mod environment;
 mod model;
 #[cfg(unix)]
 pub(crate) mod plan;
+// The recorder and admission are Unix only; the overlay needs `sibling` everywhere.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) mod portable;
 #[cfg(unix)]
 mod record;
