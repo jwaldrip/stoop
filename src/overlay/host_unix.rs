@@ -3739,7 +3739,7 @@ impl UnixHost {
         if used == "read"
             && package
                 .as_deref()
-                .is_some_and(super::portable::native_allowed)
+                .is_some_and(super::portable::allow_native)
         {
             return;
         }
