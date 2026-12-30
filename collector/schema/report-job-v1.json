@@ -1,0 +1,78 @@
+{
+  "v": 1,
+  "request": {
+    "method": "POST",
+    "url": "https://reports.stoop.build/v1/jobs",
+    "authorization": "Bearer OIDC_ID_TOKEN",
+    "audience": "https://reports.stoop.build/v1/jobs",
+    "content_type": "application/json"
+  },
+  "providers": ["gitlab", "circleci", "buildkite"],
+  "max_bytes": 16384,
+  "unknown_fields": "reject",
+  "duplicate_fields": "reject",
+  "required": ["v", "mode", "seq", "shard", "totals"],
+  "fields": {
+    "v": {"kind": "integer", "min": 1, "max": 1},
+    "mode": {"kind": "enum", "values": ["public", "private"]},
+    "seq": {"kind": "integer", "min": 1, "max": 9007199254740991},
+    "shard": {"kind": "integer", "min": 0, "max": 9999},
+    "source": {"kind": "string", "when": "Buildkite only", "form": "host/path, with no scheme, user or .git suffix"},
+    "sha": {"kind": "string", "when": "the token names no commit", "pattern": "^[0-9a-f]{40}$"},
+    "totals": {
+      "kind": "object",
+      "fields": {
+        "commands": {"kind": "count"},
+        "skipped": {"kind": "count"},
+        "skipped_shared": {"kind": "count"},
+        "would_skip": {"kind": "count"},
+        "would_skip_failed": {"kind": "count"},
+        "exited_early": {"kind": "count"},
+        "ran": {"kind": "count"},
+        "recorded": {"kind": "count"},
+        "unrecorded": {"kind": "count"},
+        "failed": {"kind": "count"},
+        "untraced": {"kind": "count"},
+        "plain": {"kind": "count"},
+        "off": {"kind": "count"},
+        "lookup_ms": {"kind": "duration"},
+        "command_ms": {"kind": "duration"},
+        "saved_ms": {"kind": "duration"}
+      }
+    }
+  },
+  "bounds": {"count": {"min": 0, "max": 1000000}, "duration": {"min": 0, "max": 4320000000000}},
+  "rules": [
+    "All fields are required unless listed otherwise. Optional fields are omitted, never null or empty.",
+    "Every total except commands, skipped_shared and the durations is at most commands; skipped_shared is at most skipped.",
+    "totals are cumulative for the job (and shard) so far, as stoop summary counts them. Send them again after each flush.",
+    "seq increases with every request from one job and shard. A request whose seq is not above the stored one changes nothing.",
+    "shard is the node index of a job whose nodes share one job ID (CircleCI parallelism), otherwise 0.",
+    "The run, job and project come from the token. Buildkite's source and a missing commit are the only identity the body may name.",
+    "mode public needs a signed public visibility claim, which only GitLab provides.",
+    "GitHub repositories publish through jwaldrip/stoop/ci-report instead and are refused here.",
+    "A Buildkite build whose branch holds a colon (a fork) or is missing is refused as untrusted.",
+    "No pass key is involved. A job publishes with or without STOOP_SECRET_KEY."
+  ],
+  "responses": {
+    "200": {"url": "the report's page"},
+    "400": "invalid body",
+    "401": "missing or invalid token, including one for a provider that is off",
+    "403": {"refusal": ["untrusted", "provider", "tenant", "visibility", "source"]},
+    "410": "job reports are off",
+    "422": "the token names no run or job",
+    "429": "more than 600 requests a minute from one project",
+    "503": "try again later"
+  },
+  "example": {
+    "v": 1,
+    "mode": "private",
+    "seq": 3,
+    "shard": 0,
+    "totals": {
+      "commands": 4, "skipped": 2, "skipped_shared": 1, "would_skip": 0, "would_skip_failed": 0, "exited_early": 0,
+      "ran": 2, "recorded": 0, "unrecorded": 0, "failed": 0, "untraced": 0, "plain": 0, "off": 0,
+      "lookup_ms": 120, "command_ms": 53000, "saved_ms": 41000
+    }
+  }
+}

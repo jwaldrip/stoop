@@ -23,6 +23,41 @@ variable "repositories" {
   default     = ""
 }
 
+variable "gitlab" {
+  description = "GitLab instance host to public OAuth application ID. Each entry turns that instance on."
+  type        = map(string)
+  default     = {}
+}
+variable "circleci" {
+  type    = bool
+  default = false
+}
+variable "buildkite" {
+  type    = bool
+  default = false
+}
+variable "projects" {
+  description = "Tenant keys of the projects outside GitHub that may publish reports."
+  type        = list(string)
+  default     = []
+}
+variable "passes_pins" {
+  description = "The pass service's /v1/pins address. Buildkite reports are refused without it."
+  type        = string
+  default     = null
+}
+
+locals {
+  # Providers left off add no environment entry.
+  provider_env = merge(
+    length(var.gitlab) == 0 ? {} : { REPORTS_GITLAB = jsonencode(var.gitlab) },
+    var.circleci ? { REPORTS_CIRCLECI = "true" } : {},
+    var.buildkite ? { REPORTS_BUILDKITE = "true" } : {},
+    length(var.projects) == 0 ? {} : { REPORTS_PROJECTS = join(",", var.projects) },
+    var.passes_pins == null ? {} : { REPORTS_PASSES_PINS = var.passes_pins },
+  )
+}
+
 resource "google_cloud_run_v2_service" "reports" {
   project              = var.project_id
   name                 = "stoop-reports"
@@ -76,6 +111,13 @@ resource "google_cloud_run_v2_service" "reports" {
         }
       }
       dynamic "env" {
+        for_each = local.provider_env
+        content {
+          name  = env.key
+          value = env.value
+        }
+      }
+      dynamic "env" {
         for_each = {
           APP_KEY      = "stoop-reports-app-key"
           OAUTH_SECRET = "stoop-reports-oauth-secret"
@@ -116,3 +158,4 @@ resource "google_firebase_hosting_release" "reports" {
 }
 
 output "uri" { value = google_cloud_run_v2_service.reports.uri }
+output "environment" { value = local.provider_env }

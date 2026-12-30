@@ -71,6 +71,7 @@ html { -webkit-text-size-adjust: 100%; }
 .entry-nav h1 { margin: 0 0 1rem; font: 600 clamp(2rem, 4.4vw, 3.1rem)/1.05 var(--display); letter-spacing: -0.005em; }
 .entry-nav h1::after { content: ""; display: block; width: 2.5rem; height: 3px; margin-top: 1rem; background: var(--cere); }
 .entry-nav p { margin: 0 0 0.9rem; color: var(--soft); max-width: 34em; }
+.entry-nav .again { margin-top: 1rem; }
 .entry-nav > a {
   display: inline-flex; align-items: center; min-height: 2.75rem; margin-top: 0.6rem; padding: 0.5rem 1rem;
   background: var(--deep); color: var(--sky); border-radius: 2px; font-weight: 500; text-decoration: none;

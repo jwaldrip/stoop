@@ -200,7 +200,7 @@ func TestCandidateDiscoveryEmulator(t *testing.T) {
 		github := func(run, check, event, ref, actor, sha string) ciauth.Identity {
 			workflow := "example/widgets/.github/workflows/ci.yml@" + ref
 			return ciauth.Identity{
-				Provider: ciauth.GitHub, Issuer: "https://token.actions.githubusercontent.com",
+				Provider: ciauth.GitHub, Issuer: "https://token.actions.githubusercontent.com", Trusted: true,
 				Tenant: "100", RunID: run, RunAttempt: 1, JobID: check, ExpiresAt: now.Add(time.Hour).Unix(),
 				Event: event, Ref: ref, Actor: actor, Config: workflow, JobWorkflowRef: workflow, SHA: sha, WorkflowSHA: sha,
 			}

@@ -124,20 +124,16 @@ func TestSignedProviderTokensThroughPassHandler(t *testing.T) {
 	http.DefaultTransport = transport
 	t.Cleanup(func() { http.DefaultTransport = original })
 
-	cfg := ciauth.Config{Audience: audience, GitLab: &struct {
-		Issuer string `json:"issuer"`
-	}{gitlab}, CircleCI: &struct {
-		OrgID string `json:"org_id"`
-	}{org}, Buildkite: true}
+	cfg := ciauth.Config{Audience: audience, GitLab: []string{gitlab}, CircleCI: &ciauth.CircleCIConfig{OrgID: org}, Buildkite: true}
 	verifier, err := ciauth.New(cfg, oidc.New(audience))
 	if err != nil {
 		t.Fatal(err)
 	}
 	contents := map[string]string{
-		"42":                               "github-proof",
-		"gitlab:gitlab.com:42":             "gitlab-proof",
-		"circleci:" + org + ":" + project:  "circleci-proof",
-		"buildkite:" + org + ":" + project: "buildkite-proof",
+		"42":                   "github-proof",
+		"gitlab:gitlab.com:42": "gitlab-proof",
+		"circleci:" + org + ":" + project + ":github.com~owner~repo": "circleci-proof",
+		"buildkite:" + org + ":" + project:                           "buildkite-proof",
 	}
 	index := &pathIndex{contents: contents}
 	allowlist := map[string]*int64{}
@@ -163,6 +159,7 @@ func TestSignedProviderTokensThroughPassHandler(t *testing.T) {
 	cc["oidc.circleci.com/org-id"] = org
 	cc["oidc.circleci.com/project-id"] = project
 	cc["oidc.circleci.com/workflow-id"] = workflow
+	cc["oidc.circleci.com/checkout-source"] = "github.com/owner/repo"
 	bk := claims(buildkite)
 	bk["organization_id"] = org
 	bk["pipeline_id"] = project
@@ -178,7 +175,7 @@ func TestSignedProviderTokensThroughPassHandler(t *testing.T) {
 		name, issuer, tenant string
 		claims               map[string]any
 	}{
-		{"github", github, "42", gh}, {"gitlab", gitlab, "gitlab:gitlab.com:42", gl}, {"circleci", circle, "circleci:" + org + ":" + project, cc}, {"buildkite", buildkite, "buildkite:" + org + ":" + project, bk},
+		{"github", github, "42", gh}, {"gitlab", gitlab, "gitlab:gitlab.com:42", gl}, {"circleci", circle, "circleci:" + org + ":" + project + ":github.com~owner~repo", cc}, {"buildkite", buildkite, "buildkite:" + org + ":" + project, bk},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := request(token(t, keys[tc.issuer], tc.claims, "RS256"))
@@ -223,8 +220,18 @@ func TestSignedProviderTokensThroughPassHandler(t *testing.T) {
 		}
 		return out
 	}
+	// A fork's job running under another project is refused, not isolated.
+	fork := copyClaims(gl)
+	fork["source_project_id"] = "43"
+	before = len(index.accessed)
+	if w := request(token(t, keys[gitlab], fork, "RS256")); w.Code != http.StatusForbidden || strings.TrimSpace(w.Body.String()) != `{"refusal":"untrusted"}` || len(index.accessed) != before {
+		t.Fatalf("fork status=%d body=%s", w.Code, w.Body.String())
+	}
+
 	wrongAudience := copyClaims(gl)
 	wrongAudience["aud"] = "https://other.example"
+	unlistedHost := copyClaims(gl)
+	unlistedHost["iss"] = "https://gitlab.unlisted.example"
 	wrongOrg := copyClaims(cc)
 	wrongOrg["oidc.circleci.com/org-id"] = project
 	wrongIssuer := copyClaims(bk)
@@ -239,6 +246,7 @@ func TestSignedProviderTokensThroughPassHandler(t *testing.T) {
 		key               *rsa.PrivateKey
 	}{
 		{"wrong audience", gitlab, "RS256", wrongAudience, keys[gitlab]},
+		{"unlisted host", gitlab, "RS256", unlistedHost, keys[gitlab]},
 		{"wrong org", circle, "RS256", wrongOrg, keys[circle]},
 		{"wrong issuer", buildkite, "RS256", wrongIssuer, keys[buildkite]},
 		{"missing project", buildkite, "RS256", missingProject, keys[buildkite]},

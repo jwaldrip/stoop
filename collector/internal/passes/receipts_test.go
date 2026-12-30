@@ -37,7 +37,7 @@ func loadReceiptVectors(t *testing.T) receiptVectors {
 
 func receiptIdentity(now time.Time) ciauth.Identity {
 	o := replayOrigin()
-	return ciauth.Identity{Provider: o.Provider, Tenant: o.RepositoryID, Repository: o.Repository, RunID: "10", RunAttempt: 1, Issuer: o.Issuer, Config: o.ConfigRef, JobWorkflowRef: o.JobWorkflowRef, Ref: o.Ref, SHA: o.SHA, WorkflowSHA: o.WorkflowSHA, Event: o.Event, Actor: o.Actor, JobID: "20", ExpiresAt: now.Add(time.Hour).Unix()}
+	return ciauth.Identity{Trusted: true, Provider: o.Provider, Tenant: o.RepositoryID, Repository: o.Repository, RunID: "10", RunAttempt: 1, Issuer: o.Issuer, Config: o.ConfigRef, JobWorkflowRef: o.JobWorkflowRef, Ref: o.Ref, SHA: o.SHA, WorkflowSHA: o.WorkflowSHA, Event: o.Event, Actor: o.Actor, JobID: "20", ExpiresAt: now.Add(time.Hour).Unix()}
 }
 
 type receiptMeter struct {
