@@ -20,7 +20,39 @@ func productionEnv(t *testing.T) {
 	}
 	t.Setenv("REPORTS_OWNERS", "")
 	t.Setenv("REPORTS_REPOSITORIES", "")
+	for _, name := range []string{"REPORTS_GITLAB", "REPORTS_CIRCLECI", "REPORTS_BUILDKITE", "REPORTS_PROJECTS"} {
+		t.Setenv(name, "")
+	}
 	t.Setenv("PORT", "8080")
+}
+
+func TestProviderConfiguration(t *testing.T) {
+	enabledEnv(t)
+	cfg, err := readConfig()
+	if err != nil || cfg.providers.Enabled() {
+		t.Fatalf("providers on without configuration: %v %+v", err, cfg.providers)
+	}
+	circle := "circleci:11111111-1111-4111-8111-111111111111:22222222-2222-4222-8222-222222222222"
+	t.Setenv("REPORTS_GITLAB", `{"gitlab.com":"app-id"}`)
+	t.Setenv("REPORTS_CIRCLECI", "true")
+	t.Setenv("REPORTS_PROJECTS", "gitlab:gitlab.com:42,"+circle)
+	cfg, err = readConfig()
+	p := cfg.providers
+	if err != nil || p.GitLab["gitlab.com"] != "app-id" || !p.CircleCI || p.Buildkite || !p.Projects["gitlab:gitlab.com:42"] || !p.Projects[circle] {
+		t.Fatalf("providers: %v %+v", err, p)
+	}
+	for name, value := range map[string]string{
+		"REPORTS_GITLAB":   `{"github.com":"app-id"}`,
+		"REPORTS_CIRCLECI": "yes",
+		"REPORTS_PROJECTS": "github:acme/app",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, value)
+			if _, err := readConfig(); err == nil {
+				t.Fatalf("accepted %s=%s", name, value)
+			}
+		})
+	}
 }
 
 func TestDisabledRequiresNoVendorConfiguration(t *testing.T) {

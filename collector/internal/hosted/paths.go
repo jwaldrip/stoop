@@ -1,9 +1,11 @@
 package hosted
 
 import (
+	"regexp"
 	"strconv"
 	"strings"
 
+	"github.com/jwaldrip/stoop/collector/internal/ciauth"
 	"github.com/jwaldrip/stoop/collector/internal/identity"
 )
 
@@ -97,4 +99,71 @@ func parseReport(path string) (reportRoute, bool) {
 func validReturn(path string) bool {
 	route, ok := parseReport(path)
 	return ok && !route.JSON && route.Redirect == ""
+}
+
+// projectRoute names the report of a project outside GitHub. GitHub names
+// cannot start with a dash, so the /-/ prefix never shadows a repository.
+type projectRoute struct {
+	Provider ciauth.Provider
+	// GitLab projects are named by instance and path.
+	Host, Path string
+	// CircleCI and Buildkite projects are named by the IDs their tokens carry.
+	Org, Project string
+	JSON         bool
+}
+
+var (
+	hostPattern    = regexp.MustCompile(`^[a-z0-9.-]+(:[0-9]+)?$`)
+	segmentPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
+	uuidPattern    = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+)
+
+// validProjectPath accepts a GitLab namespace and project path.
+func validProjectPath(path string) bool {
+	if len(path) > 512 || !strings.Contains(path, "/") {
+		return false
+	}
+	for segment := range strings.SplitSeq(path, "/") {
+		if !segmentPattern.MatchString(segment) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r projectRoute) path() string {
+	if r.Provider == ciauth.GitLab {
+		return "/-/gitlab/" + r.Host + "/" + r.Path
+	}
+	return "/-/" + string(r.Provider) + "/" + r.Org + "/" + r.Project
+}
+
+// tenant is the key of a CircleCI or Buildkite project.
+func (r projectRoute) tenant() string {
+	return string(r.Provider) + ":" + r.Org + ":" + r.Project
+}
+
+func parseProject(path string) (projectRoute, bool) {
+	var route projectRoute
+	rest, ok := strings.CutPrefix(path, "/-/")
+	if !ok {
+		return route, false
+	}
+	rest, route.JSON = strings.CutSuffix(rest, "/data.json")
+	provider, rest, _ := strings.Cut(rest, "/")
+	route.Provider = ciauth.Provider(provider)
+	switch route.Provider {
+	case ciauth.GitLab:
+		route.Host, route.Path, _ = strings.Cut(rest, "/")
+		ok = hostPattern.MatchString(route.Host) && validProjectPath(route.Path)
+	case ciauth.CircleCI, ciauth.Buildkite:
+		route.Org, route.Project, _ = strings.Cut(rest, "/")
+		ok = uuidPattern.MatchString(route.Org) && uuidPattern.MatchString(route.Project)
+	default:
+		ok = false
+	}
+	if !ok {
+		return projectRoute{}, false
+	}
+	return route, true
 }

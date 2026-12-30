@@ -412,7 +412,7 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 	case GitLab:
 		fields = map[string]*string{"ref": &id.Ref, "sha": &id.SHA, "user_login": &id.Actor, "ci_config_ref_uri": &id.Config, "job_id": &id.JobID, "ci_config_sha": &id.WorkflowSHA, "pipeline_source": &id.Event}
 	case CircleCI:
-		fields = map[string]*string{"oidc.circleci.com/job-id": &id.JobID}
+		fields = map[string]*string{"oidc.circleci.com/job-id": &id.JobID, "oidc.circleci.com/checkout-ref": &id.Ref}
 	case Buildkite:
 		fields = map[string]*string{"build_branch": &id.Ref, "build_commit": &id.SHA, "job_id": &id.JobID, "build_source": &id.Event}
 	}

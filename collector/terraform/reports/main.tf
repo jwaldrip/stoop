@@ -23,6 +23,35 @@ variable "repositories" {
   default     = ""
 }
 
+variable "gitlab" {
+  description = "GitLab instance host to public OAuth application ID. Each entry turns that instance on."
+  type        = map(string)
+  default     = {}
+}
+variable "circleci" {
+  type    = bool
+  default = false
+}
+variable "buildkite" {
+  type    = bool
+  default = false
+}
+variable "projects" {
+  description = "Tenant keys of the projects outside GitHub that may publish reports."
+  type        = list(string)
+  default     = []
+}
+
+locals {
+  # Providers left off add no environment entry.
+  provider_env = merge(
+    length(var.gitlab) == 0 ? {} : { REPORTS_GITLAB = jsonencode(var.gitlab) },
+    var.circleci ? { REPORTS_CIRCLECI = "true" } : {},
+    var.buildkite ? { REPORTS_BUILDKITE = "true" } : {},
+    length(var.projects) == 0 ? {} : { REPORTS_PROJECTS = join(",", var.projects) },
+  )
+}
+
 resource "google_cloud_run_v2_service" "reports" {
   project              = var.project_id
   name                 = "stoop-reports"
@@ -73,6 +102,13 @@ resource "google_cloud_run_v2_service" "reports" {
         content {
           name  = env.value
           value = var.repositories
+        }
+      }
+      dynamic "env" {
+        for_each = local.provider_env
+        content {
+          name  = env.key
+          value = env.value
         }
       }
       dynamic "env" {

@@ -171,6 +171,42 @@ variable "reports_repositories" {
   }
 }
 
+variable "reports_gitlab" {
+  description = "GitLab instance host to public OAuth application ID, for reports and sign-in."
+  type        = map(string)
+  default     = {}
+  nullable    = false
+  validation {
+    condition     = alltrue([for host, client in var.reports_gitlab : host != "github.com" && can(regex("^[a-z0-9.-]+(:[0-9]+)?$", host)) && can(regex("^[A-Za-z0-9_.-]{1,128}$", client))])
+    error_message = "GitLab entries map an instance host to its OAuth application ID."
+  }
+}
+
+variable "reports_circleci" {
+  description = "Accept CircleCI job reports and serve them."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "reports_buildkite" {
+  description = "Accept Buildkite job reports and serve them."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "reports_projects" {
+  description = "Tenant keys of the projects outside GitHub that may publish reports."
+  type        = list(string)
+  default     = []
+  nullable    = false
+  validation {
+    condition     = alltrue([for id in var.reports_projects : can(regex("^(gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|(circleci|buildkite):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$", id))])
+    error_message = "Report projects must be GitLab, CircleCI or Buildkite tenant identifiers."
+  }
+}
+
 variable "passes_provisioned" {
   description = "The owner has provisioned and verified the passes bucket and runtime identity."
   type        = bool

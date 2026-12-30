@@ -631,6 +631,10 @@ run "hosted_reports_module_contract" {
     error_message = "Reports must omit the repository list when empty."
   }
   assert {
+    condition     = length([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : e.name if contains(["REPORTS_GITLAB", "REPORTS_CIRCLECI", "REPORTS_BUILDKITE", "REPORTS_PROJECTS"], e.name)]) == 0
+    error_message = "Providers beyond GitHub must be off by default."
+  }
+  assert {
     condition     = google_cloud_run_v2_service.reports.deletion_protection && google_cloud_run_v2_service.reports.name == "stoop-reports" && one(google_cloud_run_v2_service.reports.template).service_account == "stoop-metrics-reports-run@stoop-ci-test.iam.gserviceaccount.com" && one(one(google_cloud_run_v2_service.reports.template).scaling).max_instance_count == 1
     error_message = "Reports must use its protected, bounded, separate service identity."
   }
@@ -664,6 +668,30 @@ run "hosted_reports_module_repositories" {
   assert {
     condition     = one([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : e.value if e.name == "REPORTS_REPOSITORIES"]) == var.repositories
     error_message = "Reports must receive the configured private repository list."
+  }
+}
+
+run "hosted_reports_module_providers" {
+  command = plan
+  module {
+    source = "../reports"
+  }
+  variables {
+    project_id       = "test-project"
+    image            = "us-central1-docker.pkg.dev/test-project/collector/stoop-metrics@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    commit_sha       = "0000000000000000000000000000000000000000"
+    publish_accepted = false
+    views_accepted   = false
+    github_app_id    = "123"
+    github_client_id = "client123"
+    owners           = "1,2,3"
+    gitlab           = { "gitlab.com" = "app-id" }
+    circleci         = true
+    projects         = ["gitlab:gitlab.com:42"]
+  }
+  assert {
+    condition     = jsondecode(one([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : e.value if e.name == "REPORTS_GITLAB"]))["gitlab.com"] == "app-id" && one([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : e.value if e.name == "REPORTS_CIRCLECI"]) == "true" && one([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : e.value if e.name == "REPORTS_PROJECTS"]) == "gitlab:gitlab.com:42" && !contains([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : e.name], "REPORTS_BUILDKITE")
+    error_message = "Reports must receive exactly the configured providers."
   }
 }
 

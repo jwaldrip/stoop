@@ -829,6 +829,7 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
             "reports_github_client_id": "Iv1.example", "reports_owners": owners,
             "reports_repositories": repositories,
             "commit_sha": "a" * 40, "image": image,
+            "reports_gitlab": {}, "reports_circleci": False, "reports_buildkite": False, "reports_projects": [],
         }
         candidate["variables"].update({key: {"value": value} for key, value in values.items()})
         env_values = {
@@ -993,6 +994,32 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
         candidate["resource_changes"][-3]["change"]["after"]["template"][0]["containers"][0]["env"].append(
             {"name": "FIRESTORE_EMULATOR_HOST", "value": "localhost:1234"})
         self.assertNotEqual(check("runtime", candidate).returncode, 0)
+
+    def test_reports_providers_must_match_their_variables(self):
+        def candidate():
+            result = self.candidate()
+            circle = "circleci:%s:%s" % ("1" * 8 + "-1111-4111-8111-" + "1" * 12, "2" * 8 + "-2222-4222-8222-" + "2" * 12)
+            values = {"reports_gitlab": {"gitlab.com": "app-id"}, "reports_circleci": True,
+                      "reports_projects": ["gitlab:gitlab.com:42", circle]}
+            result["variables"].update({key: {"value": value} for key, value in values.items()})
+            env = result["resource_changes"][-3]["change"]["after"]["template"][0]["containers"][0]["env"]
+            env.extend([{"name": "REPORTS_GITLAB", "value": '{"gitlab.com":"app-id"}'},
+                        {"name": "REPORTS_CIRCLECI", "value": "true"},
+                        {"name": "REPORTS_PROJECTS", "value": "gitlab:gitlab.com:42," + circle}])
+            return result, env
+
+        accepted, _ = candidate()
+        result = check("runtime", accepted)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name, value in (("REPORTS_GITLAB", '{"gitlab.com":"other-app"}'),
+                            ("REPORTS_PROJECTS", "gitlab:gitlab.com:42"), ("REPORTS_CIRCLECI", "false")):
+            with self.subTest(name=name):
+                drifted, env = candidate()
+                next(item for item in env if item["name"] == name)["value"] = value
+                self.assertNotEqual(check("runtime", drifted).returncode, 0)
+        unconfigured, env = candidate()
+        env.append({"name": "REPORTS_BUILDKITE", "value": "true"})
+        self.assertNotEqual(check("runtime", unconfigured).returncode, 0)
 
     def test_hosting_log_exclusion_is_scoped_to_reports(self):
         candidate = plan("bootstrap", existing=True)

@@ -161,6 +161,31 @@ A repeat upload replaces that run attempt. An identity, installation, visibility
 
 To stop new uploads, remove `publish` from the reporter. To withdraw access, uninstall the App. To exclude one paired repository, remove its pair. To exclude an owner, remove its ID from the owner list or all its pairs from the repository list. Delete the optional secret when its last pair is removed. Deploy through CI with a valid remaining owner list. To contain a service-wide issue or stop the last listed owner, disable both acceptance switches while keeping the service provisioned. Removing provisioning would request deletion.
 
+### Reports for GitLab, CircleCI and Buildkite
+
+Jobs on these providers post their own totals to `https://reports.stoop.build/v1/jobs`, described by `collector/schema/report-job-v1.json`, with an identity token whose audience is that URL. No pass key is involved, and publishing and signing in work the same whether or not the job has `STOOP_SECRET_KEY`. GitHub repositories keep using the reporter workflow and are refused at this route.
+
+Each provider is off until its variable is set, and a provider that is on still admits only the listed projects. Both acceptance switches apply to these routes too. Change the defaults in `collector/terraform/runtime/variables.tf` in a reviewed pull request.
+
+| Variable | Value | Project key to list in `reports_projects` |
+|---|---|---|
+| `reports_gitlab` | `{ "gitlab.com" = "<OAuth application ID>" }`, one entry per instance | `gitlab:<host>:<project ID>` |
+| `reports_circleci` | `true` | `circleci:<organization ID>:<project ID>` |
+| `reports_buildkite` | `true` | `buildkite:<organization ID>:<pipeline ID>` |
+
+For each GitLab instance, register an OAuth application with redirect URI `https://reports.stoop.build/auth/gitlab/callback`, scope `read_api`, and **Confidential** unchecked. Sign-in uses the authorization code flow with PKCE, so the service holds no GitLab secret. The application ID is public. The service must reach the instance over public HTTPS.
+
+CircleCI and Buildkite have no sign-in of their own here. Readers sign in to the host of the source repository, either GitHub or a listed GitLab instance. A GitHub source also needs the reports GitHub App installed on that repository, which pins its ID when the first report arrives. CircleCI names the source in its token. Buildkite does not, so the job names it in the report and the first value is kept.
+
+Who can read a report:
+
+- A GitLab project that publishes `mode: public` while its token says the project is public is readable by anyone. Every view asks GitLab again, and a project that is no longer public has its report withdrawn.
+- Every other report is private. Each request asks the source host whether the reader can still list the project's pipelines (GitLab) or read the repository (a CircleCI or Buildkite source), so removing access applies to the next request. A reader without access gets the same answer as for a project that does not exist.
+
+Buildkite refuses builds whose branch holds a colon, which is how it names fork branches. Keep that prefix setting on for pipelines that build forks. A report a Buildkite job publishes names its source repository on the job's word, so it shows what that pipeline sent, not something the source repository vouched for.
+
+Rows are kept for 90 days. A project's source cannot change once set, except that a renamed GitLab project follows its signed path. To reset a CircleCI or Buildkite project after a repository move, delete the Firestore document `repos/p-<SHA-256 of the project key>` in the `reports` database. To withdraw a project, remove it from `reports_projects` and deploy.
+
 ## Trust and deployment gates
 
 The provider accepts only push runs on `main` from repository ID `1461965814`, owner ID `43164`, through `.github/workflows/collector.yml` and `.github/workflows/collector-deploy.yml`. It maps the immutable subject to:

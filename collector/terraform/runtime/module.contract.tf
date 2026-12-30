@@ -15,6 +15,10 @@ module "hosted_reports" {
   github_client_id = var.reports_github_client_id
   owners           = var.reports_owners
   repositories     = var.reports_repositories
+  gitlab           = var.reports_gitlab
+  circleci         = var.reports_circleci
+  buildkite        = var.reports_buildkite
+  projects         = var.reports_projects
 
   providers = {
     google      = google

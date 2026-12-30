@@ -2,8 +2,6 @@ package hosted
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,6 +33,8 @@ type Handler struct {
 	Owners                         map[string]struct{}
 	Repositories                   map[string]string // repository ID to owner ID
 	metrics                        *metricsReader
+	providers                      *providers // Nil unless a provider beyond GitHub is on.
+	sources                        githubSources
 	mu                             sync.Mutex
 	limits                         map[string]window
 }
@@ -48,7 +48,9 @@ func NewHandler(store Store, v *oidc.Verifier, github githubAPI, key []byte, cli
 	if err != nil {
 		return nil, err
 	}
-	return &Handler{Store: store, Verifier: v, GitHub: github, Sessions: s, ClientID: clientID, Owners: owners, Repositories: repositories, PublishAccepted: publish, ViewsAccepted: views}, nil
+	h := &Handler{Store: store, Verifier: v, GitHub: github, Sessions: s, ClientID: clientID, Owners: owners, Repositories: repositories, PublishAccepted: publish, ViewsAccepted: views}
+	h.sources, _ = github.(githubSources)
+	return h, nil
 }
 
 // Check the identity before reading a publish body, then check its mode.
@@ -88,9 +90,39 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.publish(w, r)
 		return
 	}
+	if r.URL.Path == "/v1/jobs" {
+		if !h.PublishAccepted || h.providers == nil {
+			fail(w, 410)
+			return
+		}
+		if r.Method != "POST" {
+			fail(w, 404)
+			return
+		}
+		h.publishJob(w, r)
+		return
+	}
 	if !h.ViewsAccepted {
 		fail(w, 410)
 		return
+	}
+	if h.providers != nil {
+		if route, ok := parseProject(r.URL.Path); ok && r.Method == http.MethodGet {
+			h.projectView(w, r, route)
+			return
+		}
+		switch r.URL.Path {
+		case "/auth/gitlab/login":
+			if r.Method == http.MethodGet {
+				h.gitlabLogin(w, r)
+				return
+			}
+		case "/auth/gitlab/callback":
+			if r.Method == http.MethodGet {
+				h.gitlabFinish(w, r)
+				return
+			}
+		}
 	}
 	switch r.URL.Path {
 	case "/v1/totals":
@@ -177,7 +209,10 @@ func (h *Handler) entry(w http.ResponseWriter, r *http.Request) {
 
 var errPublicViewBudget = errors.New("anonymous report request budget exhausted")
 
-func (h *Handler) permitPublicView(id string) bool {
+func (h *Handler) permitPublicView(id string) bool { return h.permit(id, 200) }
+
+// permit allows limit requests a minute under one key.
+func (h *Handler) permit(id string, limit int) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.limits == nil {
@@ -200,7 +235,7 @@ func (h *Handler) permitPublicView(id string) bool {
 	}
 	v.count++
 	h.limits[id] = v
-	return v.count <= 200
+	return v.count <= limit
 }
 
 func (h *Handler) publish(w http.ResponseWriter, r *http.Request) {
@@ -322,7 +357,7 @@ func unauth(w http.ResponseWriter, r *http.Request, jsonRoute bool, path string)
 }
 
 func (h *Handler) missingHistory(w http.ResponseWriter, r *http.Request, jsonRoute bool, path string) {
-	if _, err := h.Sessions.read(r, "session"); err == nil {
+	if _, err := h.Sessions.github(r); err == nil {
 		fail(w, 404)
 		return
 	}
@@ -583,7 +618,7 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 	}
 	var userSession sessionData
 	if repo.Mode == "private" {
-		userSession, err = h.Sessions.read(r, "session")
+		userSession, err = h.Sessions.github(r)
 		if err != nil {
 			if !serveRepositorySetup(w, route, false) {
 				unauth(w, r, isJSON, base)
@@ -827,51 +862,28 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 
 func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Query().Get("return")
-	if !validReturn(path) {
+	if !h.githubReturn(path) {
 		fail(w, 400)
 		return
 	}
-	nonce, e := randomValue(32)
-	if e != nil {
-		fail(w, 503)
+	nonce, challenge, ok := h.startLogin(w, r, sessionData{Return: path})
+	if !ok {
 		return
 	}
-	verifier, e := randomValue(32)
-	if e != nil {
-		fail(w, 503)
-		return
-	}
-	exp := time.Now().Add(10 * time.Minute).Unix()
-	if h.Store.RememberLogin(r.Context(), nonce, time.Unix(exp, 0)) != nil {
-		fail(w, 503)
-		return
-	}
-	if h.Sessions.set(w, sessionData{Kind: "state", Nonce: nonce, Verifier: verifier, Return: path, Expiry: exp}) != nil {
-		fail(w, 503)
-		return
-	}
-	sum := sha256.Sum256([]byte(verifier))
-	q := url.Values{"client_id": {h.ClientID}, "redirect_uri": {"https://reports.stoop.build/auth/callback"}, "state": {nonce}, "code_challenge": {base64.RawURLEncoding.EncodeToString(sum[:])}, "code_challenge_method": {"S256"}}
+	q := url.Values{"client_id": {h.ClientID}, "redirect_uri": {"https://reports.stoop.build/auth/callback"}, "state": {nonce}, "code_challenge": {challenge}, "code_challenge_method": {"S256"}}
 	http.Redirect(w, r, "https://github.com/login/oauth/authorize?"+q.Encode(), http.StatusFound)
 }
 
 func (h *Handler) callback(w http.ResponseWriter, r *http.Request) {
-	s, err := h.Sessions.read(r, "state")
-	clearSession(w)
-	if err != nil || !validReturn(s.Return) || r.URL.Query().Get("state") != s.Nonce || r.URL.Query().Get("code") == "" {
+	s, code, ok := h.takeState(w, r, "")
+	if !ok {
+		return
+	}
+	if !h.githubReturn(s.Return) {
 		fail(w, 400)
 		return
 	}
-	consumed, err := h.Store.ConsumeLogin(r.Context(), s.Nonce)
-	if err != nil {
-		fail(w, 503)
-		return
-	}
-	if !consumed {
-		fail(w, 400)
-		return
-	}
-	token, expiry, err := h.GitHub.Exchange(r.Context(), r.URL.Query().Get("code"), s.Verifier)
+	token, expiry, err := h.GitHub.Exchange(r.Context(), code, s.Verifier)
 	now := time.Now()
 	if err != nil || token == "" || !expiry.After(now) {
 		fail(w, 403)

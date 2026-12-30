@@ -404,6 +404,9 @@ def check_hosted_reports_run(after, change, project, switches, plan):
     }
     if repositories:
         expected["REPORTS_REPOSITORIES"] = repositories
+    providers = report_provider_env(plan)
+    gitlab = providers.pop("REPORTS_GITLAB", None)
+    expected.update(providers)
     secrets = {
         "APP_KEY": "stoop-reports-app-key",
         "OAUTH_SECRET": "stoop-reports-oauth-secret",
@@ -413,11 +416,20 @@ def check_hosted_reports_run(after, change, project, switches, plan):
     require(isinstance(env, list) and all(isinstance(e, dict) and isinstance(e.get("name"), str) for e in env),
             "invalid reports environment")
     by_name = {e["name"]: e for e in env}
-    require(len(env) == len(by_name) and set(by_name) == set(expected) | set(secrets),
+    names = set(expected) | set(secrets) | ({"REPORTS_GITLAB"} if gitlab else set())
+    require(len(env) == len(by_name) and set(by_name) == names,
             "reports environment names must match the contract exactly")
     for name, value in expected.items():
         require(by_name[name].get("value") == value and empty(by_name[name].get("value_source")),
                 f"incorrect reports environment value: {name}")
+    if gitlab:
+        entry = by_name["REPORTS_GITLAB"]
+        try:
+            configured = json.loads(entry.get("value"))
+        except (TypeError, ValueError):
+            configured = None
+        require(configured == gitlab and empty(entry.get("value_source")),
+                "incorrect reports environment value: REPORTS_GITLAB")
     for name, secret_name in secrets.items():
         entry = by_name[name]
         require(empty(entry.get("value")), f"{name} must use a secret reference")
@@ -425,6 +437,30 @@ def check_hosted_reports_run(after, change, project, switches, plan):
         key = one(source.get("secret_key_ref"), f"{name} reference")
         require(key.get("secret") == secret_name and key.get("version") == "1",
                 f"incorrect {name} secret reference")
+
+
+def report_provider_env(plan):
+    """Return the environment the providers beyond GitHub add, GitLab's as a map."""
+    gitlab = variable(plan, "reports_gitlab")
+    require(isinstance(gitlab, dict) and all(
+        host != "github.com" and re.fullmatch(r"[a-z0-9.-]+(?::[0-9]+)?", host)
+        and isinstance(client, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", client)
+        for host, client in gitlab.items()), "invalid reports GitLab instances")
+    env = {}
+    if gitlab:
+        env["REPORTS_GITLAB"] = gitlab
+    for name in ("circleci", "buildkite"):
+        enabled = variable(plan, f"reports_{name}")
+        require(type(enabled) is bool, f"reports_{name} must be a known boolean")
+        if enabled:
+            env[f"REPORTS_{name.upper()}"] = "true"
+    projects = variable(plan, "reports_projects")
+    require(isinstance(projects, list) and all(
+        isinstance(t, str) and re.fullmatch(TENANT, t) and ":" in t for t in projects),
+            "invalid reports project list")
+    if projects:
+        env["REPORTS_PROJECTS"] = ",".join(projects)
+    return env
 
 
 def check_scheduler(after, change, project):
