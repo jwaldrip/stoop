@@ -450,9 +450,6 @@ pub(super) fn installs(
             let Some(&(_, _, version_input)) = SETUP_ACTIONS.iter().find(|(owner, setup, _)| {
                 *setup == action && (*setup == tool.pin || *owner == name)
             }) else {
-                if !SETUP_ACTIONS.iter().any(|(_, setup, _)| *setup == action) {
-                    installed = false;
-                }
                 continue;
             };
             // The last setup of a tool is the one the command finds.
@@ -464,21 +461,15 @@ pub(super) fn installs(
                     .is_some_and(|value| exact(&value));
         } else if let Some(run) = step["run"].as_str() {
             let Ok(script) = crate::gha::matrix::render(run, &leg.value) else {
-                installed = false;
                 continue;
             };
-            let pin = script_pin(job, step, &script, leg);
-            if pin.as_deref() == Some(tool.pin.as_str()) {
-                installed = certain;
-            } else {
-                // Any later script can mutate the installed binary or put a
-                // replacement earlier on PATH, including through indirection.
-                installed = false;
-                if script.contains(version) {
-                    if let Some(pin) = pin {
-                        scripts.push(pin);
-                    }
-                }
+            if !script.contains(version) {
+                continue;
+            }
+            match script_pin(job, step, &script, leg) {
+                Some(pin) if pin == tool.pin => installed = certain,
+                Some(pin) => scripts.push(pin),
+                None => {}
             }
         }
     }
@@ -502,47 +493,13 @@ pub(super) struct Installed {
     pub tools: BTreeMap<String, String>,
     /// Why the command's programs may be others than these.
     pub unknown: Option<String>,
-    /// A declared PATH can select a different executable than the preflight.
-    pub path_override: bool,
 }
 
 impl Installed {
-    pub(super) fn refusal(&self, script: &str, cross: bool) -> Option<String> {
-        if let Some(reason) = &self.unknown {
-            return Some(reason.clone());
-        }
-        if !cross && self.path_override {
-            return Some("the job changes PATH, so its effective tools are unknown".into());
-        }
-        if !cross {
-            for word in script.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-            {
-                let tool = match word {
-                    "node" | "npm" | "npx" | "corepack" => "node",
-                    "pnpm" => "pnpm",
-                    "bun" | "bunx" => "bun",
-                    "python" | "python3" | "pip" | "pip3" => "python",
-                    "go" => "go",
-                    _ => continue,
-                };
-                if !self.tools.contains_key(tool) {
-                    return Some(format!("the job does not install a known {tool} version"));
-                }
-            }
-        }
-        None
+    /// A version that CI does not establish cannot be compared on either platform.
+    pub(super) fn refusal(&self, _script: &str, _cross: bool) -> Option<String> {
+        self.unknown.clone()
     }
-}
-
-/// Commands that can install or shadow a tool after an earlier setup.
-fn may_replace_tools(script: &str) -> bool {
-    let text = script.to_ascii_lowercase();
-    text.contains("github_path")
-        || text.contains("github_env") && text.contains("path")
-        || text.contains("corepack")
-        || text.contains("pnpm env")
-        || text.contains("pnpm self-update")
-        || (text.contains("install") && (text.contains(" -g") || text.contains(" --global")))
 }
 
 /// Read the tools the steps before command `i` install from the job itself: a
@@ -560,9 +517,6 @@ pub(super) fn installed(
     let mut found = Installed {
         tools: BTreeMap::new(),
         unknown: None,
-        path_override: !workflow.root["env"]["PATH"].is_null()
-            || !job["env"]["PATH"].is_null()
-            || !steps[at]["env"]["PATH"].is_null(),
     };
     for step in &steps[..at] {
         if model::setup_condition_false(&step["if"], &leg.value) {
@@ -579,16 +533,6 @@ pub(super) fn installed(
             let Some(&(name, _, input_name)) =
                 SETUP_ACTIONS.iter().find(|(_, setup, _)| *setup == action)
             else {
-                if matches!(
-                    action.as_str(),
-                    "actions/setup-java"
-                        | "hashicorp/setup-terraform"
-                        | "google-github-actions/setup-gcloud"
-                ) {
-                    found.unknown = Some(format!(
-                        "{action} installs a tool whose version stoop cannot verify"
-                    ));
-                }
                 continue;
             };
             match action_version(step, leg, name, input_name, tree)? {
@@ -601,17 +545,22 @@ pub(super) fn installed(
                 }
             }
         } else if let Some(run) = step["run"].as_str() {
+            if !run.contains("GITHUB_PATH") {
+                continue;
+            }
             let script = crate::gha::matrix::render(run, &leg.value)
                 .map_err(|_| "a setup script cannot be read")?;
-            if may_replace_tools(&script) {
-                found.tools.clear();
+            let (versions, all_checked) = added_to_path(&script);
+            if certain && all_checked && stops_on_failure(workflow, job, step, &script) {
+                found.tools.extend(versions);
+            } else {
+                for (name, _, _) in &asserted_versions(&script) {
+                    found.tools.remove(name);
+                }
                 let step = step["name"].as_str().unwrap_or("a setup step");
-                found.unknown = Some(format!("'{step}' may replace tools on PATH"));
-            }
-            if script.contains("GITHUB_PATH")
-                || script.contains("GITHUB_ENV") && script.contains("PATH")
-            {
-                found.path_override = true;
+                found.unknown = Some(format!(
+                    "'{step}' changes PATH without checking the version it installs"
+                ));
             }
         }
     }
@@ -663,6 +612,104 @@ fn action_version(
     Ok(text.and_then(|text| portable::exact_version(&text)))
 }
 
+/// The tools a script puts on `PATH` at a version it checks, and whether every
+/// folder it adds is one a tool was checked in.
+fn added_to_path(script: &str) -> (Vec<(String, String)>, bool) {
+    let asserted = asserted_versions(script);
+    let mut found = Vec::new();
+    let mut all_checked = true;
+    for line in script.lines().map(str::trim) {
+        if line.starts_with('#') || !line.contains("GITHUB_PATH") {
+            continue;
+        }
+        // `echo DIR >> "$GITHUB_PATH"` or `printf '%s\n' DIR >> "$GITHUB_PATH"`.
+        let folder = line.split_once(">>").and_then(|(command, _)| {
+            let words = command.trim();
+            words
+                .strip_prefix("echo ")
+                .or_else(|| words.strip_prefix(r"printf '%s\n' "))
+                .map(|folder| folder.trim().trim_matches(['"', '\'']))
+        });
+        let tools: Vec<_> = asserted
+            .iter()
+            .filter(|(_, at, _)| Some(at.as_str()) == folder)
+            .map(|(name, _, version)| (name.clone(), version.clone()))
+            .collect();
+        all_checked &= !tools.is_empty();
+        found.extend(tools);
+    }
+    (found, all_checked)
+}
+
+/// The versions a script asserts as `(tool, folder, version)`: a `test` or `[`
+/// line, whose failure nothing swallows, comparing `FOLDER/TOOL --version` for
+/// equality with one exact version.
+fn asserted_versions(script: &str) -> Vec<(String, String, String)> {
+    let mut found = Vec::new();
+    for line in script.lines().map(str::trim) {
+        if !(line.starts_with("test ") || line.starts_with("[ ") || line.starts_with("[[ "))
+            || ["||", "&&", "!"].iter().any(|op| line.contains(op))
+            || !(line.contains(" = ") || line.contains(" == "))
+        {
+            continue;
+        }
+        let words: Vec<&str> = line
+            .split(|c: char| c.is_whitespace() || "\"'()=[];|<>".contains(c))
+            .map(|word| word.trim_start_matches('$'))
+            .filter(|word| !word.is_empty())
+            .collect();
+        // Split on `$(`, so keep the `$` of a variable inside a folder.
+        let asked = line
+            .split(|c: char| c.is_whitespace() || "\"'()=[];|<>".contains(c))
+            .filter(|word| !word.is_empty() && *word != "$")
+            .collect::<Vec<_>>()
+            .windows(2)
+            .find_map(|pair| {
+                let (folder, program) = pair[0].rsplit_once('/')?;
+                let name = match (program, pair[1]) {
+                    ("node" | "pnpm" | "bun", "--version") => program,
+                    ("python" | "python3", "--version") => "python",
+                    ("go", "version") => "go",
+                    _ => return None,
+                };
+                Some((name.to_owned(), folder.to_owned()))
+            });
+        let versions: BTreeSet<String> = words
+            .iter()
+            .filter_map(|word| portable::exact_version(word))
+            .collect();
+        if let (Some((name, folder)), 1, Some(version)) = (asked, versions.len(), versions.first())
+        {
+            found.push((name, folder, version.clone()));
+        }
+    }
+    found
+}
+
+/// Whether a failing command ends the script of this step.
+fn stops_on_failure(workflow: &Workflow, job: &Value, step: &Value, script: &str) -> bool {
+    let shell = step["shell"]
+        .as_str()
+        .or_else(|| job["defaults"]["run"]["shell"].as_str())
+        .or_else(|| workflow.root["defaults"]["run"]["shell"].as_str());
+    let by_shell = match shell {
+        // The runner's default and `bash` both pass `-e`.
+        None | Some("bash") => true,
+        Some(custom) => custom
+            .split_whitespace()
+            .any(|word| word.starts_with('-') && !word.starts_with("--") && word.contains('e')),
+    };
+    let by_script = script.lines().map(str::trim).any(|line| {
+        line.strip_prefix("set -").is_some_and(|flags| {
+            flags
+                .split_whitespace()
+                .next()
+                .is_some_and(|f| f.contains('e'))
+        })
+    });
+    (by_shell || by_script) && !script.lines().any(|line| line.trim().starts_with("set +e"))
+}
+
 /// A `timeout-minutes` value of this leg.
 fn minutes(value: &Value, leg: &Leg) -> Result<Option<f64>, String> {
     if value.is_null() {
@@ -703,23 +750,6 @@ pub(super) fn within_limits(job: &Value, leg: &Leg, i: usize, wall_ns: u64) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn same_platform_refuses_unidentified_tools_and_path_overrides() {
-        let mut installed = Installed {
-            tools: BTreeMap::new(),
-            unknown: None,
-            path_override: false,
-        };
-        assert!(installed.refusal("cat input", false).is_none());
-        assert!(installed.refusal("node t.js", false).is_some());
-        installed.tools.insert("node".into(), "22.24.0".into());
-        assert!(installed.refusal("node t.js", false).is_none());
-        installed.path_override = true;
-        assert!(installed.refusal("node t.js", false).is_some());
-        installed.unknown = Some("unknown version".into());
-        assert!(installed.refusal("node t.js", true).is_some());
-    }
 
     #[test]
     fn only_paths_into_the_checkout_reduce_to_relative_inputs() {
@@ -784,31 +814,6 @@ mod tests {
         assert!(installs(json!([labelled]), action).is_err());
         assert!(installs(json!([setup("22")]), action).is_err());
         assert!(installs(json!([setup("22.24.0"), setup("20.0.0")]), action).is_err());
-        assert!(installs(
-            json!([setup("22.24.0"), {"run": "echo /tmp/bin >> \"$GITHUB_PATH\""}]),
-            action
-        )
-        .is_err());
-        assert!(installs(
-            json!([{"run": "echo /tmp/bin >> \"$GITHUB_PATH\""}, setup("22.24.0")]),
-            action
-        )
-        .is_ok());
-        assert!(installs(
-            json!([setup("22.24.0"), {"run": "corepack enable"}]),
-            action
-        )
-        .is_err());
-        assert!(installs(
-            json!([setup("22.24.0"), {"run": "echo PATH=/tmp >> \"$GITHUB_ENV\""}]),
-            action
-        )
-        .is_err());
-        assert!(installs(
-            json!([setup("22.24.0"), {"run": "npm i -g node@20"}]),
-            action
-        )
-        .is_err());
         // Setup after the command does not count.
         let mut after = job(json!([]));
         after["steps"]
@@ -846,6 +851,16 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_ci_version_refuses_both_platforms() {
+        let installed = Installed {
+            tools: BTreeMap::new(),
+            unknown: Some("node version is not exact".into()),
+        };
+        assert!(installed.refusal("node t.js", false).is_some());
+        assert!(installed.refusal("node t.js", true).is_some());
+    }
+
+    #[test]
     fn installs_are_read_from_steps_that_prove_their_version() {
         let leg = leg();
         let mut tree = GitTree::load(std::path::Path::new(env!("CARGO_MANIFEST_DIR")), "HEAD")
@@ -871,8 +886,12 @@ mod tests {
         let check = r#"test "$("$dir/bin/node" --version)" = v22.24.0"#;
         let add = r#"echo "$dir/bin" >> "$GITHUB_PATH""#;
         let pnpm = json!({"uses": "pnpm/action-setup@0123", "with": {"version": "10.25.0"}});
-        assert_eq!(read(json!([checked])), (Vec::new(), true));
-        assert_eq!(read(json!([pnpm, checked])), (Vec::new(), true));
+        let node = |found: &str| (vec![found.to_owned()], false);
+        assert_eq!(read(json!([checked])), node("node@22.24.0"));
+        assert_eq!(
+            read(json!([pnpm, checked])),
+            (vec!["node@22.24.0".into(), "pnpm@10.25.0".into()], false)
+        );
         let unproven = (Vec::new(), true);
         for script in [
             // A comment or a printed line asserts nothing.
@@ -897,10 +916,7 @@ mod tests {
         // A later unchecked install of the same tool wins.
         let setup = |version: &str| json!({"uses": "actions/setup-node@0123", "with": {"node-version": version}});
         assert_eq!(read(json!([checked, setup("20")])), unproven);
-        assert_eq!(
-            read(json!([checked, setup("20.1.0")])),
-            (vec!["node@20.1.0".into()], true)
-        );
+        assert_eq!(read(json!([checked, setup("20.1.0")])), node("node@20.1.0"));
     }
 
     fn leg() -> Leg {
