@@ -7,7 +7,8 @@ import { markdownTokens, firstDifference } from "./text.mjs";
 import { SITE } from "./discovery.mjs";
 
 const DASH = /[\u2013\u2014]/;
-const SITE_LINK = /https:\/\/stoop\.build\/[^\s)"'<>\]]*/g;
+// A backslash ends a URL too: in a JSON file a quoted URL is followed by \".
+const SITE_LINK = /https:\/\/stoop\.build\/[^\s)"'<>\]\\]*/g;
 
 // The built file a same-site URL serves, relative to the output root, or null.
 export function fileForUrl(url) {

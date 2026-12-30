@@ -94,7 +94,7 @@ For a check with `outputs = ["dist", "report.txt"]`, supply `--into NEW_DIR` at 
 
 `stoop ci setup` previews a diff and lists job and command keys. `--write` applies the edit. `--check` exits 1 if setup would change the file and 2 for invalid input. Setup uses `jwaldrip/stoop@v0` by default. Use `--action-ref SHA` for a specific release commit or `--workflow .github/workflows/ci.yml` to select a workflow. `--format json` prints the inventory. `--plan-job` and `--plan-runner` select the planner job ID and runner. Managed planning uses the pass service and does not require Actions read access.
 
-`stoop ci setup --shared-passes managed` selects the closed managed GitHub Actions pilot. Preview and `--check` make no writes. With `--write`, setup creates the repository's `STOOP_SECRET_KEY` CI secret if it can establish that it is absent and refuses indeterminate states. Initialize from one trusted administrator session at a time: GitHub's secret API is an upsert, so concurrent initialization is not atomic. The action receives the secret only in its own step. See [managed setup and trust](https://stoop.build/docs/ci.html#managed-passes).
+`stoop ci setup --shared-passes managed` selects hosted passes and requires the key. Preview and `--check` make no writes. With `--write`, setup creates the repository's `STOOP_SECRET_KEY` CI secret if it can establish that it is absent and refuses indeterminate states. Initialize from one trusted administrator session at a time: GitHub's secret API is an upsert, so concurrent initialization is not atomic. The action receives the secret only in its own step. See [managed setup and trust](https://stoop.build/docs/ci.html#managed-passes).
 
 For a custom planner workflow, `stoop ci setup --shared-passes managed --key-only --write --repository OWNER/REPO` initializes only the secret, without reading or writing workflows. The same initialization safeguards apply.
 
@@ -128,7 +128,7 @@ The planner does not run probes or restore outputs. Protected inputs that cannot
 
 Use `stoop run --always -- COMMAND` or `stoop sh --always SCRIPT` when a verdict has to execute every time. Stoop records timing and the outcome without a pass lookup, recording or replay. A failed verdict still fails the job.
 
-The [CI report Action](https://stoop.build/docs/ci.html#ci-report-action) writes a GitHub summary, uploads HTML and JSON, and returns `artifact-id`. It accepts `github-token` (defaults to the workflow token), `retention-days` (1 to 90, default 7), and an optional local `binary`. A final workflow job reports on its own attempt. A `workflow_run` reporter reads the completed source attempt. Hosting defaults to `publish: 'off'`. The opt-in pilot accepts `public` or `private` only from the default branch's `.github/workflows/stoop-report.yml`. `publish-commands` defaults to `'false'`. See [hosted history privacy](https://stoop.build/docs/privacy.html#hosted-history).
+The [CI report Action](https://stoop.build/docs/ci.html#ci-report-action) writes a GitHub summary, uploads HTML and JSON, and returns `artifact-id`. It accepts `github-token` (defaults to the workflow token), `retention-days` (1 to 90, default 7), and an optional local `binary`. A final workflow job reports on its own attempt. A `workflow_run` reporter reads the completed source attempt. On GitHub Actions, hosting defaults to `publish: 'off'`. The opt-in pilot accepts `public` or `private` only from the default branch's `.github/workflows/stoop-report.yml`. `publish-commands` defaults to `'false'`. See [hosted history privacy](https://stoop.build/docs/privacy.html#hosted-history). In GitLab CI, CircleCI and Buildkite, job history is on by default and private for jobs that use hosted passes; `STOOP_HISTORY=off` stops it. `STOOP_HISTORY=public` publishes it publicly, which needs a public GitLab project or, on CircleCI and Buildkite, a source repository anyone can read on GitHub.com, GitLab.com or Bitbucket.org.
 
 Gross savings combine verified omissions and skips inside jobs. A rerun excludes copied jobs that finished before the attempt began. Missing evidence, overlapping commands and unverified reruns do not earn extra credit. Historical projections stay separate. A dated README badge reading shows accepted CI job time saved after overhead across 30 UTC dates. Neither figure measures billed runner minutes or emissions.
 
@@ -180,6 +180,27 @@ On Linux x86-64 and arm64, a container might lack user namespaces or `/dev/fuse`
 - The overlay doesn't observe network traffic. With ptrace, network and local-service connections prevent recording unless you supply a `--probe` or `--allow-network`.
 - A proof identifies what recorded it. The planner needs an overlay proof to leave work out before a job starts. See [diagnostic overrides](https://stoop.build/docs/cli.html#opt-observer).
 - Under ptrace, SIGSTOP stops the command, SIGCONT resumes it and SIGTRAP has its usual effect. A stopped process appears in `ps` as `t` (traced) rather than `T`.
+
+## Where passes are shared
+
+`stoop run` and `stoop sh` choose by the first line that matches:
+
+| Setting | Result |
+|---|---|
+| `STOOP_PASS_MODE=off` | No sharing. |
+| `STOOP_PASS_MODE=on` with `STOOP_PASS` | Use the relay socket named by `STOOP_PASS`. The Action sets this for itself. |
+| `STOOP_PASS_URL` | Start a plaintext relay to a customer-run pass service. Stoop-operated origins are refused. |
+| None of these, in CI | Stoop's hosted pass service (public beta), sealed with `STOOP_SECRET_KEY` or, for a public project without one, a key Stoop holds. |
+
+The hosted service is in public beta, and a project it does not admit uses the local store. A public project needs no secret: the service holds its key, so Stoop can read its logs and outputs. A private project's passes are decrypted only by its `STOOP_SECRET_KEY`; without one Stoop shares nothing through the hosted service, says why once and records locally. The service limits each project to 1 GiB of uploads over ten UTC dates and 10 requests per second, with a daily ceiling across all projects. A refused or unreachable service never changes a command's exit status: Stoop prints one reason for the job and records locally. Source builds have no hosted origin and report it as unavailable.
+
+`stoop ci key` prints a new key. For a private project, save it as a CI secret, for example `stoop ci key | gh secret set STOOP_SECRET_KEY`. Losing it makes earlier encrypted passes unreadable. Setups for GitHub Actions, GitLab CI, CircleCI and Buildkite are in the [CI recipes](https://stoop.build/docs/ci.html).
+
+The first `stoop run` or `stoop sh` in a job starts the relay. After a command, Stoop waits up to 30 seconds for the service to confirm its pass; the GitHub Action moves that wait to its post step. The relay exits after 5 minutes with no Stoop command running. The job's directory is `RUNNER_TEMP`, then `STOOP_JOB_TEMP`, then an owner-only directory under `TMPDIR` or `/tmp` named for the job. `stoop relay start`, `flush` and `stop` remain for manual use; `start` without `--url` means the hosted service.
+
+In a parallel job, where `CI_NODE_TOTAL`, `CIRCLE_NODE_TOTAL` or `BUILDKITE_PARALLEL_JOB_COUNT` is above 1, the shard index and total are part of the command key. An explicit `STOOP_MATRIX` takes their place.
+
+GitHub jobs need `id-token: write`, and GitLab jobs supply their ID token in `STOOP_PASS_TOKEN`. Stoop requests CircleCI and Buildkite tokens from `circleci` and `buildkite-agent`. A forked pull request or merge request does not share. The hosted service cannot detect a Buildkite fork, so keep **Allow builds from third-party forked repositories** off, Buildkite's default, and **Prefix third-party fork branch names** on. The GitLab include at `https://stoop.build/ci/gitlab-v1.yml` changes only in compatible ways.
 
 ## Sharing proofs across refs
 
