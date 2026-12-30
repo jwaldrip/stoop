@@ -9,7 +9,6 @@ from pathlib import Path
 
 REPOSITORY = 'jwaldrip/stoop'
 VERSION = re.compile(r'v([0-9]+)\.([0-9]+)\.([0-9]+)')
-MERGE = re.compile(r'^Merge pull request #(\d+) from ', re.MULTILINE)
 
 
 def output(*args):
@@ -33,22 +32,41 @@ def previous_release(tag, releases):
     return previous
 
 
-def validate(body, repo, previous, tag, source):
-    url = f'https://github.com/{repo}'
-    expected = f'{url}/compare/{previous}...{tag}'
+def merged_pulls(repo):
+    # Several PRs can land under the same merge commit. Its subject names
+    # only one of them. Keep every GitHub association, across all pages.
+    rows = output('gh', 'api', '--paginate', f'repos/{repo}/pulls?state=closed&per_page=100',
+                  '--jq', '.[] | select(.merged_at != null) | [.number, .merge_commit_sha] | @tsv')
+    pulls = {}
+    for row in rows.splitlines():
+        number, sha = row.split('\t')
+        if not number.isdecimal() or not re.fullmatch('[0-9a-f]{40}', sha):
+            raise ValueError('invalid merge record from GitHub')
+        pulls[number] = sha
+    if not pulls:
+        raise ValueError('cannot establish the merged PR inventory')
+    return pulls
+
+
+def check_link(body, repo, previous, tag):
+    expected = f'https://github.com/{repo}/compare/{previous}...{tag}'
     if re.findall(r'^\*\*Full Changelog\*\*:\s*(\S+)', body, re.MULTILINE) != [expected]:
         raise ValueError(f'expected exactly one changelog for {previous}...{tag}')
 
-    # Metadata commits are siblings of later main commits, not ancestors.
-    # Compare reachability, including merges inside integration branches.
-    merges = output('git', 'log', '--merges', '--format=%s', f'{previous}..{source}', '--')
-    wanted = set(MERGE.findall(merges))
-    links = re.compile(re.escape(url) + r'/pull/(\d+)\b')
-    changes = body.split('## New Contributors', 1)[0]
+
+def validate(body, repo, previous, tag, source, pulls):
+    check_link(body, repo, previous, tag)
+    commits = set(output('git', 'rev-list', f'{previous}..{source}', '--').splitlines())
+    wanted = {number for number, sha in pulls.items() if sha in commits}
+    links = re.compile(r' in ' + re.escape(f'https://github.com/{repo}/pull/') + r'(\d+)\s*$', re.MULTILINE)
+    generated = body.partition("## What's Changed\n")[2]
+    changes, _, contributors = generated.partition('\n## New Contributors')
     actual = links.findall(changes)
-    if (set(actual) != wanted or len(actual) != len(wanted)
-            or not set(links.findall(body)).issubset(wanted)):
-        raise ValueError(f'release notes do not match merged PRs in {previous}..{source}')
+    missing = wanted - set(actual)
+    extra = (set(actual) | set(links.findall(contributors))) - wanted
+    if missing or extra or len(actual) != len(set(actual)):
+        raise ValueError(f'PR mismatch for {previous}..{source}: missing {sorted(missing)}, '
+                         f'extra {sorted(extra)}, duplicates {len(actual) - len(set(actual))}')
 
 
 def published_base(repo, tag):
@@ -65,7 +83,7 @@ def generate(repo, tag, source):
                               '-f', f'tag_name={tag}', '-f', f'previous_tag_name={previous}',
                               '-f', f'target_commitish={source}'))
     body = notes['body']
-    validate(body, repo, previous, tag, source)
+    validate(body, repo, previous, tag, source, merged_pulls(repo))
     return body
 
 
@@ -76,7 +94,7 @@ def verify_draft(tag, expected):
     if (draft['tagName'] != tag or draft['isDraft'] is not True
             or draft['body'].rstrip('\n') != expected.rstrip('\n')):
         raise ValueError(f'{tag} draft differs from the verified release notes')
-    validate(draft['body'], REPOSITORY, previous, tag, 'HEAD')
+    check_link(draft['body'], REPOSITORY, previous, tag)
 
 
 def main():
