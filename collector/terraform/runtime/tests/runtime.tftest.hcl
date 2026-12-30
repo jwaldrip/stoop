@@ -190,6 +190,15 @@ run "passes_hosted_settings" {
       circleci  = {}
       buildkite = {}
     }
+    reports_provisioned      = true
+    reports_github_app_id    = "123"
+    reports_github_client_id = "Iv1.example"
+    reports_owners           = "9999999999999999"
+    reports_buildkite        = true
+  }
+  assert {
+    condition     = module.passes[0].environment["PASSES_REPORTS_ACCOUNT"] == "stoop-metrics-reports-run@stoop-ci-test.iam.gserviceaccount.com" && module.hosted_reports[0].environment["REPORTS_PASSES_PINS"] == "https://stoop-passes-123456.us-central1.run.app/v1/pins"
+    error_message = "Buildkite reports must pin sources with the pass service."
   }
   assert {
     condition     = module.passes[0].environment["PASSES_JOB_AUDIENCE"] == "https://passes.stoop.build" && module.passes[0].environment["PASSES_DENY"] == "42,gitlab:gitlab.com:42"

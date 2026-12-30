@@ -21,6 +21,8 @@ import (
 	"cloud.google.com/go/firestore"
 	"github.com/jwaldrip/stoop/collector/internal/hosted"
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
+	"github.com/jwaldrip/stoop/collector/internal/publicrepo"
+	"google.golang.org/api/idtoken"
 )
 
 type config struct {
@@ -30,6 +32,8 @@ type config struct {
 	repositories                              map[string]string
 	publish, views                            bool
 	providers                                 hosted.Providers
+	// pins is the pass service's /v1/pins address.
+	pins string
 }
 
 const uuidPattern = `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`
@@ -37,6 +41,7 @@ const uuidPattern = `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 var (
 	hostPattern   = regexp.MustCompile(`^[a-z0-9.-]+(:[0-9]+)?$`)
 	clientPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
+	pinsPattern   = regexp.MustCompile(`^https://[a-z0-9.-]+/v1/pins$`)
 	// GitHub repositories are admitted by owner and repository ID instead.
 	projectPattern = regexp.MustCompile(`^(gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|buildkite:` + uuidPattern + `:` + uuidPattern +
 		`|circleci:` + uuidPattern + `:` + uuidPattern + `:[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+)$`)
@@ -157,6 +162,10 @@ func readConfig() (config, error) {
 	if err != nil || len(c.key) != 32 {
 		return config{}, errors.New("invalid session key")
 	}
+	c.pins = os.Getenv("REPORTS_PASSES_PINS")
+	if c.pins != "" && !pinsPattern.MatchString(c.pins) {
+		return config{}, errors.New("invalid pass pin address")
+	}
 	c.providers, err = readProviders()
 	if err != nil {
 		return config{}, err
@@ -187,6 +196,15 @@ func run() error {
 			return errors.New("invalid session configuration")
 		}
 		reports.EnableMetrics()
+		cfg.providers.Public = publicrepo.New(http.DefaultTransport)
+		if cfg.pins != "" {
+			client, e := idtoken.NewClient(ctx, cfg.pins)
+			if e != nil {
+				return errors.New("cannot initialize pass identity")
+			}
+			client.Timeout = 10 * time.Second
+			cfg.providers.Pin = hosted.RemotePin(client, cfg.pins)
+		}
 		if e := reports.EnableProviders(cfg.providers, hosted.NewProjectStore(db)); e != nil {
 			return errors.New("invalid report providers")
 		}

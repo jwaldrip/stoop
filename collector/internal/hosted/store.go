@@ -69,6 +69,9 @@ type repositoryDoc struct {
 type nameDoc struct {
 	ID       string    `firestore:"repo_id"`
 	ExpireAt time.Time `firestore:"expire_at"`
+	// IssuedAt is the signing time of the job token that claimed a GitLab
+	// project's name.
+	IssuedAt int64 `firestore:"issued_at,omitempty"`
 }
 type runDoc struct {
 	Record   RunRecord `firestore:"record"`
@@ -295,7 +298,7 @@ func (s *firestoreStore) Publish(ctx context.Context, fullName string, repo Repo
 		if err = tx.Set(ref, d); err != nil {
 			return err
 		}
-		if err = tx.Set(s.nameRef(hash), nameDoc{repo.ID, expires}); err != nil {
+		if err = tx.Set(s.nameRef(hash), nameDoc{ID: repo.ID, ExpireAt: expires}); err != nil {
 			return err
 		}
 		return tx.Set(s.runs(repo.ID, d.Generation).Doc(runID(rec.Run.ID, rec.Run.Attempt)), runDoc{rec, key, expires})
@@ -437,6 +440,12 @@ type Project struct {
 	Mode       string `firestore:"mode"`
 	Visibility string `firestore:"visibility"`
 	Generation string `firestore:"generation"`
+	// First is when the tenant's first report was stored. A source repository
+	// created later did not produce it.
+	First time.Time `firestore:"first_reported"`
+	// IssuedAt is when the publishing job's token was signed. It orders claims
+	// on a path's name.
+	IssuedAt int64 `firestore:"-"`
 }
 
 // JobRecord is the latest totals of one job, or one of its shards.
@@ -461,8 +470,9 @@ type ProjectStore interface {
 	PublishJob(ctx context.Context, project Project, record JobRecord) error
 	// Jobs returns the latest rows and whether older ones were left out.
 	Jobs(ctx context.Context, project Project, limit int) ([]JobRecord, bool, error)
-	// PinSourceID records id on first use and reports whether it matches.
-	PinSourceID(ctx context.Context, tenant, id string) (bool, error)
+	// PinSourceID records id on first use and reports whether it matches. It
+	// records no source created after the tenant's first report.
+	PinSourceID(ctx context.Context, tenant, id string, created time.Time) (bool, error)
 	WithdrawProject(ctx context.Context, project Project) error
 }
 
@@ -585,7 +595,10 @@ func (s *firestoreStore) PublishJob(ctx context.Context, project Project, record
 		now := time.Now().UTC().Truncate(time.Microsecond)
 		expires := now.Add(retention)
 		next := projectDoc{Project: project, ExpireAt: expires}
-		next.Generation = gen
+		next.Generation, next.First = gen, now
+		if exists && old.Source == project.Source && !old.First.IsZero() {
+			next.First = old.First
+		}
 		if exists && old.Source == project.Source && next.SourceID == "" {
 			next.SourceID = old.SourceID
 		}
@@ -612,11 +625,21 @@ func (s *firestoreStore) PublishJob(ctx context.Context, project Project, record
 		// Every job of a matrix publishes, so rewrite the shared documents
 		// only when they change or once a day to extend their retention.
 		if !keep || old.ExpireAt.Before(expires.Add(-24*time.Hour)) {
+			// A token signed before another tenant claimed the name cannot
+			// take it back.
+			claim := project.named()
+			if claim {
+				holder, held, err := s.name(tx, hostNameHash(project.Source))
+				if err != nil {
+					return err
+				}
+				claim = !held || holder.ID == id || !holder.ExpireAt.After(now) || holder.IssuedAt < project.IssuedAt
+			}
 			if err := tx.Set(s.repoRef(id), next); err != nil {
 				return err
 			}
-			if project.named() {
-				if err := tx.Set(s.nameRef(hostNameHash(project.Source)), nameDoc{id, expires}); err != nil {
+			if claim {
+				if err := tx.Set(s.nameRef(hostNameHash(project.Source)), nameDoc{ID: id, ExpireAt: expires, IssuedAt: project.IssuedAt}); err != nil {
 					return err
 				}
 			}
@@ -665,7 +688,21 @@ func (s *firestoreStore) Jobs(ctx context.Context, project Project, limit int) (
 	return out, more, err
 }
 
-func (s *firestoreStore) PinSourceID(ctx context.Context, tenant, id string) (bool, error) {
+// name reads the holder of a name.
+func (s *firestoreStore) name(tx *firestore.Transaction, hash string) (nameDoc, bool, error) {
+	var n nameDoc
+	snap, err := tx.Get(s.nameRef(hash))
+	if missing(err) {
+		return n, false, nil
+	}
+	if err != nil {
+		return n, false, err
+	}
+	err = snap.DataTo(&n)
+	return n, err == nil, err
+}
+
+func (s *firestoreStore) PinSourceID(ctx context.Context, tenant, id string, created time.Time) (bool, error) {
 	matched := false
 	err := s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		matched = false
@@ -675,6 +712,9 @@ func (s *firestoreStore) PinSourceID(ctx context.Context, tenant, id string) (bo
 		}
 		if d.SourceID != "" {
 			matched = d.SourceID == id
+			return nil
+		}
+		if created.IsZero() || d.First.IsZero() || created.After(d.First) {
 			return nil
 		}
 		matched = true
@@ -690,11 +730,20 @@ func (s *firestoreStore) WithdrawProject(ctx context.Context, project Project) e
 		if err != nil || !ok || d.Generation != project.Generation {
 			return err
 		}
+		// Another tenant may hold the name by now.
+		own := false
+		if project.named() {
+			holder, held, err := s.name(tx, hostNameHash(d.Source))
+			if err != nil {
+				return err
+			}
+			own = held && holder.ID == projectID(project.Tenant)
+		}
 		d.Mode, d.Generation = "withdrawn", ""
 		if err := tx.Set(s.repoRef(projectID(project.Tenant)), d); err != nil {
 			return err
 		}
-		if !project.named() {
+		if !own {
 			return nil
 		}
 		return tx.Delete(s.nameRef(hostNameHash(d.Source)))

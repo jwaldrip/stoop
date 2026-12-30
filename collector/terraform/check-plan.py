@@ -241,7 +241,7 @@ def check_pass_run(after, change, project, plan):
     # Pin the approved tenants with null allowances when enabled. Leave
     # disabled plans deployable for containment even if quotas change.
     encoded_quotas = json.dumps(quotas, sort_keys=True, separators=(",", ":"))
-    hosted, providers = pass_settings(plan, enabled)
+    hosted, providers = pass_settings(plan, enabled, project)
     if enabled:
         require(hashlib.sha256(encoded_quotas.encode("utf-8")).hexdigest()
                 == "e33ed8cf32375b41c604ca458068e5732f7ed1688696ca329ee5604b15738fd3",
@@ -344,7 +344,16 @@ OPEN_CEILINGS = {
 }
 
 
-def pass_settings(plan, enabled):
+def buildkite_pins(plan):
+    """Report whether the reports service pins Buildkite sources with the pass service."""
+    def on(name):
+        value = variable(plan, name)
+        require(type(value) is bool, f"{name} must be a known boolean")
+        return value
+    return on("reports_buildkite") and on("reports_provisioned") and on("passes_provisioned") and on("passes_session_accepted")
+
+
+def pass_settings(plan, enabled, project):
     """Return the environment the hosted pass settings add, and the providers apart."""
     session = variable(plan, "passes_session_accepted")
     require(type(session) is bool, "passes_session_accepted must be a known boolean")
@@ -388,6 +397,8 @@ def pass_settings(plan, enabled):
     env = {}
     if session:
         env["PASSES_JOB_AUDIENCE"] = "https://passes.stoop.build"
+    if buildkite_pins(plan):
+        env["PASSES_REPORTS_ACCOUNT"] = f"stoop-metrics-reports-run@{project}.iam.gserviceaccount.com"
     if admission != "allowlist":
         env["PASSES_ADMISSION"] = admission
     if ceiling:
@@ -533,6 +544,8 @@ def report_provider_env(plan):
             "invalid reports project list")
     if projects:
         env["REPORTS_PROJECTS"] = ",".join(projects)
+    if buildkite_pins(plan):
+        env["REPORTS_PASSES_PINS"] = f"https://stoop-passes-{variable(plan, 'project_number')}.us-central1.run.app/v1/pins"
     return env
 
 

@@ -117,11 +117,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				h.gitlabLogin(w, r)
 				return
 			}
-		case "/auth/gitlab/callback":
-			if r.Method == http.MethodGet {
-				h.gitlabFinish(w, r)
-				return
-			}
+		}
+		// Each instance returns to its own path under the callback.
+		if r.Method == http.MethodGet && (r.URL.Path == gitlabCallbackPath || strings.HasPrefix(r.URL.Path, gitlabCallbackPath+"/")) {
+			h.gitlabFinish(w, r)
+			return
 		}
 	}
 	switch r.URL.Path {
@@ -356,8 +356,8 @@ func unauth(w http.ResponseWriter, r *http.Request, jsonRoute bool, path string)
 	w.WriteHeader(http.StatusFound)
 }
 
-func (h *Handler) missingHistory(w http.ResponseWriter, r *http.Request, jsonRoute bool, path string) {
-	if _, err := h.Sessions.github(r); err == nil {
+func (h *Handler) missingHistory(w http.ResponseWriter, r *http.Request, signed, jsonRoute bool, path string) {
+	if signed {
 		fail(w, 404)
 		return
 	}
@@ -599,32 +599,48 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 	name := route.Owner + "/" + route.Repo
 	base := reportPath(route.Owner, route.Repo, route.Run, route.Attempt)
 	id, attempt, isJSON := route.Run, route.Attempt, route.JSON
+	// GitHub answers for the reader's token before anything stored can change
+	// a response, so a revoked session cannot tell which reports exist.
+	userSession, err := h.Sessions.github(r)
+	signed := err == nil
+	var uid int64
+	var readerErr error
+	if signed {
+		uid, readerErr = h.GitHub.User(r.Context(), userSession.Token)
+		if errors.Is(readerErr, errUnauthorized) {
+			clearSession(w)
+			signed, readerErr = false, nil
+		}
+	}
+	// missing answers for a report that is not stored or not readable here.
+	missing := func() {
+		switch {
+		case readerErr != nil:
+			h.githubFailure(w, r, true, route, base, readerErr)
+		case !serveRepositorySetup(w, route, false):
+			h.missingHistory(w, r, signed, isJSON, base)
+		}
+	}
 	repo, err := h.Store.Lookup(r.Context(), name)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			if !serveRepositorySetup(w, route, false) {
-				h.missingHistory(w, r, isJSON, base)
-			}
+			missing()
 		} else {
 			fail(w, 503)
 		}
 		return
 	}
 	if !h.access(repo.OwnerID, repo.ID, repo.Visibility).allows(repo.Mode) {
-		if !serveRepositorySetup(w, route, false) {
-			h.missingHistory(w, r, isJSON, base)
-		}
+		missing()
 		return
 	}
-	var userSession sessionData
-	if repo.Mode == "private" {
-		userSession, err = h.Sessions.github(r)
-		if err != nil {
-			if !serveRepositorySetup(w, route, false) {
-				unauth(w, r, isJSON, base)
-			}
-			return
+	if repo.Mode == "private" && (!signed || readerErr != nil) {
+		if readerErr != nil {
+			h.githubFailure(w, r, true, route, base, readerErr)
+		} else if !serveRepositorySetup(w, route, false) {
+			unauth(w, r, isJSON, base)
 		}
+		return
 	}
 	if !validRepo(repo) {
 		if !serveRepositorySetup(w, route, false) {
@@ -679,11 +695,6 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 		return
 	}
 	if repo.Mode == "private" {
-		uid, e := h.GitHub.User(r.Context(), userSession.Token)
-		if e != nil {
-			h.githubFailure(w, r, true, route, base, e)
-			return
-		}
 		if uid != userSession.UserID {
 			if !serveRepositorySetup(w, route, false) {
 				fail(w, 404)

@@ -78,6 +78,9 @@ type Identity struct {
 	RunAttempt                                                                          int64
 	Issuer, Subject, Ref, SHA, Actor, Config, JobID, JobWorkflowRef, WorkflowSHA, Event string
 	ExpiresAt                                                                           int64
+	// IssuedAt is when the token was signed. It is zero for GitHub, whose
+	// reports do not order by it.
+	IssuedAt int64
 	// Source is the signed code location as host/path, and Visibility the
 	// signed project visibility. Either is empty when the token names none.
 	Source, Visibility string
@@ -362,7 +365,7 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 	if e != nil {
 		return zero, e
 	}
-	id := Identity{Provider: provider, Issuer: iss, Subject: sub, RunAttempt: 1, ExpiresAt: exp, Trusted: true}
+	id := Identity{Provider: provider, Issuer: iss, Subject: sub, RunAttempt: 1, IssuedAt: iat, ExpiresAt: exp, Trusted: true}
 	outsider := false
 	switch provider {
 	case GitLab:

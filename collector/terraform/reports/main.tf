@@ -41,6 +41,11 @@ variable "projects" {
   type        = list(string)
   default     = []
 }
+variable "passes_pins" {
+  description = "The pass service's /v1/pins address. Buildkite reports are refused without it."
+  type        = string
+  default     = null
+}
 
 locals {
   # Providers left off add no environment entry.
@@ -49,6 +54,7 @@ locals {
     var.circleci ? { REPORTS_CIRCLECI = "true" } : {},
     var.buildkite ? { REPORTS_BUILDKITE = "true" } : {},
     length(var.projects) == 0 ? {} : { REPORTS_PROJECTS = join(",", var.projects) },
+    var.passes_pins == null ? {} : { REPORTS_PASSES_PINS = var.passes_pins },
   )
 }
 
@@ -152,3 +158,4 @@ resource "google_firebase_hosting_release" "reports" {
 }
 
 output "uri" { value = google_cloud_run_v2_service.reports.uri }
+output "environment" { value = local.provider_env }

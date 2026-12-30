@@ -3,6 +3,12 @@ module "contract" {
   project_id = var.project_id
 }
 
+# Buildkite signs no repository, so while reports take its jobs they hold each
+# pipeline to the source the pass service pinned.
+locals {
+  buildkite_pins = var.reports_provisioned && var.reports_buildkite && var.passes_provisioned && var.passes_session_accepted
+}
+
 module "hosted_reports" {
   count            = var.reports_provisioned ? 1 : 0
   source           = "../reports"
@@ -19,6 +25,7 @@ module "hosted_reports" {
   circleci         = var.reports_circleci
   buildkite        = var.reports_buildkite
   projects         = var.reports_projects
+  passes_pins      = local.buildkite_pins ? "https://stoop-passes-${var.project_number}.us-central1.run.app/v1/pins" : null
 
   providers = {
     google      = google
@@ -50,4 +57,5 @@ module "passes" {
   max_instances            = var.passes_max_instances
   key_release              = var.passes_key_release
   key_release_providers    = var.passes_key_release_providers
+  reports_account          = local.buildkite_pins ? "stoop-metrics-reports-run@${var.project_id}.iam.gserviceaccount.com" : null
 }

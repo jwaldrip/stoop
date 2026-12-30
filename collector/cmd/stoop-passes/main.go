@@ -24,7 +24,9 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/ciauth"
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
 	"github.com/jwaldrip/stoop/collector/internal/passes"
+	"github.com/jwaldrip/stoop/collector/internal/publicrepo"
 	"google.golang.org/api/iamcredentials/v1"
+	"google.golang.org/api/idtoken"
 )
 
 type config struct {
@@ -40,6 +42,25 @@ type config struct {
 	openTenant, openPool                             passes.Limits
 	release                                          map[ciauth.Provider]bool
 	deny                                             map[string]bool
+	reportsAccount                                   string
+}
+
+// reportsCaller accepts Google identity tokens of the reports service's
+// account, minted for the pin path, or nothing while no account is set.
+func reportsCaller(c config) func(context.Context, string) error {
+	if c.reportsAccount == "" {
+		return nil
+	}
+	return func(ctx context.Context, token string) error {
+		payload, err := idtoken.Validate(ctx, token, c.origin+passes.PinPath)
+		if err != nil {
+			return err
+		}
+		if payload.Claims["email"] != c.reportsAccount || payload.Claims["email_verified"] != true {
+			return errors.New("not the reports account")
+		}
+		return nil
+	}
 }
 
 // Providers whose public projects may be given a hosted key, unless
@@ -280,6 +301,10 @@ func readConfig() (config, error) {
 	if err := readRelease(&c); err != nil {
 		return config{}, err
 	}
+	c.reportsAccount = os.Getenv("PASSES_REPORTS_ACCOUNT")
+	if c.reportsAccount != "" && (c.providers.JobAudience == "" || !strings.HasSuffix(c.reportsAccount, ".iam.gserviceaccount.com")) {
+		return config{}, errors.New("pins require job sessions and a service account")
+	}
 	return c, nil
 }
 
@@ -320,7 +345,7 @@ func run() error {
 		Enabled: cfg.enabled, Sealed: cfg.sealed, Idle: cfg.idle, Verifier: verifier,
 		Index: index, Allowlist: cfg.repositories, Open: cfg.open, OpenQuota: cfg.openQuotaBytes, Deny: cfg.deny,
 		Meter:   &passes.Meter{Client: db, Open: cfg.openTenant, Pool: cfg.openPool},
-		Release: cfg.release, Public: passes.NewPublicProbe(http.DefaultTransport),
+		Release: cfg.release, Public: publicrepo.New(http.DefaultTransport), Reports: reportsCaller(cfg),
 		Blobs: &passes.GCS{Client: objects, Bucket: cfg.bucket, ServiceAccount: cfg.account, IAM: iam, Sealed: cfg.sealed, Idle: cfg.idle},
 	}
 	// Hosted clients, which carry the job audience, start a session.

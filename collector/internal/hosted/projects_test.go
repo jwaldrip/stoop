@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jwaldrip/stoop/collector/internal/ciauth"
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
@@ -53,7 +55,7 @@ func (f *fakeGitLab) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if r.URL.Path == "/oauth/token" {
-		if r.PostFormValue("code_verifier") == "" || r.PostFormValue("client_id") != "app-id" {
+		if r.PostFormValue("code_verifier") == "" || r.PostFormValue("client_id") != "app-id" || r.PostFormValue("redirect_uri") != "https://reports.stoop.build/auth/gitlab/callback/"+gitlabHost {
 			w.WriteHeader(400)
 			return
 		}
@@ -128,6 +130,9 @@ type projectFixture struct {
 	jobs    fakeJobs
 	gitlab  *fakeGitLab
 	sources *fakeSources
+	// public are the sources anyone can read, and pins what passes holds.
+	public map[string]bool
+	pins   map[string]string
 }
 
 func newProjectFixture(t *testing.T) *projectFixture {
@@ -135,14 +140,24 @@ func newProjectFixture(t *testing.T) *projectFixture {
 	db := hostedDatabase(t)
 	h, _, _, _ := fixture(t)
 	gitlab := &fakeGitLab{
-		projects: map[string]gitlabProject{"group/app": {ID: 42, Visibility: "private"}},
+		projects: map[string]gitlabProject{"group/app": {ID: 42, Visibility: "private", CreatedAt: time.Now().Add(-time.Hour)}},
 		members:  map[string]map[string]bool{"member": {"group/app": true}, "stranger": {}},
 	}
 	server := httptest.NewServer(gitlab)
 	t.Cleanup(server.Close)
+	public, pins := map[string]bool{}, map[string]string{}
 	cfg := Providers{
 		GitLab: map[string]string{gitlabHost: "app-id"}, CircleCI: true, Buildkite: true,
 		Projects: map[string]bool{"gitlab:gitlab.example:42": true, circleTenant: true, kiteTenant: true},
+		Public: func(_ context.Context, source, commit string) (bool, error) {
+			return public[source] && (commit == "" || commit == strings.Repeat("b", 40)), nil
+		},
+		Pin: func(_ context.Context, tenant, source string) (bool, error) {
+			if pins[tenant] == "" {
+				pins[tenant] = source
+			}
+			return pins[tenant] == source, nil
+		},
 	}
 	if err := h.EnableProviders(cfg, NewProjectStore(db)); err != nil {
 		t.Fatal(err)
@@ -160,7 +175,7 @@ func newProjectFixture(t *testing.T) *projectFixture {
 	h.providers.verifier = jobs
 	h.providers.gitlab.(*gitlabClient).origin = func(string) string { return server.URL }
 	h.sources = sources
-	return &projectFixture{t, h, jobs, gitlab, sources}
+	return &projectFixture{t, h, jobs, gitlab, sources, public, pins}
 }
 
 func (f *projectFixture) publish(token, body string) *httptest.ResponseRecorder {
@@ -200,10 +215,11 @@ func (f *projectFixture) signIn(token, report string) *http.Cookie {
 	f.t.Helper()
 	login := f.get("/auth/gitlab/login?host="+gitlabHost+"&return="+url.QueryEscape(report), nil)
 	location, err := url.Parse(login.Header().Get("Location"))
-	if err != nil || login.Code != 302 || location.Host != gitlabHost || location.Query().Get("scope") != "read_api" || location.Query().Get("code_challenge") == "" {
+	if err != nil || login.Code != 302 || location.Host != gitlabHost || location.Query().Get("scope") != "read_api" || location.Query().Get("code_challenge") == "" ||
+		location.Query().Get("redirect_uri") != "https://reports.stoop.build/auth/gitlab/callback/"+gitlabHost {
 		f.t.Fatalf("login: %d %s", login.Code, location)
 	}
-	done := f.get("/auth/gitlab/callback?code="+token+"&state="+url.QueryEscape(location.Query().Get("state")), login.Result().Cookies()[0])
+	done := f.get("/auth/gitlab/callback/"+gitlabHost+"?code="+token+"&state="+url.QueryEscape(location.Query().Get("state")), login.Result().Cookies()[0])
 	cookies := done.Result().Cookies()
 	if done.Code != 302 || done.Header().Get("Location") != report || len(cookies) == 0 {
 		f.t.Fatalf("callback: %d", done.Code)
@@ -327,6 +343,173 @@ func TestBuildkiteReportOnGitLabSource(t *testing.T) {
 	f.gitlab.set("group/app", gitlabProject{ID: 43, Visibility: "private"})
 	if w := f.get(kiteReport+"/data.json", member); w.Code != 404 {
 		t.Fatalf("name taken: %d", w.Code)
+	}
+}
+
+func TestGitLabCallbackBelongsToOneInstance(t *testing.T) {
+	if gitlabCallback("gitlab.com") != "/auth/gitlab/callback" {
+		t.Fatal("gitlab.com lost its registered callback")
+	}
+	f := newProjectFixture(t)
+	// Another instance's code, or gitlab.com's path, reaches no exchange.
+	for _, path := range []string{"/auth/gitlab/callback", "/auth/gitlab/callback/gitlab.com", "/auth/gitlab/callback/" + gitlabHost + "/x"} {
+		login := f.get("/auth/gitlab/login?host="+gitlabHost+"&return="+url.QueryEscape(gitlabReport), nil)
+		location, err := url.Parse(login.Header().Get("Location"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := f.get(path+"?code=member&state="+url.QueryEscape(location.Query().Get("state")), login.Result().Cookies()[0])
+		if done.Code != 400 {
+			t.Errorf("%s: %d", path, done.Code)
+		}
+	}
+}
+
+func TestLaterGitLabProjectIsNoSource(t *testing.T) {
+	f := newProjectFixture(t)
+	body := strings.Replace(jobBody("private", 1, 2, 0), `"v":1,`, `"v":1,"source":"git@gitlab.example:group/app.git",`, 1)
+	f.published("kite", body, kiteReport)
+	// The path now names a project created after the report was stored.
+	f.gitlab.set("group/app", gitlabProject{ID: 43, Visibility: "private", CreatedAt: time.Now().Add(time.Hour)})
+	member := f.signIn("member", kiteReport)
+	if w := f.get(kiteReport+"/data.json", member); w.Code != 404 {
+		t.Fatalf("replacement read the report: %d", w.Code)
+	}
+	// It pinned nothing, so the original still reads it.
+	f.gitlab.set("group/app", gitlabProject{ID: 42, Visibility: "private", CreatedAt: time.Now().Add(-time.Hour)})
+	if w := f.get(kiteReport+"/data.json", member); w.Code != 200 {
+		t.Fatalf("original: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestBuildkiteReportsShareOnePin(t *testing.T) {
+	f := newProjectFixture(t)
+	body := func(source string) string {
+		return strings.Replace(jobBody("private", 1, 2, 0), `"v":1,`, `"v":1,"source":"`+source+`",`, 1)
+	}
+	// Passes pinned another source first.
+	f.pins[kiteTenant] = "github.com/acme/other"
+	if w := f.publish("kite", body("github.com/acme/app")); w.Code != 403 || !strings.Contains(w.Body.String(), `"source"`) {
+		t.Fatalf("another source: %d %s", w.Code, w.Body)
+	}
+	delete(f.pins, kiteTenant)
+	f.published("kite", body("github.com/acme/app"), kiteReport)
+	if f.pins[kiteTenant] != "github.com/acme/app" {
+		t.Fatalf("pinned %q", f.pins[kiteTenant])
+	}
+	f.h.providers.Pin = nil
+	if w := f.publish("kite", body("github.com/acme/app")); w.Code != 403 {
+		t.Fatalf("without a pin: %d", w.Code)
+	}
+}
+
+func TestAskedForPublicReport(t *testing.T) {
+	f := newProjectFixture(t)
+	const source = "github.com/acme/app"
+	// Nothing is public unasked.
+	f.public[source] = true
+	f.published("circle", jobBody("private", 1, 2, 0), circleReport)
+	if w := f.get(circleReport+"/data.json", nil); w.Code != 401 {
+		t.Fatalf("private report: %d", w.Code)
+	}
+	kite := func(seq int) string {
+		return strings.Replace(jobBody("public", seq, 2, 0), `"v":1,`, `"v":1,"source":"`+source+`",`, 1)
+	}
+	// A public report needs no installation on its source.
+	delete(f.sources.installed, "acme/app")
+	f.published("circle", jobBody("public", 1, 3, 0), circleReport)
+	f.published("kite", kite(1), kiteReport)
+	for _, path := range []string{circleReport, kiteReport} {
+		if runs := f.runs(path, nil); len(runs) != 1 {
+			t.Fatalf("%s: %+v", path, runs)
+		}
+	}
+	// Buildkite signs no source, so its signed commit must be in the public one.
+	id := f.jobs["kite"]
+	id.SHA = strings.Repeat("c", 40)
+	f.jobs["elsewhere"] = id
+	if w := f.publish("elsewhere", kite(2)); w.Code != 403 || !strings.Contains(w.Body.String(), "visibility") {
+		t.Fatalf("unheld commit: %d %s", w.Code, w.Body)
+	}
+	// A source turned private withdraws the report at the next view.
+	f.public[source] = false
+	if w := f.get(circleReport+"/data.json", nil); w.Code != 401 {
+		t.Fatalf("still public: %d", w.Code)
+	}
+	f.public[source] = true
+	if w := f.get(circleReport+"/data.json", nil); w.Code != 401 {
+		t.Fatalf("withdrawn report returned: %d", w.Code)
+	}
+}
+
+func TestRevokedReaderCannotTellReportsApart(t *testing.T) {
+	f := newProjectFixture(t)
+	f.published("circle", jobBody("private", 1, 2, 0), circleReport)
+	missing := strings.Replace(circleReport, "acme/app", "acme/none", 1)
+	gitlabReader := f.signIn("member", circleReport)
+	f.gitlab.revoke("member", nil)
+	github := userCookie(t, f.h)
+	f.h.GitHub.(*fakeGitHub).errorUser = errUnauthorized
+	for name, cookie := range map[string]*http.Cookie{"github": github, "gitlab": gitlabReader} {
+		for _, suffix := range []string{"", "/data.json"} {
+			found, absent := f.get(circleReport+suffix, cookie), f.get(missing+suffix, cookie)
+			same := func(s string) string { return strings.ReplaceAll(s, "acme%2Fnone", "acme%2Fapp") }
+			if found.Code != absent.Code || found.Body.String() != same(absent.Body.String()) || fmt.Sprint(found.Result().Cookies()) != fmt.Sprint(absent.Result().Cookies()) {
+				t.Errorf("%s%s: %d %q != %d %q", name, suffix, found.Code, found.Result().Cookies(), absent.Code, absent.Result().Cookies())
+			}
+		}
+	}
+}
+
+func TestOlderTokenCannotTakeAName(t *testing.T) {
+	store := NewProjectStore(hostedDatabase(t))
+	ctx := t.Context()
+	const source = "gitlab.example/group/app"
+	project := func(id string, issued int64) Project {
+		return Project{Tenant: "gitlab:gitlab.example:" + id, Source: source, SourceID: id, Mode: "private", Visibility: "private", IssuedAt: issued}
+	}
+	publish := func(p Project) {
+		t.Helper()
+		if err := store.PublishJob(ctx, p, JobRecord{Run: "1", Job: "1", Seq: p.IssuedAt, UpdatedAt: p.IssuedAt}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	holder := func() string {
+		t.Helper()
+		p, err := store.ProjectByName(ctx, source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p.SourceID
+	}
+	publish(project("1", 10))
+	publish(project("2", 20))
+	old := project("1", 15)
+	old.Mode = "public" // Forces the shared documents to be rewritten.
+	old.Visibility = "public"
+	publish(old)
+	if got := holder(); got != "2" {
+		t.Fatalf("an older token took the name: %s", got)
+	}
+	stale, err := store.Project(ctx, old.Tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WithdrawProject(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	if got := holder(); got != "2" {
+		t.Fatalf("withdrawing took another's name: %s", got)
+	}
+}
+
+func TestDataNamedProjectIsRefused(t *testing.T) {
+	f := newProjectFixture(t)
+	id := f.jobs["gitlab"]
+	id.Source = "gitlab.example/group/data.json"
+	f.jobs["named"] = id
+	if w := f.publish("named", jobBody("private", 1, 1, 0)); w.Code != 403 || !strings.Contains(w.Body.String(), `"source"`) {
+		t.Fatalf("%d %s", w.Code, w.Body)
 	}
 }
 

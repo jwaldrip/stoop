@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/ciauth"
 	"github.com/jwaldrip/stoop/collector/internal/identity"
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
+	"github.com/jwaldrip/stoop/collector/internal/publicrepo"
 )
 
 // JobsAudience is the audience of a job report's identity token.
@@ -26,6 +28,12 @@ type Providers struct {
 	CircleCI, Buildkite bool
 	// Projects are the tenant keys admitted to publish and be read.
 	Projects map[string]bool
+	// Public proves a CircleCI or Buildkite project's source public, which
+	// their tokens do not sign. Nil allows none of their reports to be public.
+	Public publicrepo.Check
+	// Pin holds a Buildkite pipeline to the one source that passes and reports
+	// share. Nil refuses Buildkite reports.
+	Pin func(ctx context.Context, tenant, source string) (bool, error)
 }
 
 // Enabled reports whether any provider is on.
@@ -138,11 +146,20 @@ func (h *Handler) publishJob(w http.ResponseWriter, r *http.Request) {
 		fail(w, 422)
 		return
 	}
-	// Only a signed public visibility claim allows a public report, and only
-	// GitLab signs one.
+	// Reports are private unless asked. A public one needs GitLab's signed
+	// visibility claim, or proof that anyone can read the source.
 	visibility := "private"
 	if id.Provider == ciauth.GitLab {
 		visibility = id.Visibility
+	} else if rep.Mode == "public" {
+		public, err := p.publicSource(r.Context(), id, source)
+		if err != nil {
+			fail(w, 503)
+			return
+		}
+		if public {
+			visibility = "public"
+		}
 	}
 	if !oneOf(visibility, "public", "private", "internal") || (rep.Mode == "public" && visibility != "public") {
 		refuseReport(w, 403, "visibility")
@@ -154,14 +171,33 @@ func (h *Handler) publishJob(w http.ResponseWriter, r *http.Request) {
 		refuseReport(w, 403, "source")
 		return
 	}
-	if err := h.pinGitHubSource(r.Context(), &project); err != nil {
-		if errors.Is(err, errGitHubTransient) || errors.Is(err, errGitHubQuota) {
-			fail(w, 503)
-		} else {
+	if id.Provider == ciauth.Buildkite {
+		if p.Pin == nil {
 			refuseReport(w, 403, "source")
+			return
 		}
-		return
+		pinned, err := p.Pin(r.Context(), id.Tenant, source)
+		if err != nil {
+			fail(w, 503)
+			return
+		}
+		if !pinned {
+			refuseReport(w, 403, "source")
+			return
+		}
 	}
+	// A public report needs no reader to sign in at the source.
+	if rep.Mode != "public" {
+		if err := h.pinGitHubSource(r.Context(), &project); err != nil {
+			if errors.Is(err, errGitHubTransient) || errors.Is(err, errGitHubQuota) {
+				fail(w, 503)
+			} else {
+				refuseReport(w, 403, "source")
+			}
+			return
+		}
+	}
+	project.IssuedAt = id.IssuedAt
 	record := JobRecord{Run: id.RunID, Job: id.JobID, Shard: rep.Shard, Seq: rep.Seq, SHA: id.SHA, Ref: id.Ref, Totals: rep.Totals, UpdatedAt: time.Now().Unix()}
 	if record.SHA == "" {
 		record.SHA, record.Reported = rep.SHA, rep.SHA != ""
@@ -179,12 +215,30 @@ func (h *Handler) publishJob(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// sourceRoute names the report and checks that its readers can sign in at
-// the source host. It sets the source ID that the tenant itself carries.
+// publicSource proves that anyone can read a CircleCI or Buildkite job's
+// source. Buildkite signs no source, so it must also hold the signed commit.
+func (p *providers) publicSource(ctx context.Context, id ciauth.Identity, source string) (bool, error) {
+	if p.Public == nil || source == "" || (id.Provider == ciauth.Buildkite && id.SHA == "") {
+		return false, nil
+	}
+	commit := ""
+	if id.Provider == ciauth.Buildkite {
+		commit = id.SHA
+	}
+	return p.Public(ctx, source, commit)
+}
+
+// sourceRoute names the report and checks that the readers of a private one
+// can sign in at the source host. It sets the source ID that the tenant itself
+// carries.
 func (h *Handler) sourceRoute(project *Project) (projectRoute, bool) {
 	p := h.providers
 	parts := strings.Split(project.Tenant, ":")
 	host, path, _ := strings.Cut(project.Source, "/")
+	// A page's data is served at /data.json, so no project may be named that.
+	if slices.Contains(strings.Split(path, "/"), "data.json") {
+		return projectRoute{}, false
+	}
 	if parts[0] == string(ciauth.GitLab) {
 		project.SourceID = parts[len(parts)-1]
 		route := projectRoute{Provider: ciauth.GitLab, Host: host, Path: path}
@@ -198,7 +252,7 @@ func (h *Handler) sourceRoute(project *Project) (projectRoute, bool) {
 		_, err := identity.RepositoryProject(path)
 		return route, err == nil
 	}
-	return route, p.GitLab[host] != "" && validProjectPath(path)
+	return route, (project.Mode == "public" || p.GitLab[host] != "") && validProjectPath(path)
 }
 
 // pinGitHubSource records a GitHub source repository's ID at publication.

@@ -39,6 +39,8 @@ type Tenants interface {
 	Enroll(ctx context.Context, tenant, source string, customer, mint bool, now time.Time) (Enrollment, error)
 	// Enrolled reports whether a session has settled the tenant's custody.
 	Enrolled(ctx context.Context, tenant string) (bool, error)
+	// Pin records source on first use and reports whether it matches.
+	Pin(ctx context.Context, tenant, source string, now time.Time) (bool, error)
 }
 
 type sessionResponse struct {
@@ -112,15 +114,20 @@ func (h *Handler) session(ctx context.Context, w http.ResponseWriter, r *http.Re
 
 // public reports whether the project is public. GitHub and GitLab sign that.
 // CircleCI and Buildkite do not, so their source must be readable by anyone.
+// Buildkite signs no source, so it must also hold the signed commit.
 func (h *Handler) public(ctx context.Context, id ciauth.Identity, source string) (bool, error) {
 	switch id.Provider {
 	case ciauth.GitHub, ciauth.GitLab:
 		return id.Visibility == "public", nil
 	}
-	if h.Public == nil {
+	if h.Public == nil || (id.Provider == ciauth.Buildkite && id.SHA == "") {
 		return false, nil
 	}
-	return h.Public(ctx, source)
+	commit := ""
+	if id.Provider == ciauth.Buildkite {
+		commit = id.SHA
+	}
+	return h.Public(ctx, source, commit)
 }
 
 // enrolled reports whether tenant has settled its custody. Custody is settled

@@ -14,6 +14,7 @@ import (
 
 	"github.com/jwaldrip/stoop/collector/internal/ciauth"
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
+	"github.com/jwaldrip/stoop/collector/internal/publicrepo"
 )
 
 var (
@@ -39,8 +40,11 @@ type Handler struct {
 	OpenQuota int64             // Upload bytes each may reserve over ten dates; 0 keeps the default.
 	// Release names the providers whose public projects may be given a
 	// hosted key. Public answers for the providers that sign no visibility.
-	Release    map[ciauth.Provider]bool
-	Public     func(context.Context, string) (bool, error)
+	Release map[ciauth.Provider]bool
+	Public  publicrepo.Check
+	// Reports checks that a token is the reports service's own, which may pin
+	// sources. Nil serves no pins.
+	Reports    func(context.Context, string) error
 	settled    sync.Map        // Tenants whose custody is known to be settled.
 	Deny       map[string]bool // Tenants refused even when listed.
 	Tenants    Tenants         // Serves /v1/session and pins sources when set.
@@ -77,6 +81,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if h.Verifier == nil || h.Index == nil || h.Blobs == nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if r.URL.Path == PinPath {
+		h.pin(w, r)
 		return
 	}
 	if blobs, ok := h.Blobs.(*GCS); ok && blobs.Sealed != h.Sealed {

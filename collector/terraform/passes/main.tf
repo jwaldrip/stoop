@@ -111,6 +111,11 @@ variable "open_ceilings" {
     error_message = "Open ceilings must be positive whole numbers."
   }
 }
+variable "reports_account" {
+  description = "The reports service's account, which may pin Buildkite sources at /v1/pins."
+  type        = string
+  default     = null
+}
 variable "deny" {
   description = "Tenant keys refused even when listed."
   type        = list(string)
@@ -179,6 +184,7 @@ locals {
   # Settings left at their default add no environment entry.
   hosted_env = merge(
     var.job_audience == null ? {} : { PASSES_JOB_AUDIENCE = var.job_audience },
+    var.reports_account == null ? {} : { PASSES_REPORTS_ACCOUNT = var.reports_account },
     var.admission == "allowlist" ? {} : { PASSES_ADMISSION = var.admission },
     var.open_daily_bytes == null ? {} : { PASSES_OPEN_DAILY_BYTES = format("%.0f", var.open_daily_bytes) },
     length(var.deny) == 0 ? {} : { PASSES_DENY = join(",", var.deny) },

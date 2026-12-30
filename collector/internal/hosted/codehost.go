@@ -19,12 +19,22 @@ import (
 )
 
 const (
-	reportsOrigin  = "https://reports.stoop.build"
-	gitlabCallback = reportsOrigin + "/auth/gitlab/callback"
+	reportsOrigin      = "https://reports.stoop.build"
+	gitlabCallbackPath = "/auth/gitlab/callback"
 	// A page shows the latest runs from at most this many job rows.
 	projectRows = 1000
 	projectRuns = 100
 )
+
+// gitlabCallback is the path a GitLab instance returns a sign-in to. Every
+// instance has its own, so no instance can hand its code to another.
+// gitlab.com keeps the path its application already registered.
+func gitlabCallback(host string) string {
+	if host == "gitlab.com" {
+		return gitlabCallbackPath
+	}
+	return gitlabCallbackPath + "/" + host
+}
 
 // githubSources reads the GitHub repository a CircleCI or Buildkite project
 // builds: once as the App to pin it, then with each reader's own token.
@@ -103,8 +113,41 @@ func (h *Handler) sourceView(w http.ResponseWriter, r *http.Request, route proje
 		fail(w, 503)
 		return
 	}
-	found := err == nil && p.Projects[project.Tenant] && project.Mode == "private"
+	found := err == nil && p.Projects[project.Tenant]
+	if found && project.Mode == "public" {
+		if !h.permit("project:"+project.Tenant, 200) {
+			fail(w, 429)
+			return
+		}
+		public := false
+		if p.Public != nil {
+			if public, err = p.Public(ctx, project.Source, ""); err != nil {
+				fail(w, 503)
+				return
+			}
+		}
+		if public {
+			h.renderProject(w, r, route, project)
+			return
+		}
+		if p.store.WithdrawProject(ctx, project) != nil {
+			fail(w, 503)
+			return
+		}
+	}
+	found = found && project.Mode == "private"
+	// The token is checked before anything stored can change the answer.
 	session, err := h.Sessions.read(r, "session")
+	if err == nil {
+		err = h.checkReader(ctx, session)
+		if errors.Is(err, errGitHubTransient) || errors.Is(err, errGitHubQuota) {
+			fail(w, 503)
+			return
+		}
+		if errors.Is(err, errUnauthorized) {
+			clearSession(w)
+		}
+	}
 	if err != nil {
 		h.notShown(w, route, false)
 		return
@@ -115,6 +158,7 @@ func (h *Handler) sourceView(w http.ResponseWriter, r *http.Request, route proje
 	}
 	host, path, _ := strings.Cut(project.Source, "/")
 	var id int64
+	var created time.Time
 	switch {
 	case host == "github.com" && session.Provider == "" && h.sources != nil:
 		id, err = h.sources.ReaderRepository(ctx, path, session.Token)
@@ -122,7 +166,7 @@ func (h *Handler) sourceView(w http.ResponseWriter, r *http.Request, route proje
 		var live gitlabProject
 		live, err = p.gitlab.Project(ctx, host, session.Token, path)
 		if err == nil {
-			id, err = live.ID, p.gitlab.Branches(ctx, host, session.Token, live.ID)
+			id, created, err = live.ID, live.CreatedAt, p.gitlab.Branches(ctx, host, session.Token, live.ID)
 		}
 	default:
 		h.notShown(w, route, true)
@@ -135,7 +179,7 @@ func (h *Handler) sourceView(w http.ResponseWriter, r *http.Request, route proje
 	source := strconv.FormatInt(id, 10)
 	matched := project.SourceID == source
 	if project.SourceID == "" && host != "github.com" {
-		matched, err = p.store.PinSourceID(ctx, project.Tenant, source)
+		matched, err = p.store.PinSourceID(ctx, project.Tenant, source, created)
 		if err != nil {
 			fail(w, 503)
 			return
@@ -146,6 +190,20 @@ func (h *Handler) sourceView(w http.ResponseWriter, r *http.Request, route proje
 		return
 	}
 	h.renderProject(w, r, route, project)
+}
+
+// checkReader asks a session's provider whether its token still holds.
+func (h *Handler) checkReader(ctx context.Context, session sessionData) error {
+	var err error
+	switch {
+	case session.Provider == "":
+		_, err = h.GitHub.User(ctx, session.Token)
+	case session.Provider == string(ciauth.GitLab) && h.providers.GitLab[session.Host] != "":
+		_, err = h.providers.gitlab.User(ctx, session.Host, session.Token)
+	default:
+		err = errDenied
+	}
+	return err
 }
 
 func (h *Handler) readFailure(w http.ResponseWriter, route projectRoute, err error, signed bool) {
@@ -290,7 +348,7 @@ func (h *Handler) gitlabLogin(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	q := url.Values{"client_id": {client}, "redirect_uri": {gitlabCallback}, "response_type": {"code"}, "scope": {"read_api"}, "state": {nonce}, "code_challenge": {challenge}, "code_challenge_method": {"S256"}}
+	q := url.Values{"client_id": {client}, "redirect_uri": {reportsOrigin + gitlabCallback(host)}, "response_type": {"code"}, "scope": {"read_api"}, "state": {nonce}, "code_challenge": {challenge}, "code_challenge_method": {"S256"}}
 	http.Redirect(w, r, "https://"+host+"/oauth/authorize?"+q.Encode(), http.StatusFound)
 }
 
@@ -318,7 +376,8 @@ func (h *Handler) gitlabFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	p, ctx := h.providers, r.Context()
 	client := p.GitLab[state.Host]
-	if client == "" || !gitlabReturn(state.Host, state.Return) {
+	// Only the instance that began the sign-in may receive its code.
+	if client == "" || r.URL.Path != gitlabCallback(state.Host) || !gitlabReturn(state.Host, state.Return) {
 		fail(w, 400)
 		return
 	}

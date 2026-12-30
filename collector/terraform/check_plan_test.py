@@ -636,6 +636,7 @@ class PassesPlanGuardTest(unittest.TestCase):
                                       passes_open_ceilings={"value": {}},
                                       passes_max_instances={"value": 1}, passes_key_release={"value": False},
                                       passes_key_release_providers={"value": ["github", "gitlab", "circleci", "buildkite"]},
+                                      reports_buildkite={"value": False},
                                       passes_ci_issuers={"value": {"buildkite": None, "circleci": None, "gitlab": None}})
         candidate["variables"]["passes_repositories"] = {"value": {
             repo_id: {"quota_bytes": None} for repo_id in APPROVED_REPOSITORIES

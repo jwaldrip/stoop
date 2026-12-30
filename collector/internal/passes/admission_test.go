@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -61,6 +60,7 @@ func sessionFixture(t *testing.T) (*Handler, *Firestore) {
 		"private":       job(ciauth.GitHub, "44", "github.com/owner/private", "private", true),
 		"gitlab":        job(ciauth.GitLab, "gitlab:gitlab.com:1", "gitlab.com/group/app", "public", true),
 		"buildkite":     job(ciauth.Buildkite, "buildkite:o:p", "", "", true),
+		"elsewhere":     job(ciauth.Buildkite, "buildkite:o:p", "", "", true),
 		"fork":          job(ciauth.Buildkite, "buildkite:o:p", "", "", false),
 		"buildkite-new": job(ciauth.Buildkite, "buildkite:o:q", "", "", true),
 		"unlisted":      job(ciauth.GitHub, "43", "github.com/other/repo", "public", true),
@@ -69,12 +69,24 @@ func sessionFixture(t *testing.T) (*Handler, *Firestore) {
 		Enabled: true, Verifier: verifier, Index: &tenantIndex{}, Blobs: tenantBlobs{}, Tenants: store,
 		Allowlist: map[string]*int64{"42": nil, "44": nil, "gitlab:gitlab.com:1": nil, "buildkite:o:p": nil, "buildkite:o:q": nil},
 		Release:   map[ciauth.Provider]bool{ciauth.GitHub: true, ciauth.Buildkite: true},
-		Public: func(_ context.Context, source string) (bool, error) {
-			return source == repo, nil
+		// The public repository holds the public commit alone.
+		Public: func(_ context.Context, source, commit string) (bool, error) {
+			return source == repo && (commit == "" || commit == publicCommit), nil
 		},
+	}
+	for name, id := range verifier {
+		if id.Provider == ciauth.Buildkite {
+			id.SHA = publicCommit
+			if name == "elsewhere" {
+				id.SHA = strings.Repeat("b", 40)
+			}
+			verifier[name] = id
+		}
 	}
 	return h, store
 }
+
+var publicCommit = strings.Repeat("a", 40)
 
 // session posts body and returns the status, the refusal or custody, and any key.
 func session(t *testing.T, h *Handler, token, body string) (int, string, string) {
@@ -118,6 +130,8 @@ func TestSessionReleasesKeysForPublicProjects(t *testing.T) {
 		// A fork branch gets no key, and a private source none either.
 		{"fork", kite, 403, "untrusted"},
 		{"buildkite-new", `{"custody":"none","source":"github.com/owner/private"}`, 403, "custody"},
+		// A job whose signed commit the named repository lacks built something else.
+		{"elsewhere", kite, 403, "custody"},
 		{"buildkite", kite, 200, "stoop"},
 		// A tenant that brings a key is never handed one again.
 		{"public", customer, 200, "customer"},
@@ -160,59 +174,6 @@ func TestBuildkiteWritesNeedSettledCustody(t *testing.T) {
 		t.Fatalf("fork: %s", got)
 	}
 }
-
-func TestPublicProbe(t *testing.T) {
-	var asked []string
-	status, contentType, location := 200, "application/x-git-upload-pack-advertisement", ""
-	probe := NewPublicProbe(roundTripper(func(r *http.Request) (*http.Response, error) {
-		asked = append(asked, r.URL.String())
-		if r.Header.Get("Authorization") != "" {
-			t.Error("probe sent a credential")
-		}
-		header := http.Header{"Content-Type": {contentType}}
-		if location != "" {
-			header.Set("Location", location)
-		}
-		return &http.Response{StatusCode: status, Header: header, Body: http.NoBody, Request: r}, nil
-	}))
-	for _, tc := range []struct {
-		source        string
-		status        int
-		kind          string
-		public, fails bool
-	}{
-		{"github.com/owner/repo", 200, "application/x-git-upload-pack-advertisement", true, false},
-		{"gitlab.com/group/sub/app", 401, "text/plain", false, false},
-		{"bitbucket.org/team/app", 301, "text/html", false, false},
-		{"github.com/owner/repo", 200, "text/html", false, false},
-		{"github.com/owner/repo", 429, "text/plain", false, true},
-		{"github.com/owner/repo", 503, "text/plain", false, true},
-		{"github.example.com/owner/repo", 200, "application/x-git-upload-pack-advertisement", false, false},
-		{"github.com:8443/owner/repo", 200, "application/x-git-upload-pack-advertisement", false, false},
-	} {
-		status, contentType, location = tc.status, tc.kind, ""
-		if status == 301 {
-			location = "https://bitbucket.org/elsewhere"
-		}
-		public, err := probe(t.Context(), tc.source)
-		if public != tc.public || (err != nil) != tc.fails {
-			t.Errorf("%s %d %s: %v %v", tc.source, tc.status, tc.kind, public, err)
-		}
-	}
-	// Only the fixed hosts are ever asked, and redirects are not followed.
-	want := []string{
-		"https://github.com/owner/repo.git/info/refs?service=git-upload-pack",
-		"https://gitlab.com/group/sub/app.git/info/refs?service=git-upload-pack",
-		"https://bitbucket.org/team/app.git/info/refs?service=git-upload-pack",
-	}
-	if len(asked) != 6 || !slices.Equal(asked[:3], want) {
-		t.Errorf("asked %q", asked)
-	}
-}
-
-type roundTripper func(*http.Request) (*http.Response, error)
-
-func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestOpenAdmissionAndDeny(t *testing.T) {
 	quota := int64(5)

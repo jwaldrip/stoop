@@ -834,6 +834,11 @@ func TestViewAccessAndWithdrawal(t *testing.T) {
 	if w = request(h, "GET", path, nil, cookie); w.Code != 401 {
 		t.Fatal("expired identity did not require login")
 	}
+	s.missing = true
+	if other := request(h, "GET", path, nil, cookie); other.Code != w.Code || other.Body.String() != w.Body.String() || fmt.Sprint(other.Result().Cookies()) != fmt.Sprint(w.Result().Cookies()) {
+		t.Fatalf("a revoked session tells stored from missing: %d %v", other.Code, other.Result().Cookies())
+	}
+	s.missing = false
 	g.errorUser = nil
 	g.repo.ID = 7
 	if w = request(h, "GET", path, nil, cookie); w.Code != 404 {

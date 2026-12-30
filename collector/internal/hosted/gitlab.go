@@ -11,8 +11,9 @@ import (
 )
 
 type gitlabProject struct {
-	ID         int64  `json:"id"`
-	Visibility string `json:"visibility"`
+	ID         int64     `json:"id"`
+	Visibility string    `json:"visibility"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 // gitlabAPI reads a GitLab instance with a reader's token, or with none.
@@ -77,7 +78,7 @@ func (g *gitlabClient) get(ctx context.Context, host, token, path string, out an
 
 // Exchange completes a public client's authorization code with PKCE.
 func (g *gitlabClient) Exchange(ctx context.Context, host, clientID, code, verifier string) (string, time.Time, error) {
-	form := url.Values{"client_id": {clientID}, "code": {code}, "code_verifier": {verifier}, "grant_type": {"authorization_code"}, "redirect_uri": {gitlabCallback}}
+	form := url.Values{"client_id": {clientID}, "code": {code}, "code_verifier": {verifier}, "grant_type": {"authorization_code"}, "redirect_uri": {reportsOrigin + gitlabCallback(host)}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.origin(host)+"/oauth/token", strings.NewReader(form.Encode()))
 	if err != nil {
 		return "", time.Time{}, errDenied
