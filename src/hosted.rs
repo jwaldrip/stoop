@@ -35,6 +35,7 @@ pub(crate) enum Provider {
     GitLab,
     CircleCi,
     Buildkite,
+    Bitbucket,
 }
 
 /// The CI provider whose job identity the hosted service accepts.
@@ -44,6 +45,7 @@ pub(crate) fn provider() -> Option<Provider> {
         ("GITLAB_CI", Provider::GitLab),
         ("CIRCLECI", Provider::CircleCi),
         ("BUILDKITE", Provider::Buildkite),
+        ("BITBUCKET_BUILD_NUMBER", Provider::Bitbucket),
     ]
     .into_iter()
     .find(|(marker, _)| env_flag(marker))
@@ -77,6 +79,11 @@ pub(crate) fn job_temp() -> Option<PathBuf> {
             "buildkite",
             "buildkite.com".into(),
             env_str("BUILDKITE_JOB_ID")?,
+        ),
+        Provider::Bitbucket => (
+            "bitbucket",
+            "bitbucket.org".into(),
+            env_str("BITBUCKET_STEP_UUID")?,
         ),
     };
     let mut hash = blake3::Hasher::new();
@@ -150,6 +157,10 @@ pub(crate) fn untrusted(provider: Provider, automatic: bool) -> Option<&'static 
                         .is_none_or(|base| repository_path(&head) != repository_path(&base))
                 })
         }
+        // A pull request from a fork runs no pipeline in the repository it targets, and a
+        // fork's own pipelines carry the fork's repository ID:
+        // https://support.atlassian.com/bitbucket-cloud/docs/pipeline-start-conditions/
+        Provider::Bitbucket => false,
     };
     fork.then_some(FORK)
 }
@@ -191,7 +202,8 @@ pub(crate) struct CliMint {
 }
 
 /// Job credentials a relay must not hold in its environment.
-pub(crate) const JOB_CREDENTIALS: [&str; 6] = [
+pub(crate) const JOB_CREDENTIALS: [&str; 7] = [
+    "BITBUCKET_STEP_OIDC_TOKEN",
     "BUILDKITE_AGENT_ACCESS_TOKEN",
     "CIRCLE_OIDC_TOKEN",
     "CIRCLE_OIDC_TOKEN_V2",
@@ -208,7 +220,7 @@ pub(crate) fn cli_mint(provider: Provider, audience: &str) -> Option<Result<CliM
             &["run", "oidc", "get", "--v2", "--root-issuer", "--aud"],
         ),
         Provider::Buildkite => ("buildkite-agent", &["oidc", "request-token", "--audience"]),
-        Provider::GitHub | Provider::GitLab => return None,
+        Provider::GitHub | Provider::GitLab | Provider::Bitbucket => return None,
     };
     let Some(program) = find_program(name) else {
         return Some(Err(format!(
@@ -267,6 +279,14 @@ pub(crate) fn is_keyless(directory: &Path) -> bool {
 /// Whether a job token names the hosted pass or report service as its audience, which makes it
 /// theirs alone.
 pub(crate) fn for_stoop(token: &str) -> bool {
+    names_audience(token, |audience| {
+        let audience = audience.trim_end_matches('/');
+        audience == PASS_AUDIENCE || audience == REPORT_AUDIENCE
+    })
+}
+
+/// Whether a job token's audience, or one of them, satisfies `wanted`.
+fn names_audience(token: &str, wanted: impl Fn(&str) -> bool) -> bool {
     let Some(claims) = token
         .split('.')
         .nth(1)
@@ -275,15 +295,22 @@ pub(crate) fn for_stoop(token: &str) -> bool {
     else {
         return false;
     };
-    let hosted = |value: &serde_json::Value| {
-        value.as_str().is_some_and(|audience| {
-            let audience = audience.trim_end_matches('/');
-            audience == PASS_AUDIENCE || audience == REPORT_AUDIENCE
-        })
-    };
+    let named = |value: &serde_json::Value| value.as_str().is_some_and(&wanted);
     claims
         .get("aud")
-        .is_some_and(|aud| hosted(aud) || aud.as_array().is_some_and(|all| all.iter().any(hosted)))
+        .is_some_and(|aud| named(aud) || aud.as_array().is_some_and(|all| all.iter().any(named)))
+}
+
+/// The token Bitbucket gave this step, if the step addressed it to `audience`. One
+/// addressed elsewhere is never sent.
+fn bitbucket_token(audience: &str) -> Result<String, String> {
+    let token = env_str("BITBUCKET_STEP_OIDC_TOKEN")
+        .filter(|token| valid_token(token))
+        .ok_or("BITBUCKET_STEP_OIDC_TOKEN is not set; the step needs `oidc`")?;
+    if !names_audience(&token, |named| named == audience) {
+        return Err(format!("add {audience} to the step's `oidc` audiences"));
+    }
+    Ok(token)
 }
 
 /// Whether a value has the shape of a compact JWT that fits in a header.
@@ -354,7 +381,8 @@ impl CliMint {
 }
 
 /// This job's identity token for `audience`. GitHub, CircleCI and Buildkite mint it; GitLab
-/// declares its tokens in the pipeline file, so each audience has its own variable.
+/// declares its tokens in the pipeline file, so each audience has its own variable. A
+/// Bitbucket step has one token, addressed to every audience the step declares.
 pub(crate) fn job_token(audience: &str) -> Result<String, String> {
     let provider = provider().ok_or("this is not a supported CI job")?;
     let deadline = Instant::now() + TOKEN_TIMEOUT;
@@ -379,6 +407,7 @@ pub(crate) fn job_token(audience: &str) -> Result<String, String> {
         Provider::CircleCi | Provider::Buildkite => cli_mint(provider, audience)
             .ok_or("this provider has no token command")??
             .mint(deadline),
+        Provider::Bitbucket => bitbucket_token(audience),
     }
 }
 

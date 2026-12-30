@@ -157,6 +157,9 @@ impl FakeService {
                 server_requests.fetch_add(1, Ordering::AcqRel);
                 let authenticated = headers.lines().any(|line| {
                     line.eq_ignore_ascii_case("authorization: Bearer header.payload.signature")
+                        || line.eq_ignore_ascii_case(&format!(
+                            "authorization: Bearer {BITBUCKET_TOKEN}"
+                        ))
                 });
                 if path == "/v1/jobs" {
                     server_job_reports
@@ -1746,6 +1749,53 @@ impl Drop for GitLabJobs {
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// A step token addressed to Bitbucket's workspace audience, the pass service and the
+/// report service.
+const BITBUCKET_TOKEN: &str = "e30.eyJhdWQiOlsiYXJpOmNsb3VkOmJpdGJ1Y2tldDo6d29ya3NwYWNlL3ciLCJodHRwczovL3Bhc3Nlcy5zdG9vcC5idWlsZCIsImh0dHBzOi8vcmVwb3J0cy5zdG9vcC5idWlsZC92MS9qb2JzIl19.signature";
+
+#[test]
+fn a_bitbucket_step_shares_with_its_token_and_sends_none_addressed_elsewhere() {
+    let service = FakeService::with_sealing(true);
+    let jobs = GitLabJobs::new(&service);
+    let run = |step: &str, checkout: &str, token: &str, script: &str| {
+        let mut command = jobs.command(step, checkout);
+        command
+            .env_remove("GITLAB_CI")
+            .env_remove("STOOP_PASS_TOKEN")
+            .env("BITBUCKET_BUILD_NUMBER", "7")
+            .env("BITBUCKET_STEP_UUID", format!("{{{step}}}"))
+            .env("BITBUCKET_STEP_OIDC_TOKEN", token);
+        let output = command
+            .args(["run", "--root", ".", "--", "sh", "-c", script])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        text(&output.stderr)
+    };
+
+    // `{"aud":"ari:cloud:bitbucket::workspace/w"}`: a step that named no Stoop audience.
+    let elsewhere = "e30.eyJhdWQiOiJhcmk6Y2xvdWQ6Yml0YnVja2V0Ojp3b3Jrc3BhY2UvdyJ9.signature";
+    let stderr = run("900", "a", elsewhere, "true");
+    assert!(
+        stderr.contains("add https://passes.stoop.build"),
+        "{stderr}"
+    );
+    assert_eq!(service.requests.load(Ordering::Acquire), 0, "{stderr}");
+
+    let stderr = run("901", "a", BITBUCKET_TOKEN, "cat input");
+    assert!(!stderr.contains("shared passes off"), "{stderr}");
+    assert!(!stderr.contains(BITBUCKET_TOKEN), "{stderr}");
+    assert_eq!(service.job_reports.lock().unwrap().len(), 1, "{stderr}");
+    jobs.wait_for_relays_to_exit();
+    assert_eq!(
+        service.published_passes.lock().unwrap().len(),
+        1,
+        "{stderr}"
+    );
+    let stderr = run("902", "b", BITBUCKET_TOKEN, "cat input");
+    assert!(stderr.contains("stoop: skip"), "{stderr}");
 }
 
 #[test]

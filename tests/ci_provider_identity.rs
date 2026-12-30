@@ -28,6 +28,7 @@ fn key(dir: &Path, provider: &str, run: &str, shard: &str, locked: bool) -> Stri
                 "GITLAB_CI" => "CI_PIPELINE_ID",
                 "CIRCLECI" => "CIRCLE_WORKFLOW_ID",
                 "BUILDKITE" => "BUILDKITE_BUILD_ID",
+                "BITBUCKET_BUILD_NUMBER" => "BITBUCKET_PIPELINE_UUID",
                 _ => unreachable!(),
             },
             run,
@@ -81,6 +82,7 @@ fn parallel_shards_of_one_command_get_their_own_keys() {
         ("CI_NODE_INDEX", "CI_NODE_TOTAL"),
         ("CIRCLE_NODE_INDEX", "CIRCLE_NODE_TOTAL"),
         ("BUILDKITE_PARALLEL_JOB", "BUILDKITE_PARALLEL_JOB_COUNT"),
+        ("BITBUCKET_PARALLEL_STEP", "BITBUCKET_PARALLEL_STEP_COUNT"),
     ] {
         assert_ne!(
             key(index, total, "0", "2", ""),
@@ -118,7 +120,13 @@ fn runner_metadata_and_absolute_checkout_location_do_not_partition_default_store
     for dir in [&a, &b, &c] {
         std::fs::create_dir_all(dir).unwrap();
     }
-    for provider in ["GITHUB_ACTIONS", "GITLAB_CI", "CIRCLECI", "BUILDKITE"] {
+    for provider in [
+        "GITHUB_ACTIONS",
+        "GITLAB_CI",
+        "CIRCLECI",
+        "BUILDKITE",
+        "BITBUCKET_BUILD_NUMBER",
+    ] {
         let baseline = key(&a, provider, "100", "", false);
         assert_eq!(baseline, key(&b, provider, "101", "", false));
         assert_ne!(baseline, key(&c, provider, "101", "", false));

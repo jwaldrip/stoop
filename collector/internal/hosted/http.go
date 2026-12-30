@@ -117,6 +117,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				h.gitlabLogin(w, r)
 				return
 			}
+		case "/auth/bitbucket/login":
+			if r.Method == http.MethodGet && h.providers.BitbucketClientID != "" {
+				h.bitbucketLogin(w, r)
+				return
+			}
+		case bitbucketCallbackPath:
+			if r.Method == http.MethodGet && h.providers.BitbucketClientID != "" {
+				h.bitbucketFinish(w, r)
+				return
+			}
 		}
 		// Each instance returns to its own path under the callback.
 		if r.Method == http.MethodGet && (r.URL.Path == gitlabCallbackPath || strings.HasPrefix(r.URL.Path, gitlabCallbackPath+"/")) {

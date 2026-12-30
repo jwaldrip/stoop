@@ -315,6 +315,7 @@ fn hosted_startup() -> Result<Startup, StartError> {
             crate::hosted::cli_mint(provider, PASS_AUDIENCE)
                 .ok_or("this provider has no token command")??,
         ),
+        Provider::Bitbucket => AuthSpec::Fixed(crate::hosted::job_token(PASS_AUDIENCE)?),
     };
     let source = (provider == Provider::Buildkite)
         .then(|| crate::run::env_str("BUILDKITE_REPO"))

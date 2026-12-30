@@ -1,4 +1,4 @@
-//! Job reports. A GitLab, CircleCI or Buildkite job that shares passes through the hosted service
+//! Job reports. A GitLab, CircleCI, Buildkite or Bitbucket job that shares passes through the hosted service
 //! sends the job's totals so far to the Stoop report service after each command, privately.
 //! `STOOP_HISTORY=off` stops it; `private` or `public` asks for a report whether or not the job
 //! shares. A GitHub job publishes through `ci-report` instead. Nothing here fails a command.

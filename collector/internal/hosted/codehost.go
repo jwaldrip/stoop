@@ -49,11 +49,14 @@ func (h *Handler) projectView(w http.ResponseWriter, r *http.Request, route proj
 		fail(w, 404)
 		return
 	}
-	if route.Provider == ciauth.GitLab {
+	switch route.Provider {
+	case ciauth.GitLab:
 		h.gitlabView(w, r, route)
-		return
+	case ciauth.Bitbucket:
+		h.bitbucketView(w, r, route)
+	default:
+		h.sourceView(w, r, route)
 	}
-	h.sourceView(w, r, route)
 }
 
 // gitlabView asks GitLab about the path before looking at what is stored, so
@@ -157,17 +160,24 @@ func (h *Handler) sourceView(w http.ResponseWriter, r *http.Request, route proje
 		return
 	}
 	host, path, _ := strings.Cut(project.Source, "/")
-	var id int64
+	// source is the host's own ID of the repository the reader can read.
+	var source string
 	var created time.Time
 	switch {
 	case host == "github.com" && session.Provider == "" && h.sources != nil:
+		var id int64
 		id, err = h.sources.ReaderRepository(ctx, path, session.Token)
+		source = strconv.FormatInt(id, 10)
 	case session.Provider == string(ciauth.GitLab) && session.Host == host && p.GitLab[host] != "":
 		var live gitlabProject
 		live, err = p.gitlab.Project(ctx, host, session.Token, path)
 		if err == nil {
-			id, created, err = live.ID, live.CreatedAt, p.gitlab.Branches(ctx, host, session.Token, live.ID)
+			source, created, err = strconv.FormatInt(live.ID, 10), live.CreatedAt, p.gitlab.Branches(ctx, host, session.Token, live.ID)
 		}
+	case session.Provider == string(ciauth.Bitbucket) && host == "bitbucket.org" && p.BitbucketClientID != "":
+		var live bitbucketRepository
+		live, err = p.bitbucket.Repository(ctx, session.Token, path)
+		source, created = live.UUID, live.CreatedAt
 	default:
 		h.notShown(w, route, true)
 		return
@@ -176,7 +186,6 @@ func (h *Handler) sourceView(w http.ResponseWriter, r *http.Request, route proje
 		h.readFailure(w, route, err, true)
 		return
 	}
-	source := strconv.FormatInt(id, 10)
 	matched := project.SourceID == source
 	if project.SourceID == "" && host != "github.com" {
 		matched, err = p.store.PinSourceID(ctx, project.Tenant, source, created)
@@ -200,6 +209,8 @@ func (h *Handler) checkReader(ctx context.Context, session sessionData) error {
 		_, err = h.GitHub.User(ctx, session.Token)
 	case session.Provider == string(ciauth.GitLab) && h.providers.GitLab[session.Host] != "":
 		_, err = h.providers.gitlab.User(ctx, session.Host, session.Token)
+	case session.Provider == string(ciauth.Bitbucket) && h.providers.BitbucketClientID != "":
+		err = h.providers.bitbucket.Check(ctx, session.Token)
 	default:
 		err = errDenied
 	}
@@ -234,12 +245,21 @@ func (h *Handler) notShown(w http.ResponseWriter, route projectRoute, signed boo
 		return reportentry.SignInLink{Label: "Sign in with GitLab on " + host, URL: "/auth/gitlab/login?host=" + url.QueryEscape(host) + "&" + query}
 	}
 	var links []reportentry.SignInLink
-	if route.Provider == ciauth.GitLab {
+	bitbucket := reportentry.SignInLink{Label: "Sign in with Bitbucket", URL: "/auth/bitbucket/login?" + query}
+	switch route.Provider {
+	case ciauth.GitLab:
 		links = append(links, gitlab(route.Host))
-	} else {
+	case ciauth.Bitbucket:
+		if h.providers.BitbucketClientID != "" {
+			links = append(links, bitbucket)
+		}
+	default:
 		links = append(links, reportentry.SignInLink{Label: "Sign in with GitHub", URL: "/auth/login?" + query})
 		for _, host := range slices.Sorted(maps.Keys(h.providers.GitLab)) {
 			links = append(links, gitlab(host))
+		}
+		if h.providers.BitbucketClientID != "" {
+			links = append(links, bitbucket)
 		}
 	}
 	reportentry.ServeSignIn(w, links)
@@ -356,7 +376,7 @@ func (h *Handler) gitlabLogin(w http.ResponseWriter, r *http.Request) {
 // Buildkite projects, whose source may be there.
 func gitlabReturn(host, path string) bool {
 	route, ok := parseProject(path)
-	return ok && !route.JSON && (route.Provider != ciauth.GitLab || route.Host == host)
+	return ok && !route.JSON && route.Provider != ciauth.Bitbucket && (route.Provider != ciauth.GitLab || route.Host == host)
 }
 
 // githubReturn accepts repository reports and, when their providers are on,
@@ -366,7 +386,7 @@ func (h *Handler) githubReturn(path string) bool {
 		return true
 	}
 	route, ok := parseProject(path)
-	return ok && !route.JSON && route.Provider != ciauth.GitLab && h.providers != nil && h.providers.serves(route)
+	return ok && !route.JSON && (route.Provider == ciauth.CircleCI || route.Provider == ciauth.Buildkite) && h.providers != nil && h.providers.serves(route)
 }
 
 func (h *Handler) gitlabFinish(w http.ResponseWriter, r *http.Request) {

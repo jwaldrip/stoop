@@ -644,6 +644,7 @@ class PassesPlanGuardTest(unittest.TestCase):
                                       passes_max_instances={"value": 1}, passes_key_release={"value": True},
                                       passes_key_release_providers={"value": ["github", "gitlab", "circleci", "buildkite"]},
                                       reports_buildkite={"value": False},
+                                      reports_bitbucket={"value": False},
                                       passes_ci_issuers={"value": {"buildkite": {}, "circleci": {"org_id": None},
                                           "gitlab": {"issuer": None, "issuers": ["https://gitlab.com"]}}})
         candidate["variables"]["passes_repositories"] = {"value": {
@@ -801,9 +802,10 @@ class PassesPlanGuardTest(unittest.TestCase):
             (lambda c: c["variables"]["passes_max_instances"].update(value=4), "instance cap"),
             (lambda c: c["variables"]["passes_open_ceilings"].update(value={"daily_operations": 9_000_001}), "open ceilings"),
             (lambda c: c["variables"]["passes_open_ceilings"].update(value={"max_age_days": 8}), "open ceilings"),
-            (lambda c: c["variables"]["passes_key_release_providers"].update(value=["bitbucket"]), "key release providers"),
+            (lambda c: c["variables"]["passes_key_release_providers"].update(value=["jenkins"]), "key release providers"),
             (lambda c: c["variables"]["passes_deny"].update(value=["x"]), "deny list"),
-            (lambda c: c["variables"]["passes_ci_issuers"]["value"].update(bitbucket={}), "CI issuers"),
+            (lambda c: c["variables"]["passes_ci_issuers"]["value"].update(jenkins={}), "CI issuers"),
+            (lambda c: c["variables"]["passes_ci_issuers"]["value"].update(bitbucket={"workspace": "acme"}), "Bitbucket settings"),
             (lambda c: c["variables"]["passes_ci_issuers"]["value"]["circleci"].update(org_id="mine"), "CircleCI organization"),
             (lambda c: c["variables"]["passes_ci_issuers"]["value"]["gitlab"].update(issuers=[]), "GitLab issuers"),
             (lambda c: c["variables"]["passes_ci_issuers"]["value"]["gitlab"].update(issuers=["https://gitlab.com/"]), "GitLab issuers"),
@@ -873,6 +875,7 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
             "reports_repositories": repositories,
             "commit_sha": "a" * 40, "image": image,
             "reports_gitlab": {}, "reports_circleci": False, "reports_buildkite": False, "reports_projects": [],
+            "reports_bitbucket": False, "reports_bitbucket_client_id": "",
         }
         candidate["variables"].update({key: {"value": value} for key, value in values.items()})
         env_values = {
@@ -1063,6 +1066,16 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
         unconfigured, env = candidate()
         env.append({"name": "REPORTS_BUILDKITE", "value": "true"})
         self.assertNotEqual(check("runtime", unconfigured).returncode, 0)
+        # Sign-in with Bitbucket takes its consumer key and the secret's mount.
+        signing, env = candidate()
+        signing["variables"].update(reports_bitbucket={"value": True}, reports_bitbucket_client_id={"value": "consumer"})
+        env.extend([{"name": "REPORTS_BITBUCKET", "value": "true"},
+                    {"name": "REPORTS_BITBUCKET_CLIENT_ID", "value": "consumer"}])
+        self.assertIn("names must match", check("runtime", signing).stderr)
+        env.append({"name": "REPORTS_BITBUCKET_CLIENT_SECRET", "value_source": [
+            {"secret_key_ref": [{"secret": "stoop-reports-bitbucket-secret", "version": "1"}]}]})
+        result = check("runtime", signing)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_hosting_log_exclusion_is_scoped_to_reports(self):
         candidate = plan("bootstrap", existing=True)

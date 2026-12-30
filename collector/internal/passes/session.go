@@ -114,11 +114,17 @@ func (h *Handler) session(ctx context.Context, w http.ResponseWriter, r *http.Re
 
 // public reports whether the project is public. GitHub and GitLab sign that.
 // CircleCI and Buildkite do not, so their source must be readable by anyone.
-// Buildkite signs no source, so it must also hold the signed commit.
+// Buildkite signs no source, so it must also hold the signed commit. A
+// Bitbucket token that calls its repository private is believed; any other is
+// checked like CircleCI's.
 func (h *Handler) public(ctx context.Context, id ciauth.Identity, source string) (bool, error) {
 	switch id.Provider {
 	case ciauth.GitHub, ciauth.GitLab:
 		return id.Visibility == "public", nil
+	case ciauth.Bitbucket:
+		if id.Visibility == "private" {
+			return false, nil
+		}
 	}
 	if h.Public == nil || (id.Provider == ciauth.Buildkite && id.SHA == "") {
 		return false, nil

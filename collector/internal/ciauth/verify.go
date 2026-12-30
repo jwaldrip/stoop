@@ -32,7 +32,19 @@ const (
 	GitLab    Provider = "gitlab"
 	CircleCI  Provider = "circleci"
 	Buildkite Provider = "buildkite"
+	Bitbucket Provider = "bitbucket"
 )
+
+// Each Bitbucket workspace is its own issuer, so a token names one that no
+// configuration lists. The host is fixed here, and only a bounded number of
+// workspaces' keys are held.
+const maxBitbucketKeys = 512
+
+var bitbucketIssuer = regexp.MustCompile(`^https://api\.bitbucket\.org/2\.0/workspaces/[A-Za-z0-9_-]{1,128}/pipelines-config/identity/oidc$`)
+
+// A Bitbucket step has one token for every audience it declares, so a step that
+// shares passes and publishes history names both of these in it.
+var stoopAudiences = []string{"https://passes.stoop.build", "https://reports.stoop.build/v1/jobs"}
 
 const (
 	githubIssuer    = "https://token.actions.githubusercontent.com"
@@ -99,6 +111,7 @@ type Config struct {
 	GitLab    []string
 	CircleCI  *CircleCIConfig
 	Buildkite bool
+	Bitbucket bool
 }
 
 // CircleCIConfig accepts root issuer tokens. An OrgID restricts them to that
@@ -161,7 +174,7 @@ func (v *Verifier) ValidTenant(s string) bool {
 	case p[0] == "circleci" && v.cfg.CircleCI != nil:
 		p = strings.SplitN(s, ":", 4)
 		return len(p) == 4 && uuid.MatchString(p[1]) && (v.cfg.CircleCI.OrgID == "" || p[1] == v.cfg.CircleCI.OrgID) && uuid.MatchString(p[2]) && circleKey.MatchString(p[3])
-	case len(p) == 3 && p[0] == "buildkite" && v.cfg.Buildkite:
+	case len(p) == 3 && (p[0] == "buildkite" && v.cfg.Buildkite || p[0] == "bitbucket" && v.cfg.Bitbucket):
 		return uuid.MatchString(p[1]) && uuid.MatchString(p[2])
 	}
 	return false
@@ -325,6 +338,8 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		provider = CircleCI
 	case v.cfg.Buildkite && iss == buildkiteIssuer:
 		provider = Buildkite
+	case v.cfg.Bitbucket && bitbucketIssuer.MatchString(iss):
+		provider = Bitbucket
 	default:
 		return zero, oidc.ErrInvalid
 	}
@@ -339,8 +354,7 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 	if e != nil || len(kid) > 128 {
 		return zero, oidc.ErrInvalid
 	}
-	aud, e := str(f, "aud")
-	if e != nil || (aud != v.cfg.Audience && (v.cfg.JobAudience == "" || aud != v.cfg.JobAudience)) {
+	if !v.audienceNamed(provider, f["aud"]) {
 		return zero, oidc.ErrInvalid
 	}
 	exp, e := num(f, "exp")
@@ -443,6 +457,36 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		}
 		id.Tenant = "buildkite:" + org + ":" + project
 		id.RunID = strconv.FormatInt(run, 10)
+	case Bitbucket:
+		workspace, e := bitbucketUUID(f, "workspaceUuid")
+		if e != nil {
+			return zero, e
+		}
+		repository, e := bitbucketUUID(f, "repositoryUuid")
+		if e != nil {
+			return zero, e
+		}
+		step, e := bitbucketUUID(f, "stepUuid")
+		if e != nil {
+			return zero, e
+		}
+		run, e := bitbucketUUID(f, "pipelineRunUuid")
+		if _, ok := f["pipelineRunUuid"]; !ok {
+			run, e = bitbucketUUID(f, "pipelineUuid")
+		}
+		if e != nil {
+			return zero, e
+		}
+		id.OwnerID = workspace
+		id.Tenant = "bitbucket:" + workspace + ":" + repository
+		id.RunID = run
+		id.JobID = step
+		// The token names no repository path. Bitbucket serves a repository
+		// by the two IDs it does sign.
+		id.Source = BitbucketSource(workspace, repository)
+		if id.Visibility, e = bitbucketVisibility(f["isPrivateRepository"]); e != nil {
+			return zero, e
+		}
 	}
 	fields := map[string]*string{}
 	switch provider {
@@ -452,6 +496,8 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		fields = map[string]*string{"oidc.circleci.com/job-id": &id.JobID, "oidc.circleci.com/checkout-ref": &id.Ref}
 	case Buildkite:
 		fields = map[string]*string{"build_branch": &id.Ref, "build_commit": &id.SHA, "job_id": &id.JobID, "build_source": &id.Event}
+	case Bitbucket:
+		fields = map[string]*string{"branchName": &id.Ref, "commitSha": &id.SHA}
 	}
 	for k, dst := range fields {
 		*dst, e = optional(f, k)
@@ -476,6 +522,67 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		return zero, ErrUntrusted
 	}
 	return id, nil
+}
+
+// audienceNamed reports whether a token is addressed to this service and to
+// no one but Stoop and Bitbucket besides, so no one else can replay it here.
+// Bitbucket puts a step's custom audiences beside its own workspace audience.
+func (v *Verifier) audienceNamed(provider Provider, raw json.RawMessage) bool {
+	ours := func(aud string) bool {
+		return aud != "" && (aud == v.cfg.Audience || aud == v.cfg.JobAudience)
+	}
+	var one string
+	if json.Unmarshal(raw, &one) == nil {
+		return ours(one)
+	}
+	var many []string
+	if provider != Bitbucket || json.Unmarshal(raw, &many) != nil {
+		return false
+	}
+	named := false
+	for _, aud := range many {
+		switch {
+		case ours(aud):
+			named = true
+		case !strings.HasPrefix(aud, "ari:cloud:bitbucket::workspace/") && !slices.Contains(stoopAudiences, aud):
+			return false
+		}
+	}
+	return named
+}
+
+// bitbucketUUID reads a claim Bitbucket writes as {uuid}.
+func bitbucketUUID(f map[string]json.RawMessage, claim string) (string, error) {
+	raw, err := str(f, claim)
+	if err != nil {
+		return "", err
+	}
+	inner, open := strings.CutPrefix(strings.ToLower(raw), "{")
+	inner, closed := strings.CutSuffix(inner, "}")
+	if !open || !closed || !uuid.MatchString(inner) {
+		return "", oidc.ErrInvalid
+	}
+	return inner, nil
+}
+
+// BitbucketSource is the host/path at which Bitbucket serves a repository
+// named by its workspace and repository IDs.
+func BitbucketSource(workspace, repository string) string {
+	return "bitbucket.org/{" + workspace + "}/{" + repository + "}"
+}
+
+// bitbucketVisibility reads isPrivateRepository, which Atlassian's discovery
+// document lists without a type. A token without it states no visibility.
+func bitbucketVisibility(raw json.RawMessage) (string, error) {
+	switch string(raw) {
+	case "", "null":
+		return "", nil
+	case "true", `"true"`:
+		return "private", nil
+	case "false", `"false"`:
+		return "public", nil
+	}
+	return "", oidc.ErrInvalid
 }
 
 type jwk struct{ Kty, Kid, Alg, Use, N, E string }
@@ -508,6 +615,9 @@ func (v *Verifier) key(ctx context.Context, issuer, kid string) (*rsa.PublicKey,
 	defer v.mu.Unlock()
 	c := v.caches[issuer]
 	if c == nil {
+		if bitbucketIssuer.MatchString(issuer) && !v.roomForWorkspace() {
+			return nil, oidc.ErrUnavailable
+		}
 		c = &keyCache{}
 		v.caches[issuer] = c
 	}
@@ -542,6 +652,28 @@ func (v *Verifier) key(ctx context.Context, issuer, kid string) (*rsa.PublicKey,
 			return nil, oidc.ErrUnavailable
 		}
 	}
+}
+
+// roomForWorkspace reports whether another Bitbucket workspace's keys fit,
+// first dropping those that hold none. The caller holds mu.
+func (v *Verifier) roomForWorkspace() bool {
+	held := 0
+	for issuer := range v.caches {
+		if bitbucketIssuer.MatchString(issuer) {
+			held++
+		}
+	}
+	if held < maxBitbucketKeys {
+		return true
+	}
+	now := v.now()
+	for issuer, c := range v.caches {
+		if c.pending == nil && !now.Before(c.expires) && bitbucketIssuer.MatchString(issuer) {
+			delete(v.caches, issuer)
+			held--
+		}
+	}
+	return held < maxBitbucketKeys
 }
 
 func (v *Verifier) refresh(issuer string, c *keyCache) {
@@ -664,6 +796,11 @@ func ParseProviders(raw, audience string) (Config, error) {
 				return c, errors.New("invalid providers")
 			}
 			c.Buildkite = true
+		case "bitbucket":
+			if len(f) != 0 {
+				return c, errors.New("invalid providers")
+			}
+			c.Bitbucket = true
 		default:
 			return c, fmt.Errorf("invalid provider %q", k)
 		}

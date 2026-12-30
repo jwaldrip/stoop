@@ -25,6 +25,8 @@ module "hosted_reports" {
   circleci         = var.reports_circleci
   buildkite        = var.reports_buildkite
   projects         = var.reports_projects
+  bitbucket        = var.reports_bitbucket
+  bitbucket_client = var.reports_bitbucket_client_id
   passes_pins      = local.buildkite_pins ? "https://stoop-passes-${var.project_number}.us-central1.run.app/v1/pins" : null
 
   providers = {

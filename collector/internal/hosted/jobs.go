@@ -26,6 +26,10 @@ type Providers struct {
 	// GitLab maps each accepted instance host to its OAuth application ID.
 	GitLab              map[string]string
 	CircleCI, Buildkite bool
+	Bitbucket           bool
+	// BitbucketClientID and its secret turn on sign-in with Bitbucket. Empty
+	// serves only public reports of Bitbucket projects.
+	BitbucketClientID, BitbucketClientSecret string
 	// Projects are the tenant keys admitted to publish and be read.
 	Projects map[string]bool
 	// Public proves a CircleCI or Buildkite project's source public, which
@@ -37,7 +41,9 @@ type Providers struct {
 }
 
 // Enabled reports whether any provider is on.
-func (p Providers) Enabled() bool { return len(p.GitLab) != 0 || p.CircleCI || p.Buildkite }
+func (p Providers) Enabled() bool {
+	return len(p.GitLab) != 0 || p.CircleCI || p.Buildkite || p.Bitbucket
+}
 
 type jobVerifier interface {
 	Verify(context.Context, string) (ciauth.Identity, error)
@@ -45,9 +51,10 @@ type jobVerifier interface {
 
 type providers struct {
 	Providers
-	verifier jobVerifier
-	store    ProjectStore
-	gitlab   gitlabAPI
+	verifier  jobVerifier
+	store     ProjectStore
+	gitlab    gitlabAPI
+	bitbucket bitbucketAPI
 }
 
 // serves reports whether the route's provider and instance are on.
@@ -59,6 +66,8 @@ func (p *providers) serves(route projectRoute) bool {
 		return p.CircleCI
 	case ciauth.Buildkite:
 		return p.Buildkite
+	case ciauth.Bitbucket:
+		return p.Bitbucket
 	}
 	return false
 }
@@ -68,7 +77,7 @@ func (h *Handler) EnableProviders(cfg Providers, store ProjectStore) error {
 	if !cfg.Enabled() {
 		return nil
 	}
-	auth := ciauth.Config{Audience: JobsAudience, Buildkite: cfg.Buildkite}
+	auth := ciauth.Config{Audience: JobsAudience, Buildkite: cfg.Buildkite, Bitbucket: cfg.Bitbucket}
 	for host := range cfg.GitLab {
 		auth.GitLab = append(auth.GitLab, "https://"+host)
 	}
@@ -79,7 +88,7 @@ func (h *Handler) EnableProviders(cfg Providers, store ProjectStore) error {
 	if err != nil {
 		return err
 	}
-	h.providers = &providers{Providers: cfg, verifier: verifier, store: store, gitlab: newGitLab()}
+	h.providers = &providers{Providers: cfg, verifier: verifier, store: store, gitlab: newGitLab(), bitbucket: newBitbucket(cfg.BitbucketClientID, cfg.BitbucketClientSecret)}
 	return nil
 }
 
@@ -215,10 +224,11 @@ func (h *Handler) publishJob(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// publicSource proves that anyone can read a CircleCI or Buildkite job's
-// source. Buildkite signs no source, so it must also hold the signed commit.
+// publicSource proves that anyone can read a CircleCI, Buildkite or Bitbucket
+// job's source. Buildkite signs no source, so it must also hold the signed
+// commit. A Bitbucket token that calls its repository private is believed.
 func (p *providers) publicSource(ctx context.Context, id ciauth.Identity, source string) (bool, error) {
-	if p.Public == nil || source == "" || (id.Provider == ciauth.Buildkite && id.SHA == "") {
+	if p.Public == nil || source == "" || id.Visibility == "private" || (id.Provider == ciauth.Buildkite && id.SHA == "") {
 		return false, nil
 	}
 	commit := ""
@@ -235,6 +245,11 @@ func (h *Handler) sourceRoute(project *Project) (projectRoute, bool) {
 	p := h.providers
 	parts := strings.Split(project.Tenant, ":")
 	host, path, _ := strings.Cut(project.Source, "/")
+	// Bitbucket signs IDs for its source, not a path to check.
+	if parts[0] == string(ciauth.Bitbucket) {
+		route := projectRoute{Provider: ciauth.Bitbucket, Org: parts[1], Project: parts[2]}
+		return route, p.serves(route) && (project.Mode == "public" || p.BitbucketClientID != "")
+	}
 	// A page's data is served at /data.json, so no project may be named that.
 	if slices.Contains(strings.Split(path, "/"), "data.json") {
 		return projectRoute{}, false
@@ -252,7 +267,8 @@ func (h *Handler) sourceRoute(project *Project) (projectRoute, bool) {
 		_, err := identity.RepositoryProject(path)
 		return route, err == nil
 	}
-	return route, (project.Mode == "public" || p.GitLab[host] != "") && validProjectPath(path)
+	signsIn := p.GitLab[host] != "" || (host == "bitbucket.org" && p.BitbucketClientID != "")
+	return route, (project.Mode == "public" || signsIn) && validProjectPath(path)
 }
 
 // pinGitHubSource records a GitHub source repository's ID at publication.

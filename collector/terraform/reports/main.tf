@@ -36,6 +36,15 @@ variable "buildkite" {
   type    = bool
   default = false
 }
+variable "bitbucket" {
+  type    = bool
+  default = false
+}
+variable "bitbucket_client" {
+  description = "Bitbucket OAuth consumer key. Empty leaves sign-in with Bitbucket off."
+  type        = string
+  default     = ""
+}
 variable "projects" {
   description = "Tenant keys of the projects outside GitHub that may publish reports."
   type        = list(string)
@@ -53,6 +62,8 @@ locals {
     length(var.gitlab) == 0 ? {} : { REPORTS_GITLAB = jsonencode(var.gitlab) },
     var.circleci ? { REPORTS_CIRCLECI = "true" } : {},
     var.buildkite ? { REPORTS_BUILDKITE = "true" } : {},
+    var.bitbucket ? { REPORTS_BITBUCKET = "true" } : {},
+    var.bitbucket_client == "" ? {} : { REPORTS_BITBUCKET_CLIENT_ID = var.bitbucket_client },
     length(var.projects) == 0 ? {} : { REPORTS_PROJECTS = join(",", var.projects) },
     var.passes_pins == null ? {} : { REPORTS_PASSES_PINS = var.passes_pins },
   )
@@ -118,11 +129,14 @@ resource "google_cloud_run_v2_service" "reports" {
         }
       }
       dynamic "env" {
-        for_each = {
-          APP_KEY      = "stoop-reports-app-key"
-          OAUTH_SECRET = "stoop-reports-oauth-secret"
-          SESSION_KEY  = "stoop-reports-session-key"
-        }
+        for_each = merge(
+          {
+            APP_KEY      = "stoop-reports-app-key"
+            OAUTH_SECRET = "stoop-reports-oauth-secret"
+            SESSION_KEY  = "stoop-reports-session-key"
+          },
+          var.bitbucket_client == "" ? {} : { REPORTS_BITBUCKET_CLIENT_SECRET = "stoop-reports-bitbucket-secret" },
+        )
         content {
           name = env.key
           value_source {

@@ -43,7 +43,7 @@ var (
 	clientPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
 	pinsPattern   = regexp.MustCompile(`^https://[a-z0-9.-]+/v1/pins$`)
 	// GitHub repositories are admitted by owner and repository ID instead.
-	projectPattern = regexp.MustCompile(`^(gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|buildkite:` + uuidPattern + `:` + uuidPattern +
+	projectPattern = regexp.MustCompile(`^(gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|(buildkite|bitbucket):` + uuidPattern + `:` + uuidPattern +
 		`|circleci:` + uuidPattern + `:` + uuidPattern + `:[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+)$`)
 )
 
@@ -61,7 +61,7 @@ func readProviders() (hosted.Providers, error) {
 			}
 		}
 	}
-	for name, dest := range map[string]*bool{"REPORTS_CIRCLECI": &p.CircleCI, "REPORTS_BUILDKITE": &p.Buildkite} {
+	for name, dest := range map[string]*bool{"REPORTS_CIRCLECI": &p.CircleCI, "REPORTS_BUILDKITE": &p.Buildkite, "REPORTS_BITBUCKET": &p.Bitbucket} {
 		if value := os.Getenv(name); value != "" {
 			on, err := strconv.ParseBool(value)
 			if err != nil {
@@ -69,6 +69,12 @@ func readProviders() (hosted.Providers, error) {
 			}
 			*dest = on
 		}
+	}
+	// Bitbucket sign-in is off without a consumer. Bitbucket has no public
+	// clients, so it takes the consumer's secret too.
+	p.BitbucketClientID, p.BitbucketClientSecret = os.Getenv("REPORTS_BITBUCKET_CLIENT_ID"), os.Getenv("REPORTS_BITBUCKET_CLIENT_SECRET")
+	if (p.BitbucketClientID == "") != (p.BitbucketClientSecret == "") || (p.BitbucketClientID != "" && !clientPattern.MatchString(p.BitbucketClientID)) {
+		return hosted.Providers{}, invalid
 	}
 	if raw := os.Getenv("REPORTS_PROJECTS"); raw != "" {
 		p.Projects = map[string]bool{}

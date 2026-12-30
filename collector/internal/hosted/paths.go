@@ -107,8 +107,8 @@ type projectRoute struct {
 	Provider ciauth.Provider
 	// GitLab projects are named by instance and path.
 	Host, Path string
-	// CircleCI and Buildkite projects are named by the IDs their tokens carry,
-	// and a CircleCI one also by the source it builds.
+	// CircleCI, Buildkite and Bitbucket projects are named by the IDs their
+	// tokens carry, and a CircleCI one also by the source it builds.
 	Org, Project, Source string
 	JSON                 bool
 }
@@ -143,7 +143,7 @@ func (r projectRoute) path() string {
 	return path
 }
 
-// tenant is the key of a CircleCI or Buildkite project.
+// tenant is the key of a CircleCI, Buildkite or Bitbucket project.
 func (r projectRoute) tenant() string {
 	if r.Provider == ciauth.CircleCI {
 		tenant, _ := ciauth.CircleTenant(r.Org, r.Project, r.Source)
@@ -169,7 +169,7 @@ func parseProject(path string) (projectRoute, bool) {
 		route.Org, rest, _ = strings.Cut(rest, "/")
 		route.Project, route.Source, _ = strings.Cut(rest, "/")
 		_, ok = ciauth.CircleTenant(route.Org, route.Project, route.Source)
-	case ciauth.Buildkite:
+	case ciauth.Buildkite, ciauth.Bitbucket:
 		route.Org, route.Project, _ = strings.Cut(rest, "/")
 		ok = uuidPattern.MatchString(route.Org) && uuidPattern.MatchString(route.Project)
 	default:
