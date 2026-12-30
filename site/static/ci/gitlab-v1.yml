@@ -6,6 +6,7 @@
 #     image: rust:1
 #     script: [stoop run -- cargo test]
 #
+# The image needs git, which images such as ubuntu and alpine leave out.
 # A public project needs no secret: Stoop holds its key.
 # A private project adds STOOP_SECRET_KEY as a masked CI/CD variable.
 # A job with its own before_script must keep these lines:
