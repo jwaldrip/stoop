@@ -316,7 +316,8 @@ def check_providers(providers, tenants):
         issuers = [gitlab["issuer"]] if "issuer" in gitlab else gitlab["issuers"]
         require(isinstance(issuers, list) and issuers and all(
             isinstance(i, str) and re.fullmatch(ISSUER, i) and not i.startswith("https://oidc.circleci.com")
-            and i not in ("https://token.actions.githubusercontent.com", "https://agent.buildkite.com")
+            and i not in ("https://token.actions.githubusercontent.com", "https://agent.buildkite.com",
+                          "https://reports.stoop.build")
             for i in issuers) and len(set(issuers)) == len(issuers), "invalid passes GitLab issuers")
     circle = providers.get("circleci")
     require(circle is None or circle == {} or set(circle) == {"org_id"}

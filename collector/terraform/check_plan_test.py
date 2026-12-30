@@ -809,6 +809,7 @@ class PassesPlanGuardTest(unittest.TestCase):
             (lambda c: c["variables"]["passes_ci_issuers"]["value"]["circleci"].update(org_id="mine"), "CircleCI organization"),
             (lambda c: c["variables"]["passes_ci_issuers"]["value"]["gitlab"].update(issuers=[]), "GitLab issuers"),
             (lambda c: c["variables"]["passes_ci_issuers"]["value"]["gitlab"].update(issuers=["https://gitlab.com/"]), "GitLab issuers"),
+            (lambda c: c["variables"]["passes_ci_issuers"]["value"]["gitlab"].update(issuers=["https://reports.stoop.build"]), "GitLab issuers"),
             (lambda c: c["variables"]["passes_repositories"]["value"].update(
                 {"gitlab:gitlab.example:42": {"quota_bytes": None}}), "a provider that is off"),
         ):

@@ -20,13 +20,15 @@ import (
 // account is a code host sign-in.
 type account struct {
 	access, refresh, user string
-	expiry                time.Time
+	// name is what the user calls the account.
+	name   string
+	expiry time.Time
 }
 
 // repoAccess is what a code host says now about a repository and one user.
 type repoAccess struct {
 	Tenant, Source, Visibility, OwnerID string
-	Push, Maintain                      bool
+	Push, Maintain, Archived            bool
 }
 
 // codeHost is where a login's user signs in and where the issuer asks what
@@ -39,8 +41,10 @@ type codeHost interface {
 	renew(ctx context.Context, refresh string) (account, error)
 	// repository takes the path under the host.
 	repository(ctx context.Context, access, user, path string) (repoAccess, error)
-	// public reports whether anyone can read a project token's repository.
-	public(ctx context.Context, check publicrepo.Check, tenant, source string) (bool, error)
+	// project looks at a project token's repository as it is now and reports
+	// whether anyone can read it. A repository the host shows to have moved or
+	// been archived is an error.
+	project(ctx context.Context, check publicrepo.Check, stored projectToken) (bool, error)
 }
 
 // oauthAccount reads an OAuth token response. A refused code or refresh token
@@ -120,8 +124,8 @@ func (h githubCodeHost) grant(ctx context.Context, code, verifier string) (accou
 	if err != nil {
 		return a, err
 	}
-	id, _, err := h.user(ctx, a.access)
-	a.user = strconv.FormatInt(id, 10)
+	id, name, err := h.user(ctx, a.access)
+	a.user, a.name = strconv.FormatInt(id, 10), name
 	return a, err
 }
 
@@ -183,13 +187,61 @@ func (h githubCodeHost) repository(ctx context.Context, access, user, path strin
 	}
 	return repoAccess{
 		Tenant: strconv.FormatInt(live.ID, 10), Source: "github.com/" + live.FullName, Visibility: live.Visibility, OwnerID: strconv.FormatInt(live.Owner.ID, 10),
-		Push:     granted.Permission == "admin" || granted.Permission == "write",
+		// An archived repository takes no pushes, whatever the role says.
+		Archived: live.Archived,
+		Push:     !live.Archived && (granted.Permission == "admin" || granted.Permission == "write"),
 		Maintain: granted.Permission == "admin" || granted.Role == "maintain",
 	}, nil
 }
 
-func (githubCodeHost) public(ctx context.Context, check publicrepo.Check, _, source string) (bool, error) {
-	return check(ctx, source, "")
+// project reads the repository by its ID, so a different repository that has
+// taken the name cannot speak for this one.
+func (h githubCodeHost) project(ctx context.Context, _ publicrepo.Check, stored projectToken) (bool, error) {
+	path := strings.TrimPrefix(stored.Source, "github.com/")
+	id, err := strconv.ParseInt(stored.Tenant, 10, 64)
+	if err != nil {
+		return false, errDenied
+	}
+	moved := func(err error) error {
+		if errors.Is(err, errDenied) || errors.Is(err, errGitHubNotFound) {
+			return errMoved
+		}
+		return err
+	}
+	jwt, err := h.g.jwt()
+	if err != nil {
+		return false, err
+	}
+	var install struct {
+		ID int64 `json:"id"`
+	}
+	if err := h.g.call(ctx, http.MethodGet, h.g.api+"/repos/"+path+"/installation", jwt, nil, &install); err != nil {
+		if errors.Is(err, errGitHubNotFound) {
+			return false, errNotInstalled
+		}
+		return false, moved(err)
+	}
+	body, err := json.Marshal(map[string]any{"repository_ids": []int64{id}, "permissions": map[string]string{"metadata": "read"}})
+	if err != nil {
+		return false, err
+	}
+	var app struct {
+		Token string `json:"token"`
+	}
+	if err := h.g.call(ctx, http.MethodPost, h.g.api+"/app/installations/"+strconv.FormatInt(install.ID, 10)+"/access_tokens", jwt, bytes.NewReader(body), &app); err != nil {
+		return false, moved(err)
+	}
+	var live githubRepo
+	if err := h.g.call(ctx, http.MethodGet, h.g.api+"/repositories/"+stored.Tenant, app.Token, nil, &live); err != nil {
+		return false, moved(err)
+	}
+	if live.ID != id || !strings.EqualFold(live.FullName, path) || strconv.FormatInt(live.Owner.ID, 10) != stored.OwnerID {
+		return false, errMoved
+	}
+	if live.Archived {
+		return false, errArchived
+	}
+	return live.Visibility == "public", nil
 }
 
 type gitlabCodeHost struct {
@@ -219,9 +271,18 @@ func (h gitlabCodeHost) grant(ctx context.Context, code, verifier string) (accou
 	if err != nil {
 		return a, err
 	}
-	id, err := h.g.User(ctx, h.host, a.access)
-	a.user = strconv.FormatInt(id, 10)
-	return a, err
+	var user struct {
+		ID       int64  `json:"id"`
+		Username string `json:"username"`
+	}
+	if err := h.g.get(ctx, h.host, a.access, "/user", &user); err != nil {
+		return a, err
+	}
+	if user.ID <= 0 || user.Username == "" {
+		return a, errDenied
+	}
+	a.user, a.name = strconv.FormatInt(user.ID, 10), user.Username
+	return a, nil
 }
 
 func (h gitlabCodeHost) renew(ctx context.Context, refresh string) (account, error) {
@@ -240,6 +301,7 @@ func (h gitlabCodeHost) repository(ctx context.Context, access, user, path strin
 		ID         int64  `json:"id"`
 		Visibility string `json:"visibility"`
 		Path       string `json:"path_with_namespace"`
+		Archived   bool   `json:"archived"`
 		Namespace  struct {
 			ID int64 `json:"id"`
 		} `json:"namespace"`
@@ -262,17 +324,33 @@ func (h gitlabCodeHost) repository(ctx context.Context, access, user, path strin
 	active := member.State == "" || member.State == "active"
 	return repoAccess{
 		Tenant: "gitlab:" + h.host + ":" + strconv.FormatInt(live.ID, 10), Source: h.host + "/" + live.Path, Visibility: live.Visibility, OwnerID: strconv.FormatInt(live.Namespace.ID, 10),
-		Push:     active && member.Level >= gitlabDeveloper,
+		Archived: live.Archived,
+		Push:     !live.Archived && active && member.Level >= gitlabDeveloper,
 		Maintain: active && member.Level >= gitlabMaintainer,
 	}, nil
 }
 
-func (h gitlabCodeHost) public(ctx context.Context, _ publicrepo.Check, tenant, _ string) (bool, error) {
-	live, err := h.g.Project(ctx, h.host, "", tenant[strings.LastIndexByte(tenant, ':')+1:])
+// project reads the project as anyone may, which shows nothing about a
+// private one.
+func (h gitlabCodeHost) project(ctx context.Context, _ publicrepo.Check, stored projectToken) (bool, error) {
+	var live struct {
+		Visibility string `json:"visibility"`
+		Path       string `json:"path_with_namespace"`
+		Archived   bool   `json:"archived"`
+	}
+	err := h.g.get(ctx, h.host, "", "/projects/"+url.PathEscape(stored.Tenant[strings.LastIndexByte(stored.Tenant, ':')+1:]), &live)
 	if errors.Is(err, errDenied) || errors.Is(err, errUnauthorized) {
 		return false, nil
 	}
-	return err == nil && live.Visibility == "public", err
+	switch {
+	case err != nil:
+		return false, err
+	case live.Path != "" && !strings.EqualFold(h.host+"/"+live.Path, stored.Source):
+		return false, errMoved
+	case live.Archived:
+		return false, errArchived
+	}
+	return live.Visibility == "public", nil
 }
 
 type bitbucketCodeHost struct{ b *bitbucketClient }
@@ -293,9 +371,29 @@ func (h bitbucketCodeHost) token(ctx context.Context, form url.Values) (account,
 	return oauthAccount(h.b.client, req)
 }
 
-// grant keeps no user ID: every question is asked with the user's own token.
 func (h bitbucketCodeHost) grant(ctx context.Context, code, _ string) (account, error) {
-	return signedIn(h.token(ctx, url.Values{"code": {code}, "grant_type": {"authorization_code"}, "redirect_uri": {reportsOrigin + bitbucketCallbackPath}}))
+	a, err := signedIn(h.token(ctx, url.Values{"code": {code}, "grant_type": {"authorization_code"}, "redirect_uri": {reportsOrigin + bitbucketCallbackPath}}))
+	if err != nil {
+		return a, err
+	}
+	// Reading the account takes the consumer's account permission.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.b.api+"/user", nil)
+	if err != nil {
+		return a, errDenied
+	}
+	req.Header.Set("Authorization", "Bearer "+a.access)
+	var user struct {
+		UUID string `json:"uuid"`
+		Name string `json:"display_name"`
+	}
+	if err := h.b.call(req, &user); err != nil {
+		return a, err
+	}
+	if user.UUID == "" || user.Name == "" {
+		return a, errDenied
+	}
+	a.user, a.name = user.UUID, user.Name
+	return a, nil
 }
 
 func (h bitbucketCodeHost) renew(ctx context.Context, refresh string) (account, error) {
@@ -349,6 +447,8 @@ func (h bitbucketCodeHost) repository(ctx context.Context, access, _, path strin
 	return out, nil
 }
 
-func (bitbucketCodeHost) public(ctx context.Context, check publicrepo.Check, _, source string) (bool, error) {
-	return check(ctx, source, "")
+// project asks by the repository's IDs, which a rename or a replacement cannot
+// take over. Bitbucket Cloud has no archived state.
+func (bitbucketCodeHost) project(ctx context.Context, check publicrepo.Check, stored projectToken) (bool, error) {
+	return check(ctx, stored.Source, "")
 }

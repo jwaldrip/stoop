@@ -48,6 +48,27 @@ func (m *memoryDocuments) create(_ context.Context, collection, id string, v any
 	return m.put(collection, id, v)
 }
 
+func (m *memoryDocuments) createCapped(_ context.Context, collection, field, value string, limit int, id string, v any) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	held := 0
+	for _, b := range m.docs[collection] {
+		var fields map[string]any
+		if err := json.Unmarshal(b, &fields); err != nil {
+			return err
+		}
+		for name, stored := range fields {
+			if strings.EqualFold(name, field) && stored == value {
+				held++
+			}
+		}
+	}
+	if held >= limit {
+		return errFull
+	}
+	return m.put(collection, id, v)
+}
+
 func (m *memoryDocuments) read(collection, id string, v any) error {
 	b, ok := m.docs[collection][id]
 	if !ok {
@@ -102,10 +123,12 @@ func (m *memoryDocuments) find(_ context.Context, collection, field, value strin
 
 // codeHostFake is GitHub as far as the issuer asks it.
 type codeHostFake struct {
-	mu                    sync.Mutex
-	permission, role      string
-	visibility            string
-	revoked               bool
+	mu                sync.Mutex
+	permission, role  string
+	visibility        string
+	revoked, archived bool
+	// name is what the repository with ID 42 is called now.
+	name                  string
 	accessSeconds, issued int
 	refreshes             int
 	access, refresh       string
@@ -137,14 +160,16 @@ func (f *codeHostFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(w, 401)
 			return
 		}
-		writeJSON(w, 200, map[string]any{"id": 5, "login": "octo"})
+		writeJSON(w, 200, map[string]any{"id": 5, "login": "octo-person"})
 	case "/repos/Org/Repo/installation":
 		writeJSON(w, 200, map[string]any{"id": 7})
 	case "/app/installations/7/access_tokens":
 		writeJSON(w, 201, map[string]any{"token": "installation"})
 	case "/repos/Org/Repo":
-		writeJSON(w, 200, map[string]any{"id": 42, "full_name": "Org/Repo", "visibility": f.visibility, "owner": map[string]any{"id": 9}})
-	case "/repos/Org/Repo/collaborators/octo/permission":
+		writeJSON(w, 200, map[string]any{"id": 42, "full_name": "Org/Repo", "archived": f.archived, "visibility": f.visibility, "owner": map[string]any{"id": 9}})
+	case "/repositories/42":
+		writeJSON(w, 200, map[string]any{"id": 42, "full_name": f.name, "archived": f.archived, "visibility": f.visibility, "owner": map[string]any{"id": 9}})
+	case "/repos/Org/Repo/collaborators/octo-person/permission":
 		writeJSON(w, 200, map[string]any{"permission": f.permission, "role_name": f.role})
 	default:
 		fail(w, 404)
@@ -156,13 +181,12 @@ type issuerFixture struct {
 	h      *Handler
 	docs   *memoryDocuments
 	github *codeHostFake
-	public bool
 	cookie *http.Cookie
 }
 
 func newIssuerFixture(t *testing.T) *issuerFixture {
 	t.Helper()
-	f := &issuerFixture{t: t, docs: &memoryDocuments{}, github: &codeHostFake{permission: "write", role: "write", visibility: "private", accessSeconds: 8 * 3600}}
+	f := &issuerFixture{t: t, docs: &memoryDocuments{}, github: &codeHostFake{permission: "write", role: "write", visibility: "private", name: "Org/Repo", accessSeconds: 8 * 3600}}
 	server := httptest.NewServer(f.github)
 	t.Cleanup(server.Close)
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -181,8 +205,10 @@ func newIssuerFixture(t *testing.T) *issuerFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	public := func(_ context.Context, source, _ string) (bool, error) {
-		return f.public && source == "github.com/Org/Repo", nil
+	// A name is not asked about: a GitHub repository is read by its ID.
+	public := func(context.Context, string, string) (bool, error) {
+		t.Error("asked about a repository by name")
+		return false, nil
 	}
 	if err := f.h.EnableIssuer(signing, sessionKey, f.docs, public); err != nil {
 		t.Fatal(err)
@@ -196,7 +222,7 @@ func (f *issuerFixture) do(method, target, bearer, body string) *httptest.Respon
 	if bearer != "" {
 		r.Header.Set("Authorization", "Bearer "+bearer)
 	}
-	if method == http.MethodPost && target == "/auth/device" {
+	if method == http.MethodPost && strings.HasPrefix(target, "/auth/device") {
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		r.Header.Set("Origin", reportsOrigin)
 	}
@@ -232,23 +258,35 @@ func (f *issuerFixture) signIn() string {
 	if f.answer(f.do("POST", "/v1/login/poll", "", poll), 200)["pending"] != true {
 		f.t.Fatal("approved before the browser")
 	}
-	sent := f.do("GET", "/auth/device/login?code="+code, "", "")
+	// The link names no request, and offers only to type a code.
+	if started["verify_url"] != reportsOrigin+"/auth/device" || len(code) != 9 || code[4] != '-' {
+		f.t.Fatalf("verification %v", started)
+	}
+	if page := f.do("GET", "/auth/device?code="+code, "", ""); page.Code != 200 || !strings.Contains(page.Body.String(), `<input name="code"`) || strings.Contains(page.Body.String(), code) || page.Header().Get("Referrer-Policy") != "same-origin" {
+		f.t.Fatalf("entry page %d %s", page.Code, page.Body)
+	}
+	// Typed any way, the code starts the sign-in.
+	sent := f.do("POST", "/auth/device", "", "code="+strings.ToLower(code))
 	to, err := url.Parse(sent.Header().Get("Location"))
-	if err != nil || sent.Code != 302 || to.Query().Get("redirect_uri") != reportsOrigin+"/auth/callback" {
+	if err != nil || sent.Code != 303 || to.Query().Get("redirect_uri") != reportsOrigin+"/auth/callback" {
 		f.t.Fatalf("sign-in redirect %d %s", sent.Code, sent.Header().Get("Location"))
 	}
 	back := f.do("GET", "/auth/callback?code=good&state="+url.QueryEscape(to.Query().Get("state")), "", "")
-	if back.Code != 302 || back.Header().Get("Location") != "/auth/device?code="+code {
+	if back.Code != 302 || back.Header().Get("Location") != "/auth/device" {
 		f.t.Fatalf("callback %d %s", back.Code, back.Header().Get("Location"))
 	}
 	// Signing in alone approves nothing.
 	if f.answer(f.do("POST", "/v1/login/poll", "", poll), 200)["pending"] != true {
 		f.t.Fatal("approved by signing in")
 	}
-	if page := f.do("GET", "/auth/device?code="+code, "", ""); page.Code != 200 || !strings.Contains(page.Body.String(), "<button>Approve</button>") || !strings.Contains(page.Body.String(), code) {
-		f.t.Fatalf("approval page %d %s", page.Code, page.Body)
+	// Consent names the account and the code.
+	page := f.do("GET", "/auth/device", "", "").Body.String()
+	for _, shown := range []string{"<button>Approve</button>", "<strong>octo-person</strong>", "<strong>" + code + "</strong>"} {
+		if !strings.Contains(page, shown) {
+			f.t.Fatalf("approval page lacks %s: %s", shown, page)
+		}
 	}
-	f.answer(f.do("POST", "/auth/device", "", "code="+code), 200)
+	f.answer(f.do("POST", "/auth/device/approve", "", "code="+code), 200)
 	done := f.answer(f.do("POST", "/v1/login/poll", "", poll), 200)
 	token, _ := done["token"].(string)
 	if !strings.HasPrefix(token, loginPrefix) || done["host"] != "github.com" {
@@ -325,6 +363,7 @@ func TestThePassServiceChecksStoopClaims(t *testing.T) {
 		"an unknown visibility":         func(c *identityClaims) { c.Visibility = "secret" },
 		"no run":                        func(c *identityClaims) { c.Run = "1" },
 		"another audience":              func(c *identityClaims) { c.Audience = "https://reports.stoop.build/v1/jobs" },
+		"a long-lived token":            func(c *identityClaims) { c.Expires = now + 601 },
 		"an old token":                  func(c *identityClaims) { c.Issued, c.NotBefore, c.Expires = now-900, now-900, now-300 },
 	} {
 		if _, err := f.verify(providers, signed(change)); err == nil {
@@ -403,7 +442,7 @@ func TestProjectTokensExchangeUntilRevoked(t *testing.T) {
 		t.Fatalf("identity %+v", identity)
 	}
 	// Visibility is the repository's now, not when the token was made.
-	f.public = true
+	f.github.visibility = "public"
 	if identity = f.verified(f.answer(f.do("POST", "/v1/exchange", token, exchangeToken), 200)); identity.Visibility != "public" {
 		t.Fatal(identity.Visibility)
 	}
@@ -430,16 +469,94 @@ func TestLoginRenewsAnExpiringSignInAndLogsOut(t *testing.T) {
 	f.answer(f.do("POST", "/v1/exchange", login, exchangeRepository), 401)
 }
 
-func TestOnlyTheBrowserThatSignedInApproves(t *testing.T) {
+func TestOnlyATypedCodeStartsASignInAndOnlyThatBrowserApproves(t *testing.T) {
 	f := newIssuerFixture(t)
 	code := f.answer(f.do("POST", "/v1/login/start", "", `{"host":"github.com"}`), 200)["user_code"].(string)
-	// No sign-in, no approval.
-	f.answer(f.do("POST", "/auth/device", "", "code="+code), 403)
-	f.h.issuer.now = func() time.Time { return time.Now().Add(requestTTL + time.Second) }
-	if w := f.do("GET", "/auth/device?code="+code, "", ""); w.Code != 404 {
-		t.Fatalf("an expired request: %d", w.Code)
+	// No link starts a sign-in, and no other site's form does.
+	f.answer(f.do("GET", "/auth/device/login?code="+code, "", ""), 404)
+	forged := httptest.NewRequest("POST", reportsOrigin+"/auth/device", strings.NewReader("code="+code))
+	forged.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	forged.Header.Set("Origin", "https://elsewhere.example")
+	w := httptest.NewRecorder()
+	f.h.ServeHTTP(w, forged)
+	if w.Code != 403 || w.Header().Get("Location") != "" {
+		t.Fatalf("another site's form: %d", w.Code)
 	}
+	// No sign-in, no approval.
+	f.answer(f.do("POST", "/auth/device/approve", "", "code="+code), 403)
+	f.h.issuer.now = func() time.Time { return time.Now().Add(requestTTL + time.Second) }
+	f.answer(f.do("POST", "/auth/device", "", "code="+code), 404)
 	f.answer(f.do("POST", "/v1/login/start", "", `{"host":"gitlab.com"}`), 404)
+}
+
+func TestAnArchivedOrMovedRepositoryGetsNoIdentity(t *testing.T) {
+	f := newIssuerFixture(t)
+	f.github.permission, f.github.role = "admin", "admin"
+	login := f.signIn()
+	const repository = `{"repository":"github.com/Org/Repo"}`
+	created := f.answer(f.do("POST", "/v1/tokens", login, repository), 200)
+	token := created["token"].(string)
+	refused := func(bearer, body, want string) {
+		t.Helper()
+		if got := f.answer(f.do("POST", "/v1/exchange", bearer, body), 403)["refusal"]; got != want {
+			t.Fatalf("refusal %v, want %s", got, want)
+		}
+	}
+	// Another repository under the old name says nothing about this one.
+	f.github.name, f.github.visibility = "Org/Renamed", "public"
+	refused(token, exchangeToken, "moved")
+	f.github.name, f.github.archived = "Org/Repo", true
+	refused(token, exchangeToken, "archived")
+	refused(login, exchangeRepository, "archived")
+	if got := f.answer(f.do("POST", "/v1/tokens", login, repository), 403)["refusal"]; got != "archived" {
+		t.Fatal(got)
+	}
+	// Its maintainers can still retire what it holds.
+	f.answer(f.do("POST", "/v1/tokens/list", login, repository), 200)
+	f.answer(f.do("POST", "/v1/tokens/revoke", login, fmt.Sprintf(`{"repository":"github.com/Org/Repo","id":%q}`, created["id"])), 204)
+}
+
+func TestAProjectHoldsNoMoreTokensThanItMay(t *testing.T) {
+	f := newIssuerFixture(t)
+	f.github.permission, f.github.role = "admin", "admin"
+	login := f.signIn()
+	var made sync.WaitGroup
+	for range maxProjectTokens + 10 {
+		made.Add(1)
+		go func() {
+			defer made.Done()
+			r := httptest.NewRequest("POST", reportsOrigin+"/v1/tokens", strings.NewReader(`{"repository":"github.com/Org/Repo"}`))
+			r.Header.Set("Authorization", "Bearer "+login)
+			f.h.ServeHTTP(httptest.NewRecorder(), r)
+		}()
+	}
+	made.Wait()
+	f.docs.mu.Lock()
+	defer f.docs.mu.Unlock()
+	if held := len(f.docs.docs[tokenDocs]); held != maxProjectTokens {
+		t.Fatalf("%d tokens held", held)
+	}
+}
+
+// Requests from anyone must not fill the tables that known callers and report
+// publishing are counted in.
+func TestUnknownCallersAreCountedByRouteAlone(t *testing.T) {
+	f := newIssuerFixture(t)
+	for n := range 200 {
+		f.do("POST", "/v1/login/poll", "", fmt.Sprintf(`{"device_code":"BCDFGH%02d.x"}`, n))
+		f.do("POST", "/v1/exchange", fmt.Sprintf("%sunknown%d", tokenPrefix, n), exchangeToken)
+		f.do("POST", "/v1/tokens", fmt.Sprintf("%sunknown%d", loginPrefix, n), `{"repository":"github.com/Org/Repo"}`)
+	}
+	if len(f.h.issuer.limits) != 3 || len(f.h.limits) != 0 {
+		t.Fatalf("issuer %d, reports %d", len(f.h.issuer.limits), len(f.h.limits))
+	}
+	full := map[string]window{}
+	for n := range 10001 {
+		full[fmt.Sprint(n)] = window{start: time.Now()}
+	}
+	if !permitIn(&full, "7", 5) || permitIn(&full, "new", 5) {
+		t.Fatal("a full table must serve the keys it holds and no others")
+	}
 }
 
 func TestTheIssuerIsOffUntilEnabled(t *testing.T) {

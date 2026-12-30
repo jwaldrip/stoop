@@ -3,9 +3,12 @@ package hosted
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -50,9 +53,10 @@ func TestGitLabAccessIsReadFromMembership(t *testing.T) {
 			t.Fatalf("%+v: %+v", want, got)
 		}
 	}
+	stored := projectToken{Tenant: "gitlab:gitlab.example.com:77", Source: "gitlab.example.com/group/app"}
 	for now, want := range map[string]bool{"private": false, "internal": false, "public": true} {
 		visibility = now
-		got, err := host.public(context.Background(), nil, "gitlab:gitlab.example.com:77", "")
+		got, err := host.project(context.Background(), nil, stored)
 		if err != nil || got != want {
 			t.Errorf("%s: %v %v", now, got, err)
 		}
@@ -64,6 +68,10 @@ func TestBitbucketAccessCountsOnlyThisRepository(t *testing.T) {
 	permission, named := "write", repository
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.URL.Path == "/site/oauth2/access_token":
+			writeJSON(w, 200, map[string]any{"access_token": "access", "refresh_token": "refresh", "expires_in": 7200, "token_type": "bearer"})
+		case r.URL.Path == "/user":
+			writeJSON(w, 200, map[string]any{"uuid": "{person}", "display_name": "A Person"})
 		case r.URL.Path == "/repositories/space/app":
 			writeJSON(w, 200, map[string]any{"uuid": "{" + repository + "}", "full_name": "space/app", "is_private": true, "workspace": map[string]any{"uuid": "{" + workspace + "}"}})
 		case r.URL.Path == "/user/workspaces/{"+workspace+"}/permissions/repositories" && strings.Contains(r.URL.Query().Get("q"), repository):
@@ -74,8 +82,12 @@ func TestBitbucketAccessCountsOnlyThisRepository(t *testing.T) {
 	}))
 	defer server.Close()
 	client := newBitbucket("id", "secret")
-	client.api = server.URL
+	client.api, client.site = server.URL, server.URL
 	host := bitbucketCodeHost{client}
+	// The approval page names the account.
+	if signed, err := host.grant(context.Background(), "code", ""); err != nil || signed.name != "A Person" || signed.user != "{person}" {
+		t.Fatal(signed, err)
+	}
 	for _, want := range []struct {
 		permission, named string
 		push, maintain    bool
@@ -88,6 +100,39 @@ func TestBitbucketAccessCountsOnlyThisRepository(t *testing.T) {
 		if got.Tenant != "bitbucket:"+workspace+":"+repository || got.Visibility != "private" || got.OwnerID != workspace || got.Push != want.push || got.Maintain != want.maintain {
 			t.Fatalf("%+v: %+v", want, got)
 		}
+	}
+}
+
+func TestFirestoreNeverHoldsMoreThanTheCap(t *testing.T) {
+	docs, ctx := NewDocuments(hostedDatabase(t)), context.Background()
+	tenant, err := randomValue(12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var made sync.WaitGroup
+	var created, full atomic.Int64
+	for n := range 12 {
+		made.Add(1)
+		go func() {
+			defer made.Done()
+			id := fmt.Sprintf("%s-%d", tenant, n)
+			err := docs.createCapped(ctx, tokenDocs, "tenant", tenant, 3, id, projectToken{Key: id, Tenant: tenant})
+			switch {
+			case err == nil:
+				created.Add(1)
+			case errors.Is(err, errFull):
+				full.Add(1)
+			}
+		}()
+	}
+	made.Wait()
+	held := 0
+	if err := docs.find(ctx, tokenDocs, "tenant", tenant, func(func(any) error) error { held++; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	// A contended transaction may give up, but none may exceed the cap.
+	if held > 3 || int64(held) != created.Load() || held == 0 {
+		t.Fatalf("held %d, created %d, refused %d", held, created.Load(), full.Load())
 	}
 }
 

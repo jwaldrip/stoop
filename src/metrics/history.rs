@@ -75,7 +75,8 @@ pub(crate) fn publish(quiet: bool) {
     let Some(provider) = crate::hosted::provider() else {
         return;
     };
-    if provider == Provider::GitHub && !asked {
+    // Private reports are on by default only for GitLab, CircleCI and Buildkite.
+    if matches!(provider, Provider::GitHub | Provider::Bitbucket) && !asked {
         return;
     }
     // A job that runs someone else's code gets no token, asked or not.

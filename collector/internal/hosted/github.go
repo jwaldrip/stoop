@@ -32,6 +32,7 @@ var (
 type githubRepo struct {
 	ID            int64  `json:"id"`
 	FullName      string `json:"full_name"`
+	Archived      bool   `json:"archived"`
 	Visibility    string `json:"visibility"`
 	DefaultBranch string `json:"default_branch"`
 	Owner         struct {

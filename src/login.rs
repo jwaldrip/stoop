@@ -84,7 +84,10 @@ fn resolve() -> Option<Result<Credential, &'static str>> {
         return None;
     }
     // Ask git only once there is a login to use.
-    let logins = read_logins().ok().filter(|logins| !logins.is_empty())?;
+    let logins = read_logins()
+        .ok()
+        .map(|logins| logins.hosts)
+        .filter(|hosts| !hosts.is_empty())?;
     let repository = repository()?;
     let host = repository.split('/').next()?;
     let token = logins.get(host).filter(|token| valid_token(token))?.clone();
@@ -119,7 +122,18 @@ fn repository() -> Option<String> {
     (host.contains('.') && !name.is_empty()).then_some(path)
 }
 
-/// The user's logins, one token a code host.
+/// What the user's login file holds.
+#[derive(Default, Deserialize, Serialize)]
+struct Logins {
+    /// One token a code host.
+    #[serde(default)]
+    hosts: BTreeMap<String, String>,
+    /// Tokens signed out here that the service has not confirmed it dropped.
+    /// Nothing signs in with them; each login and logout tries again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    revoke: Vec<String>,
+}
+
 fn login_file() -> Option<PathBuf> {
     let absolute = |name: &str| {
         std::env::var_os(name)
@@ -130,18 +144,18 @@ fn login_file() -> Option<PathBuf> {
     Some(base.join("stoop").join("login.json"))
 }
 
-fn read_logins() -> Result<BTreeMap<String, String>, String> {
+fn read_logins() -> Result<Logins, String> {
     let path = login_file().ok_or("set HOME to keep a login")?;
     match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map_err(|_| format!("{} is not a login file", path.display())),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Logins::default()),
         Err(error) => Err(format!("cannot read {}: {error}", path.display())),
     }
 }
 
 /// Write the logins so that only their user can read them.
-fn write_logins(logins: &BTreeMap<String, String>) -> Result<(), String> {
+fn write_logins(logins: &Logins) -> Result<(), String> {
     let path = login_file().ok_or("set HOME to keep a login")?;
     let failed = |error: std::io::Error| format!("cannot write {}: {error}", path.display());
     let parent = path.parent().ok_or("invalid login path")?;
@@ -174,6 +188,8 @@ fn refused(status: u16, refusal: &str) -> &'static str {
         (_, "host") => "run `stoop login` in this repository",
         (_, "repository") => "your sign-in cannot see this repository",
         (_, "limit") => "this project has as many tokens as it may",
+        (_, "archived") => "this repository is archived",
+        (_, "moved") => "this repository was renamed or transferred; create a new token",
         (410, _) => "the sign-in request expired; run `stoop login` again",
         (404, _) => "the sign-in service does not serve this",
         (429, _) => "the sign-in service is busy; try again shortly",
@@ -299,11 +315,8 @@ fn sign_in(host: &str) -> Result<(), String> {
     ) else {
         return Err("the sign-in service returned no code".into());
     };
-    eprintln!(
-        "Open {} and check that it shows the code {}",
-        crate::run::safe(url),
-        crate::run::safe(code)
-    );
+    eprintln!("Open {}", crate::run::safe(url));
+    eprintln!("and enter the code {}", crate::run::safe(code));
     let number = |name: &str, fallback: u64| {
         started
             .get(name)
@@ -326,26 +339,48 @@ fn sign_in(host: &str) -> Result<(), String> {
             .and_then(Value::as_str)
             .filter(|token| valid_token(token) && token.starts_with(LOGIN_TOKEN))
         {
-            logins.insert(host.to_owned(), token.to_owned());
+            if let Some(previous) = logins.hosts.insert(host.to_owned(), token.to_owned()) {
+                logins.revoke.push(previous);
+            }
             write_logins(&logins)?;
             eprintln!("Signed in to {host}.");
+            // What this replaces is dropped at the service; a failure is retried.
+            if !revoke(&mut logins)? {
+                eprintln!("stoop login: the earlier sign-in is not yet revoked; `stoop logout` retries it");
+            }
             return Ok(());
         }
     }
     Err(refused(410, "").to_owned())
 }
 
+/// Ask the service to drop every signed-out token, keeping those it did not
+/// confirm. Reports whether all are gone.
+fn revoke(logins: &mut Logins) -> Result<bool, String> {
+    if logins.revoke.is_empty() {
+        return Ok(true);
+    }
+    logins
+        .revoke
+        .retain(|token| post("/v1/logout", token, &json!({})).is_err());
+    write_logins(logins)?;
+    Ok(logins.revoke.is_empty())
+}
+
 fn sign_out(host: &str) -> Result<(), String> {
     let mut logins = read_logins()?;
-    let Some(token) = logins.remove(host) else {
+    let held = logins.hosts.remove(host);
+    if held.is_none() && logins.revoke.is_empty() {
         eprintln!("Not signed in to {host}.");
         return Ok(());
-    };
-    let ended = post("/v1/logout", &token, &json!({}));
+    }
+    logins.revoke.extend(held);
     write_logins(&logins)?;
-    ended.map_err(|error| {
-        format!("removed the login here, but the service did not confirm: {error}")
-    })?;
+    if !revoke(&mut logins)? {
+        return Err(
+            "signed out here, but the service did not confirm; run `stoop logout` again".into(),
+        );
+    }
     eprintln!("Signed out of {host}.");
     Ok(())
 }
@@ -388,6 +423,7 @@ fn maintainer() -> Result<(String, String), String> {
     let repository = repository().ok_or("run this in a repository with an origin remote")?;
     let host = repository.split('/').next().unwrap_or_default();
     let token = read_logins()?
+        .hosts
         .remove(host)
         .ok_or_else(|| format!("run `stoop login` first to sign in to {host}"))?;
     Ok((token, repository))

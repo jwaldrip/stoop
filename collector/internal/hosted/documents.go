@@ -13,6 +13,10 @@ type Documents interface {
 	create(ctx context.Context, collection, id string, v any) error
 	// get answers ErrNotFound for a missing document.
 	get(ctx context.Context, collection, id string, v any) error
+	// createCapped creates the document unless limit documents already hold
+	// value in field, in which case it answers errFull. Counting and creating
+	// happen at once.
+	createCapped(ctx context.Context, collection, field, value string, limit int, id string, v any) error
 	// update reads the document into v, lets change amend it and writes it
 	// back, all at once. An error from change writes nothing.
 	update(ctx context.Context, collection, id string, v any, change func() error) error
@@ -28,6 +32,28 @@ func NewDocuments(client *firestore.Client) Documents { return firestoreDocument
 func (f firestoreDocuments) create(ctx context.Context, collection, id string, v any) error {
 	_, err := f.client.Collection(collection).Doc(id).Create(ctx, v)
 	return err
+}
+
+func (f firestoreDocuments) createCapped(ctx context.Context, collection, field, value string, limit int, id string, v any) error {
+	// Every creator for one value writes the same lock document, which makes
+	// their transactions run one after another.
+	lock := f.client.Collection(collection + "_locks").Doc(secretHash(value))
+	return f.client.RunTransaction(ctx, func(_ context.Context, tx *firestore.Transaction) error {
+		if _, err := tx.Get(lock); err != nil && !missing(err) {
+			return err
+		}
+		held, err := tx.Documents(f.client.Collection(collection).Where(field, "==", value).Limit(limit)).GetAll()
+		if err != nil {
+			return err
+		}
+		if len(held) >= limit {
+			return errFull
+		}
+		if err := tx.Create(f.client.Collection(collection).Doc(id), v); err != nil {
+			return err
+		}
+		return tx.Set(lock, map[string]any{"last": id})
+	})
 }
 
 func (f firestoreDocuments) get(ctx context.Context, collection, id string, v any) error {

@@ -229,26 +229,32 @@ func (h *Handler) permitPublicView(id string) bool { return h.permit(id, 200) }
 func (h *Handler) permit(id string, limit int) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.limits == nil {
-		h.limits = map[string]window{}
+	return permitIn(&h.limits, id, limit)
+}
+
+// permitIn counts one request against limits, whose lock the caller holds. A
+// full table refuses new keys only, so callers already counted stay served.
+func permitIn(limits *map[string]window, id string, limit int) bool {
+	if *limits == nil {
+		*limits = map[string]window{}
 	}
 	now := time.Now()
-	if len(h.limits) > 10000 {
-		for k, v := range h.limits {
+	v, held := (*limits)[id]
+	if !held && len(*limits) > 10000 {
+		for k, v := range *limits {
 			if now.Sub(v.start) >= time.Minute {
-				delete(h.limits, k)
+				delete(*limits, k)
 			}
 		}
-		if len(h.limits) > 10000 {
+		if len(*limits) > 10000 {
 			return false
 		}
 	}
-	v := h.limits[id]
 	if now.Sub(v.start) >= time.Minute {
 		v = window{start: now}
 	}
 	v.count++
-	h.limits[id] = v
+	(*limits)[id] = v
 	return v.count <= limit
 }
 

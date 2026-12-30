@@ -26,9 +26,9 @@ import (
 	"io"
 	"math/big"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jwaldrip/stoop/collector/internal/ciauth"
@@ -49,14 +49,26 @@ const (
 
 	// A project holds at most this many tokens.
 	maxProjectTokens = 50
+
+	// Requests a minute one instance takes before knowing who sends them, per
+	// route. Starting a sign-in writes a record, so it has the least.
+	startsPerMinute   = 600
+	requestsPerMinute = 6000
 )
 
-var errNotInstalled = errors.New("the Stoop App is not installed on this repository")
+var (
+	errNotInstalled = errors.New("the Stoop App is not installed on this repository")
+	errFull         = errors.New("the project has as many tokens as it may")
+	errArchived     = errors.New("the repository is archived")
+	errMoved        = errors.New("the repository was renamed or transferred")
+)
 
 type loginRequest struct {
 	Host string `firestore:"host"`
 	// Secret is the hash of the half of the device code only the CLI holds.
 	Secret string `firestore:"secret"`
+	// Account is the name of the user who signed in, shown before consent.
+	Account string `firestore:"account,omitempty"`
 	// Browser names the browser that signed in, which alone may approve.
 	Browser      string    `firestore:"browser,omitempty"`
 	User         string    `firestore:"user,omitempty"`
@@ -101,6 +113,17 @@ type issuer struct {
 	hosts  map[string]codeHost
 	public publicrepo.Check
 	now    func() time.Time
+	// The issuer counts apart from reports, so neither can crowd out the other.
+	mu     sync.Mutex
+	limits map[string]window
+}
+
+// permit allows limit requests a minute under one key. Keys are route names
+// until a caller is known.
+func (i *issuer) permit(id string, limit int) bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return permitIn(&i.limits, id, limit)
 }
 
 // EnableIssuer turns on project tokens and `stoop login`. It signs with an
@@ -214,12 +237,12 @@ func (h *Handler) serveIssuer(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 		if post {
-			h.deviceApprove(w, r)
+			h.deviceEnter(w, r)
 			return true
 		}
-	case "/auth/device/login":
-		if get {
-			h.deviceLogin(w, r)
+	case "/auth/device/approve":
+		if post {
+			h.deviceApprove(w, r)
 			return true
 		}
 	default:
@@ -296,6 +319,10 @@ func hostFailure(w http.ResponseWriter, err error) {
 		refuseReport(w, http.StatusUnauthorized, "login")
 	case errors.Is(err, errNotInstalled):
 		refuseReport(w, http.StatusForbidden, "installation")
+	case errors.Is(err, errArchived):
+		refuseReport(w, http.StatusForbidden, "archived")
+	case errors.Is(err, errMoved):
+		refuseReport(w, http.StatusForbidden, "moved")
 	case errors.Is(err, errDenied) || errors.Is(err, errGitHubNotFound):
 		refuseReport(w, http.StatusForbidden, "repository")
 	default:
@@ -315,6 +342,14 @@ func newUserCode() (string, error) {
 		code[n] = userCodeAlphabet[index.Int64()]
 	}
 	return string(code[:]), nil
+}
+
+// shownCode is the code as people read and type it.
+func shownCode(code string) string { return code[:4] + "-" + code[4:] }
+
+// typedCode reads a code back however it was typed.
+func typedCode(typed string) string {
+	return strings.ToUpper(strings.NewReplacer("-", "", " ", "").Replace(typed))
 }
 
 func validUserCode(code string) bool {
@@ -348,7 +383,7 @@ func (h *Handler) loginStart(w http.ResponseWriter, r *http.Request) {
 		refuseReport(w, http.StatusNotFound, "host")
 		return
 	}
-	if !h.permit("login:start", 60) {
+	if !i.permit("start", startsPerMinute) {
 		fail(w, http.StatusTooManyRequests)
 		return
 	}
@@ -365,8 +400,10 @@ func (h *Handler) loginStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"device_code": code + "." + secret, "user_code": code,
-		"verify_url": reportsOrigin + "/auth/device?code=" + code,
+		// The link carries no code: whoever approves must type the one their
+		// own terminal shows.
+		"device_code": code + "." + secret, "user_code": shownCode(code),
+		"verify_url": reportsOrigin + "/auth/device",
 		"interval":   5, "expires_in": int(requestTTL / time.Second),
 	})
 }
@@ -382,7 +419,7 @@ func (h *Handler) loginPoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	code, secret, _ := strings.Cut(body.DeviceCode, ".")
-	if !h.permit("login:poll:"+code, 30) {
+	if !i.permit("poll", requestsPerMinute) {
 		fail(w, http.StatusTooManyRequests)
 		return
 	}
@@ -393,6 +430,11 @@ func (h *Handler) loginPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		fail(w, http.StatusServiceUnavailable)
+		return
+	}
+	// Only the holder of the whole device code spends its allowance.
+	if !i.permit("poll:"+code, 30) {
+		fail(w, http.StatusTooManyRequests)
 		return
 	}
 	if !req.Approved {
@@ -428,6 +470,10 @@ func (h *Handler) loginDrop(w http.ResponseWriter, r *http.Request) {
 		refuseReport(w, http.StatusUnauthorized, "login")
 		return
 	}
+	if !h.issuer.permit("logout", requestsPerMinute) {
+		fail(w, http.StatusTooManyRequests)
+		return
+	}
 	if h.issuer.docs.remove(r.Context(), loginDocs, secretHash(token)) != nil {
 		fail(w, http.StatusServiceUnavailable)
 		return
@@ -438,50 +484,79 @@ func (h *Handler) loginDrop(w http.ResponseWriter, r *http.Request) {
 var devicePages = template.Must(template.New("").Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Stoop login</title></head><body>
 {{if .Done}}<h1>Approved</h1><p>Return to your terminal. You can close this page.</p>
-{{else}}<h1>Approve stoop login</h1>
-<p>A computer asked to sign in to Stoop with your {{.Host}} account. Check that it shows this code:</p>
-<p><strong>{{.Code}}</strong></p>
-<p>Approving lets it share passes for repositories you can push to. Continue only if you just ran <code>stoop login</code>.</p>
-{{if .Signed}}<form method="post" action="/auth/device"><input type="hidden" name="code" value="{{.Code}}"><button>Approve</button></form>
-{{else}}<p><a href="/auth/device/login?code={{.Code}}">Sign in to {{.Host}}</a></p>{{end}}{{end}}
+{{else if .Account}}<h1>Approve stoop login</h1>
+<p>You are signing in to {{.Host}} as <strong>{{.Account}}</strong>, for the computer showing the code <strong>{{.Code}}</strong>.</p>
+<p>Approving lets it share passes for every repository you can push to on {{.Host}}, and manage project tokens where you are a maintainer. Continue only if you just ran <code>stoop login</code> yourself.</p>
+<form method="post" action="/auth/device/approve"><input type="hidden" name="code" value="{{.Code}}"><button>Approve</button></form>
+{{else}}<h1>Sign in with stoop login</h1>
+<p>Type the code your terminal shows. Never enter a code someone sent you.</p>
+{{if .Unknown}}<p>That code is not waiting for approval. Run <code>stoop login</code> again.</p>{{end}}
+<form method="post" action="/auth/device"><input name="code" autocomplete="off" autocapitalize="characters" spellcheck="false" required><button>Continue</button></form>{{end}}
 </body></html>
 `))
 
 type devicePageData struct {
-	Code, Host   string
-	Signed, Done bool
+	Code, Host, Account string
+	Unknown, Done       bool
 }
 
-func renderDevice(w http.ResponseWriter, data devicePageData) {
+func renderDevice(w http.ResponseWriter, status int, data devicePageData) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	// The forms here must send their origin, which "no-referrer" suppresses.
+	// No URL of theirs holds anything private.
+	w.Header().Set("Referrer-Policy", "same-origin")
+	w.WriteHeader(status)
 	_ = devicePages.Execute(w, data)
 }
 
+// devicePage asks for a code, or, in the browser that typed one and signed in,
+// asks for approval. It reads nothing from its URL.
 func (h *Handler) devicePage(w http.ResponseWriter, r *http.Request) {
-	code := r.URL.Query().Get("code")
-	req, err := h.issuer.request(r.Context(), code)
-	if errors.Is(err, ErrNotFound) || err == nil && req.Approved {
-		fail(w, http.StatusNotFound)
+	cookie, err := h.Sessions.read(r, "approve")
+	if err != nil {
+		renderDevice(w, http.StatusOK, devicePageData{})
+		return
+	}
+	req, err := h.issuer.request(r.Context(), cookie.Device)
+	if errors.Is(err, ErrNotFound) || err == nil && (req.Approved || req.Browser == "" || req.Browser != cookie.Nonce) {
+		renderDevice(w, http.StatusOK, devicePageData{})
 		return
 	}
 	if err != nil {
 		fail(w, http.StatusServiceUnavailable)
 		return
 	}
-	cookie, err := h.Sessions.read(r, "approve")
-	signed := err == nil && cookie.Device == code && req.Browser != "" && cookie.Nonce == req.Browser
-	renderDevice(w, devicePageData{Code: code, Host: req.Host, Signed: signed})
+	renderDevice(w, http.StatusOK, devicePageData{Code: shownCode(cookie.Device), Host: req.Host, Account: req.Account})
 }
 
-// deviceLogin starts the code host's sign-in for one login request.
-func (h *Handler) deviceLogin(w http.ResponseWriter, r *http.Request) {
-	code := r.URL.Query().Get("code")
-	req, err := h.issuer.request(r.Context(), code)
-	if errors.Is(err, ErrNotFound) {
-		fail(w, http.StatusNotFound)
+// ownForm reports whether a POST came from this site's own page, and bounds it.
+func ownForm(w http.ResponseWriter, r *http.Request) bool {
+	if r.Header.Get("Origin") != reportsOrigin {
+		fail(w, http.StatusForbidden)
+		return false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1024)
+	return true
+}
+
+// deviceEnter starts the code host's sign-in for the request whose code was
+// typed into this site's form. No link can start it.
+func (h *Handler) deviceEnter(w http.ResponseWriter, r *http.Request) {
+	i := h.issuer
+	if !ownForm(w, r) {
 		return
 	}
-	host := h.issuer.hosts[req.Host]
+	if !i.permit("enter", requestsPerMinute) {
+		fail(w, http.StatusTooManyRequests)
+		return
+	}
+	code := typedCode(r.PostFormValue("code"))
+	req, err := i.request(r.Context(), code)
+	if errors.Is(err, ErrNotFound) || err == nil && req.Approved {
+		renderDevice(w, http.StatusNotFound, devicePageData{Unknown: true})
+		return
+	}
+	host := i.hosts[req.Host]
 	if err != nil || host == nil {
 		fail(w, http.StatusServiceUnavailable)
 		return
@@ -497,7 +572,7 @@ func (h *Handler) deviceLogin(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	http.Redirect(w, r, host.authorize(nonce, challenge), http.StatusFound)
+	http.Redirect(w, r, host.authorize(nonce, challenge), http.StatusSeeOther)
 }
 
 // deviceSigned keeps the sign-in with its request until the browser approves.
@@ -540,7 +615,7 @@ func (h *Handler) deviceSigned(w http.ResponseWriter, r *http.Request, state ses
 			if req.Approved {
 				return ErrNotFound
 			}
-			req.Browser, req.User, req.Access, req.Refresh, req.AccessExpiry = browser, account.user, access, refresh, account.expiry.Unix()
+			req.Browser, req.User, req.Account, req.Access, req.Refresh, req.AccessExpiry = browser, account.user, account.name, access, refresh, account.expiry.Unix()
 			return nil
 		})
 	}
@@ -551,16 +626,14 @@ func (h *Handler) deviceSigned(w http.ResponseWriter, r *http.Request, state ses
 		fail(w, http.StatusServiceUnavailable)
 		return
 	}
-	http.Redirect(w, r, "/auth/device?code="+url.QueryEscape(state.Device), http.StatusFound)
+	http.Redirect(w, r, "/auth/device", http.StatusFound)
 }
 
 func (h *Handler) deviceApprove(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Origin") != reportsOrigin {
-		fail(w, http.StatusForbidden)
+	if !ownForm(w, r) {
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 1024)
-	code := r.PostFormValue("code")
+	code := typedCode(r.PostFormValue("code"))
 	cookie, err := h.Sessions.read(r, "approve")
 	if err != nil || cookie.Device != code || !validUserCode(code) {
 		fail(w, http.StatusForbidden)
@@ -583,7 +656,7 @@ func (h *Handler) deviceApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	clearSession(w)
-	renderDevice(w, devicePageData{Done: true})
+	renderDevice(w, http.StatusOK, devicePageData{Done: true})
 }
 
 // access returns the login's code host token, renewing it when it is about to
@@ -655,6 +728,10 @@ func (h *Handler) loginRepository(w http.ResponseWriter, r *http.Request, token,
 		fail(w, http.StatusServiceUnavailable)
 		return l, repoAccess{}, false
 	}
+	if !i.permit("login:"+id, 120) {
+		fail(w, http.StatusTooManyRequests)
+		return l, repoAccess{}, false
+	}
 	name, path, _ := strings.Cut(repository, "/")
 	host := i.hosts[l.Host]
 	if host == nil || !strings.EqualFold(name, l.Host) {
@@ -710,7 +787,7 @@ func (h *Handler) exchange(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest)
 		return
 	}
-	if !h.permit("exchange:"+secretHash(token), 120) {
+	if !i.permit("exchange", requestsPerMinute) {
 		fail(w, http.StatusTooManyRequests)
 		return
 	}
@@ -718,6 +795,10 @@ func (h *Handler) exchange(w http.ResponseWriter, r *http.Request) {
 	if prefix == loginPrefix {
 		_, repo, ok := h.loginRepository(w, r, token, body.Repository)
 		if !ok {
+			return
+		}
+		if repo.Archived {
+			hostFailure(w, errArchived)
 			return
 		}
 		if !repo.Push {
@@ -738,16 +819,20 @@ func (h *Handler) exchange(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusServiceUnavailable)
 			return
 		}
+		if !i.permit("token:"+stored.Key, 120) {
+			fail(w, http.StatusTooManyRequests)
+			return
+		}
 		host := i.hosts[stored.Host]
 		if host == nil {
 			refuseReport(w, http.StatusForbidden, "host")
 			return
 		}
-		// Visibility is asked for now: a repository made private since the
-		// token was created must not keep being treated as public.
-		public, err := host.public(ctx, i.public, stored.Tenant, stored.Source)
+		// The repository is asked about now: one since made private, archived
+		// or moved must not keep being treated as it was.
+		public, err := host.project(ctx, i.public, stored)
 		if err != nil {
-			fail(w, http.StatusServiceUnavailable)
+			hostFailure(w, err)
 			return
 		}
 		claims.Tenant, claims.Source, claims.OwnerID, claims.Visibility = stored.Tenant, stored.Source, stored.OwnerID, "private"
@@ -839,7 +924,7 @@ func (h *Handler) manageTokens(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest)
 		return
 	}
-	if !h.permit("tokens:"+secretHash(token), 30) {
+	if !i.permit("tokens", requestsPerMinute) {
 		fail(w, http.StatusTooManyRequests)
 		return
 	}
@@ -877,8 +962,8 @@ func (h *Handler) manageTokens(w http.ResponseWriter, r *http.Request) {
 		}
 		refuseReport(w, http.StatusNotFound, "token")
 	default:
-		if len(held) >= maxProjectTokens {
-			refuseReport(w, http.StatusConflict, "limit")
+		if repo.Archived {
+			hostFailure(w, errArchived)
 			return
 		}
 		value, err := randomValue(32)
@@ -889,7 +974,12 @@ func (h *Handler) manageTokens(w http.ResponseWriter, r *http.Request) {
 		value = tokenPrefix + value
 		hash := secretHash(value)
 		stored := projectToken{Key: hash, ID: hash[:12], Tenant: repo.Tenant, Host: l.Host, Source: repo.Source, OwnerID: repo.OwnerID, Name: body.Name, CreatedBy: l.User, Created: i.now().UTC()}
-		if i.docs.create(ctx, tokenDocs, hash, stored) != nil {
+		err = i.docs.createCapped(ctx, tokenDocs, "tenant", repo.Tenant, maxProjectTokens, hash, stored)
+		if errors.Is(err, errFull) {
+			refuseReport(w, http.StatusConflict, "limit")
+			return
+		}
+		if err != nil {
 			fail(w, http.StatusServiceUnavailable)
 			return
 		}

@@ -204,13 +204,16 @@ impl FakeService {
                         "/v1/exchange" if server_revoked.load(Ordering::Acquire) => {
                             (401, json!({"refusal":"token"}))
                         }
+                        "/v1/logout" if server_revoked.load(Ordering::Acquire) => {
+                            (503, Value::Null)
+                        }
                         "/v1/exchange" => (
                             200,
                             json!({"token":"header.payload.signature","expires_in":600}),
                         ),
                         "/v1/login/start" => (
                             200,
-                            json!({"device_code":"CODE.secret","user_code":"BCDFGHJK","verify_url":"https://reports.stoop.build/auth/device?code=BCDFGHJK","interval":1,"expires_in":30}),
+                            json!({"device_code":"CODE.secret","user_code":"BCDF-GHJK","verify_url":"https://reports.stoop.build/auth/device","interval":1,"expires_in":30}),
                         ),
                         "/v1/login/poll" if polls.fetch_add(1, Ordering::AcqRel) == 0 => {
                             (200, json!({"pending":true}))
@@ -1939,7 +1942,12 @@ fn a_logged_in_machine_shares_its_repositorys_passes_and_ci_tokens_are_managed_t
     let output = command(&["login"]);
     let stderr = text(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stderr}");
-    assert!(stderr.contains("BCDFGHJK"), "{stderr}");
+    // The link and the code are printed apart, so the code must be typed.
+    assert!(
+        stderr.contains("Open https://reports.stoop.build/auth/device\n"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("enter the code BCDF-GHJK"), "{stderr}");
     let file = jobs.root.join(".config/stoop/login.json");
     assert_eq!(
         fs::metadata(&file).unwrap().permissions().mode() & 0o777,
@@ -1947,7 +1955,7 @@ fn a_logged_in_machine_shares_its_repositorys_passes_and_ci_tokens_are_managed_t
     );
     assert_eq!(
         serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap(),
-        json!({"gitlab.example.com":"stoop_lt1_fresh"})
+        json!({"hosts":{"gitlab.example.com":"stoop_lt1_fresh"}})
     );
     assert_eq!(
         service.identity.lock().unwrap()[0].2["host"],
@@ -1981,11 +1989,18 @@ fn a_logged_in_machine_shares_its_repositorys_passes_and_ci_tokens_are_managed_t
         command(&["ci", "token", "revoke", "abc"]).status.code(),
         Some(0)
     );
+    // A sign-out the service does not confirm keeps the token to try again,
+    // though nothing signs in with it.
+    service.revoked.store(true, Ordering::Release);
+    assert_eq!(command(&["logout"]).status.code(), Some(1));
+    let held = || serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(held(), json!({"hosts":{},"revoke":["stoop_lt1_fresh"]}));
+    let asked = service.requests.load(Ordering::Acquire);
+    run_elsewhere(&mut jobs.elsewhere("a"));
+    assert_eq!(service.requests.load(Ordering::Acquire), asked);
+    service.revoked.store(false, Ordering::Release);
     assert_eq!(command(&["logout"]).status.code(), Some(0));
-    assert_eq!(
-        serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap(),
-        json!({})
-    );
+    assert_eq!(held(), json!({"hosts":{}}));
     let calls = service.identity.lock().unwrap().clone();
     let of = |route: &str| calls.iter().find(|call| call.0 == route).unwrap().clone();
     assert_eq!(of("/v1/tokens").2["name"], "jenkins");
@@ -2001,14 +2016,15 @@ const BITBUCKET_TOKEN: &str = "e30.eyJhdWQiOlsiYXJpOmNsb3VkOmJpdGJ1Y2tldDo6d29ya
 fn a_bitbucket_step_shares_with_its_token_and_sends_none_addressed_elsewhere() {
     let service = FakeService::with_sealing(true);
     let jobs = GitLabJobs::new(&service);
-    let run = |step: &str, checkout: &str, token: &str, script: &str| {
+    let run = |step: &str, checkout: &str, token: &str, history: &str, script: &str| {
         let mut command = jobs.command(step, checkout);
         command
             .env_remove("GITLAB_CI")
             .env_remove("STOOP_PASS_TOKEN")
             .env("BITBUCKET_BUILD_NUMBER", "7")
             .env("BITBUCKET_STEP_UUID", format!("{{{step}}}"))
-            .env("BITBUCKET_STEP_OIDC_TOKEN", token);
+            .env("BITBUCKET_STEP_OIDC_TOKEN", token)
+            .env("STOOP_HISTORY", history);
         let output = command
             .args(["run", "--root", ".", "--", "sh", "-c", script])
             .output()
@@ -2019,25 +2035,27 @@ fn a_bitbucket_step_shares_with_its_token_and_sends_none_addressed_elsewhere() {
 
     // `{"aud":"ari:cloud:bitbucket::workspace/w"}`: a step that named no Stoop audience.
     let elsewhere = "e30.eyJhdWQiOiJhcmk6Y2xvdWQ6Yml0YnVja2V0Ojp3b3Jrc3BhY2UvdyJ9.signature";
-    let stderr = run("900", "a", elsewhere, "true");
+    let stderr = run("900", "a", elsewhere, "", "true");
     assert!(
         stderr.contains("add https://passes.stoop.build"),
         "{stderr}"
     );
     assert_eq!(service.requests.load(Ordering::Acquire), 0, "{stderr}");
 
-    let stderr = run("901", "a", BITBUCKET_TOKEN, "cat input");
+    let stderr = run("901", "a", BITBUCKET_TOKEN, "", "cat input");
     assert!(!stderr.contains("shared passes off"), "{stderr}");
     assert!(!stderr.contains(BITBUCKET_TOKEN), "{stderr}");
-    assert_eq!(service.job_reports.lock().unwrap().len(), 1, "{stderr}");
+    // Sharing passes sends no history until the step asks for it.
+    assert!(service.job_reports.lock().unwrap().is_empty(), "{stderr}");
     jobs.wait_for_relays_to_exit();
     assert_eq!(
         service.published_passes.lock().unwrap().len(),
         1,
         "{stderr}"
     );
-    let stderr = run("902", "b", BITBUCKET_TOKEN, "cat input");
+    let stderr = run("902", "b", BITBUCKET_TOKEN, "private", "cat input");
     assert!(stderr.contains("stoop: skip"), "{stderr}");
+    assert_eq!(service.job_reports.lock().unwrap().len(), 1, "{stderr}");
 }
 
 #[test]

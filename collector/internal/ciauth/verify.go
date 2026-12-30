@@ -46,6 +46,21 @@ const stoopIssuer = "https://reports.stoop.build"
 // workspaces' keys are held.
 const maxBitbucketKeys = 512
 
+// Discovery runs before a signature can be checked, so requests naming
+// workspaces that have never signed anything get a small share of the cache
+// and of each minute's fetches.
+const (
+	maxUnprovenKeys = 64
+	coldPerMinute   = 60
+)
+
+// Stoop's own tokens live ten minutes, and its keys are read again soon enough
+// that withdrawing one takes effect in minutes.
+const (
+	stoopLifetime = 600
+	stoopKeyCache = 5 * time.Minute
+)
+
 var bitbucketIssuer = regexp.MustCompile(`^https://api\.bitbucket\.org/2\.0/workspaces/[A-Za-z0-9_-]{1,128}/pipelines-config/identity/oidc$`)
 
 // A Bitbucket step has one token for every audience it declares, so a step that
@@ -132,6 +147,8 @@ type (
 		failed        bool
 		invalid       bool
 		pending       chan struct{} // Closed when the fetch in flight ends.
+		proven        bool          // A token of this issuer has verified.
+		added         time.Time
 	}
 )
 
@@ -144,6 +161,9 @@ type Verifier struct {
 	now    func() time.Time
 	mu     sync.Mutex
 	caches map[string]*keyCache
+	// Workspaces first asked about in the minute that began at coldSince.
+	coldSince time.Time
+	cold      int
 }
 
 func validIssuer(raw string) bool {
@@ -157,7 +177,7 @@ func New(cfg Config, github *oidc.Verifier) (*Verifier, error) {
 		return nil, errors.New("invalid authentication configuration")
 	}
 	for i, issuer := range cfg.GitLab {
-		if !validIssuer(issuer) || issuer == githubIssuer || issuer == buildkiteIssuer || strings.HasPrefix(issuer, circleIssuer) || slices.Contains(cfg.GitLab[:i], issuer) {
+		if !validIssuer(issuer) || issuer == githubIssuer || issuer == buildkiteIssuer || issuer == stoopIssuer || strings.HasPrefix(issuer, circleIssuer) || slices.Contains(cfg.GitLab[:i], issuer) {
 			return nil, errors.New("invalid GitLab issuer")
 		}
 	}
@@ -376,7 +396,7 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		return zero, e
 	}
 	now := v.now().Unix()
-	if exp <= now-60 || iat > now+60 {
+	if exp <= now-60 || iat > now+60 || provider == stoopSigned && (exp <= iat || exp-iat > stoopLifetime) {
 		return zero, oidc.ErrInvalid
 	}
 	if _, ok := f["nbf"]; ok {
@@ -532,6 +552,9 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 	if rsa.VerifyPKCS1v15(key, crypto.SHA256, sum[:], sig) != nil {
 		return zero, oidc.ErrInvalid
 	}
+	if provider == Bitbucket {
+		v.prove(iss)
+	}
 	if outsider {
 		return zero, ErrUntrusted
 	}
@@ -669,7 +692,7 @@ func (v *Verifier) key(ctx context.Context, issuer, kid string) (*rsa.PublicKey,
 		if bitbucketIssuer.MatchString(issuer) && !v.roomForWorkspace() {
 			return nil, oidc.ErrUnavailable
 		}
-		c = &keyCache{}
+		c = &keyCache{added: v.now()}
 		v.caches[issuer] = c
 	}
 	for {
@@ -705,26 +728,58 @@ func (v *Verifier) key(ctx context.Context, issuer, kid string) (*rsa.PublicKey,
 	}
 }
 
-// roomForWorkspace reports whether another Bitbucket workspace's keys fit,
-// first dropping those that hold none. The caller holds mu.
+// roomForWorkspace admits a workspace seen for the first time, evicting what
+// it must. Workspaces that have signed a token are never evicted for one that
+// has not while their keys are current. The caller holds mu.
 func (v *Verifier) roomForWorkspace() bool {
-	held := 0
-	for issuer := range v.caches {
-		if bitbucketIssuer.MatchString(issuer) {
-			held++
-		}
-	}
-	if held < maxBitbucketKeys {
-		return true
-	}
 	now := v.now()
+	if now.Sub(v.coldSince) >= time.Minute {
+		v.coldSince, v.cold = now, 0
+	}
+	if v.cold >= coldPerMinute {
+		return false
+	}
+	held, unproven, oldest := 0, 0, ""
 	for issuer, c := range v.caches {
-		if c.pending == nil && !now.Before(c.expires) && bitbucketIssuer.MatchString(issuer) {
-			delete(v.caches, issuer)
-			held--
+		if !bitbucketIssuer.MatchString(issuer) {
+			continue
+		}
+		held++
+		if !c.proven {
+			unproven++
+			if c.pending == nil && (oldest == "" || c.added.Before(v.caches[oldest].added)) {
+				oldest = issuer
+			}
 		}
 	}
-	return held < maxBitbucketKeys
+	if unproven >= maxUnprovenKeys {
+		if oldest == "" {
+			return false
+		}
+		delete(v.caches, oldest)
+		held--
+	}
+	if held >= maxBitbucketKeys {
+		for issuer, c := range v.caches {
+			if c.pending == nil && !now.Before(c.expires) && bitbucketIssuer.MatchString(issuer) {
+				delete(v.caches, issuer)
+				held--
+			}
+		}
+	}
+	if held >= maxBitbucketKeys {
+		return false
+	}
+	v.cold++
+	return true
+}
+
+func (v *Verifier) prove(issuer string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if c := v.caches[issuer]; c != nil {
+		c.proven = true
+	}
 }
 
 func (v *Verifier) refresh(issuer string, c *keyCache) {
@@ -737,7 +792,11 @@ func (v *Verifier) refresh(issuer string, c *keyCache) {
 	c.invalid = errors.Is(err, oidc.ErrInvalid)
 	c.failed = err != nil
 	if err == nil {
-		c.keys, c.expires = keys, v.now().Add(time.Hour)
+		hold := time.Hour
+		if issuer == stoopIssuer {
+			hold = stoopKeyCache
+		}
+		c.keys, c.expires = keys, v.now().Add(hold)
 	}
 	close(c.pending)
 	c.pending = nil
