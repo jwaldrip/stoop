@@ -67,6 +67,10 @@ These settings are off unless you set them.
 - `open_daily_bytes` counts upload reservations on the date they are made, not bytes received. A signed upload stays valid for five minutes, so authorizations made just before midnight UTC can upload after it, on top of the next date's ceiling. Each upload's exact size is still signed, so reserved bytes bound stored bytes.
 - `deny` (`PASSES_DENY`, comma-separated keys) refuses a project even when it is listed, with the same 404 as an unlisted one. A `circleci:<organization ID>:<project ID>` entry refuses every source that project builds.
 - `job_audience` (`PASSES_JOB_AUDIENCE`) accepts a second token audience and serves `POST /v1/session`, which the Stoop-hosted service uses. A session from a job that may write pins the project's source repository, stored in the Firestore document `tenants/<key>`. A later session naming another source gets 403 `{"refusal":"source"}`. After a Buildkite pipeline or GitLab project moves, delete that document to pin it again. A read-only job's session pins nothing.
+- A session states who holds the pass key: `{"custody":"customer"}` when the job has `STOOP_SECRET_KEY`, else `{"custody":"none"}`, plus `source` on Buildkite only. It answers `{"tenant":..., "custody":"customer"}` or `{"tenant":..., "custody":"stoop", "key":...}`, or 403 with refusal `source`, `custody` or `untrusted`. Once a tenant says `customer`, the service never gives it a key and deletes any it held.
+- `key_release` (`PASSES_KEY_RELEASE`, with the job audience and sealing) gives a public project without its own key a random key per tenant, stored in `tenants/<key>` and returned only by the session. `key_release_providers` (`PASSES_KEY_RELEASE_PROVIDERS`) narrows the providers, `github,gitlab,circleci,buildkite` by default. GitHub and GitLab are public when the token says so. CircleCI and Buildkite are public only when `https://<host>/<path>.git/info/refs` answers anonymously on github.com, gitlab.com or bitbucket.org. A read-only job never gets a key. A private project needs its own `STOOP_SECRET_KEY`.
+- While sessions are on, a Buildkite job writes only after a session settled its tenant's custody, since Buildkite signs neither a repository nor a fork flag.
+- `open_quota_bytes`, `open_requests_per_second` and `max_instances` set each unlisted project's upload allowance (1 GiB over ten UTC dates), its request rate (10) and the Cloud Run instance cap (1).
 
 ## Stoop-hosted operations only
 
@@ -104,8 +108,15 @@ Hosted settings are Terraform variable defaults in `collector/terraform/runtime/
 | `passes_ci_issuers` | `{}` | Accepts GitLab, CircleCI or Buildkite jobs. The guard requires the session with it |
 | `passes_repositories` | the pilot | Admits listed keys. Changing the set needs the new digest in `check-plan.py` |
 | `passes_deny` | `[]` | Refuses keys |
-| `passes_admission` | `allowlist` | `open` is refused by `check-plan.py` while sharing is on. Opening needs a reviewed change to that lock |
-| `passes_open_daily_bytes` | `0` | Ceiling for open admission |
+| `passes_admission` | `allowlist` | `open` also admits any verified project. It needs a daily ceiling |
+| `passes_open_daily_bytes` | `0` | Upload bytes all unlisted projects share per UTC date. Guard maximum 100 GiB |
+| `passes_open_quota_bytes` | 1 GiB | Each unlisted project's allowance over ten UTC dates. Guard maximum 10 GiB |
+| `passes_open_requests_per_second` | `10` | Each unlisted project's request rate, 1 to 30 |
+| `passes_max_instances` | `1` | Cloud Run instance cap, 1 to 3 |
+| `passes_key_release` | `false` | Gives public projects without their own key a hosted key |
+| `passes_key_release_providers` | all four | Providers whose public projects may get one |
+
+Open admission is opened by setting `passes_admission` and `passes_open_daily_bytes` after the live provider tests. See the open admission cost under Spending and containment.
 
 Released clients use the `run.app` audience, which stays accepted whatever these settings are. To roll one back, revert it and deploy.
 
@@ -642,6 +653,20 @@ Firebase Hosting or another proxy may continue serving responses cached before t
 To contain a particular source, add its `repo:<id>` or `owner:<id>` to `METRICS_REPORT_DENIED` through the protected deployment configuration and deploy. Verify the new revision's configuration and observe refusals of that source's legitimate reports or claims when available. To stop all intake, set `reports_accepted` to false through the protected production workflow and opt CI out as above. To stop public reads and badge lookup too, turn off their three switches. Verify 100% traffic on the new revision and a 410 on each disabled, uncached route at all three origins. Allow in-flight requests to drain. A `rollback-<digest>` tag retains an image but does not move traffic. Disabling routes does not remove prior data, provider logs or public ingress.
 
 The request-log exclusion applies only to the project's `_Default` sink. It does not apply to other project sinks, folder or organization sinks, or other logging charges. Check those sinks separately.
+
+### Open admission cost
+
+The limits bound uploads and compute, not every charge. Figures use us-central1 list prices: [Cloud Storage](https://cloud.google.com/storage/pricing) Standard $0.020 per GiB-month, $0.005 per 1,000 writes, $0.0004 per 1,000 reads and $0.12 per GiB of internet egress; [Cloud Run](https://cloud.google.com/run/pricing) $0.000024 per vCPU-second, $0.0000025 per GiB-second and $0.40 per million requests; [Firestore](https://cloud.google.com/firestore/pricing) $0.03 per 100,000 reads and $0.09 per 100,000 writes. With a 5 GiB daily ceiling and one instance, a month flat out costs about:
+
+| Charge | Bound | Month |
+|---|---|---|
+| Cloud Run compute | one instance, always busy | $65 |
+| Cloud Run requests and Firestore | about 259 million requests, assuming 100 ms each at 10 concurrent, 3 reads and 2 writes each (an estimate, not measured) | $800 |
+| Storage operations | at most 82,000 objects a day, since each upload is charged at least 64 KiB | $30 |
+| Stored bytes | about 40 GiB when files expire unused | $1 |
+| Downloads | not bounded: a signed URL can be fetched repeatedly until it expires | $0.12 per GiB |
+
+Two costs have no configured bound. A project that keeps asking `blobs:missing` for files it already uploaded keeps them alive, so stored bytes can grow by the daily ceiling each day, about $3 more per month for every month it continues at 5 GiB a day; a lifecycle rule on `verified/` by object age would cap it. Downloads are billed per byte served. Neither Cloud Run nor the budget alert stops spending, so a hard cap needs a billing action, such as turning `passes_enabled` off, when the alert fires.
 
 ## Registry retention and rollback
 

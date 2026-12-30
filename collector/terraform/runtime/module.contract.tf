@@ -43,4 +43,10 @@ module "passes" {
   open_daily_bytes = var.passes_open_daily_bytes == 0 ? null : var.passes_open_daily_bytes
   deny             = var.passes_deny
   ci_issuers       = var.passes_ci_issuers
+
+  open_quota_bytes         = var.passes_open_quota_bytes
+  open_requests_per_second = var.passes_open_requests_per_second
+  max_instances            = var.passes_max_instances
+  key_release              = var.passes_key_release
+  key_release_providers    = var.passes_key_release_providers
 }

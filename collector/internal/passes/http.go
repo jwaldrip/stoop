@@ -28,16 +28,22 @@ var (
 
 // Handler exposes only data belonging to the verified token's tenant.
 type Handler struct {
-	Enabled    bool
-	Sealed     bool
-	Idle       time.Duration
-	Verifier   Verifier
-	Index      Index
-	Blobs      Blobs
-	Allowlist  map[string]*int64 // A present tenant with a nil limit has no byte quota.
-	Open       bool              // Admit unlisted tenants on the open terms.
-	Deny       map[string]bool   // Tenants refused even when listed.
-	Tenants    Tenants           // Serves /v1/session and pins sources when set.
+	Enabled   bool
+	Sealed    bool
+	Idle      time.Duration
+	Verifier  Verifier
+	Index     Index
+	Blobs     Blobs
+	Allowlist map[string]*int64 // A present tenant with a nil limit has no byte quota.
+	Open      bool              // Admit unlisted tenants on the open terms.
+	OpenQuota int64             // Upload bytes each may reserve over ten dates; 0 keeps the default.
+	// Release names the providers whose public projects may be given a
+	// hosted key. Public answers for the providers that sign no visibility.
+	Release    map[ciauth.Provider]bool
+	Public     func(context.Context, string) (bool, error)
+	settled    sync.Map        // Tenants whose custody is known to be settled.
+	Deny       map[string]bool // Tenants refused even when listed.
+	Tenants    Tenants         // Serves /v1/session and pins sources when set.
 	Now        func() time.Time
 	pause      func(context.Context, time.Duration) error
 	mu         sync.Mutex
@@ -175,6 +181,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.Tenants != nil && r.URL.Path == sessionPath {
 		h.session(ctx, w, r, id, now)
 		return
+	}
+	// Buildkite signs no repository and names a fork only by its branch, so
+	// the hosted service takes its writes after a session has settled custody.
+	if h.Tenants != nil && id.Provider == ciauth.Buildkite && !readRoutes[r.URL.Path] {
+		ok, err := h.enrolled(ctx, id.Tenant)
+		if err != nil {
+			replyError(w, err)
+			return
+		}
+		if !ok {
+			refuse(w, http.StatusForbidden, "custody")
+			return
+		}
 	}
 	if isBatch {
 		h.batchCandidates(ctx, w, id.Tenant, entries, now)

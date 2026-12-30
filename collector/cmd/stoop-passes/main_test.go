@@ -108,7 +108,7 @@ func TestReadConfigLoadsRepositoryAllowances(t *testing.T) {
 
 	// Hosted settings are all off unless set.
 	t.Setenv("PASSES_REPOSITORIES", `{"42":null}`)
-	if cfg, err := readConfig(); err != nil || cfg.open || cfg.openDailyBytes != 0 || cfg.deny != nil || cfg.providers.JobAudience != "" {
+	if cfg, err := readConfig(); err != nil || cfg.open || cfg.openDailyBytes != 0 || cfg.deny != nil || cfg.providers.JobAudience != "" || cfg.release != nil {
 		t.Fatalf("hosted defaults: %+v err=%v", cfg, err)
 	}
 	for name, values := range map[string][]string{
@@ -133,5 +133,31 @@ func TestReadConfigLoadsRepositoryAllowances(t *testing.T) {
 	cfg, err = readConfig()
 	if err != nil || !cfg.open || cfg.openDailyBytes != 1000 || !cfg.deny["43"] || !cfg.deny["gitlab:gitlab.example:42"] || cfg.providers.JobAudience != "https://passes.example" {
 		t.Fatalf("hosted settings: %+v err=%v", cfg, err)
+	}
+	t.Setenv("PASSES_OPEN_QUOTA_BYTES", "2048")
+	t.Setenv("PASSES_OPEN_REQUESTS_PER_SECOND", "5")
+	t.Setenv("PASSES_SEALED", "true")
+	t.Setenv("PASSES_KEY_RELEASE", "true")
+	cfg, err = readConfig()
+	if err != nil || cfg.openQuotaBytes != 2048 || cfg.openRequestsPerSecond != 5 || len(cfg.release) != 4 || !cfg.release["buildkite"] {
+		t.Fatalf("limits and release: %+v err=%v", cfg, err)
+	}
+	t.Setenv("PASSES_KEY_RELEASE_PROVIDERS", "github,gitlab")
+	if cfg, err = readConfig(); err != nil || len(cfg.release) != 2 || cfg.release["buildkite"] {
+		t.Fatalf("release providers: %+v err=%v", cfg.release, err)
+	}
+	for name, value := range map[string]string{
+		"PASSES_KEY_RELEASE_PROVIDERS":    "github,bitbucket",
+		"PASSES_SEALED":                   "false",
+		"PASSES_JOB_AUDIENCE":             "",
+		"PASSES_OPEN_QUOTA_BYTES":         "0",
+		"PASSES_OPEN_REQUESTS_PER_SECOND": "31",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, value)
+			if _, err := readConfig(); err == nil {
+				t.Errorf("accepted %s=%q", name, value)
+			}
+		})
 	}
 }

@@ -293,8 +293,43 @@ variable "passes_session_accepted" {
   nullable    = false
 }
 
+variable "passes_open_quota_bytes" {
+  description = "Upload bytes each unlisted project may reserve over ten UTC dates. The plan guard caps it at 10 GiB."
+  type        = number
+  default     = 1073741824
+  nullable    = false
+}
+
+variable "passes_open_requests_per_second" {
+  description = "Requests per second for each unlisted project, from 1 through 30."
+  type        = number
+  default     = 10
+  nullable    = false
+}
+
+variable "passes_max_instances" {
+  description = "Cloud Run instance cap for the pass service. The plan guard allows 1 through 3."
+  type        = number
+  default     = 1
+  nullable    = false
+}
+
+variable "passes_key_release" {
+  description = "Give public projects without their own key a key held by the service."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "passes_key_release_providers" {
+  description = "Providers whose public projects may be given a key."
+  type        = list(string)
+  default     = ["github", "gitlab", "circleci", "buildkite"]
+  nullable    = false
+}
+
 variable "passes_admission" {
-  description = "allowlist admits the listed tenants. The plan guard refuses open on an enabled service."
+  description = "allowlist admits the listed tenants. open also admits any verified project, within the open limits."
   type        = string
   default     = "allowlist"
   nullable    = false

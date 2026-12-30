@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -34,8 +35,45 @@ type config struct {
 	repositories                                     map[string]*int64
 	providers                                        ciauth.Config
 	open                                             bool
-	openDailyBytes                                   int64
+	openDailyBytes, openQuotaBytes                   int64
+	openRequestsPerSecond                            int
+	release                                          map[ciauth.Provider]bool
 	deny                                             map[string]bool
+}
+
+// Providers whose public projects may be given a hosted key, unless
+// PASSES_KEY_RELEASE_PROVIDERS names fewer.
+const releaseProviders = "github,gitlab,circleci,buildkite"
+
+// readRelease reads the hosted key release switch. Keys reach only hosted,
+// sealed clients, so both must be on.
+func readRelease(c *config) error {
+	raw, ok := os.LookupEnv("PASSES_KEY_RELEASE")
+	if !ok {
+		return nil
+	}
+	on, err := strconv.ParseBool(raw)
+	if err != nil {
+		return errors.New("invalid key release switch")
+	}
+	if !on {
+		return nil
+	}
+	if c.providers.JobAudience == "" || !c.sealed {
+		return errors.New("key release requires job sessions and sealing")
+	}
+	list, ok := os.LookupEnv("PASSES_KEY_RELEASE_PROVIDERS")
+	if !ok {
+		list = releaseProviders
+	}
+	c.release = map[ciauth.Provider]bool{}
+	for name := range strings.SplitSeq(list, ",") {
+		if !slices.Contains(strings.Split(releaseProviders, ","), name) {
+			return errors.New("invalid key release providers")
+		}
+		c.release[ciauth.Provider(name)] = true
+	}
+	return nil
 }
 
 const uuidPattern = `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`
@@ -67,6 +105,20 @@ func readAdmission(c *config) error {
 	}
 	if c.open && c.openDailyBytes == 0 {
 		return errors.New("open admission requires a daily byte ceiling")
+	}
+	if raw := os.Getenv("PASSES_OPEN_QUOTA_BYTES"); raw != "" {
+		var err error
+		c.openQuotaBytes, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil || c.openQuotaBytes <= 0 {
+			return errors.New("invalid open project quota")
+		}
+	}
+	if raw := os.Getenv("PASSES_OPEN_REQUESTS_PER_SECOND"); raw != "" {
+		var err error
+		c.openRequestsPerSecond, err = strconv.Atoi(raw)
+		if err != nil || c.openRequestsPerSecond < 1 || c.openRequestsPerSecond > 30 {
+			return errors.New("invalid open request rate")
+		}
 	}
 	if raw := os.Getenv("PASSES_DENY"); raw != "" {
 		c.deny = map[string]bool{}
@@ -191,6 +243,9 @@ func readConfig() (config, error) {
 	if err := readAdmission(&c); err != nil {
 		return config{}, err
 	}
+	if err := readRelease(&c); err != nil {
+		return config{}, err
+	}
 	return c, nil
 }
 
@@ -225,11 +280,12 @@ func run() error {
 	}
 	index := &passes.Firestore{Client: db, RequestsPerSecond: cfg.requestsPerSecond}
 	if cfg.open {
-		index.Open = &passes.OpenTerms{Listed: cfg.repositories, DailyBytes: cfg.openDailyBytes}
+		index.Open = &passes.OpenTerms{Listed: cfg.repositories, DailyBytes: cfg.openDailyBytes, RequestsPerSecond: cfg.openRequestsPerSecond}
 	}
 	handler := &passes.Handler{
 		Enabled: cfg.enabled, Sealed: cfg.sealed, Idle: cfg.idle, Verifier: verifier,
-		Index: index, Allowlist: cfg.repositories, Open: cfg.open, Deny: cfg.deny,
+		Index: index, Allowlist: cfg.repositories, Open: cfg.open, OpenQuota: cfg.openQuotaBytes, Deny: cfg.deny,
+		Release: cfg.release, Public: passes.NewPublicProbe(http.DefaultTransport),
 		Blobs: &passes.GCS{Client: objects, Bucket: cfg.bucket, ServiceAccount: cfg.account, IAM: iam, Sealed: cfg.sealed, Idle: cfg.idle},
 	}
 	// Hosted clients, which carry the job audience, start a session.

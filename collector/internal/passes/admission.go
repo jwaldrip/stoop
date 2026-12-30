@@ -2,7 +2,8 @@ package passes
 
 import "strings"
 
-// An unlisted tenant admitted by open admission gets these allowances.
+// An unlisted tenant admitted by open admission gets these allowances unless
+// configured otherwise.
 const (
 	openQuota             int64 = 1 << 30 // Upload bytes over ten UTC dates.
 	openRequestsPerSecond       = 10
@@ -12,6 +13,8 @@ const (
 type OpenTerms struct {
 	Listed     map[string]*int64
 	DailyBytes int64 // Upload bytes all unlisted tenants share per UTC date.
+	// RequestsPerSecond applies to each unlisted tenant; 0 keeps the default.
+	RequestsPerSecond int
 }
 
 func (o *OpenTerms) covers(tenant string) bool {
@@ -42,6 +45,9 @@ func (h *Handler) terms(tenant string) (*int64, bool) {
 	if !h.Open {
 		return nil, false
 	}
-	quota := openQuota
+	quota := h.OpenQuota
+	if quota == 0 {
+		quota = openQuota
+	}
 	return &quota, true
 }

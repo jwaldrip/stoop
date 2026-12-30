@@ -106,6 +106,53 @@ variable "deny" {
   }
 }
 
+variable "open_quota_bytes" {
+  description = "Upload bytes each unlisted project may reserve over ten UTC dates under open admission."
+  type        = number
+  default     = 1073741824
+  nullable    = false
+  validation {
+    condition     = var.open_quota_bytes > 0 && var.open_quota_bytes <= 9223372036854775807 && floor(var.open_quota_bytes) == var.open_quota_bytes
+    error_message = "The open project quota must be a positive, integral 64-bit byte count."
+  }
+}
+variable "open_requests_per_second" {
+  description = "Requests per second for each unlisted project, with a 60 request burst."
+  type        = number
+  default     = 10
+  nullable    = false
+  validation {
+    condition     = var.open_requests_per_second >= 1 && var.open_requests_per_second <= 30 && floor(var.open_requests_per_second) == var.open_requests_per_second
+    error_message = "The open request rate must be an integer from 1 through 30."
+  }
+}
+variable "max_instances" {
+  description = "Cloud Run instance cap, which bounds the service's compute and Firestore spending."
+  type        = number
+  default     = 1
+  nullable    = false
+  validation {
+    condition     = var.max_instances >= 1 && floor(var.max_instances) == var.max_instances
+    error_message = "The instance cap must be a positive integer."
+  }
+}
+variable "key_release" {
+  description = "Give a public project without its own key a key held by the service, through /v1/session."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+variable "key_release_providers" {
+  description = "Providers whose public projects may be given a key."
+  type        = list(string)
+  default     = ["github", "gitlab", "circleci", "buildkite"]
+  nullable    = false
+  validation {
+    condition     = length(var.key_release_providers) > 0 && alltrue([for name in var.key_release_providers : contains(["github", "gitlab", "circleci", "buildkite"], name)])
+    error_message = "Key release providers are github, gitlab, circleci and buildkite."
+  }
+}
+
 locals {
   service_account = "stoop-metrics-passes-run@${var.project_id}.iam.gserviceaccount.com"
   origin          = "https://stoop-passes-${var.project_number}.us-central1.run.app"
@@ -119,6 +166,9 @@ locals {
     var.admission == "allowlist" ? {} : { PASSES_ADMISSION = var.admission },
     var.open_daily_bytes == null ? {} : { PASSES_OPEN_DAILY_BYTES = format("%.0f", var.open_daily_bytes) },
     length(var.deny) == 0 ? {} : { PASSES_DENY = join(",", var.deny) },
+    var.open_quota_bytes == 1073741824 ? {} : { PASSES_OPEN_QUOTA_BYTES = format("%.0f", var.open_quota_bytes) },
+    var.open_requests_per_second == 10 ? {} : { PASSES_OPEN_REQUESTS_PER_SECOND = tostring(var.open_requests_per_second) },
+    var.key_release ? { PASSES_KEY_RELEASE = "true", PASSES_KEY_RELEASE_PROVIDERS = join(",", var.key_release_providers) } : {},
   )
 }
 
@@ -139,6 +189,10 @@ resource "google_cloud_run_v2_service" "passes" {
       condition     = var.admission != "open" || var.open_daily_bytes != null
       error_message = "Open admission requires a daily byte ceiling."
     }
+    precondition {
+      condition     = !var.key_release || (var.job_audience != null && var.sealed)
+      error_message = "Key release requires job sessions and sealing."
+    }
   }
 
   template {
@@ -147,7 +201,7 @@ resource "google_cloud_run_v2_service" "passes" {
     max_instance_request_concurrency = 10
     scaling {
       min_instance_count = 0
-      max_instance_count = 1
+      max_instance_count = var.max_instances
     }
     containers {
       image   = var.image

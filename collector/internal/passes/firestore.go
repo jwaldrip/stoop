@@ -78,13 +78,17 @@ func (s *Firestore) reserveRate(ctx context.Context, repo string, now time.Time,
 // revisions already treat this state as empty and cannot spend those slots.
 func (s *Firestore) take(ctx context.Context, repo, bucketID string, now time.Time, units int, limit time.Duration, claim func() bool) (time.Time, bool, error) {
 	rate := s.RequestsPerSecond
-	if s.Open.covers(repo) {
+	open := s.Open.covers(repo)
+	if open {
 		rate = openRequestsPerSecond
+		if s.Open.RequestsPerSecond != 0 {
+			rate = s.Open.RequestsPerSecond
+		}
 	}
 	if rate == 0 {
 		return now, true, nil
 	}
-	if bucketID == "use_rate" {
+	if bucketID == "use_rate" && !open {
 		rate = 10
 	}
 	const burst = 60

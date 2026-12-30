@@ -262,8 +262,10 @@ def check_pass_run(after, change, project, plan):
     require(empty(template.get("volumes")), "passes volumes are not allowed")
     scaling = one(template.get("scaling"), "passes scaling")
     known(change, "template", 0, "scaling", 0, "max_instance_count")
-    require(scaling.get("max_instance_count") == 1 and scaling.get("min_instance_count") in (0, None),
-            "passes must have at most one instance for cost control")
+    instances = variable(plan, "passes_max_instances")
+    require(type(instances) is int and 1 <= instances <= 3
+            and scaling.get("max_instance_count") == instances and scaling.get("min_instance_count") in (0, None),
+            "passes must keep a bounded instance cap for cost control")
     require(template.get("max_instance_request_concurrency") == 10 and template.get("timeout") == "60s",
             "incorrect passes concurrency or timeout")
     container = one(template.get("containers"), "passes container")
@@ -338,10 +340,21 @@ def pass_settings(plan, enabled):
     require(type(session) is bool, "passes_session_accepted must be a known boolean")
     admission = variable(plan, "passes_admission")
     require(admission in ("allowlist", "open"), "invalid passes admission")
-    require(not enabled or admission == "allowlist",
-            "open admission stays locked until a reviewed change removes this lock")
+    # These bounds cap what a configuration change alone can spend.
     ceiling = variable(plan, "passes_open_daily_bytes")
-    require(type(ceiling) is int and ceiling >= 0, "invalid passes daily byte ceiling")
+    require(type(ceiling) is int and 0 <= ceiling <= 100 << 30, "invalid passes daily byte ceiling")
+    require(admission == "allowlist" or ceiling > 0, "open admission requires a daily byte ceiling")
+    quota = variable(plan, "passes_open_quota_bytes")
+    require(type(quota) is int and 0 < quota <= 10 << 30, "invalid passes open project quota")
+    rate = variable(plan, "passes_open_requests_per_second")
+    require(type(rate) is int and 1 <= rate <= 30, "invalid passes open request rate")
+    release = variable(plan, "passes_key_release")
+    require(type(release) is bool, "passes_key_release must be a known boolean")
+    released = variable(plan, "passes_key_release_providers")
+    require(isinstance(released, list) and released and len(set(released)) == len(released)
+            and set(released) <= {"github", "gitlab", "circleci", "buildkite"},
+            "invalid passes key release providers")
+    require(session or not release, "passes key release requires the session")
     deny = variable(plan, "passes_deny")
     require(isinstance(deny, list) and all(isinstance(t, str) and re.fullmatch(DENY, t) for t in deny),
             "invalid passes deny list")
@@ -363,6 +376,13 @@ def pass_settings(plan, enabled):
         env["PASSES_OPEN_DAILY_BYTES"] = str(ceiling)
     if deny:
         env["PASSES_DENY"] = ",".join(deny)
+    if quota != 1 << 30:
+        env["PASSES_OPEN_QUOTA_BYTES"] = str(quota)
+    if rate != 10:
+        env["PASSES_OPEN_REQUESTS_PER_SECOND"] = str(rate)
+    if release:
+        env["PASSES_KEY_RELEASE"] = "true"
+        env["PASSES_KEY_RELEASE_PROVIDERS"] = ",".join(released)
     return env, providers
 
 
