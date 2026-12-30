@@ -18,6 +18,8 @@ pub(crate) struct PlanArgs {
     pub runners: BTreeMap<String, String>,
     pub neutral: BTreeSet<String>,
     pub setup_inputs: BTreeSet<String>,
+    /// The step variable that holds a job's sparse-checkout patterns.
+    pub sparse_env: Option<String>,
     /// The plan step's `--matrix` values, as written.
     pub matrices: Vec<String>,
     /// The checkout that working directories resolve against.
@@ -32,6 +34,8 @@ pub(crate) struct CommandEnvironment {
     pub declared: BTreeMap<String, Value>,
     /// Names setup steps write to `GITHUB_ENV` before the command.
     pub written: BTreeSet<String>,
+    /// The non-cone patterns the checkout is narrowed to before the command.
+    pub sparse: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
@@ -198,6 +202,7 @@ pub(crate) fn for_leg(
                     digest: format!("je-{}", hash.finalize().to_hex()),
                     declared,
                     written: written.clone(),
+                    sparse: sparse_patterns(plan, value, &prefix),
                 },
             );
             next += 1;
@@ -207,6 +212,22 @@ pub(crate) fn for_leg(
         return Err("command step not found".into());
     }
     Ok(result)
+}
+
+/// The patterns the last step before a command sets its checkout to, when the
+/// planner was told which variable holds them. A conditional step, or a value the
+/// workflow does not spell out, leaves the whole tree.
+fn sparse_patterns(plan: &PlanArgs, leg: &Value, prefix: &[Value]) -> Option<String> {
+    let name = plan.sparse_env.as_deref()?;
+    let step = prefix
+        .iter()
+        .rev()
+        .find(|step| !step["env"][name].is_null())?;
+    if !step["if"].is_null() {
+        return None;
+    }
+    let value = matrix::render(step["env"][name].as_str()?, leg).ok()?;
+    (!value.contains("${{")).then_some(value)
 }
 
 fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
@@ -268,6 +289,9 @@ pub(super) fn plan_args(w: &Workflow) -> Option<(PlanArgs, BTreeSet<String>)> {
                     "--neutral-setup"
                         if model::valid_id(value) && args.neutral.insert(value.into()) => {}
                     "--setup-input" if valid_path(value) && setup.insert(value.to_owned()) => {}
+                    "--sparse-env" if model::valid_id(value) && args.sparse_env.is_none() => {
+                        args.sparse_env = Some(value.into())
+                    }
                     "--matrix"
                         if value
                             .split_once('=')
@@ -500,6 +524,24 @@ mod tests {
         let planned = for_leg(&w, &plan, "unit", &json!({}), None, &[]).unwrap();
         let declared = &planned.values().next().unwrap().declared;
         assert_eq!(declared.keys().collect::<Vec<_>>(), ["OTHER"]);
+    }
+
+    #[test]
+    fn a_named_step_variable_gives_the_commands_checkout() {
+        let step = json!({"env":{"SPARSE":"/*\n!/docs/\n"}, "run":"printf '%s' \"$SPARSE\""});
+        let mut w = with_setup(step);
+        w.root["jobs"]["stoop-plan"]["steps"][0]["run"] =
+            json!("stoop plan --ci --format github --sparse-env SPARSE");
+        let sparse = |w: &Workflow, plan: &PlanArgs| {
+            let planned = for_leg(w, plan, "unit", &json!({}), None, &[]).unwrap();
+            planned.into_values().next().unwrap().sparse
+        };
+        let (plan, _) = plan_args(&w).unwrap();
+        assert_eq!(sparse(&w, &plan).as_deref(), Some("/*\n!/docs/\n"));
+        assert_eq!(sparse(&w, &PlanArgs::default()), None);
+        // A step that may not run leaves the whole tree.
+        w.root["jobs"]["unit"]["steps"][2]["if"] = json!("matrix.sparse");
+        assert_eq!(sparse(&w, &plan), None);
     }
 
     #[test]

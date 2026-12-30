@@ -1274,7 +1274,13 @@ fn protected_entry_ids(root: &Path, path: &str, abs: &Path) -> EntryIds {
                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
             ) =>
         {
-            EntryIds::Ids(vec!["n".to_owned()])
+            let mut ids = vec!["n".to_owned()];
+            // A planner installs nothing, so a directory an install made is missing
+            // here. The planner takes it on trust, so no pass is ruled out by it.
+            if path.split('/').any(|part| part == "node_modules") && protected_dir_allowed(path) {
+                ids.extend([protected_dir_id(0o755), protected_dir_id(0o775)]);
+            }
+            EntryIds::Ids(ids)
         }
         _ => EntryIds::Unknown,
     }
@@ -2110,6 +2116,31 @@ mod protected_directory_tests {
         ] {
             assert_eq!(protection_matches(path, id), expected, "{path} {id}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_view_keeps_a_pass_with_an_installed_directory_that_is_not_installed_here() {
+        let root = tmp("uninstalled");
+        let ignore = crate::ignore::Ignore::new(&[], None, &[]);
+        let mut obs = Observations::new();
+        let mut ids = |path: &str| {
+            let entry = crate::pass::PathEntry {
+                path: path.into(),
+                listed: false,
+                presence: false,
+            };
+            match entry_ids(&root, &entry, &ignore, &mut obs) {
+                EntryIds::Ids(ids) => ids,
+                EntryIds::Unknown => panic!("{path}"),
+            }
+        };
+        assert_eq!(
+            ids("node_modules/sdk/lib/credentials"),
+            ["n", "pd:0755", "pd:0775"]
+        );
+        assert_eq!(ids("lib/credentials"), ["n"]);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

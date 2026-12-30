@@ -315,7 +315,17 @@ pub(super) fn evaluate(
         restore_safe: leg.restore_safe,
         recorded_on,
     };
-    let decision = eval::with_verified_job(&spec, ctx, &source);
+    // A leg with a sparse checkout sees only what that writes. A pass recorded
+    // on a whole checkout still counts against the whole tree.
+    let checkout = ctx.tree.checkout().cloned();
+    let mut decision = eval::with_verified_job(&spec, ctx, &source);
+    if !decision.skip && checkout.is_some() {
+        ctx.tree.set_checkout(None);
+        if eval::with_verified_job(&spec, ctx, &source).skip {
+            decision.skip = true;
+        }
+        ctx.tree.set_checkout(checkout);
+    }
     decision.skip.then_some(()).ok_or(decision.detail)
 }
 
@@ -817,6 +827,7 @@ mod tests {
         statement.key = leg.commands[0].clone();
         statement.environment = "je".into();
         let environment = CommandEnvironment {
+            sparse: None,
             digest: "je".into(),
             declared: BTreeMap::new(),
             written: BTreeSet::new(),

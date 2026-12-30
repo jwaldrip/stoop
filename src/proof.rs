@@ -576,7 +576,7 @@ pub(crate) enum PathsetView {
 
 /// What a view says of one row.
 #[cfg_attr(not(unix), allow(dead_code))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub(crate) enum Admit {
     /// Check the row now.
     Now,
@@ -612,10 +612,28 @@ pub(crate) fn pathset_view(
     obs: &mut crate::input::Observations,
     abandoned: &dyn Fn() -> bool,
 ) -> Option<PathsetView> {
+    pathset_view_with(root, paths, ignore, obs, abandoned, &mut |_| None)
+}
+
+/// `pathset_view` of a checkout that answers `observed` for some entries and this
+/// disk for the rest.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn pathset_view_with(
+    root: &Path,
+    paths: &[crate::pass::PathEntry],
+    ignore: &crate::ignore::Ignore,
+    obs: &mut crate::input::Observations,
+    abandoned: &dyn Fn() -> bool,
+    observed: &mut dyn FnMut(&crate::pass::PathEntry) -> Option<String>,
+) -> Option<PathsetView> {
     let mut choices: Vec<Vec<String>> = Vec::with_capacity(paths.len());
     for entry in paths {
         if abandoned() {
             return None;
+        }
+        if let Some(id) = observed(entry) {
+            choices.push(vec![id]);
+            continue;
         }
         match crate::input::entry_ids(root, entry, ignore, obs) {
             crate::input::EntryIds::Unknown => return Some(PathsetView::Unknown),

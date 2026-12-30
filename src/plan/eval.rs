@@ -128,6 +128,35 @@ enum State {
     Link(Identity),
 }
 
+/// The id a sparse checkout gives one entry of a path list, where this disk would
+/// answer for the whole tree: the listing of what it writes, or `a` for a tracked
+/// file it leaves out. `None` reads the disk.
+pub(crate) fn sparse_entry_id(
+    tree: &mut GitTree,
+    ignore: &crate::ignore::Ignore,
+    entry: &crate::pass::PathEntry,
+) -> Option<String> {
+    if Path::new(&entry.path).is_absolute() || entry.presence {
+        return None;
+    }
+    if !entry.listed {
+        return tree.hidden(&entry.path).then(|| "a".into());
+    }
+    let mut view = VirtualTree {
+        tree,
+        overlay: BTreeMap::new(),
+        erased: BTreeSet::new(),
+        ignore: Some(ignore.clone()),
+    };
+    let listing = Input {
+        path: entry.path.clone(),
+        id: "dl:".into(),
+        oid: None,
+        oid_basis: None,
+    };
+    view.compare(&listing, false).ok().map(|answer| answer.id)
+}
+
 struct VirtualTree<'a> {
     tree: &'a mut GitTree,
     overlay: BTreeMap<String, Option<String>>,
@@ -191,6 +220,9 @@ impl VirtualTree<'_> {
         }
         if p == "." || p == ".git" {
             return Ok(State::Dir);
+        }
+        if self.tree.hidden(p) {
+            return Ok(State::Absent);
         }
         match self.tree.entry(p).cloned() {
             Some(Entry::Tree | Entry::Gitlink) => Ok(State::Dir),
@@ -354,6 +386,9 @@ impl VirtualTree<'_> {
                 // Where the listing is the tracked names, an untracked name is not in it (see
                 // `input::TrackedNames`); elsewhere every name on disk is.
                 if !crate::input::tracked_listing_applies(self.tree.root(), &dir) {
+                    if p == "." {
+                        names.insert(b".git".to_vec());
+                    }
                     let overlay_prefix = String::from_utf8(prefix.clone()).expect("UTF-8 path");
                     for (path, _) in self
                         .overlay
@@ -367,9 +402,6 @@ impl VirtualTree<'_> {
                             names.insert(name.to_vec());
                         }
                     }
-                }
-                if p == "." {
-                    names.insert(b".git".to_vec());
                 }
                 let mut hash = blake3::Hasher::new();
                 for name in names {
@@ -4840,9 +4872,16 @@ mod tests {
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
     }
     #[test]
-    fn k_m23_root_listing_has_git() {
+    fn k_m23_root_listing_is_what_the_recorder_lists() {
         let mut f = Fixture::new();
-        let id = crate::input::identify(&f.root, true, true).unwrap();
+        let id = crate::input::TrackedNames::read(&f.root)
+            .unwrap()
+            .listing_id(
+                &f.root,
+                &f.root,
+                &crate::ignore::Ignore::new(&[], None, &[]),
+            )
+            .unwrap();
         f.install(vec![proof(vec![input(".", &id)])]);
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
     }
