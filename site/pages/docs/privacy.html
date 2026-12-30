@@ -76,7 +76,7 @@
 
 <h2 id="hosted-history">Optional repository history</h2>
 <p>The <a href="ci.html#ci-report-action">CI report Action</a> keeps the HTML and JSON artifacts on GitHub. On GitHub Actions, hosted history defaults to <code>publish: 'off'</code>. An App installation alone publishes nothing.</p>
-<p>In GitLab CI, CircleCI and Buildkite, history is on by default and private for a job that uses <a href="#passes">hosted passes</a>. On GitLab CI, set <code>STOOP_HISTORY=public</code> to publish a public project's history publicly.</p>
+<p>In GitLab CI, CircleCI and Buildkite, history is on by default and private for a job that uses <a href="#passes">hosted passes</a>. Set <code>STOOP_HISTORY=public</code> to publish it publicly. That needs a public GitLab project or, on CircleCI and Buildkite, a source repository anyone can read on GitHub.com, GitLab.com or Bitbucket.org.</p>
 <p>If no hosted history is visible, the setup page asks GitHub for recent public Actions runs using the repository name in the address. Your browser makes that request without cookies or a token. These runs show GitHub activity, not Stoop savings.</p>
 <dl class="facts">
   <dt>Public</dt>
