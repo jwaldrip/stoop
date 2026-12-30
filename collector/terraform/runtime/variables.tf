@@ -207,7 +207,7 @@ variable "reports_projects" {
     "buildkite:01a2c575-6743-465c-94bb-04d6b89a7a84:01a2c5b5-48f3-4969-929c-b6a0d7bbf984",
     "buildkite:01a2c575-6743-465c-94bb-04d6b89a7a84:01a2c5b7-10db-4438-a2ed-a1e413a5cfab",
   ]
-  nullable    = false
+  nullable = false
   validation {
     condition     = alltrue([for id in var.reports_projects : can(regex("^(gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|buildkite:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|circleci:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+)$", id))])
     error_message = "Report projects must be GitLab, CircleCI or Buildkite tenant identifiers."
@@ -280,6 +280,15 @@ variable "passes_repositories" {
     "1483913266" = {}
     "1502220993" = {}
     "1503579584" = {}
+    # Proof projects: stoop-proof and stoop-proof-private on each provider.
+    "1517696711"                                                                                                                 = {}
+    "1517696797"                                                                                                                 = {}
+    "gitlab:gitlab.com:90899395"                                                                                                 = {}
+    "gitlab:gitlab.com:90899400"                                                                                                 = {}
+    "circleci:55dd8c25-dc83-4de6-bb9a-2a2cf2f549c5:8fc14b7d-7e84-486c-942d-3dbc5859b79f:github.com~jwaldrip~stoop-proof"         = {}
+    "circleci:55dd8c25-dc83-4de6-bb9a-2a2cf2f549c5:9d1f5c97-984b-4209-ab43-a82ca530b621:github.com~jwaldrip~stoop-proof-private" = {}
+    "buildkite:01a2c575-6743-465c-94bb-04d6b89a7a84:01a2c5b5-48f3-4969-929c-b6a0d7bbf984"                                        = {}
+    "buildkite:01a2c575-6743-465c-94bb-04d6b89a7a84:01a2c5b7-10db-4438-a2ed-a1e413a5cfab"                                        = {}
   }
   validation {
     condition = length(var.passes_repositories) > 0 && alltrue([
