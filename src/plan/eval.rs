@@ -903,6 +903,14 @@ fn compare_protected(
     {
         return None;
     }
+    // A certificate or key a package ships is installed, not committed. The lockfile
+    // that installs it is compared, as for every other installed file.
+    if (input.id.starts_with("pf:") || input.id.starts_with("px:"))
+        && crate::capture_guard::installed_key_material(&input.path)
+        && tree.tree.entry(&input.path).is_none()
+    {
+        return None;
+    }
     let changed = |cause| {
         decision(
             Code::InputChanged,
@@ -987,15 +995,31 @@ fn protected_cause(input: &Input) -> Option<Cause> {
 
 /// Whether every captured root is a tool's own cache inside an installed package tree.
 fn only_tool_caches(restore: &crate::outputs::Restore) -> bool {
-    !restore.roots.is_empty()
-        && restore.roots.iter().all(|root| {
-            let mut parts = root.split('/').skip_while(|part| *part != "node_modules");
-            parts.next().is_some()
-                && matches!(
-                    parts.next(),
-                    Some(".cache" | ".vite" | ".vite-temp" | ".vitest")
-                )
-        })
+    !restore.roots.is_empty() && restore.roots.iter().all(|root| in_tool_cache(root))
+}
+
+/// Whether `path` is, or is inside, a tool's own cache in an installed package tree.
+/// Nothing reads what a job that never starts would have left there.
+fn in_tool_cache(path: &str) -> bool {
+    let mut parts = path.split('/').skip_while(|part| *part != "node_modules");
+    parts.next().is_some()
+        && matches!(
+            parts.next(),
+            Some(".cache" | ".vite" | ".vite-temp" | ".vitest")
+        )
+}
+
+/// Whether a recorder's reason only concerns directories moved or removed within tool
+/// caches, such as a test runner swapping in the dependencies it rebuilt.
+fn about_tool_caches(reason: &str) -> bool {
+    if let Some(moved) = reason.strip_prefix("it renamed the directory ") {
+        return moved
+            .split_once(" to ")
+            .is_some_and(|(from, to)| in_tool_cache(from) && in_tool_cache(to));
+    }
+    reason
+        .strip_prefix("it removed the non-empty directory ")
+        .is_some_and(in_tool_cache)
 }
 
 /// Whether a verified proof names a protected prior or input that needs a checkout comparison.
@@ -1424,6 +1448,7 @@ fn evaluate(
         if let Some(reason) = proof.unplannable.iter().find(|reason| {
             (!verified_job || reason.as_str() != crate::log::LOG_UNPLANNABLE)
                 && (!restore_safe || reason.as_str() != crate::run::RESTORE_UNPLANNABLE)
+                && !about_tool_caches(reason)
         }) {
             stop!(decision(
                 Code::Unplannable,
@@ -1486,7 +1511,8 @@ fn evaluate(
                     ));
                 }
             }
-            for prior in priors {
+            // A planner installs nothing, so a tool's cache has no state here to compare.
+            for prior in priors.iter().filter(|prior| !in_tool_cache(&prior.path)) {
                 if prior.id == "a" && changed_paths.contains(prior.path.as_str()) {
                     let parent = prior.path.rsplit_once('/').map_or(".", |(p, _)| p);
                     let parent_named = if output_paths.contains(prior.path.as_str()) {
@@ -2370,6 +2396,25 @@ mod tests {
                 f.decide_protected(BTreeMap::new(), true).code,
                 code,
                 "{path} {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_installed_packages_shipped_key_needs_no_runner() {
+        let fingerprint = format!("pf:{}", "a".repeat(64));
+        for (path, code) in [
+            ("node_modules/sdk/certificates/root.pem", Code::Proved),
+            // A key outside an install, and a credential file inside one, still need one.
+            ("certificates/root.pem", Code::Unplannable),
+            ("node_modules/sdk/.npmrc", Code::Unplannable),
+        ] {
+            let mut f = Fixture::new();
+            f.install(vec![proof(vec![input(path, &fingerprint)])]);
+            assert_eq!(
+                f.decide_protected(BTreeMap::new(), true).code,
+                code,
+                "{path}"
             );
         }
     }
@@ -4015,6 +4060,34 @@ mod tests {
             p.unplannable.push(crate::run::RESTORE_UNPLANNABLE.into());
             f.install(vec![p]);
             assert_eq!(f.decide(BTreeMap::new()).code, code, "{roots:?}");
+        }
+    }
+
+    #[test]
+    fn a_tool_cache_the_planner_lacks_does_not_keep_a_runner() {
+        let cache = "node_modules/.vite";
+        for (reason, code) in [
+            (
+                "it renamed the directory node_modules/.vite/deps_temp to node_modules/.vite/deps",
+                Code::Proved,
+            ),
+            (
+                "it renamed the directory node_modules/.vite/deps to dist",
+                Code::Unplannable,
+            ),
+            (
+                "it removed the non-empty directory test/tmp",
+                Code::Unplannable,
+            ),
+        ] {
+            let mut f = Fixture::new();
+            // The run made the cache under a `node_modules` no planner has.
+            let mut p = proof(vec![]);
+            p.priors = Some(vec![input(cache, "a")]);
+            p.outputs = vec![input(cache, "d")];
+            p.unplannable.push(reason.into());
+            f.install(vec![p]);
+            assert_eq!(f.decide(BTreeMap::new()).code, code, "{reason}");
         }
     }
 

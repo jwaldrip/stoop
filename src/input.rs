@@ -1303,9 +1303,12 @@ fn protected_entry_ids(root: &Path, path: &str, abs: &Path) -> EntryIds {
                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
             ) =>
         {
+            // A planner installs nothing, so what an install made is missing here. The
+            // planner takes it on trust, so no pass is ruled out by it.
+            if crate::capture_guard::installed_key_material(path) {
+                return EntryIds::Unknown;
+            }
             let mut ids = vec!["n".to_owned()];
-            // A planner installs nothing, so a directory an install made is missing
-            // here. The planner takes it on trust, so no pass is ruled out by it.
             if path.split('/').any(|part| part == "node_modules") && protected_dir_allowed(path) {
                 ids.extend([protected_dir_id(0o755), protected_dir_id(0o775)]);
             }
