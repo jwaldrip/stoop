@@ -64,10 +64,13 @@ std::thread_local! {
 #[cfg(unix)]
 impl JobState {
     pub fn open() -> Result<Arc<Self>, String> {
-        let temp = std::env::var_os("RUNNER_TEMP")
-            .or_else(|| std::env::var_os("STOOP_JOB_TEMP"))
-            .ok_or("missing RUNNER_TEMP or STOOP_JOB_TEMP")?;
-        Self::open_at(PathBuf::from(temp))
+        let temp = crate::hosted::job_temp().ok_or("missing RUNNER_TEMP or STOOP_JOB_TEMP")?;
+        Self::open_at(temp)
+    }
+
+    /// The private directory this state lives in.
+    pub(crate) fn directory_path(&self) -> PathBuf {
+        self.runner_path.join("stoop")
     }
 
     fn open_at(temp: PathBuf) -> Result<Arc<Self>, String> {

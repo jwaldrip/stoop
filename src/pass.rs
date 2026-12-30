@@ -886,17 +886,24 @@ impl CandidateRead {
     }
 }
 
+/// The socket of the relay stoop attached to by itself, set by the commands that share passes.
+/// A function, so this protocol module depends on nothing else in the program.
+#[cfg(unix)]
+pub(crate) static ATTACHED_RELAY: std::sync::OnceLock<fn() -> Option<std::path::PathBuf>> =
+    std::sync::OnceLock::new();
+
 #[cfg(unix)]
 impl Client {
+    /// The relay `STOOP_PASS_MODE=on` names, or the one stoop attached to by itself.
     pub(crate) fn configured() -> Option<Self> {
-        if std::env::var("STOOP_PASS_MODE").as_deref() != Ok("on") {
-            return None;
-        }
-        std::env::var_os("STOOP_PASS")
-            .filter(|path| !path.is_empty())
-            .map(|socket| Self {
-                socket: socket.into(),
-            })
+        let socket = if std::env::var("STOOP_PASS_MODE").as_deref() == Ok("on") {
+            std::env::var_os("STOOP_PASS")
+                .filter(|path| !path.is_empty())
+                .map(std::path::PathBuf::from)
+        } else {
+            ATTACHED_RELAY.get().and_then(|attached| attached())
+        };
+        socket.map(|socket| Self { socket })
     }
 
     #[cfg(test)]

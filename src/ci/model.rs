@@ -713,7 +713,10 @@ fn leg_model(context: &JobContext<'_>, value: Value) -> Result<Leg, String> {
             .into_iter()
             .map(|s| (s.to_owned(), vars.get(s).cloned()))
             .collect();
-        let identity = stepkey::identity_matrix(dimension.as_deref(), &selected)?;
+        // The same shard identity the step derives when it runs without a matrix.
+        let shard = stepkey::shard_matrix(|name| vars.get(name).cloned());
+        let identity =
+            stepkey::identity_matrix(dimension.as_deref().or(shard.as_deref()), &selected)?;
         let key = if let Some((_, args)) = invocation {
             stepkey::partition_key(
                 &crate::run::default_key(&args, &cwd, scope),

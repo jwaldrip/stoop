@@ -116,12 +116,13 @@ pub(crate) fn append_guard_refusal(counts: &crate::guard_diag::Counts) {
 
 #[cfg(unix)]
 pub(crate) fn directory() -> Option<PathBuf> {
-    if !run::env_switch("GITHUB_ACTIONS", true) {
+    if !run::env_switch("GITHUB_ACTIONS", true)
+        && crate::hosted::provider().is_none()
+        && !run::env_switch("CI", false)
+    {
         return None;
     }
-    std::env::var_os("RUNNER_TEMP")
-        .filter(|value| !value.is_empty())
-        .map(|temp| PathBuf::from(temp).join("stoop"))
+    crate::hosted::job_temp().map(|temp| temp.join("stoop"))
 }
 
 #[cfg(unix)]

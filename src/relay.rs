@@ -7,7 +7,7 @@ use crate::pass::{self, Envelope, PathsetRef, Request, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs::File;
 #[cfg(test)]
 use std::fs::{self, OpenOptions};
@@ -18,7 +18,8 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -42,27 +43,82 @@ static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 struct Startup {
     service_url: String,
     curl: PathBuf,
-    request_url: Option<String>,
-    request_token: Option<String>,
-    fixed_token: Option<String>,
+    /// The audience of a token GitHub mints for this service.
+    audience: String,
+    auth: Option<AuthSpec>,
     secret_key: Option<String>,
+    /// The hosted service admits the job before the relay serves it.
+    session: Option<Session>,
+    /// Exit after this long with no `stoop` holding the job's lease.
+    idle_ms: Option<u64>,
+}
+
+/// Where the job's token comes from.
+#[derive(Serialize, Deserialize)]
+enum AuthSpec {
+    Github { url: String, token: String },
+    Fixed(String),
+    Cli(crate::hosted::CliMint),
+}
+
+#[derive(Serialize, Deserialize)]
+struct Session {
+    /// The repository a Buildkite job says it built; its token does not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+}
+
+/// The service a relay serves.
+#[derive(Clone, Copy)]
+pub(crate) enum Target<'a> {
+    Hosted,
+    /// A customer-run service, in plaintext.
+    Customer(&'a str),
+    /// A debug loopback stand-in for the sealed service.
+    Sealed(&'a str),
+}
+
+#[derive(Debug)]
+pub(crate) enum StartError {
+    /// This job is not set up to share.
+    Setup(String),
+    /// The service refused the job, or the relay could not reach it.
+    Service(String),
+}
+
+impl From<&str> for StartError {
+    fn from(reason: &str) -> Self {
+        Self::Setup(reason.into())
+    }
+}
+
+impl From<String> for StartError {
+    fn from(reason: String) -> Self {
+        Self::Setup(reason)
+    }
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Setup(reason) | Self::Service(reason) => f.write_str(reason),
+        }
+    }
 }
 
 pub(crate) fn command(args: &[OsString]) -> i32 {
     let result = match args.first().and_then(|v| v.to_str()) {
-        Some("start") if args.len() == 3 && args[1] == "--url" => start(args[2].as_os_str(), false),
+        Some("start") if args.len() == 1 => command_start(Target::Hosted),
+        Some("start") if args.len() == 3 && args[1] == "--url" => match args[2].to_str() {
+            Some(url) => command_start(Target::Customer(url)),
+            None => Err("invalid service origin".into()),
+        },
         Some("start") if args.len() == 4 && args[1] == "--url" && args[3] == "--sealed" => {
             match args[2].to_str() {
                 Some(url) if cfg!(debug_assertions) && http::is_loopback_http(url) => {
-                    start(args[2].as_os_str(), true)
+                    command_start(Target::Sealed(url))
                 }
                 _ => Err("sealed URL override requires a debug loopback origin".into()),
-            }
-        }
-        Some("start") if args.len() == 2 && args[1] == "--managed" => {
-            match option_env!("STOOP_MANAGED_PASSES_ORIGIN") {
-                Some(origin) if managed_origin(origin) => start(OsStr::new(origin), true),
-                _ => Err("managed pass service origin is unavailable".into()),
             }
         }
         Some("flush") if args.len() == 1 => control(
@@ -83,7 +139,7 @@ pub(crate) fn command(args: &[OsString]) -> i32 {
         Some("stop") if args.len() == 1 => control(Request::Stop, CALL_TIMEOUT),
         Some("serve") if args.len() == 1 => return serve_child(),
         _ => {
-            eprintln!("usage: stoop relay start --managed | start --url ORIGIN [--sealed] | flush [--deadline-ms N] | stop");
+            eprintln!("usage: stoop relay start [--url ORIGIN [--sealed]] | flush [--deadline-ms N] | stop");
             return 2;
         }
     };
@@ -119,14 +175,45 @@ fn publish_job_receipt(deadline: Instant) {
 }
 
 fn socket_path() -> Result<PathBuf, String> {
-    let root = std::env::var_os("RUNNER_TEMP")
-        .or_else(|| std::env::var_os("STOOP_JOB_TEMP"))
-        .ok_or("RUNNER_TEMP or STOOP_JOB_TEMP is not set")?;
-    Ok(PathBuf::from(root).join("stoop/relay.sock"))
+    let root = crate::hosted::job_temp().ok_or("RUNNER_TEMP or STOOP_JOB_TEMP is not set")?;
+    Ok(root.join("stoop/relay.sock"))
 }
 
-const HOSTED_REFUSAL: &str =
-    "plaintext relay refused for a Stoop origin; use stoop relay start --managed";
+fn command_start(target: Target<'_>) -> Result<(), String> {
+    if !matches!(target, Target::Hosted) {
+        return start(target, None).map_err(|error| error.to_string());
+    }
+    let refused =
+        crate::hosted::provider().and_then(|provider| crate::hosted::untrusted(provider, false));
+    let started = match refused {
+        Some(reason) => Err(reason.into()),
+        None => start(target, None).map_err(|error| error.to_string()),
+    };
+    match started {
+        // A job with no key never fails for it: it records locally.
+        Err(reason) if !crate::hosted::has_key() => {
+            eprintln!("stoop: shared passes off: {reason}; passes stay local");
+            crate::hosted::mark_keyless();
+            Ok(())
+        }
+        started => started,
+    }
+}
+
+/// The hosted pass service this build talks to. Only release builds have one; a debug build
+/// may name a loopback stand-in.
+pub(crate) fn hosted_origin() -> Option<String> {
+    if cfg!(debug_assertions) {
+        if let Some(url) = crate::run::env_str("STOOP_TEST_HOSTED_ORIGIN") {
+            return http::is_loopback_http(&url).then_some(url);
+        }
+    }
+    option_env!("STOOP_MANAGED_PASSES_ORIGIN")
+        .filter(|origin| managed_origin(origin))
+        .map(str::to_owned)
+}
+
+const HOSTED_REFUSAL: &str = "plaintext relay refused for a Stoop origin; use stoop relay start";
 
 /// A service origin the relay may talk to: a valid origin that is not one stoop serves.
 fn checked_origin(url: &str) -> Result<&str, String> {
@@ -181,34 +268,108 @@ fn checked_sealed_origin(url: &str) -> Result<&str, String> {
     }
 }
 
-fn start(url: &OsStr, sealed: bool) -> Result<(), String> {
-    let url = url.to_str().ok_or("invalid service origin")?;
-    let url = if sealed {
+fn pass_key() -> Result<String, StartError> {
+    let key = crate::run::secret_key_value()
+        .and_then(|value| value.into_string().ok())
+        .filter(|value| !value.is_empty())
+        .ok_or("set STOOP_SECRET_KEY to share passes through the hosted service")?;
+    crate::seal::Key::parse(&key).map_err(|_| "invalid STOOP_SECRET_KEY")?;
+    Ok(key)
+}
+
+fn github_auth() -> Option<AuthSpec> {
+    Some(AuthSpec::Github {
+        url: crate::run::id_token_string("ACTIONS_ID_TOKEN_REQUEST_URL")?,
+        token: crate::run::id_token_string("ACTIONS_ID_TOKEN_REQUEST_TOKEN")?,
+    })
+}
+
+/// `STOOP_PASS_TOKEN`, which the job minted itself.
+fn fixed_auth() -> Option<AuthSpec> {
+    crate::run::pass_token_value()
+        .and_then(|value| value.into_string().ok())
+        .filter(|value| crate::hosted::valid_token(value))
+        .map(AuthSpec::Fixed)
+}
+
+fn hosted_startup() -> Result<Startup, StartError> {
+    use crate::hosted::{Provider, PASS_AUDIENCE};
+    let provider = crate::hosted::provider().ok_or("this is not a supported CI job")?;
+    // A public project needs no key: the service holds one and the session returns it.
+    let secret_key = crate::hosted::has_key().then(pass_key).transpose()?;
+    let origin = hosted_origin().ok_or("this build of stoop has no hosted pass service")?;
+    let auth = match provider {
+        Provider::GitHub => github_auth().ok_or("grant the job `id-token: write` permission")?,
+        Provider::GitLab => fixed_auth().ok_or(
+            "STOOP_PASS_TOKEN is not set; extend .stoop from https://stoop.build/ci/gitlab-v1.yml",
+        )?,
+        Provider::CircleCi | Provider::Buildkite => AuthSpec::Cli(
+            crate::hosted::cli_mint(provider, PASS_AUDIENCE)
+                .ok_or("this provider has no token command")??,
+        ),
+    };
+    let source = (provider == Provider::Buildkite)
+        .then(|| crate::run::env_str("BUILDKITE_REPO"))
+        .flatten()
+        .map(|remote| crate::hosted::repository_path(&remote));
+    Ok(Startup {
+        service_url: origin,
+        curl: resolve_curl()?,
+        audience: PASS_AUDIENCE.into(),
+        auth: Some(auth),
+        secret_key,
+        session: Some(Session { source }),
+        idle_ms: None,
+    })
+}
+
+/// A plaintext service, or the debug stand-in for the sealed one.
+fn url_startup(url: &str, sealed: bool) -> Result<Startup, StartError> {
+    let origin = if sealed {
         checked_sealed_origin(url)?
     } else {
         checked_origin(url.trim_end_matches('/'))?
     };
-    let secret_key = if sealed {
-        let key = crate::run::secret_key_value()
-            .and_then(|value| value.into_string().ok())
-            .ok_or("missing managed pass key")?;
-        crate::seal::Key::parse(&key).map_err(|_| "invalid managed pass key")?;
-        Some(key)
-    } else {
-        None
+    let secret_key = sealed.then(pass_key).transpose()?;
+    let minted = || {
+        use crate::hosted::Provider;
+        let provider = crate::hosted::provider()
+            .filter(|provider| matches!(provider, Provider::CircleCi | Provider::Buildkite))?;
+        crate::hosted::cli_mint(provider, origin)?
+            .ok()
+            .map(AuthSpec::Cli)
     };
-    let startup = Startup {
-        service_url: url.to_owned(),
+    Ok(Startup {
+        service_url: origin.to_owned(),
         curl: resolve_curl()?,
-        request_url: crate::run::id_token_string("ACTIONS_ID_TOKEN_REQUEST_URL"),
-        request_token: crate::run::id_token_string("ACTIONS_ID_TOKEN_REQUEST_TOKEN"),
-        fixed_token: if !sealed || (cfg!(debug_assertions) && http::is_loopback_http(url)) {
-            crate::run::pass_token_value().and_then(|value| value.into_string().ok())
-        } else {
-            None
-        },
+        audience: origin.to_owned(),
+        auth: github_auth().or_else(fixed_auth).or_else(minted),
         secret_key,
+        session: None,
+        idle_ms: None,
+    })
+}
+
+/// Start the job's relay as a daemon. `idle` is set for a relay stoop started by itself.
+pub(crate) fn start(target: Target<'_>, idle: Option<Duration>) -> Result<(), StartError> {
+    let mut startup = match target {
+        Target::Hosted => hosted_startup()?,
+        Target::Customer(url) => url_startup(url, false)?,
+        Target::Sealed(url) => url_startup(url, true)?,
     };
+    startup.idle_ms = idle.map(|idle| u64::try_from(idle.as_millis()).unwrap_or(u64::MAX));
+    let url = startup.service_url.clone();
+    let wait = ready_timeout(&startup);
+    let secrets: Vec<&str> = match &startup.auth {
+        Some(AuthSpec::Github { url, token }) => vec![url, token],
+        Some(AuthSpec::Fixed(token)) => vec![token],
+        Some(AuthSpec::Cli(_)) | None => Vec::new(),
+    }
+    .into_iter()
+    .map(String::as_str)
+    .chain(startup.secret_key.as_deref())
+    .chain([url.as_str()])
+    .collect();
     let executable = std::env::current_exe().map_err(|_| "cannot locate stoop")?;
     let mut command = Command::new(executable);
     // The daemon outlives this step. Holding the checkout as its working
@@ -223,25 +384,13 @@ fn start(url: &OsStr, sealed: bool) -> Result<(), String> {
     // Do not leave it, or either OIDC request value, in the daemon environment.
     for (key, value) in std::env::vars_os() {
         let bytes = value.as_os_str().as_bytes();
-        if contains(bytes, url.as_bytes())
-            || startup
-                .request_url
-                .as_ref()
-                .is_some_and(|v| contains(bytes, v.as_bytes()))
-            || startup
-                .request_token
-                .as_ref()
-                .is_some_and(|v| contains(bytes, v.as_bytes()))
-            || startup
-                .fixed_token
-                .as_ref()
-                .is_some_and(|v| contains(bytes, v.as_bytes()))
-            || startup
-                .secret_key
-                .as_ref()
-                .is_some_and(|v| contains(bytes, v.as_bytes()))
+        if secrets.iter().any(|v| contains(bytes, v.as_bytes()))
             || key == "STOOP_PASS_TOKEN"
+            || key == "STOOP_REPORT_TOKEN"
             || key == "STOOP_SECRET_KEY"
+            || crate::hosted::JOB_CREDENTIALS
+                .iter()
+                .any(|name| key == *name)
         {
             command.env_remove(key);
         } else if (key == "RUNNER_TEMP" || key == "STOOP_JOB_TEMP")
@@ -254,28 +403,43 @@ fn start(url: &OsStr, sealed: bool) -> Result<(), String> {
             );
         }
     }
-    let mut child = command.spawn().map_err(|_| "cannot start relay")?;
-    let result = (|| {
-        let mut input = child.stdin.take().ok_or("cannot start relay")?;
-        pass::write_frame(&mut input, &startup).map_err(|_| "cannot start relay")?;
-        drop(input);
-        let output = child.stdout.take().ok_or("cannot start relay")?;
-        let (tx, rx) = mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            let mut output = output;
-            let _ = tx.send(pass::read_frame::<Response>(&mut output));
+    // Its own session: a step's cancel signals do not reach it, and it holds no terminal.
+    // And not this process's child: the tracer waits for every child, so a relay it had
+    // to wait for would outlive the command and hold the run open.
+    // SAFETY: setsid, fork and _exit are async-signal-safe; this runs before exec.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            match libc::fork() {
+                -1 => Err(std::io::Error::last_os_error()),
+                0 => Ok(()),
+                _ => libc::_exit(0),
+            }
         });
-        match rx.recv_timeout(CALL_TIMEOUT) {
-            Ok(Ok(Response::Ok)) => Ok(()),
-            Ok(Ok(Response::Error { message, .. })) => Err(message),
-            _ => Err("relay did not start".into()),
-        }
-    })();
-    if result.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
     }
-    result
+    let mut child = command.spawn().map_err(|_| "cannot start relay")?;
+    let input = child.stdin.take();
+    let output = child.stdout.take();
+    // Reap the intermediate process; the relay belongs to init.
+    child.wait().map_err(|_| "cannot start relay")?;
+    // A relay that does not become ready exits by itself at the same deadline.
+    let mut input = input.ok_or("cannot start relay")?;
+    pass::write_frame(&mut input, &startup).map_err(|_| "cannot start relay")?;
+    drop(input);
+    let output = output.ok_or("cannot start relay")?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut output = output;
+        let _ = tx.send(pass::read_frame::<Response>(&mut output));
+    });
+    match rx.recv_timeout(wait) {
+        Ok(Ok(Response::Ok)) => Ok(()),
+        Ok(Ok(Response::Error { message, .. })) if startup.session.is_some() => {
+            Err(StartError::Service(message))
+        }
+        Ok(Ok(Response::Error { message, .. })) => Err(StartError::Setup(message)),
+        _ => Err("relay did not start".into()),
+    }
 }
 
 fn resolve_curl() -> Result<PathBuf, String> {
@@ -302,12 +466,42 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
             .any(|window| window == needle)
 }
 
+const NEEDS_KEY: &str = "this project needs a STOOP_SECRET_KEY secret to share passes";
+
+/// A session asks the service before the relay is ready, which a cold start makes slower.
+const SESSION_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn ready_timeout(startup: &Startup) -> Duration {
+    if startup.session.is_some() {
+        SESSION_TIMEOUT
+    } else {
+        CALL_TIMEOUT
+    }
+}
+
+/// Wait for what the relay at `socket` has queued, saying nothing on stdout.
+pub(crate) fn flush_at(socket: &Path, deadline: Duration) -> Option<pass::FlushSnapshot> {
+    let end = Instant::now() + deadline + Duration::from_secs(1);
+    let mut stream = pass::connect_until(socket, end).ok()?;
+    let request = Request::Flush {
+        deadline_ms: u64::try_from(deadline.as_millis()).unwrap_or(MAX_FLUSH_MS),
+    };
+    pass::write_frame_until(&mut stream, &request, end).ok()?;
+    match pass::read_frame_until(&mut stream, end).ok()? {
+        Response::Flushed { snapshot } if snapshot.valid() => Some(snapshot),
+        _ => None,
+    }
+}
+
 fn control(request: Request, timeout: Duration) -> Result<(), String> {
     let state = crate::journal::JobState::open()?;
     let directory = state.relay_directory()?;
-    let stat = socket_stat(&directory)
-        .map_err(|_| "relay unavailable")?
-        .ok_or("relay unavailable")?;
+    let stat = match socket_stat(&directory).map_err(|_| "relay unavailable")? {
+        Some(stat) => stat,
+        // `relay start` declined a job with no key, so there is nothing to flush or stop.
+        None if crate::hosted::is_keyless(&state.directory_path()) => return Ok(()),
+        None => return Err("relay unavailable".into()),
+    };
     if !is_owned_socket(&stat) || stat.st_mode & 0o7777 != 0o600 {
         return Err("relay unavailable".into());
     }
@@ -396,6 +590,7 @@ fn serve_child() -> i32 {
         Ok(startup) => startup,
         Err(_) => return 1,
     };
+    let ready_timeout_of_child = ready_timeout(&startup);
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let result = serve(startup, &ready_tx);
@@ -403,7 +598,7 @@ fn serve_child() -> i32 {
             let _ = ready_tx.try_send(Err(error));
         }
     });
-    let ready = match ready_rx.recv_timeout(CALL_TIMEOUT) {
+    let ready = match ready_rx.recv_timeout(ready_timeout_of_child) {
         Ok(Ok(())) => Response::Ok,
         Ok(Err(message)) => failure("unavailable", &message),
         Err(_) => failure("unavailable", "relay failed to start"),
@@ -431,7 +626,8 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
         .map(crate::seal::Key::parse)
         .transpose()
         .map_err(|_| "invalid managed pass key")?;
-    let origin = if sealed.is_some() {
+    // Only the hosted service has a session, and it may supply the key only then.
+    let origin = if sealed.is_some() || startup.session.is_some() {
         checked_sealed_origin(&startup.service_url)?
     } else {
         checked_origin(&startup.service_url)?
@@ -442,17 +638,31 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
     {
         return Err("curl is unavailable".into());
     }
-    let credentials = match (startup.request_url, startup.request_token) {
-        (Some(url), Some(token)) => Some(Auth::Github(Credentials::from_parts(url, token))),
-        _ if sealed.is_none() || (cfg!(debug_assertions) && http::is_loopback_http(&origin)) => {
-            startup
-                .fixed_token
-                .filter(|value| valid_fixed_token(value))
-                .map(Auth::Fixed)
-        }
-        _ => None,
+    let audience = startup.audience;
+    let credentials = startup.auth.map(|auth| match auth {
+        AuthSpec::Github { url, token } => Auth::Github {
+            credentials: Credentials::from_parts(url, token),
+            audience,
+        },
+        AuthSpec::Fixed(token) => Auth::Fixed(token),
+        AuthSpec::Cli(mint) => Auth::Cli(mint),
+    });
+    let mut service = Service {
+        origin,
+        curl: startup.curl,
+        credentials,
+        sealed,
+        token: Mutex::new(None),
     };
+    if let Some(session) = &startup.session {
+        if let Some(key) = service.open_session(session)? {
+            service.sealed = Some(key);
+        }
+    }
+    let service = Arc::new(service);
     let state = crate::journal::JobState::open()?;
+    let idle = startup.idle_ms.map(Duration::from_millis);
+    let lease_directory = state.directory_path();
     let guard = state.lock()?;
     let directory = state.relay_directory()?;
     let (listener, socket_id) = bind_socket(&directory)?;
@@ -461,13 +671,6 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
         .map_err(|_| "cannot start relay socket")?;
     drop(guard);
 
-    let service = Arc::new(Service {
-        origin,
-        curl: startup.curl,
-        credentials,
-        sealed,
-        token: Mutex::new(None),
-    });
     let progress = Arc::new(Progress::default());
     let blob_states = Arc::new(Mutex::new(HashMap::new()));
     let instance_id = new_instance_id()?;
@@ -491,13 +694,41 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
     });
     ready.send(Ok(())).map_err(|_| "startup receiver closed")?;
     let mut cleanup_at = Instant::now() + Duration::from_secs(10);
+    let mut idle_since = None;
+    let mut idle_at = Instant::now();
+    // Holding this ends the relay: no `stoop` can lease it until the socket is gone.
+    let mut _ending = None;
     while !server.stopped.load(Ordering::Acquire) {
         if Instant::now() >= cleanup_at {
             expire_uploads(&server);
             cleanup_at = Instant::now() + Duration::from_secs(10);
         }
+        if let Some(idle) = idle.filter(|_| Instant::now() >= idle_at) {
+            idle_at = Instant::now() + (idle / 4).min(Duration::from_secs(1));
+            let unleased = (server.clients.load(Ordering::Acquire) == 0)
+                .then(|| {
+                    crate::hosted::lock_file(
+                        &lease_directory,
+                        "lease",
+                        libc::LOCK_EX | libc::LOCK_NB,
+                    )
+                })
+                .flatten();
+            match unleased {
+                Some(lock)
+                    if idle_since.get_or_insert_with(Instant::now).elapsed() >= idle
+                        && stop_if_drained(&server.progress) =>
+                {
+                    _ending = Some(lock);
+                    break;
+                }
+                Some(_) => {}
+                None => idle_since = None,
+            }
+        }
         match listener.accept() {
             Ok((mut stream, _)) => {
+                idle_since = None;
                 if server.clients.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
                     server.clients.fetch_sub(1, Ordering::AcqRel);
                     if peer(&stream).is_some() {
@@ -635,19 +866,12 @@ fn peer(stream: &UnixStream) -> Option<i32> {
 }
 
 enum Auth {
-    Github(Credentials),
+    Github {
+        credentials: Credentials,
+        audience: String,
+    },
     Fixed(String),
-}
-
-fn valid_fixed_token(value: &str) -> bool {
-    value.len() <= 8192
-        && value.split('.').count() == 3
-        && value.split('.').all(|segment| {
-            !segment.is_empty()
-                && segment
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        })
+    Cli(crate::hosted::CliMint),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -700,18 +924,62 @@ struct Service {
 }
 
 impl Service {
+    /// Ask the hosted service whether this job may share, before serving it. A job with no
+    /// key of its own gets the one the service holds for its project, which stays in this
+    /// process's memory.
+    fn open_session(&self, session: &Session) -> Result<Option<crate::seal::Key>, String> {
+        // Leave room for the ready frame to reach the parent.
+        let deadline = Instant::now() + SESSION_TIMEOUT - CALL_TIMEOUT;
+        self.bearer(deadline, false)
+            .map_err(|_| "cannot get a job identity token")?;
+        let mut body = json!({
+            "custody": if self.sealed.is_some() { "customer" } else { "none" },
+        });
+        if let Some(source) = &session.source {
+            body["source"] = json!(source);
+        }
+        let body = body.to_string();
+        let (status, response, refusal) = self
+            .request("POST", "/v1/session", &body, deadline)
+            .map_err(|reason| match reason {
+                "unauthenticated" => "the hosted service rejected the job token",
+                _ => "the hosted service is unreachable",
+            })?;
+        let answer: Value = serde_json::from_slice(&response).unwrap_or_default();
+        let field = |name| answer.get(name).and_then(Value::as_str);
+        match (status, refusal, field("refusal")) {
+            (200, _, _) if field("tenant").is_some_and(|tenant| !tenant.is_empty()) => {
+                if self.sealed.is_some() {
+                    return Ok(None);
+                }
+                // Nothing leaves this job unsealed.
+                field("key")
+                    .and_then(|key| crate::seal::Key::parse(key).ok())
+                    .map(Some)
+                    .ok_or_else(|| NEEDS_KEY.into())
+            }
+            (403, _, Some("custody")) => Err(NEEDS_KEY.into()),
+            (404, Refusal::Tenant, _) => {
+                Err("this project is not admitted to the hosted service".into())
+            }
+            (403, _, Some("untrusted")) => Err("the hosted service does not trust this job".into()),
+            (403, _, Some("source")) => {
+                Err("this project is registered to another source repository".into())
+            }
+            (401, _, _) => Err("the hosted service rejected the job token".into()),
+            _ => Err(format!("the hosted service answered {status}")),
+        }
+    }
+
     fn bearer(&self, deadline: Instant, refresh: bool) -> Result<String, &'static str> {
         let credentials = self.credentials.as_ref().ok_or("unauthenticated")?;
-        let credentials = match credentials {
-            Auth::Fixed(value) => {
-                return if refresh {
-                    Err("unauthenticated")
-                } else {
-                    Ok(value.clone())
-                }
-            }
-            Auth::Github(credentials) => credentials,
-        };
+        if let Auth::Fixed(value) = credentials {
+            return if refresh {
+                Err("unauthenticated")
+            } else {
+                Ok(value.clone())
+            };
+        }
         if !refresh {
             let token = self.token.lock().map_err(|_| "unavailable")?;
             if let Some((value, until)) = token.as_ref() {
@@ -722,8 +990,15 @@ impl Service {
         }
         // A slow refresh for another request must not block a veto or run
         // out a shorter lookup budget. Only the cache access is serialized.
-        let value = send::token_with_curl(credentials, &self.origin, deadline, &self.curl)
-            .map_err(|_| "unavailable")?;
+        let value = match credentials {
+            Auth::Github {
+                credentials,
+                audience,
+            } => send::token_with_curl(credentials, audience, deadline, &self.curl)
+                .map_err(|_| "unavailable")?,
+            Auth::Cli(mint) => mint.mint(deadline).map_err(|_| "unavailable")?,
+            Auth::Fixed(value) => value.clone(),
+        };
         *self.token.lock().map_err(|_| "unavailable")? =
             Some((value.clone(), Instant::now() + Duration::from_secs(180)));
         Ok(value)
@@ -1441,6 +1716,15 @@ struct Progress {
     changed: Condvar,
 }
 
+/// Refuse new work if nothing is waiting to be delivered.
+fn stop_if_drained(progress: &Progress) -> bool {
+    progress.counts.lock().is_ok_and(|mut counts| {
+        let drained = counts.done == counts.queued && counts.uses_done >= counts.uses_queued;
+        counts.stopping |= drained;
+        drained
+    })
+}
+
 fn drain_after_listener_failure(progress: &Progress) {
     let Ok(mut counts) = progress.counts.lock() else {
         return;
@@ -1929,7 +2213,10 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
             if replay
                 && (!managed_origin(&server.service.origin)
                     || server.service.sealed.is_none()
-                    || !matches!(server.service.credentials.as_ref(), Some(Auth::Github(_))))
+                    || !matches!(
+                        server.service.credentials.as_ref(),
+                        Some(Auth::Github { .. })
+                    ))
             {
                 enqueue_use(server, key, signature, proof_hash)
             } else if replay {
@@ -2905,11 +3192,14 @@ mod tests {
 
     #[test]
     fn fixed_bearer_is_validated_and_never_refreshed() {
-        assert!(valid_fixed_token("header.payload.signature"));
+        assert!(crate::hosted::valid_token("header.payload.signature"));
         for value in ["", "a.b", "a..c", "a.b.c.d", "a.b.c=", "a.b c.d"] {
-            assert!(!valid_fixed_token(value));
+            assert!(!crate::hosted::valid_token(value));
         }
-        assert!(!valid_fixed_token(&format!("{}.b.c", "a".repeat(8190))));
+        assert!(!crate::hosted::valid_token(&format!(
+            "{}.b.c",
+            "a".repeat(8190)
+        )));
         let (origin, server) = fake_service(401, Duration::ZERO);
         let service = Service {
             sealed: None,
@@ -2965,10 +3255,10 @@ mod tests {
             sealed: None,
             origin,
             curl: resolve_curl().unwrap(),
-            credentials: Some(Auth::Github(Credentials::from_parts(
-                "fixture-url".into(),
-                "fixture-token".into(),
-            ))),
+            credentials: Some(Auth::Github {
+                credentials: Credentials::from_parts("fixture-url".into(), "fixture-token".into()),
+                audience: "https://passes.example.org".into(),
+            }),
             token: Mutex::new(Some((
                 "header.payload.signature".into(),
                 Instant::now() + Duration::from_secs(60),
