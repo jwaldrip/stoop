@@ -274,7 +274,9 @@ elif args[:3] == ["secrets", "versions", "describe"]:
     emit({"name": f"projects/{data['project']}/secrets/{secret}/versions/1",
           "state": os.environ.get("FAKE_REPORTS_VERSION_STATE", "ENABLED")})
 elif args[:3] == ["secrets", "versions", "list"]:
-    if args[3].startswith("stoop-reports-") and os.environ.get("FAKE_REPORTS_VERSIONS") == "1":
+    base = args[3] in ("stoop-reports-app-key", "stoop-reports-oauth-secret", "stoop-reports-session-key")
+    bitbucket = args[3] in ("stoop-reports-bitbucket-secret", "stoop-reports-signing-key")
+    if (base and os.environ.get("FAKE_REPORTS_VERSIONS") == "1") or (bitbucket and os.environ.get("FAKE_BITBUCKET_VERSIONS") == "1"):
         if os.environ.get("FAKE_REPORTS_MISSING_VERSION") == args[3]:
             emit([])
         else:
@@ -883,6 +885,8 @@ class ReportsOwnerSetupTest(unittest.TestCase):
         printed = self.rail.run("reports-bitbucket-print")
         self.assertEqual(printed.returncode, 0, printed.stderr)
         self.assertEqual(len(self.rail.calls()), before)
+        self.assertNotIn("REVIEW ONLY", printed.stdout)
+        self.assertNotIn("owner-setup.sh apply ", printed.stdout)
         result = self.rail.run("reports-bitbucket-apply", FAKE_REPORTS_VERSIONS="1")
         self.assertEqual(result.returncode, 0, result.stderr)
         changes = writes(self.rail.calls()[before:])
@@ -912,6 +916,17 @@ class ReportsOwnerSetupTest(unittest.TestCase):
         (self.rail.directory / "data.json").write_text(json.dumps(data))
         before = len(self.rail.calls())
         result = self.rail.run("reports-bitbucket-apply", FAKE_REPORTS_VERSIONS="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(writes(self.rail.calls()[before:]), [])
+
+    def test_bitbucket_existing_version_refuses_without_writes(self):
+        self.prepared()
+        applied = self.rail.run("reports-apply", input_text="123,456", **self.args)
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        containers = self.names + ["stoop-reports-bitbucket-secret", "stoop-reports-signing-key"]
+        (self.rail.directory / "reports-containers.json").write_text(json.dumps(containers))
+        before = len(self.rail.calls())
+        result = self.rail.run("reports-bitbucket-apply", FAKE_REPORTS_VERSIONS="1", FAKE_BITBUCKET_VERSIONS="1")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(writes(self.rail.calls()[before:]), [])
 

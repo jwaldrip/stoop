@@ -63,7 +63,7 @@ retry() {
 }
 notice() { printf '# %s\n' "$*"; }
 
-if [[ $mode == print && $passes_mode == false && $reports_mode == false ]]; then
+if [[ $mode == print && $passes_mode == false && $reports_mode == false && $bitbucket_mode == false ]]; then
   notice 'REVIEW ONLY: operations below include conditional create branches.'
   notice 'After review, copy only this one invocation (without the leading comment) to perform the reviewed setup:'
   show "$script_dir/owner-setup.sh" apply "$project" "$number" "$bucket"
@@ -311,6 +311,8 @@ if [[ $bitbucket_mode == true ]]; then
         type == "object" and ((.bindings // []) == [] or
         (.bindings // []) == [{"role":"roles/secretmanager.secretAccessor","members":[$m]}])
       ' "$tmp/$name-policy.json"
+      capture "$tmp/$name-versions.json" gcloud secrets versions list "$name" --project="$project" --format=json
+      run jq -e 'type == "array" and length == 0' "$tmp/$name-versions.json"
     fi
   done
   reports_no_runs
