@@ -174,7 +174,7 @@ variable "reports_repositories" {
 variable "reports_gitlab" {
   description = "GitLab instance host to public OAuth application ID, for reports and sign-in."
   type        = map(string)
-  default     = {}
+  default     = { "gitlab.com" = "12714f93ec9006ffbadf2cde2bc9456d2e3d7d506f36a6e3540b1af3c9f3d302" }
   nullable    = false
   validation {
     condition     = alltrue([for host, client in var.reports_gitlab : host != "github.com" && can(regex("^[a-z0-9.-]+(:[0-9]+)?$", host)) && can(regex("^[A-Za-z0-9_.-]{1,128}$", client))])
@@ -185,21 +185,28 @@ variable "reports_gitlab" {
 variable "reports_circleci" {
   description = "Accept CircleCI job reports and serve them."
   type        = bool
-  default     = false
+  default     = true
   nullable    = false
 }
 
 variable "reports_buildkite" {
   description = "Accept Buildkite job reports and serve them."
   type        = bool
-  default     = false
+  default     = true
   nullable    = false
 }
 
 variable "reports_projects" {
   description = "Tenant keys of the projects outside GitHub that may publish reports."
   type        = list(string)
-  default     = []
+  default = [
+    "gitlab:gitlab.com:90899395",
+    "gitlab:gitlab.com:90899400",
+    "circleci:55dd8c25-dc83-4de6-bb9a-2a2cf2f549c5:8fc14b7d-7e84-486c-942d-3dbc5859b79f:github.com~jwaldrip~stoop-proof",
+    "circleci:55dd8c25-dc83-4de6-bb9a-2a2cf2f549c5:9d1f5c97-984b-4209-ab43-a82ca530b621:github.com~jwaldrip~stoop-proof-private",
+    "buildkite:01a2c575-6743-465c-94bb-04d6b89a7a84:01a2c5b5-48f3-4969-929c-b6a0d7bbf984",
+    "buildkite:01a2c575-6743-465c-94bb-04d6b89a7a84:01a2c5b7-10db-4438-a2ed-a1e413a5cfab",
+  ]
   nullable    = false
   validation {
     condition     = alltrue([for id in var.reports_projects : can(regex("^(gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|buildkite:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|circleci:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+)$", id))])
@@ -289,7 +296,7 @@ variable "passes_repositories" {
 variable "passes_session_accepted" {
   description = "Accept the https://passes.stoop.build job audience and serve /v1/session with pinned sources."
   type        = bool
-  default     = false
+  default     = true
   nullable    = false
 }
 
@@ -330,7 +337,7 @@ variable "passes_max_instances" {
 variable "passes_key_release" {
   description = "Give public projects without their own key a key held by the service."
   type        = bool
-  default     = false
+  default     = true
   nullable    = false
 }
 
@@ -377,6 +384,10 @@ variable "passes_ci_issuers" {
     circleci  = optional(object({ org_id = optional(string) }))
     buildkite = optional(object({}))
   })
-  default  = {}
+  default = {
+    gitlab    = { issuers = ["https://gitlab.com"] }
+    circleci  = {}
+    buildkite = {}
+  }
   nullable = false
 }

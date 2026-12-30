@@ -19,6 +19,13 @@ APPROVED_REPOSITORIES = """
 1384376389 1385920304 1388127493 1408025489 1409674176 1420160816
 1427644698 1446061616 1461001280 1461965814 1477116421 1477117594
 1479398351 1479398443 1481549366 1483913266 1502220993 1503579584
+1517696711 1517696797
+gitlab:gitlab.com:90899395
+gitlab:gitlab.com:90899400
+circleci:55dd8c25-dc83-4de6-bb9a-2a2cf2f549c5:8fc14b7d-7e84-486c-942d-3dbc5859b79f:github.com~jwaldrip~stoop-proof
+circleci:55dd8c25-dc83-4de6-bb9a-2a2cf2f549c5:9d1f5c97-984b-4209-ab43-a82ca530b621:github.com~jwaldrip~stoop-proof-private
+buildkite:01a2c575-6743-465c-94bb-04d6b89a7a84:01a2c5b5-48f3-4969-929c-b6a0d7bbf984
+buildkite:01a2c575-6743-465c-94bb-04d6b89a7a84:01a2c5b7-10db-4438-a2ed-a1e413a5cfab
 """.split()
 RULES = (
     "rules_version = '2';\n"
@@ -629,19 +636,24 @@ class PassesPlanGuardTest(unittest.TestCase):
         candidate["variables"].update(project_number={"value": "123456"}, passes_provisioned={"value": True},
                                       passes_enabled={"value": False}, commit_sha={"value": "a"*40},
                                       image={"value": f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics@sha256:{DIGEST}"},
-                                      passes_session_accepted={"value": False}, passes_admission={"value": "allowlist"},
+                                      passes_session_accepted={"value": True}, passes_admission={"value": "allowlist"},
                                       passes_open_daily_bytes={"value": 0}, passes_deny={"value": []},
                                       passes_open_quota_bytes={"value": 1 << 30},
                                       passes_open_requests_per_second={"value": 10},
                                       passes_open_ceilings={"value": {}},
-                                      passes_max_instances={"value": 1}, passes_key_release={"value": False},
+                                      passes_max_instances={"value": 1}, passes_key_release={"value": True},
                                       passes_key_release_providers={"value": ["github", "gitlab", "circleci", "buildkite"]},
                                       reports_buildkite={"value": False},
-                                      passes_ci_issuers={"value": {"buildkite": None, "circleci": None, "gitlab": None}})
+                                      passes_ci_issuers={"value": {"buildkite": {}, "circleci": {"org_id": None},
+                                          "gitlab": {"issuer": None, "issuers": ["https://gitlab.com"]}}})
         candidate["variables"]["passes_repositories"] = {"value": {
             repo_id: {"quota_bytes": None} for repo_id in APPROVED_REPOSITORIES
         }}
         values = {
+            "PASSES_JOB_AUDIENCE": "https://passes.stoop.build",
+            "PASSES_PROVIDERS": json.dumps({"buildkite": {}, "circleci": {}, "gitlab": {"issuers": ["https://gitlab.com"]}}),
+            "PASSES_KEY_RELEASE": "true",
+            "PASSES_KEY_RELEASE_PROVIDERS": "github,gitlab,circleci,buildkite",
             "GOOGLE_CLOUD_PROJECT": PROJECT,
             "FIRESTORE_DATABASE": "(default)",
             "PASSES_BUCKET": f"{PROJECT}-passes",
@@ -766,17 +778,11 @@ class PassesPlanGuardTest(unittest.TestCase):
 
         candidate = enabled()
         deny = ["1044537650", "gitlab:gitlab.com:42"]
-        candidate["variables"].update(
-            passes_session_accepted={"value": True}, passes_deny={"value": deny},
-            passes_ci_issuers={"value": {"buildkite": {}, "circleci": {"org_id": None},
-                                         "gitlab": {"issuer": None, "issuers": ["https://gitlab.com"]}}})
-        providers = {"buildkite": {}, "circleci": {}, "gitlab": {"issuers": ["https://gitlab.com"]}}
-        settings = {"PASSES_JOB_AUDIENCE": "https://passes.stoop.build", "PASSES_DENY": ",".join(deny),
-                    "PASSES_PROVIDERS": json.dumps(providers)}
-        self.env(candidate).extend({"name": k, "value": v} for k, v in settings.items())
+        candidate["variables"].update(passes_deny={"value": deny})
+        self.env(candidate).append({"name": "PASSES_DENY", "value": ",".join(deny)})
         result = check("runtime", candidate)
         self.assertEqual(result.returncode, 0, result.stderr)
-        for name in settings:
+        for name in ("PASSES_JOB_AUDIENCE", "PASSES_DENY", "PASSES_PROVIDERS", "PASSES_KEY_RELEASE"):
             with self.subTest(missing=name):
                 bad = copy.deepcopy(candidate)
                 self.env(bad).remove(next(e for e in self.env(bad) if e["name"] == name))
@@ -786,7 +792,8 @@ class PassesPlanGuardTest(unittest.TestCase):
                 next(e for e in self.env(bad) if e["name"] == name)["value"] = "{}"
                 self.assertIn(f"incorrect passes environment value: {name}", check("runtime", bad).stderr)
         for mutate, message in (
-            (lambda c: c["variables"]["passes_session_accepted"].update(value=False), "require the session"),
+            (lambda c: (c["variables"]["passes_session_accepted"].update(value=False),
+                        c["variables"]["passes_key_release"].update(value=False)), "require the session"),
             (lambda c: c["variables"]["passes_admission"].update(value="open"), "requires a daily byte ceiling"),
             (lambda c: c["variables"]["passes_open_daily_bytes"].update(value=(100 << 30) + 1), "daily byte ceiling"),
             (lambda c: c["variables"]["passes_open_quota_bytes"].update(value=11 << 30), "open project quota"),
@@ -809,6 +816,7 @@ class PassesPlanGuardTest(unittest.TestCase):
                 self.assertIn(message, check("runtime", bad).stderr)
         # Open admission and key release are set by their variables alone.
         opened = copy.deepcopy(candidate)
+        next(e for e in self.env(opened) if e["name"] == "PASSES_KEY_RELEASE_PROVIDERS")["value"] = "github,gitlab"
         opened["variables"].update(
             passes_admission={"value": "open"}, passes_open_daily_bytes={"value": 5 << 30},
             passes_open_quota_bytes={"value": 2 << 30}, passes_open_requests_per_second={"value": 5},
@@ -818,8 +826,7 @@ class PassesPlanGuardTest(unittest.TestCase):
         self.env(opened).extend({"name": k, "value": v} for k, v in {
             "PASSES_ADMISSION": "open", "PASSES_OPEN_DAILY_BYTES": str(5 << 30),
             "PASSES_OPEN_DAILY_OPERATIONS": "1000000",
-            "PASSES_OPEN_QUOTA_BYTES": str(2 << 30), "PASSES_OPEN_REQUESTS_PER_SECOND": "5",
-            "PASSES_KEY_RELEASE": "true", "PASSES_KEY_RELEASE_PROVIDERS": "github,gitlab"}.items())
+            "PASSES_OPEN_QUOTA_BYTES": str(2 << 30), "PASSES_OPEN_REQUESTS_PER_SECOND": "5"}.items())
         result = check("runtime", opened)
         self.assertEqual(result.returncode, 0, result.stderr)
         crowded = copy.deepcopy(opened)
@@ -827,7 +834,7 @@ class PassesPlanGuardTest(unittest.TestCase):
         self.assertIn("open admission allows one instance", check("runtime", crowded).stderr)
         # An environment setting that no variable asked for is refused.
         for name, value in (("PASSES_ADMISSION", "open"), ("PASSES_OPEN_DAILY_BYTES", "1"),
-                            ("PASSES_JOB_AUDIENCE", "https://passes.stoop.build"), ("PASSES_PROVIDERS", "{}")):
+                            ("PASSES_DENY", "42"), ("PASSES_REPORTS_ACCOUNT", "other@example.iam.gserviceaccount.com")):
             with self.subTest(unasked=name):
                 bad = enabled()
                 self.env(bad).append({"name": name, "value": value})
