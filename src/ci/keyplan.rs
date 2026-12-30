@@ -539,6 +539,10 @@ pub(super) fn decide(
         fetch_deadline,
     );
     let set_in_ci = signed::set_in_ci(workflow, &o.plan);
+    let set_in_ci = match &signed {
+        Some(planner) => planner.set_in_ci(set_in_ci),
+        None => set_in_ci,
+    };
     let mut signed_offered = 0usize;
     let mut plan = select(entries, |id, leg| {
         if let Some(reason) = errors.get(&leg.key) {

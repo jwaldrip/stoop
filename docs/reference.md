@@ -221,10 +221,13 @@ A developer can record a CI leg on their own machine and publish it, so `stoop p
 stoop pass keygen                          # once; prints your public key
 stoop pass record test/unit --publish      # records HEAD in a clean clone
 stoop pass record --all --publish          # every portable leg your key is trusted for
+stoop pass record test/unit --limit 5m     # stop a leg that runs longer; publishes nothing for it
 stoop pass status
 ```
 
 `record` runs the leg's commands in a clean clone of the committed tree with only the job's declared environment and the variables every GitHub runner gives the job (`CI`, `GITHUB_ACTIONS`, `GITHUB_REPOSITORY`, `GITHUB_JOB`, `RUNNER_OS` and the like), then applies the planner's own checks and prints whether CI would skip it. A failing command publishes a failure, which cancels your earlier passes for that command. Records are refs under `refs/stoop-passes/`, pushed with your normal Git access, encrypted to the repository's CI and signed with your key.
+
+A pass is refused when a file the command read names a variable only the runner sets. Your machine cannot see the runner's environment, so the policy lists those names in `runner_variables`, and `record` and the planner both compare against the list. `stoop plan --ci` prints the names the list lacks. While the list is missing, `record` says CI may refuse the pass.
 
 The inventory, the install and the tool version checks run code from your branch, so they run isolated: with none of your environment, a scratch `HOME`, no reading of your home folder or checkouts, no keychain or agent sockets, and writes only to the clone and its scratch folders (`sandbox-exec` on macOS, Landlock on Linux; recording refuses where neither applies). Tools installed under your home folder are found through `PATH`: put their real `bin` folders there, not version manager shims. A package registry that needs credentials from your home folder cannot be reached. On macOS the recorded command of a portable leg is confined the same way. It is not confined on Linux or for a macOS leg. On macOS any process you run can still read the environment of your other processes, so record only branches you would run.
 
@@ -236,6 +239,7 @@ repository = "owner/name"
 recipient = "x25519:..."   # printed by the plan step as "stoop: signed pass recipient ..."
 workflow = ".github/workflows/ci.yml"
 max_age = "3d"             # 1h to 7d
+runner_variables = ["USER", "JAVA_HOME"]   # names the runners set; the plan step prints the missing ones
 
 [prepare]                  # run by the recorder in its clean clone
 inventory = [["node", "scripts/legs.mjs", "--out", "ci-plan"]]
