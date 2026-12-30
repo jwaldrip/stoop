@@ -16,7 +16,11 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.26.1</h2>
+<h2 id="shipped">Released in 0.27.0</h2>
+<p><strong><code>pass record</code> agrees with the planner.</strong> The pass policy can list the variables your runners set, in <code>runner_variables</code>. Your machine and <code>stoop plan --ci</code> both compare a pass against that list, so a pass CI would refuse is refused while you record it, and the plan prints the names the list lacks. A policy with this key needs 0.27.0 or newer.</p>
+<p><strong>A time limit for recording.</strong> <code>stoop pass record --limit 5m</code> stops a leg that runs longer and publishes nothing for it. A leg the workflow cannot plan no longer stops the others from recording.</p>
+
+<h2 id="release-0-26-1">Released in 0.26.1</h2>
 <p><strong>Fewer legs kept on a runner.</strong> The planner now accepts a pass that saw a protected-named directory inside an installed package, such as an SDK's <code>credentials</code> folder, and a pass whose only captured outputs are tool caches under <code>node_modules</code>, such as Vitest's. Passes already stored work; nothing has to be recorded again.</p>
 
 <h2 id="release-0-26-0">Released in 0.26.0</h2>
