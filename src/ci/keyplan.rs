@@ -329,8 +329,7 @@ impl KeySource {
         // one does not rule out the next.
         let mut tried: BTreeMap<&str, usize> = BTreeMap::new();
         let mut downloads = 0;
-        let mut views: BTreeMap<String, Option<(proof::PathsetView, Option<proof::PathsetView>)>> =
-            BTreeMap::new();
+        let mut views: BTreeMap<String, Option<proof::PathsetView>> = BTreeMap::new();
         let ignore = crate::ignore::catalog_ignore(&self.root, &leg.ignores[i], &[]).ok();
         let mut observations = crate::input::Observations::new();
         let rounds = if i == 0 { 1 } else { 2 };
@@ -343,43 +342,33 @@ impl KeySource {
                     if proof::pathset_id(&paths) != row.pathset.id {
                         return None;
                     }
-                    let abandoned = || Instant::now() >= self.proof_deadline;
-                    let whole = ignore
-                        .as_ref()
-                        .and_then(|ignore| {
-                            proof::pathset_view(
-                                &self.root,
-                                &paths,
-                                ignore,
-                                &mut observations,
-                                &abandoned,
-                            )
-                        })
-                        .unwrap_or(proof::PathsetView::Unknown);
-                    let sparse = ignore
-                        .as_ref()
-                        .filter(|_| ctx.tree.checkout().is_some())
-                        .and_then(|ignore| {
-                            proof::pathset_view_with(
-                                &self.root,
-                                &paths,
-                                ignore,
-                                &mut observations,
-                                &abandoned,
-                                &mut |entry| {
-                                    crate::plan::eval::sparse_entry_id(ctx.tree, ignore, entry)
-                                },
-                            )
-                        });
-                    Some((whole, sparse))
+                    let sparse = ctx.tree.checkout().is_some();
+                    Some(
+                        ignore
+                            .as_ref()
+                            .and_then(|ignore| {
+                                proof::pathset_view_with(
+                                    &self.root,
+                                    &paths,
+                                    ignore,
+                                    &mut observations,
+                                    &|| Instant::now() >= self.proof_deadline,
+                                    &mut |entry| {
+                                        sparse
+                                            .then(|| {
+                                                crate::plan::eval::sparse_entry_id(
+                                                    ctx.tree, ignore, entry,
+                                                )
+                                            })
+                                            .flatten()
+                                    },
+                                )
+                            })
+                            .unwrap_or(proof::PathsetView::Unknown),
+                    )
                 });
-                let Some((whole, sparse)) = view else {
-                    continue;
-                };
-                let admission = sparse
-                    .as_ref()
-                    .map_or(proof::Admit::Never, |sparse| sparse.admit(&row.content));
-                let admission = admission.min(whole.admit(&row.content));
+                let Some(view) = view else { continue };
+                let admission = view.admit(&row.content);
                 if i == 0 && admission == proof::Admit::Never {
                     continue;
                 }

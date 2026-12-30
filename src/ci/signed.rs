@@ -315,18 +315,34 @@ pub(super) fn evaluate(
         restore_safe: leg.restore_safe,
         recorded_on,
     };
-    // A leg with a sparse checkout sees only what that writes. A pass recorded
-    // on a whole checkout still counts against the whole tree.
-    let checkout = ctx.tree.checkout().cloned();
-    let mut decision = eval::with_verified_job(&spec, ctx, &source);
-    if !decision.skip && checkout.is_some() {
-        ctx.tree.set_checkout(None);
-        if eval::with_verified_job(&spec, ctx, &source).skip {
-            decision.skip = true;
-        }
-        ctx.tree.set_checkout(checkout);
-    }
+    let decision = eval::with_verified_job(&spec, ctx, &source);
     decision.skip.then_some(()).ok_or(decision.detail)
+}
+
+/// A developer records on a whole checkout, so a signed pass also counts against
+/// the whole tree where the leg's sparse checkout rules it out.
+fn evaluate_signed(
+    ctx: &mut PlanCtx<'_>,
+    workflow: &Workflow,
+    job: &str,
+    leg: &Leg,
+    proofs: &[Proof],
+    commit: &str,
+    recorded_on: (String, String),
+) -> Result<(), String> {
+    let compare = |ctx: &mut PlanCtx<'_>| {
+        let source = Some(recorded_on.clone());
+        evaluate(ctx, workflow, job, leg, proofs, commit, None, source)
+    };
+    compare(ctx).or_else(|reason| {
+        let Some(checkout) = ctx.tree.checkout().cloned() else {
+            return Err(reason);
+        };
+        ctx.tree.set_checkout(None);
+        let whole = compare(ctx);
+        ctx.tree.set_checkout(Some(checkout));
+        whole
+    })
 }
 
 struct Record {
@@ -529,15 +545,14 @@ impl Offers {
                         )?;
                         proofs.push(proof);
                         let source = (record.statement.os.clone(), record.statement.arch.clone());
-                        evaluate(
+                        evaluate_signed(
                             &mut scratch,
                             admission.workflow,
                             job,
                             leg,
                             &proofs,
                             &record.statement.commit,
-                            None,
-                            Some(source),
+                            source,
                         )
                         .inspect_err(|_| {
                             proofs.pop();

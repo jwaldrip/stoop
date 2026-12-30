@@ -576,7 +576,7 @@ pub(crate) enum PathsetView {
 
 /// What a view says of one row.
 #[cfg_attr(not(unix), allow(dead_code))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Admit {
     /// Check the row now.
     Now,
