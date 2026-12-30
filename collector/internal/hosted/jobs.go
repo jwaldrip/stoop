@@ -109,12 +109,6 @@ func (h *Handler) publishJob(w http.ResponseWriter, r *http.Request) {
 		refuseReport(w, 403, "provider")
 		return
 	}
-	// Buildkite prefixes a fork's branch with its owner and a colon, which no
-	// git branch name holds. Its tokens name forks no other way.
-	if id.Provider == ciauth.Buildkite && (id.Ref == "" || strings.Contains(id.Ref, ":")) {
-		refuseReport(w, 403, "untrusted")
-		return
-	}
 	if !p.Projects[id.Tenant] {
 		refuseReport(w, 403, "tenant")
 		return
@@ -197,6 +191,9 @@ func (h *Handler) sourceRoute(project *Project) (projectRoute, bool) {
 		return route, p.serves(route) && validProjectPath(path) && project.Tenant == "gitlab:"+host+":"+project.SourceID
 	}
 	route := projectRoute{Provider: ciauth.Provider(parts[0]), Org: parts[1], Project: parts[2]}
+	if route.Provider == ciauth.CircleCI {
+		route.Source = project.Source
+	}
 	if host == "github.com" {
 		_, err := identity.RepositoryProject(path)
 		return route, err == nil

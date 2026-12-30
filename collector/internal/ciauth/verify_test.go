@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"maps"
 	"math/big"
 	"net/http"
@@ -78,7 +79,7 @@ func TestProviderVerification(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	v.github = githubFake{}
+	v.github = githubFake{"push"}
 	transport := server.Client().Transport
 	dest, _ := url.Parse(server.URL)
 	v.client = &http.Client{Timeout: time.Second, Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
@@ -109,11 +110,12 @@ func TestProviderVerification(t *testing.T) {
 	c["oidc.circleci.com/org-id"] = org
 	c["oidc.circleci.com/project-id"] = project
 	c["oidc.circleci.com/workflow-id"] = workflow
+	c["oidc.circleci.com/checkout-source"] = "github.com/owner/repo"
 	tests = append(tests, struct {
 		name        string
 		claims      map[string]any
 		tenant, run string
-	}{"circleci", c, "circleci:" + org + ":" + project, workflow})
+	}{"circleci", c, "circleci:" + org + ":" + project + ":github.com~owner~repo", workflow})
 	b := common(buildkiteIssuer)
 	b["organization_id"] = org
 	b["pipeline_id"] = project
@@ -153,7 +155,7 @@ func TestProviderVerification(t *testing.T) {
 	for _, tc := range []struct {
 		base    map[string]any
 		missing string
-	}{{g, "project_id"}, {g, "pipeline_id"}, {c, "oidc.circleci.com/project-id"}, {c, "oidc.circleci.com/workflow-id"}, {b, "pipeline_id"}, {b, "organization_id"}, {b, "build_number"}} {
+	}{{g, "project_id"}, {g, "pipeline_id"}, {c, "oidc.circleci.com/project-id"}, {c, "oidc.circleci.com/workflow-id"}, {c, "oidc.circleci.com/checkout-source"}, {b, "pipeline_id"}, {b, "organization_id"}, {b, "build_number"}} {
 		copy := map[string]any{}
 		for k, val := range tc.base {
 			copy[k] = val
@@ -222,15 +224,20 @@ func TestProviderVerification(t *testing.T) {
 	// The root issuer serves CircleCI for the listed organization only.
 	root := with(c, map[string]any{"iss": circleIssuer, "oidc.circleci.com/checkout-source": "GitHub.com/owner/repo"})
 	id, e = v.Verify(context.Background(), sign(t, key, root, "RS256"))
-	if e != nil || id.Tenant != "circleci:"+org+":"+project || id.Source != "github.com/owner/repo" {
+	if e != nil || id.Tenant != "circleci:"+org+":"+project+":github.com~owner~repo" || id.Source != "github.com/owner/repo" {
 		t.Fatalf("circleci root=%+v %v", id, e)
+	}
+	// A fork's build carries the upstream identity and lands elsewhere.
+	fork := with(root, map[string]any{"oidc.circleci.com/checkout-source": "github.com/outsider/repo"})
+	if id, e := v.Verify(context.Background(), sign(t, key, fork, "RS256")); e != nil || id.Tenant != "circleci:"+org+":"+project+":github.com~outsider~repo" {
+		t.Fatalf("circleci fork=%+v %v", id, e)
 	}
 	foreign := with(root, map[string]any{"oidc.circleci.com/org-id": project})
 	if _, e := v.Verify(context.Background(), sign(t, key, foreign, "RS256")); !errors.Is(e, oidc.ErrInvalid) {
 		t.Error("accepted another organization at the root issuer")
 	}
 	v.cfg.CircleCI = &CircleCIConfig{}
-	if id, e := v.Verify(context.Background(), sign(t, key, foreign, "RS256")); e != nil || id.Tenant != "circleci:"+project+":"+project {
+	if id, e := v.Verify(context.Background(), sign(t, key, foreign, "RS256")); e != nil || id.Tenant != "circleci:"+project+":"+project+":github.com~owner~repo" {
 		t.Fatalf("unrestricted circleci=%+v %v", id, e)
 	}
 	// Without a listed organization, no organization issuer is fetched.
@@ -248,10 +255,18 @@ func TestProviderVerification(t *testing.T) {
 			t.Errorf("rejected audience %v: %v", claims["aud"], e)
 		}
 	}
-	for event, trusted := range map[string]bool{"push": true, "pull_request": true, "pull_request_target": false, "issue_comment": false, "workflow_run": false} {
+	for event, trusted := range map[string]bool{
+		"push": true, "pull_request": true, "pull_request_review": true, "merge_group": true, "workflow_dispatch": true, "schedule": true,
+		"pull_request_target": false, "issue_comment": false, "workflow_run": false, "issues": false, "discussion_comment": false, "dynamic": false,
+	} {
 		v.github = githubFake{event}
 		if id, e := v.Verify(context.Background(), sign(t, key, gh, "RS256")); e != nil || id.Trusted != trusted {
 			t.Errorf("%s trusted=%v %v", event, id.Trusted, e)
+		}
+	}
+	for branch, trusted := range map[string]bool{"main": true, "release/1.0": true, "outsider:main": false, "": false} {
+		if id, e := v.Verify(context.Background(), sign(t, key, with(b, map[string]any{"build_branch": branch}), "RS256")); e != nil || id.Trusted != trusted {
+			t.Errorf("Buildkite branch %q trusted=%v %v", branch, id.Trusted, e)
 		}
 	}
 	crossHost = true
@@ -261,6 +276,63 @@ func TestProviderVerification(t *testing.T) {
 	}
 	if _, e := v.Verify(context.Background(), sign(t, key, g, "RS256")); !errors.Is(e, oidc.ErrInvalid) {
 		t.Fatalf("cached cross-host key failure: %v", e)
+	}
+}
+
+func TestKeyFetchOutlivesItsCaller(t *testing.T) {
+	key, e := rsa.GenerateKey(rand.Reader, 2048)
+	if e != nil {
+		t.Fatal(e)
+	}
+	aud := "https://passes.invalid"
+	gitlab := "https://gitlab.example"
+	v, e := New(Config{Audience: aud, GitLab: []string{gitlab}, Buildkite: true}, oidc.New(aud))
+	if e != nil {
+		t.Fatal(e)
+	}
+	entered, release := make(chan struct{}, 8), make(chan struct{})
+	document := func(r *http.Request) string {
+		issuer := "https://" + r.URL.Host
+		if strings.HasSuffix(r.URL.Path, "openid-configuration") {
+			return `{"issuer":"` + issuer + `","jwks_uri":"` + issuer + `/keys"}`
+		}
+		n := base64.RawURLEncoding.EncodeToString(key.N.Bytes())
+		return `{"keys":[{"kty":"RSA","kid":"test","n":"` + n + `","e":"AQAB"}]}`
+	}
+	v.client = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "gitlab.example" {
+			entered <- struct{}{}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(document(r))), Header: http.Header{}}, nil
+	})}
+	claims := func(iss string, extra map[string]any) string {
+		out := map[string]any{"iss": iss, "aud": aud, "sub": "job", "exp": time.Now().Add(time.Hour).Unix(), "iat": time.Now().Unix()}
+		maps.Copy(out, extra)
+		return sign(t, key, out, "RS256")
+	}
+	gl := claims(gitlab, map[string]any{"project_id": "42", "pipeline_id": "1"})
+	ctx, cancel := context.WithCancel(context.Background())
+	first := make(chan error, 1)
+	go func() { _, e := v.Verify(ctx, gl); first <- e }()
+	<-entered
+	cancel()
+	if e := <-first; !errors.Is(e, oidc.ErrUnavailable) {
+		t.Fatalf("canceled caller: %v", e)
+	}
+	// A slow issuer holds up no other issuer.
+	uuids := "abcdef01-1234-1234-1234-123456789abc"
+	bk := claims(buildkiteIssuer, map[string]any{"organization_id": uuids, "pipeline_id": uuids, "build_number": 1})
+	if _, e := v.Verify(context.Background(), bk); e != nil {
+		t.Fatalf("other issuer: %v", e)
+	}
+	close(release)
+	if _, e := v.Verify(context.Background(), gl); e != nil {
+		t.Fatalf("after the canceled caller: %v", e)
 	}
 }
 
@@ -296,12 +368,15 @@ func TestProviderConfiguration(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	for _, s := range []string{"42", "gitlab:gitlab.example:42", "circleci:12345678-1234-1234-1234-123456789abc:abcdef01-1234-1234-1234-123456789abc", "buildkite:12345678-1234-1234-1234-123456789abc:abcdef01-1234-1234-1234-123456789abc"} {
+	for _, s := range []string{"42", "gitlab:gitlab.example:42", "circleci:12345678-1234-1234-1234-123456789abc:abcdef01-1234-1234-1234-123456789abc:github.com~owner~repo", "buildkite:12345678-1234-1234-1234-123456789abc:abcdef01-1234-1234-1234-123456789abc"} {
 		if !v.ValidTenant(s) {
 			t.Errorf("rejected %s", s)
 		}
 	}
-	for _, s := range []string{"01", "gitlab:other.invalid:42", "gitlab:gitlab.example:0", "circleci:abcdef01-1234-1234-1234-123456789abc:abcdef01-1234-1234-1234-123456789abc", "buildkite:x:y"} {
+	for _, s := range []string{
+		"01", "gitlab:other.invalid:42", "gitlab:gitlab.example:0", "circleci:abcdef01-1234-1234-1234-123456789abc:abcdef01-1234-1234-1234-123456789abc:github.com~owner~repo",
+		"circleci:12345678-1234-1234-1234-123456789abc:abcdef01-1234-1234-1234-123456789abc", "circleci:12345678-1234-1234-1234-123456789abc:abcdef01-1234-1234-1234-123456789abc:github.com/owner/repo", "buildkite:x:y",
+	} {
 		if v.ValidTenant(s) {
 			t.Errorf("accepted %s", s)
 		}
@@ -314,7 +389,7 @@ func TestProviderConfiguration(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	for _, s := range []string{"gitlab:gitlab.com:42", "gitlab:gitlab.example:8443:42", "circleci:abcdef01-1234-1234-1234-123456789abc:abcdef01-1234-1234-1234-123456789abc"} {
+	for _, s := range []string{"gitlab:gitlab.com:42", "gitlab:gitlab.example:8443:42", "circleci:abcdef01-1234-1234-1234-123456789abc:abcdef01-1234-1234-1234-123456789abc:gitlab.example:8443~group~repo"} {
 		if !v.ValidTenant(s) {
 			t.Errorf("rejected %s", s)
 		}

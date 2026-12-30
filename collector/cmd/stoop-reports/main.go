@@ -38,7 +38,8 @@ var (
 	hostPattern   = regexp.MustCompile(`^[a-z0-9.-]+(:[0-9]+)?$`)
 	clientPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
 	// GitHub repositories are admitted by owner and repository ID instead.
-	projectPattern = regexp.MustCompile(`^(gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|(circleci|buildkite):` + uuidPattern + `:` + uuidPattern + `)$`)
+	projectPattern = regexp.MustCompile(`^(gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|buildkite:` + uuidPattern + `:` + uuidPattern +
+		`|circleci:` + uuidPattern + `:` + uuidPattern + `:[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+)$`)
 )
 
 // readProviders reads the providers beyond GitHub. All are off unless set.

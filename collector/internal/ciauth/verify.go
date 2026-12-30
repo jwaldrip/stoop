@@ -43,14 +43,34 @@ const (
 // ErrUntrusted marks a genuine token whose job runs code from outside its project.
 var ErrUntrusted = errors.New("untrusted job")
 
-// readOnlyEvents are the GitHub events an outsider can start with the
-// repository's secrets. Their jobs read passes and never write them.
-var readOnlyEvents = map[string]bool{"pull_request_target": true, "issue_comment": true, "workflow_run": true}
+// writerEvents are the GitHub events whose jobs may write, the same list as
+// action/src/lib/own-run.js. A job from any other event reads passes only. The
+// token names no head repository, so a pull request is trusted on GitHub's
+// rule that a fork's run gets no identity token.
+var writerEvents = map[string]bool{
+	"push": true, "merge_group": true, "workflow_dispatch": true, "repository_dispatch": true, "schedule": true,
+	"release": true, "create": true, "delete": true, "deployment": true, "deployment_status": true,
+	"pull_request": true, "pull_request_review": true, "pull_request_review_comment": true,
+}
 
 var (
 	uuid    = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	decimal = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
+	// A CircleCI checkout source as host/path, and as its part of a tenant
+	// key, which cannot hold a slash.
+	circleSource = regexp.MustCompile(`^[a-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9_.-]+)+$`)
+	circleKey    = regexp.MustCompile(`^[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+$`)
 )
+
+// CircleTenant is the key of one CircleCI project building one source. A
+// fork's build carries the upstream project's identity and its own source, so
+// it gets a key of its own.
+func CircleTenant(org, project, source string) (string, bool) {
+	if !uuid.MatchString(org) || !uuid.MatchString(project) || !circleSource.MatchString(source) {
+		return "", false
+	}
+	return "circleci:" + org + ":" + project + ":" + strings.ReplaceAll(source, "/", "~"), true
+}
 
 type Identity struct {
 	Provider                                                                            Provider
@@ -84,6 +104,7 @@ type (
 		expires, next time.Time
 		failed        bool
 		invalid       bool
+		pending       chan struct{} // Closed when the fetch in flight ends.
 	}
 )
 
@@ -131,8 +152,9 @@ func (v *Verifier) ValidTenant(s string) bool {
 		return decimal.MatchString(p[len(p)-1]) && slices.ContainsFunc(v.cfg.GitLab, func(issuer string) bool {
 			return issuer == "https://"+host
 		})
-	case len(p) == 3 && p[0] == "circleci" && v.cfg.CircleCI != nil:
-		return uuid.MatchString(p[1]) && (v.cfg.CircleCI.OrgID == "" || p[1] == v.cfg.CircleCI.OrgID) && uuid.MatchString(p[2])
+	case p[0] == "circleci" && v.cfg.CircleCI != nil:
+		p = strings.SplitN(s, ":", 4)
+		return len(p) == 4 && uuid.MatchString(p[1]) && (v.cfg.CircleCI.OrgID == "" || p[1] == v.cfg.CircleCI.OrgID) && uuid.MatchString(p[2]) && circleKey.MatchString(p[3])
 	case len(p) == 3 && p[0] == "buildkite" && v.cfg.Buildkite:
 		return uuid.MatchString(p[1]) && uuid.MatchString(p[2])
 	}
@@ -286,7 +308,7 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		}
 		return Identity{
 			Provider: GitHub, Tenant: g.RepositoryID, Repository: g.Repository, RunID: g.RunID, RunAttempt: attempt, Issuer: iss, Subject: subject, Config: g.WorkflowRef, Ref: g.Ref, SHA: g.SHA, Actor: g.Actor, JobID: g.CheckRunID, JobWorkflowRef: g.JobWorkflowRef, WorkflowSHA: g.WorkflowSHA, Event: g.EventName, ExpiresAt: g.ExpiresAt,
-			Source: "github.com/" + g.Repository, Visibility: g.Visibility, Trusted: !readOnlyEvents[g.EventName],
+			Source: "github.com/" + g.Repository, Visibility: g.Visibility, Trusted: writerEvents[g.EventName],
 		}, nil
 	}
 	var provider Provider
@@ -376,20 +398,24 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		if e != nil || !uuid.MatchString(org) || (v.cfg.CircleCI.OrgID != "" && org != v.cfg.CircleCI.OrgID) {
 			return zero, oidc.ErrInvalid
 		}
-		checkout, e := optional(f, "oidc.circleci.com/checkout-source")
+		checkout, e := str(f, "oidc.circleci.com/checkout-source")
 		if e != nil {
 			return zero, e
 		}
 		id.Source, _ = Source(checkout)
 		project, e := str(f, "oidc.circleci.com/project-id")
-		if e != nil || !uuid.MatchString(project) {
-			return zero, oidc.ErrInvalid
+		if e != nil {
+			return zero, e
 		}
 		run, e := str(f, "oidc.circleci.com/workflow-id")
 		if e != nil || !uuid.MatchString(run) {
 			return zero, oidc.ErrInvalid
 		}
-		id.Tenant = "circleci:" + org + ":" + project
+		tenant, ok := CircleTenant(org, project, id.Source)
+		if !ok {
+			return zero, oidc.ErrInvalid
+		}
+		id.Tenant = tenant
 		id.RunID = run
 	case Buildkite:
 		org, e := str(f, "organization_id")
@@ -421,6 +447,11 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		if e != nil {
 			return zero, e
 		}
+	}
+	if provider == Buildkite {
+		// Buildkite prefixes a fork's branch with its owner and a colon,
+		// which no git branch name holds. Its tokens name forks no other way.
+		id.Trusted = id.Ref != "" && !strings.Contains(id.Ref, ":")
 	}
 	key, e := v.key(ctx, iss, kid)
 	if e != nil {
@@ -458,35 +489,69 @@ func (v *Verifier) get(ctx context.Context, u string) ([]byte, error) {
 	return b, nil
 }
 
+// key returns an issuer's signing key, fetching its key set at most once a
+// minute. Each issuer has one fetch in flight at a time, and waiting callers
+// leave without stopping it.
 func (v *Verifier) key(ctx context.Context, issuer, kid string) (*rsa.PublicKey, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	now := v.now()
 	c := v.caches[issuer]
 	if c == nil {
 		c = &keyCache{}
 		v.caches[issuer] = c
 	}
-	if now.Before(c.expires) {
-		if k := c.keys[kid]; k != nil {
-			return k, nil
+	for {
+		now := v.now()
+		if now.Before(c.expires) {
+			if k := c.keys[kid]; k != nil {
+				return k, nil
+			}
 		}
-	}
-	if now.Before(c.next) {
-		if c.invalid {
-			return nil, oidc.ErrInvalid
+		if c.pending == nil {
+			if now.Before(c.next) {
+				if c.invalid {
+					return nil, oidc.ErrInvalid
+				}
+				if c.failed || !now.Before(c.expires) {
+					return nil, oidc.ErrUnavailable
+				}
+				return nil, oidc.ErrInvalid
+			}
+			c.next = now.Add(time.Minute)
+			c.pending = make(chan struct{})
+			go v.refresh(issuer, c)
 		}
-		if c.failed || !now.Before(c.expires) {
+		done := c.pending
+		v.mu.Unlock()
+		select {
+		case <-done:
+			v.mu.Lock()
+		case <-ctx.Done():
+			v.mu.Lock()
 			return nil, oidc.ErrUnavailable
 		}
-		return nil, oidc.ErrInvalid
 	}
-	c.next = now.Add(time.Minute)
-	c.failed = true
-	c.invalid = false
+}
+
+func (v *Verifier) refresh(issuer string, c *keyCache) {
 	// Bound discovery and key retrieval together, not each independently.
-	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
+	keys, err := v.fetch(ctx, issuer)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	c.invalid = errors.Is(err, oidc.ErrInvalid)
+	c.failed = err != nil
+	if err == nil {
+		c.keys, c.expires = keys, v.now().Add(time.Hour)
+	}
+	close(c.pending)
+	c.pending = nil
+}
+
+// fetch reads an issuer's key set. oidc.ErrInvalid means the issuer names a
+// key set it may not.
+func (v *Verifier) fetch(ctx context.Context, issuer string) (map[string]*rsa.PublicKey, error) {
 	b, e := v.get(ctx, issuer+"/.well-known/openid-configuration")
 	if e != nil {
 		return nil, e
@@ -501,7 +566,6 @@ func (v *Verifier) key(ctx context.Context, issuer, kid string) (*rsa.PublicKey,
 	i, _ := url.Parse(issuer)
 	u, e := url.Parse(d.JWKS)
 	if e != nil || u.Scheme != "https" || u.Host != i.Host || u.User != nil || u.Fragment != "" {
-		c.invalid = true
 		return nil, oidc.ErrInvalid
 	}
 	b, e = v.get(ctx, d.JWKS)
@@ -540,13 +604,7 @@ func (v *Verifier) key(ctx context.Context, issuer, kid string) (*rsa.PublicKey,
 	if len(keys) == 0 {
 		return nil, oidc.ErrUnavailable
 	}
-	c.keys = keys
-	c.expires = now.Add(time.Hour)
-	c.failed = false
-	if k := keys[kid]; k != nil {
-		return k, nil
-	}
-	return nil, oidc.ErrInvalid
+	return keys, nil
 }
 
 // ParseProviders accepts only the documented provider configuration shape.

@@ -42,7 +42,8 @@ const uuidPattern = `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 
 // A deny entry is checked for shape alone, so it survives its provider being
 // turned off.
-var tenantPattern = regexp.MustCompile(`^([1-9][0-9]{0,19}|gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|(circleci|buildkite):` + uuidPattern + `:` + uuidPattern + `)$`)
+var tenantPattern = regexp.MustCompile(`^([1-9][0-9]{0,19}|gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|buildkite:` + uuidPattern + `:` + uuidPattern +
+	`|circleci:` + uuidPattern + `:` + uuidPattern + `(:[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+)?)$`)
 
 func validAudience(raw string) bool {
 	u, err := url.Parse(raw)

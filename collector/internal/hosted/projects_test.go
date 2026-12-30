@@ -19,8 +19,8 @@ import (
 const (
 	gitlabHost   = "gitlab.example"
 	gitlabReport = "/-/gitlab/gitlab.example/group/app"
-	circleTenant = "circleci:11111111-1111-4111-8111-111111111111:22222222-2222-4222-8222-222222222222"
-	circleReport = "/-/circleci/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222"
+	circleTenant = "circleci:11111111-1111-4111-8111-111111111111:22222222-2222-4222-8222-222222222222:github.com~acme~app"
+	circleReport = "/-/circleci/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222/github.com/acme/app"
 	kiteTenant   = "buildkite:33333333-3333-4333-8333-333333333333:44444444-4444-4444-8444-444444444444"
 	kiteReport   = "/-/buildkite/33333333-3333-4333-8333-333333333333/44444444-4444-4444-8444-444444444444"
 )
@@ -308,14 +308,6 @@ func TestCircleCIReportFollowsSourceAccess(t *testing.T) {
 			t.Fatalf("%s: %d", name, w.Code)
 		}
 	}
-	// The source a project first published from cannot be swapped.
-	moved := f.jobs["circle"]
-	moved.Source = "github.com/acme/other"
-	f.jobs["circle"] = moved
-	f.sources.installed["acme/other"] = 11
-	if w := f.publish("circle", jobBody("private", 2, 3, 3)); w.Code != 403 || !strings.Contains(w.Body.String(), `"source"`) {
-		t.Fatalf("source moved: %d %s", w.Code, w.Body.String())
-	}
 }
 
 func TestBuildkiteReportOnGitLabSource(t *testing.T) {
@@ -371,14 +363,11 @@ func TestJobReportRefusals(t *testing.T) {
 		}), ok, 403, "source"},
 		{"Buildkite source host", "kite", source("https://bitbucket.org/acme/app.git"), 403, "source"},
 		{"Buildkite no source", "kite", ok, 403, "source"},
-		{"Buildkite fork", with("kite-fork", func(id *ciauth.Identity) {
-			*id = f.jobs["kite"]
-			id.Ref = "someone:main"
-		}), source("https://github.com/acme/app"), 403, "untrusted"},
-		{"Buildkite no branch", with("kite-detached", func(id *ciauth.Identity) {
-			*id = f.jobs["kite"]
-			id.Ref = ""
-		}), source("https://github.com/acme/app"), 403, "untrusted"},
+		{"CircleCI fork source", with("circle-fork", func(id *ciauth.Identity) {
+			*id = f.jobs["circle"]
+			id.Source = "github.com/outsider/app"
+			id.Tenant = strings.Replace(circleTenant, "~acme~", "~outsider~", 1)
+		}), ok, 403, "tenant"},
 		{"signed source overridden", "gitlab", source("gitlab.example/group/app"), 400, ""},
 		{"unknown field", "gitlab", `{"v":1,"tenant":"x"}`, 400, ""},
 		{"no job", with("jobless", func(id *ciauth.Identity) { id.JobID = "" }), ok, 422, ""},

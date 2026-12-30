@@ -30,8 +30,13 @@ ALLOWED = {
     },
 }
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+# A CircleCI key also names the source it builds, with ~ for each slash.
+CIRCLE = rf"circleci:{UUID}:{UUID}"
 TENANT = (r"(?:[1-9][0-9]{0,19}|gitlab:[a-z0-9.-]+(?::[0-9]+)?:[1-9][0-9]{0,19}|"
-          rf"(?:circleci|buildkite):{UUID}:{UUID})")
+          rf"buildkite:{UUID}:{UUID}|{CIRCLE}:[a-z0-9.-]+(?::[0-9]+)?(?:~[A-Za-z0-9_.-]+)+)")
+# The server also takes a deny entry naming a whole CircleCI project.
+DENY = rf"(?:{TENANT}|{CIRCLE})"
+ISSUER = r"https://[a-z0-9.-]+(?::[0-9]+)?"
 REPLACEABLE = {
     "google_cloud_run_v2_service",
     "google_firebase_hosting_version",
@@ -301,6 +306,32 @@ def check_pass_run(after, change, project, plan):
                 "incorrect passes environment value: PASSES_PROVIDERS")
 
 
+def check_providers(providers, tenants):
+    """Refuse provider settings and tenant keys the server rejects at startup."""
+    gitlab, issuers = providers.get("gitlab"), []
+    if gitlab is not None:
+        require(set(gitlab) in ({"issuer"}, {"issuers"}), "invalid passes GitLab issuers")
+        issuers = [gitlab["issuer"]] if "issuer" in gitlab else gitlab["issuers"]
+        require(isinstance(issuers, list) and issuers and all(
+            isinstance(i, str) and re.fullmatch(ISSUER, i) and not i.startswith("https://oidc.circleci.com")
+            and i not in ("https://token.actions.githubusercontent.com", "https://agent.buildkite.com")
+            for i in issuers) and len(set(issuers)) == len(issuers), "invalid passes GitLab issuers")
+    circle = providers.get("circleci")
+    require(circle is None or circle == {} or set(circle) == {"org_id"}
+            and isinstance(circle["org_id"], str) and re.fullmatch(UUID, circle["org_id"]),
+            "invalid passes CircleCI organization")
+    require(providers.get("buildkite") in (None, {}), "invalid passes Buildkite settings")
+    for tenant in tenants:
+        parts = tenant.split(":")
+        if parts[0] == "gitlab":
+            served = "https://" + ":".join(parts[1:-1]) in issuers
+        elif parts[0] == "circleci":
+            served = circle is not None and circle.get("org_id", parts[1]) == parts[1]
+        else:
+            served = parts[0] != "buildkite" or "buildkite" in providers
+        require(served, "passes repository names a provider that is off")
+
+
 def pass_settings(plan, enabled):
     """Return the environment the hosted pass settings add, and the providers apart."""
     session = variable(plan, "passes_session_accepted")
@@ -312,7 +343,7 @@ def pass_settings(plan, enabled):
     ceiling = variable(plan, "passes_open_daily_bytes")
     require(type(ceiling) is int and ceiling >= 0, "invalid passes daily byte ceiling")
     deny = variable(plan, "passes_deny")
-    require(isinstance(deny, list) and all(isinstance(t, str) and re.fullmatch(TENANT, t) for t in deny),
+    require(isinstance(deny, list) and all(isinstance(t, str) and re.fullmatch(DENY, t) for t in deny),
             "invalid passes deny list")
     issuers = variable(plan, "passes_ci_issuers")
     require(isinstance(issuers, dict) and set(issuers) <= {"gitlab", "circleci", "buildkite"}
@@ -320,7 +351,8 @@ def pass_settings(plan, enabled):
             "invalid passes CI issuers")
     providers = {name: {key: value for key, value in settings.items() if value is not None}
                  for name, settings in issuers.items() if settings is not None}
-    # Only a session pins sources, which is what keeps a CircleCI fork build out.
+    check_providers(providers, variable(plan, "passes_repositories"))
+    # Jobs from other providers reach the hosted service through a session.
     require(session or not providers, "passes CI issuers require the session")
     env = {}
     if session:

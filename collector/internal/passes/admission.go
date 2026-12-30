@@ -1,5 +1,7 @@
 package passes
 
+import "strings"
+
 // An unlisted tenant admitted by open admission gets these allowances.
 const (
 	openQuota             int64 = 1 << 30 // Upload bytes over ten UTC dates.
@@ -20,9 +22,18 @@ func (o *OpenTerms) covers(tenant string) bool {
 	return !listed
 }
 
+// denied reports a tenant on the deny list, either by its key or, for
+// CircleCI, by its project whatever source it builds.
+func (h *Handler) denied(tenant string) bool {
+	if p := strings.SplitN(tenant, ":", 4); len(p) == 4 && p[0] == "circleci" && h.Deny["circleci:"+p[1]+":"+p[2]] {
+		return true
+	}
+	return h.Deny[tenant]
+}
+
 // terms returns the upload allowance of an admitted tenant.
 func (h *Handler) terms(tenant string) (*int64, bool) {
-	if h.Deny[tenant] {
+	if h.denied(tenant) {
 		return nil, false
 	}
 	if quota, listed := h.Allowlist[tenant]; listed {

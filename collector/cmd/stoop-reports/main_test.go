@@ -32,7 +32,7 @@ func TestProviderConfiguration(t *testing.T) {
 	if err != nil || cfg.providers.Enabled() {
 		t.Fatalf("providers on without configuration: %v %+v", err, cfg.providers)
 	}
-	circle := "circleci:11111111-1111-4111-8111-111111111111:22222222-2222-4222-8222-222222222222"
+	circle := "circleci:11111111-1111-4111-8111-111111111111:22222222-2222-4222-8222-222222222222:github.com~acme~app"
 	t.Setenv("REPORTS_GITLAB", `{"gitlab.com":"app-id"}`)
 	t.Setenv("REPORTS_CIRCLECI", "true")
 	t.Setenv("REPORTS_PROJECTS", "gitlab:gitlab.com:42,"+circle)

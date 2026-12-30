@@ -41,7 +41,7 @@ variable "repositories" {
     quota_bytes = optional(number)
   }))
   validation {
-    condition     = alltrue([for id in keys(var.repositories) : can(regex("^[1-9][0-9]{0,19}$", id)) || can(regex("^gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}$", id)) || can(regex("^(circleci|buildkite):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", id))])
+    condition     = alltrue([for id in keys(var.repositories) : can(regex("^[1-9][0-9]{0,19}$", id)) || can(regex("^gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}$", id)) || can(regex("^(buildkite:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|circleci:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+)$", id))])
     error_message = "Repository keys must be valid provider-scoped tenant identifiers."
   }
   validation {
@@ -101,7 +101,7 @@ variable "deny" {
   default     = []
   nullable    = false
   validation {
-    condition     = alltrue([for id in var.deny : can(regex("^([1-9][0-9]{0,19}|gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|(circleci|buildkite):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$", id))])
+    condition     = alltrue([for id in var.deny : can(regex("^([1-9][0-9]{0,19}|gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|buildkite:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|circleci:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(:[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+)?)$", id))])
     error_message = "Deny entries must be tenant identifiers."
   }
 }

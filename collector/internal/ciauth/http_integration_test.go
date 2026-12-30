@@ -130,10 +130,10 @@ func TestSignedProviderTokensThroughPassHandler(t *testing.T) {
 		t.Fatal(err)
 	}
 	contents := map[string]string{
-		"42":                               "github-proof",
-		"gitlab:gitlab.com:42":             "gitlab-proof",
-		"circleci:" + org + ":" + project:  "circleci-proof",
-		"buildkite:" + org + ":" + project: "buildkite-proof",
+		"42":                   "github-proof",
+		"gitlab:gitlab.com:42": "gitlab-proof",
+		"circleci:" + org + ":" + project + ":github.com~owner~repo": "circleci-proof",
+		"buildkite:" + org + ":" + project:                           "buildkite-proof",
 	}
 	index := &pathIndex{contents: contents}
 	allowlist := map[string]*int64{}
@@ -159,6 +159,7 @@ func TestSignedProviderTokensThroughPassHandler(t *testing.T) {
 	cc["oidc.circleci.com/org-id"] = org
 	cc["oidc.circleci.com/project-id"] = project
 	cc["oidc.circleci.com/workflow-id"] = workflow
+	cc["oidc.circleci.com/checkout-source"] = "github.com/owner/repo"
 	bk := claims(buildkite)
 	bk["organization_id"] = org
 	bk["pipeline_id"] = project
@@ -174,7 +175,7 @@ func TestSignedProviderTokensThroughPassHandler(t *testing.T) {
 		name, issuer, tenant string
 		claims               map[string]any
 	}{
-		{"github", github, "42", gh}, {"gitlab", gitlab, "gitlab:gitlab.com:42", gl}, {"circleci", circle, "circleci:" + org + ":" + project, cc}, {"buildkite", buildkite, "buildkite:" + org + ":" + project, bk},
+		{"github", github, "42", gh}, {"gitlab", gitlab, "gitlab:gitlab.com:42", gl}, {"circleci", circle, "circleci:" + org + ":" + project + ":github.com~owner~repo", cc}, {"buildkite", buildkite, "buildkite:" + org + ":" + project, bk},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := request(token(t, keys[tc.issuer], tc.claims, "RS256"))

@@ -45,14 +45,14 @@ ci_issuers = {
 repositories = {
   "42" = {}
   "gitlab:gitlab.example.com:42" = {}
-  "circleci:12345678-1234-1234-1234-123456789abc:abcdef01-1234-1234-1234-123456789abc" = {}
+  "circleci:12345678-1234-1234-1234-123456789abc:abcdef01-1234-1234-1234-123456789abc:github.com~owner~repo" = {}
   "buildkite:12345678-1234-1234-1234-123456789abc:abcdef01-1234-1234-1234-123456789abc" = {}
 }
 ```
 
-Keys are provider-scoped and must match a configured issuer or organization. GitLab instances come only from this list, never from a token. `circleci = {}` accepts CircleCI's root issuer (`--root-issuer`) for any organization. With `org_id` it accepts that organization's tokens from either issuer. Each key has its own storage namespace. All tokens must have an audience equal to `PASSES_ORIGIN`. GitLab jobs declare `id_tokens` with `aud: <origin>`. CircleCI's default token has the organization as its audience, so mint a custom audience with `circleci run oidc get --claims '{"aud":"<origin>"}'`. Buildkite jobs request one with `buildkite-agent oidc request-token --audience <origin>`. Put the token in `STOOP_PASS_TOKEN` for the relay, and do not print it. See the [GitLab ID token](https://docs.gitlab.com/ci/secrets/id_token_authentication/), [CircleCI custom claims](https://circleci.com/docs/guides/permissions-authentication/oidc-tokens-with-custom-claims/), and [Buildkite OIDC](https://buildkite.com/docs/agent/cli/reference/oidc/) references.
+Keys are provider-scoped and must match a configured issuer or organization. GitLab instances come only from this list, never from a token. `circleci = {}` accepts CircleCI's root issuer (`--root-issuer`) for any organization. With `org_id` it accepts that organization's tokens from either issuer. A CircleCI key ends with the repository the job checked out, host and path with `~` for each `/`, taken from the token's `checkout-source` claim (V2 and V3 tokens carry it). A forked build carries the upstream project's identity and its own checkout source, so it gets its own key and cannot reach the upstream passes. Keys without the source are no longer accepted, so add it to existing `circleci:` entries before upgrading. Each key has its own storage namespace. All tokens must have an audience equal to `PASSES_ORIGIN`. GitLab jobs declare `id_tokens` with `aud: <origin>`. CircleCI's default token has the organization as its audience, so mint a custom audience with `circleci run oidc get --claims '{"aud":"<origin>"}'`. Buildkite jobs request one with `buildkite-agent oidc request-token --audience <origin>`. Put the token in `STOOP_PASS_TOKEN` for the relay, and do not print it. See the [GitLab ID token](https://docs.gitlab.com/ci/secrets/id_token_authentication/), [CircleCI custom claims](https://circleci.com/docs/guides/permissions-authentication/oidc-tokens-with-custom-claims/), and [Buildkite OIDC](https://buildkite.com/docs/agent/cli/reference/oidc/) references.
 
-A token that verifies can still be refused with HTTP 403 `{"refusal":"untrusted"}`. GitHub jobs triggered by `pull_request_target`, `issue_comment` or `workflow_run` may read passes and may not write them. A GitLab job whose `job_project_id` or `source_project_id` differs from its `project_id` runs another project's code and gets nothing.
+A token that verifies can still be refused with HTTP 403 `{"refusal":"untrusted"}`. GitHub jobs may write passes only when their event is `push`, `merge_group`, `workflow_dispatch`, `repository_dispatch`, `schedule`, `release`, `create`, `delete`, `deployment`, `deployment_status`, `pull_request`, `pull_request_review` or `pull_request_review_comment`. Any other event, such as `pull_request_target`, `issue_comment` or `workflow_run`, reads passes and does not write them. GitHub tokens name no head repository, so the service relies on GitHub giving a fork's pull request no identity token. Do not enable "Send write tokens to workflows from fork pull requests" on a private repository that shares passes. A Buildkite job whose branch holds a colon, which is how Buildkite names fork branches, or whose token names no branch, reads and does not write. Keep that prefix setting on for pipelines that build forks. A GitLab job whose `job_project_id` or `source_project_id` differs from its `project_id` runs another project's code and gets nothing.
 
 The verifier accepts RS256 and discovers the provider's keys from its configured issuer. GitLab's [discovery document](https://gitlab.com/.well-known/openid-configuration) publishes `/oauth/discovery/keys`. CircleCI's organization-specific discovery document is at `https://oidc.circleci.com/org/<org-id>/.well-known/openid-configuration` and publishes an organization-scoped JWKS URL. [Buildkite's discovery document](https://agent.buildkite.com/.well-known/openid-configuration) publishes `/.well-known/jwks`. The existing GitHub verifier uses the key URL published in [GitHub's discovery document](https://token.actions.githubusercontent.com/.well-known/openid-configuration). These documents advertise RS256.
 
@@ -62,9 +62,11 @@ Set `STOOP_PASS_URL` in CI to the exact `pass_origin` output. Cloud Run accepts 
 
 These settings are off unless you set them.
 
-- `admission = "open"` (`PASSES_ADMISSION`) also admits any project whose token verifies, without listing it. Each gets 1 GiB of uploads over the current and previous nine UTC dates and 10 requests per second. Listed keys keep their own terms. `open_daily_bytes` (`PASSES_OPEN_DAILY_BYTES`) is required with it and caps the uploads of all unlisted projects together per UTC date.
-- `deny` (`PASSES_DENY`, comma-separated keys) refuses a project even when it is listed, with the same 404 as an unlisted one.
-- `job_audience` (`PASSES_JOB_AUDIENCE`) accepts a second token audience and serves `POST /v1/session`, which the Stoop-hosted service uses. A session pins the project's source repository, stored in the Firestore document `tenants/<key>`. A later session naming another source gets 403 `{"refusal":"source"}`. While it is set, every CircleCI request must also come from the pinned checkout source, because a forked build carries the upstream project's identity. After a repository is renamed or moved, delete that document to pin it again. The service may use a cached pin for one minute.
+- `admission = "open"` (`PASSES_ADMISSION`) also admits any project whose token verifies, without listing it. Each gets 1 GiB of uploads over the current and previous nine UTC dates. Listed keys keep their own terms. `open_daily_bytes` (`PASSES_OPEN_DAILY_BYTES`) is required with it and caps the uploads of all unlisted projects together per UTC date.
+- An unlisted project has two request limits, each 10 per second with a burst of 60: one for skip notices (`/v1/passes:use`), which can write to Firestore and extend how long files are kept, and one for everything else. Budget it as up to 20 requests per second.
+- `open_daily_bytes` counts upload reservations on the date they are made, not bytes received. A signed upload stays valid for five minutes, so authorizations made just before midnight UTC can upload after it, on top of the next date's ceiling. Each upload's exact size is still signed, so reserved bytes bound stored bytes.
+- `deny` (`PASSES_DENY`, comma-separated keys) refuses a project even when it is listed, with the same 404 as an unlisted one. A `circleci:<organization ID>:<project ID>` entry refuses every source that project builds.
+- `job_audience` (`PASSES_JOB_AUDIENCE`) accepts a second token audience and serves `POST /v1/session`, which the Stoop-hosted service uses. A session from a job that may write pins the project's source repository, stored in the Firestore document `tenants/<key>`. A later session naming another source gets 403 `{"refusal":"source"}`. After a Buildkite pipeline or GitLab project moves, delete that document to pin it again. A read-only job's session pins nothing.
 
 ## Stoop-hosted operations only
 
@@ -170,12 +172,12 @@ Each provider is off until its variable is set, and a provider that is on still 
 | Variable | Value | Project key to list in `reports_projects` |
 |---|---|---|
 | `reports_gitlab` | `{ "gitlab.com" = "<OAuth application ID>" }`, one entry per instance | `gitlab:<host>:<project ID>` |
-| `reports_circleci` | `true` | `circleci:<organization ID>:<project ID>` |
+| `reports_circleci` | `true` | `circleci:<organization ID>:<project ID>:<source>`, such as `...:github.com~owner~repo` |
 | `reports_buildkite` | `true` | `buildkite:<organization ID>:<pipeline ID>` |
 
 For each GitLab instance, register an OAuth application with redirect URI `https://reports.stoop.build/auth/gitlab/callback`, scope `read_api`, and **Confidential** unchecked. Sign-in uses the authorization code flow with PKCE, so the service holds no GitLab secret. The application ID is public. The service must reach the instance over public HTTPS.
 
-CircleCI and Buildkite have no sign-in of their own here. Readers sign in to the host of the source repository, either GitHub or a listed GitLab instance. A GitHub source also needs the reports GitHub App installed on that repository, which pins its ID when the first report arrives. CircleCI names the source in its token. Buildkite does not, so the job names it in the report and the first value is kept.
+CircleCI and Buildkite have no sign-in of their own here. Readers sign in to the host of the source repository, either GitHub or a listed GitLab instance. A GitHub source also needs the reports GitHub App installed on that repository, which pins its ID when the first report arrives. CircleCI names the source in its token and in its project key, so a forked build is a different, unlisted project. Buildkite does not name it, so the job names it in the report and the first value is kept.
 
 Who can read a report:
 
@@ -184,7 +186,7 @@ Who can read a report:
 
 Buildkite refuses builds whose branch holds a colon, which is how it names fork branches. Keep that prefix setting on for pipelines that build forks. A report a Buildkite job publishes names its source repository on the job's word, so it shows what that pipeline sent, not something the source repository vouched for.
 
-Rows are kept for 90 days. A project's source cannot change once set, except that a renamed GitLab project follows its signed path. To reset a CircleCI or Buildkite project after a repository move, delete the Firestore document `repos/p-<SHA-256 of the project key>` in the `reports` database. To withdraw a project, remove it from `reports_projects` and deploy.
+Rows are kept for 90 days. A project's source cannot change once set, except that a renamed GitLab project follows its signed path. A moved CircleCI repository has a new project key, so list that one. To reset a Buildkite project after a repository move, delete the Firestore document `repos/p-<SHA-256 of the project key>` in the `reports` database. To withdraw a project, remove it from `reports_projects` and deploy.
 
 ## Trust and deployment gates
 

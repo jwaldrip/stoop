@@ -181,12 +181,11 @@ func verifyUpload(reader io.Reader, size int64, digest string, sealed bool) erro
 func (g *GCS) finalize(ctx context.Context, repo, hash, digest string, reservation UploadReservation, sealed bool) error {
 	now := g.clock()
 	// Only a new copy earns the idle window here. Bridge an existing
-	// generation until the publisher commits a pass that needs it.
+	// generation until the publisher commits a pass that needs it. It was
+	// verified when it was created, so finalizing it again reads nothing.
 	bridge := now.Add(uploadBridge)
-	if !sealed {
-		if exists, err := g.Retain(ctx, repo, hash, bridge); err != nil || exists {
-			return err
-		}
+	if exists, err := g.Retain(ctx, repo, hash, bridge); err != nil || exists {
+		return err
 	}
 	afterRace := func(original error) error {
 		if exists, err := g.Retain(ctx, repo, hash, bridge); err != nil || exists {

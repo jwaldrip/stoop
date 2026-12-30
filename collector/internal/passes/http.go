@@ -41,7 +41,6 @@ type Handler struct {
 	Now        func() time.Time
 	pause      func(context.Context, time.Duration) error
 	mu         sync.Mutex
-	pins       map[string]pinned
 	waiters    int
 	proofSlots chan struct{}
 }
@@ -173,22 +172,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(status)
 		return
 	}
-	if h.Tenants != nil {
-		if r.URL.Path == sessionPath {
-			h.session(ctx, w, r, id, now)
-			return
-		}
-		if id.Provider == ciauth.CircleCI {
-			ok, err := h.pinnedSource(ctx, id, now)
-			if err != nil {
-				replyError(w, err)
-				return
-			}
-			if !ok {
-				refuse(w, http.StatusForbidden, "source")
-				return
-			}
-		}
+	if h.Tenants != nil && r.URL.Path == sessionPath {
+		h.session(ctx, w, r, id, now)
+		return
 	}
 	if isBatch {
 		h.batchCandidates(ctx, w, id.Tenant, entries, now)

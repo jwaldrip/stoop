@@ -56,19 +56,19 @@ func TestSessionPinsSource(t *testing.T) {
 	job := func(provider ciauth.Provider, tenant, source string) ciauth.Identity {
 		return ciauth.Identity{Provider: provider, Tenant: tenant, RunID: "1", RunAttempt: 1, Source: source, Trusted: true, ExpiresAt: now.Add(time.Hour).Unix()}
 	}
+	outsider := job(ciauth.Buildkite, "buildkite:o:p", "")
+	outsider.Trusted = false
 	verifier := tenantVerifier{
 		"github":    job(ciauth.GitHub, "42", "github.com/owner/repo"),
 		"renamed":   job(ciauth.GitHub, "42", "github.com/owner/renamed"),
-		"circle":    job(ciauth.CircleCI, "circleci:o:p", "github.com/owner/repo"),
-		"fork":      job(ciauth.CircleCI, "circleci:o:p", "github.com/outsider/repo"),
-		"nosource":  job(ciauth.CircleCI, "circleci:o:p", ""),
 		"buildkite": job(ciauth.Buildkite, "buildkite:o:p", ""),
+		"outsider":  outsider,
 		"unlisted":  job(ciauth.GitHub, "43", "github.com/other/repo"),
 	}
 	tenants := memoryTenants{}
 	h := &Handler{
 		Enabled: true, Verifier: verifier, Index: &tenantIndex{}, Blobs: tenantBlobs{}, Tenants: tenants,
-		Allowlist: map[string]*int64{"42": nil, "circleci:o:p": nil, "buildkite:o:p": nil},
+		Allowlist: map[string]*int64{"42": nil, "buildkite:o:p": nil},
 	}
 	const sourceRefusal = `{"refusal":"source"}`
 	for _, step := range []struct {
@@ -79,12 +79,8 @@ func TestSessionPinsSource(t *testing.T) {
 		{"renamed", sessionPath, `{}`, sourceRefusal, 403},
 		{"github", sessionPath, `{"source":"github.com/owner/repo"}`, "", 400},
 		{"unlisted", sessionPath, `{}`, `{"refusal":"tenant"}`, 404},
-		// CircleCI is checked on data routes too, whether or not a session ran.
-		{"nosource", "/v1/pathsets", `{"key":"sample"}`, sourceRefusal, 403},
-		{"circle", "/v1/pathsets", `{"key":"sample"}`, "", 200},
-		{"fork", "/v1/pathsets", `{"key":"sample"}`, sourceRefusal, 403},
-		{"fork", sessionPath, `{}`, sourceRefusal, 403},
-		{"circle", sessionPath, `{}`, `{"tenant":"circleci:o:p"}`, 200},
+		// A read-only job's session pins nothing, so it cannot set the source.
+		{"outsider", sessionPath, `{"source":"github.com/outsider/repo"}`, `{"tenant":"buildkite:o:p"}`, 200},
 		{"buildkite", sessionPath, `{}`, sourceRefusal, 403},
 		{"buildkite", sessionPath, `{"source":"git@github.com:owner/repo.git"}`, `{"tenant":"buildkite:o:p"}`, 200},
 		{"buildkite", sessionPath, `{"source":"https://github.com/owner/repo"}`, `{"tenant":"buildkite:o:p"}`, 200},
@@ -98,13 +94,10 @@ func TestSessionPinsSource(t *testing.T) {
 	if code, _ := jobRequest(h, "github", "GET", sessionPath, ""); code != http.StatusMethodNotAllowed {
 		t.Errorf("GET session: %d", code)
 	}
-	// Without the hosted settings there is no session and no source check.
+	// Without the hosted settings there is no session.
 	h.Tenants = nil
 	if code, _ := jobRequest(h, "github", "POST", sessionPath, `{}`); code != http.StatusNotFound {
 		t.Errorf("session served while off: %d", code)
-	}
-	if code, _ := jobRequest(h, "fork", "POST", "/v1/pathsets", `{"key":"sample"}`); code != http.StatusOK {
-		t.Errorf("source checked while off: %d", code)
 	}
 }
 
@@ -127,6 +120,10 @@ func TestOpenAdmissionAndDeny(t *testing.T) {
 	check("44", false, nil)
 	check("45", false, nil)
 	check("46", true, &open)
+	// A denied CircleCI project stays denied whatever source it builds.
+	h.Deny["circleci:o:p"] = true
+	check("circleci:o:p:github.com~owner~repo", false, nil)
+	check("circleci:o:q:github.com~owner~repo", true, &open)
 }
 
 func TestFirestorePinnedSource(t *testing.T) {

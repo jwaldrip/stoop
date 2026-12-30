@@ -107,10 +107,7 @@ func TestGCSVerifiedPromotion(t *testing.T) {
 			}
 			stage := "staging/" + prefix + "42/" + hash + "/upload"
 			final := "verified/" + prefix + "42/" + hash
-			var steps []gcsExchange
-			if !tc.sealed {
-				steps = append(steps, gcsExchange{"GET " + testObjects + final, 404, "", nil})
-			}
+			steps := []gcsExchange{{"GET " + testObjects + final, 404, "", nil}}
 			copyStatus := 200
 			if tc.race {
 				copyStatus = 412
@@ -149,6 +146,16 @@ func TestGCSVerifiedPromotion(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// A finalize repeated after promotion reads no bytes and copies nothing.
+func TestGCSSealedFinalizeIsIdempotent(t *testing.T) {
+	hash, final := strings.Repeat("a", 64), "verified/sealed/42/"+strings.Repeat("a", 64)
+	g := lifecycleGCS(t, verifiedAttrs(testObjects+final, 19, 3, "2026-03-10T00:00:00Z"))
+	g.Sealed, g.Now = true, func() time.Time { return time.Date(2026, 3, 11, 18, 30, 0, 0, time.UTC) }
+	if err := g.FinalizeSealed(t.Context(), "42", hash, strings.Repeat("b", 64), UploadReservation{Size: 52, UploadID: "upload"}); err != nil {
+		t.Fatal(err)
 	}
 }
 

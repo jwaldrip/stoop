@@ -784,6 +784,11 @@ class PassesPlanGuardTest(unittest.TestCase):
             (lambda c: c["variables"]["passes_admission"].update(value="open"), "open admission stays locked"),
             (lambda c: c["variables"]["passes_deny"].update(value=["x"]), "deny list"),
             (lambda c: c["variables"]["passes_ci_issuers"]["value"].update(bitbucket={}), "CI issuers"),
+            (lambda c: c["variables"]["passes_ci_issuers"]["value"]["circleci"].update(org_id="mine"), "CircleCI organization"),
+            (lambda c: c["variables"]["passes_ci_issuers"]["value"]["gitlab"].update(issuers=[]), "GitLab issuers"),
+            (lambda c: c["variables"]["passes_ci_issuers"]["value"]["gitlab"].update(issuers=["https://gitlab.com/"]), "GitLab issuers"),
+            (lambda c: c["variables"]["passes_repositories"]["value"].update(
+                {"gitlab:gitlab.example:42": {"quota_bytes": None}}), "a provider that is off"),
         ):
             with self.subTest(message=message):
                 bad = copy.deepcopy(candidate)
@@ -998,7 +1003,7 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
     def test_reports_providers_must_match_their_variables(self):
         def candidate():
             result = self.candidate()
-            circle = "circleci:%s:%s" % ("1" * 8 + "-1111-4111-8111-" + "1" * 12, "2" * 8 + "-2222-4222-8222-" + "2" * 12)
+            circle = "circleci:%s:%s:github.com~acme~app" % ("1" * 8 + "-1111-4111-8111-" + "1" * 12, "2" * 8 + "-2222-4222-8222-" + "2" * 12)
             values = {"reports_gitlab": {"gitlab.com": "app-id"}, "reports_circleci": True,
                       "reports_projects": ["gitlab:gitlab.com:42", circle]}
             result["variables"].update({key: {"value": value} for key, value in values.items()})
