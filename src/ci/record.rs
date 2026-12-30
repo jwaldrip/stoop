@@ -1,6 +1,7 @@
 //! `stoop pass`: run a CI leg's commands in a clean clone of the current commit,
 //! sign what they observed and publish it for the planner.
 mod derive;
+pub(super) mod native;
 
 use super::{
     environment::{self, CommandEnvironment},
@@ -416,6 +417,7 @@ fn needs(
         .filter(|entry| entry.run == script.body);
     let installed = runner::installed(workflow, job, leg, i, tree)?;
     let (os, arch) = host();
+    let cross = leg.platform != Some(format!("{os}/{arch}"));
     let mut needs = Needs::default();
     if let Some(entry) = vouched {
         for name in &entry.tools {
@@ -428,11 +430,8 @@ fn needs(
             });
         }
         needs.host = entry.host_tools.clone();
-    } else if leg.platform != Some(format!("{os}/{arch}")) {
-        // CI would refuse the record, so the command is not worth running.
-        if let Some(reason) = installed.unknown {
-            return Err(reason);
-        }
+    } else if let Some(reason) = installed.refusal(&script.body, cross) {
+        return Err(reason);
     }
     for (name, version) in installed.tools {
         if needs.checks.iter().any(|check| check.tool == name) {
@@ -545,6 +544,9 @@ impl Recording<'_> {
 
     /// Run it; `Ok(None)` when it passed but stoop stored no proof.
     fn run(&self, dir: &Path) -> Result<(bool, Option<Proof>), String> {
+        if self.portable() && !cfg!(target_os = "macos") {
+            return Err("portable recording requires the macOS sandbox; nothing published".into());
+        }
         let leg = self.leg;
         let script = leg
             .scripts
@@ -600,6 +602,12 @@ impl Recording<'_> {
             // Stopped is not failed: publishing it would cancel a good pass.
             .ok_or("it ran past the time limit; nothing published")?
             .success();
+        if self.portable()
+            && !fs::read_to_string(dir.join(NATIVE_REPORT))
+                .is_ok_and(|report| report.lines().any(|line| line == "ran"))
+        {
+            return Err("the command was not started in the sandbox; nothing published".into());
+        }
         let proof = Store::new(dir.join("store"))
             .load(&leg.commands[self.index])
             .into_iter()
@@ -736,7 +744,7 @@ impl Recording<'_> {
         earlier: &[Proof],
         dir: &Path,
         publish: bool,
-    ) -> Result<(Option<Proof>, u64), String> {
+    ) -> Result<(Option<Proof>, u64, bool), String> {
         let name = leg_ref(self.job, self.leg);
         let policy = &self.session.policy;
         let started_ns = now_ns();
@@ -745,18 +753,34 @@ impl Recording<'_> {
             (Some(proof), true) => proof.shared_bytes(&[], None),
             (None, true) => {
                 eprintln!("stoop: {name}: passed, but nothing was recorded; nothing published");
-                return Ok((None, 0));
+                return Ok((None, 0, true));
             }
             (_, false) => Vec::new(),
         };
         let (os, arch) = host();
         // What the overlay let through, which only it can write. It creates the
         // file with the first package.
-        let native: BTreeSet<String> = match fs::read_to_string(dir.join(NATIVE_REPORT)) {
-            Ok(text) => text.lines().map(str::to_owned).collect(),
+        let mut native: BTreeSet<String> = match fs::read_to_string(dir.join(NATIVE_REPORT)) {
+            Ok(text) => text
+                .lines()
+                .filter(|line| *line != "ran")
+                .map(str::to_owned)
+                .collect(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
             Err(error) => return Err(format!("cannot read the native package report: {error}")),
         };
+        if passed && self.portable() && !native.is_empty() {
+            native = native::verify(
+                &self.clone.repo,
+                &native,
+                self.leg.platform.as_deref(),
+                &self.clone.workflow.root,
+                self.job,
+                self.leg,
+                self.index,
+            )?;
+        }
+
         let statement = Statement {
             schema: Statement::schema(),
             repository: policy.repository.clone(),
@@ -781,6 +805,8 @@ impl Recording<'_> {
         };
         let verdict = if passed {
             self.verdict(earlier, &statement, &bytes, dir)
+        } else if self.portable() {
+            Err("the command or sandbox failed; earlier passes are invalidated".into())
         } else {
             Err("the command failed".into())
         };
@@ -792,8 +818,8 @@ impl Recording<'_> {
             Ok(_) => eprintln!("stoop: {name}: CI would skip this command"),
             Err(reason) => eprintln!("stoop: {name}: CI would run it: {}", run::safe(reason)),
         }
-        // A failure is published too: it cancels this signer's earlier passes.
-        // A failure only cancels this key's earlier passes, so without one it says
+        // A failed or ambiguous launch invalidates this signer's earlier passes.
+        // An invalidation only cancels this key's earlier passes, so without one it says
         // nothing anyone needs. A listing that fails must not lose a cancellation.
         let cancels = || {
             self.session
@@ -812,7 +838,7 @@ impl Recording<'_> {
             self.session.remote.publish(&reference, &sealed)?;
             eprintln!("stoop: {name}: published {reference}");
         }
-        Ok((verdict.ok(), statement.wall_ns()))
+        Ok((verdict.ok(), statement.wall_ns(), passed))
     }
 }
 
@@ -945,15 +971,22 @@ fn record(args: &RecordArgs) -> Result<bool, String> {
                 };
                 // A fresh folder no earlier command could write or plant links in.
                 let dir = crate::sys::CheckScratch::new()?;
-                match recording.record(&earlier, &dir.0, *publish) {
-                    Ok((proof, wall_ns)) => {
+                let passed = match recording.record(&earlier, &dir.0, *publish) {
+                    Ok((proof, wall_ns, passed)) => {
                         skipped += usize::from(proof.is_some());
                         earlier_ns += wall_ns;
                         earlier.extend(proof);
+                        passed
                     }
-                    Err(error) => eprintln!("stoop: {}: {}", leg_ref(job, leg), run::safe(&error)),
-                }
+                    Err(error) => {
+                        eprintln!("stoop: {}: {}", leg_ref(job, leg), run::safe(&error));
+                        false
+                    }
+                };
                 reseal(&clone.repo, &clone.sha, &origin, &leg.directories[index])?;
+                if !passed {
+                    break;
+                }
             }
         }
         eprintln!("stoop: CI would skip {skipped} of {commands} recorded commands");

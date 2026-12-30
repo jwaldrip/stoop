@@ -134,7 +134,7 @@ impl Admission<'_> {
             return Err("its times are not possible".into());
         }
         if !statement.passed {
-            return Err("it records a failure".into());
+            return Err("it invalidates an earlier pass".into());
         }
         if statement.environment != environment.digest {
             return Err("the job environment differs".into());
@@ -214,10 +214,8 @@ impl Admission<'_> {
                 }
                 runner::installs(&self.workflow.root["jobs"][job], leg, i, tool_name, tool)?;
             }
-        } else if cross {
-            if let Some(reason) = &installed.unknown {
-                return Err(reason.clone());
-            }
+        } else if let Some(reason) = installed.refusal(&script.body, cross) {
+            return Err(reason);
         }
         for (tool_name, version) in &installed.tools {
             if vouched.is_some_and(|entry| entry.tools.contains(tool_name)) {
@@ -230,17 +228,19 @@ impl Admission<'_> {
             }
         }
         if cross {
-            self.portable(tree, leg, script, statement, &proof)?;
+            self.portable(tree, job, leg, i, script, statement, &proof)?;
         }
         Ok(proof)
     }
 
-    /// Another platform's pass counts only when it was recorded under this
-    /// planner's guards and used nothing that differs between platforms.
+    /// Another platform's pass requires matching guards and verified native packages.
+    #[allow(clippy::too_many_arguments)]
     fn portable(
         &self,
         tree: &mut GitTree,
+        job: &str,
         leg: &Leg,
+        index: usize,
         script: &super::model::Script,
         statement: &Statement,
         proof: &Proof,
@@ -248,27 +248,15 @@ impl Admission<'_> {
         if statement.guards != Some(portable::GUARDS) {
             return Err("it was recorded without the portable guards this planner knows".into());
         }
-        let allowed = self.policy.native_packages();
-        let platform = leg
-            .platform
-            .as_deref()
-            .ok_or("the leg's platform is not known")?;
-        for native in &statement.native {
-            if allowed.contains(native) {
-                continue;
-            }
-            let (package, version) = native
-                .rsplit_once('@')
-                .filter(|(package, _)| !package.is_empty())
-                .ok_or("its native package list is malformed")?;
-            let sibling = portable::sibling(package, platform).ok_or_else(|| {
-                format!("it read the native package {native}, which stoop cannot vouch for")
-            })?;
-            if !portable::locked(tree, &sibling, version)? {
-                return Err(format!(
-                    "it read {native}, and no committed lockfile installs {sibling}@{version} for CI"
-                ));
-            }
+        if !statement.native.is_empty() {
+            super::record::native::revalidate(
+                tree,
+                &self.workflow.root,
+                job,
+                leg,
+                index,
+                statement,
+            )?;
         }
         // An overlay proof cannot say whether the network was used; the recording
         // sandbox is what keeps a portable run off it.

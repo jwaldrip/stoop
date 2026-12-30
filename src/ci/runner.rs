@@ -319,6 +319,22 @@ pub(super) fn command_step<'a>(
     i: usize,
 ) -> Option<(&'a [Value], usize)> {
     let steps = job["steps"].as_array()?;
+    // Display names are not unique in GitHub Actions. Never bind evidence to
+    // an arbitrary occurrence, including an ordinary, untraced setup step.
+    for name in &leg.steps {
+        if steps
+            .iter()
+            .filter(|step| {
+                !model::setup_condition_false(&step["if"], &leg.value)
+                    && !model::optional_lookup_step(job, step)
+                    && model::step_name(step, &leg.value).as_deref() == Some(name)
+            })
+            .count()
+            != 1
+        {
+            return None;
+        }
+    }
     let mut next = 0;
     for (at, step) in steps.iter().enumerate() {
         if model::setup_condition_false(&step["if"], &leg.value)
@@ -338,7 +354,7 @@ pub(super) fn command_step<'a>(
 }
 
 /// Whether the step surely runs for this leg: its condition's negation is false.
-fn surely_runs(condition: &Value, leg: &Value) -> bool {
+pub(super) fn surely_runs(condition: &Value, leg: &Value) -> bool {
     match condition {
         Value::Null => true,
         Value::Bool(run) => *run,
@@ -495,6 +511,13 @@ pub(super) struct Installed {
     pub unknown: Option<String>,
 }
 
+impl Installed {
+    /// A version that CI does not establish cannot be compared on either platform.
+    pub(super) fn refusal(&self, _script: &str, _cross: bool) -> Option<String> {
+        self.unknown.clone()
+    }
+}
+
 /// Read the tools the steps before command `i` install from the job itself: a
 /// setup action with an exact version, or a script that changes `PATH` and
 /// checks the version it installed. The last install of a tool wins.
@@ -608,30 +631,68 @@ fn action_version(
 /// The tools a script puts on `PATH` at a version it checks, and whether every
 /// folder it adds is one a tool was checked in.
 fn added_to_path(script: &str) -> (Vec<(String, String)>, bool) {
-    let asserted = asserted_versions(script);
-    let mut found = Vec::new();
-    let mut all_checked = true;
-    for line in script.lines().map(str::trim) {
-        if line.starts_with('#') || !line.contains("GITHUB_PATH") {
-            continue;
-        }
-        // `echo DIR >> "$GITHUB_PATH"` or `printf '%s\n' DIR >> "$GITHUB_PATH"`.
-        let folder = line.split_once(">>").and_then(|(command, _)| {
-            let words = command.trim();
-            words
-                .strip_prefix("echo ")
-                .or_else(|| words.strip_prefix(r"printf '%s\n' "))
-                .map(|folder| folder.trim().trim_matches(['"', '\'']))
-        });
-        let tools: Vec<_> = asserted
-            .iter()
-            .filter(|(_, at, _)| Some(at.as_str()) == folder)
-            .map(|(name, _, version)| (name.clone(), version.clone()))
-            .collect();
-        all_checked &= !tools.is_empty();
-        found.extend(tools);
+    // This is an allowlist of complete scripts, not a shell parser. In
+    // particular, never infer from a test merely appearing in shell text.
+    let lines: Vec<_> = script.lines().map(str::trim).collect();
+    let Some(check) = lines.get(lines.len().saturating_sub(2)) else {
+        return (Vec::new(), false);
+    };
+    let Some(version) = check
+        .strip_prefix(r#"test "$("$dir/bin/node" --version)" = v"#)
+        .and_then(portable::exact_version)
+        .filter(|v| v.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+    else {
+        return (Vec::new(), false);
+    };
+    let check = format!(r#"test "$("$dir/bin/node" --version)" = v{version}"#);
+    let path = r#"printf '%s\n' "$dir/bin" >> "$GITHUB_PATH""#;
+    let echo = r#"echo "$dir/bin" >> "$GITHUB_PATH""#;
+    if lines
+        .last()
+        .is_none_or(|line| *line != path && *line != echo)
+        || lines[lines.len() - 2] != check
+    {
+        return (Vec::new(), false);
     }
-    (found, all_checked)
+    let prefix = &lines[..lines.len() - 2];
+    let simple = prefix.is_empty() || prefix == ["set -euo pipefail"];
+    if !simple && !node_archive_setup(prefix, &version) {
+        return (Vec::new(), false);
+    }
+    (vec![("node".into(), version)], true)
+}
+
+/// The checked Node archive setup used in Phoneware CI. Every shell token is
+/// fixed except the validated version, release number and checksum.
+fn node_archive_setup(lines: &[&str], version: &str) -> bool {
+    if lines.len() != 13 {
+        return false;
+    }
+    let dir = format!(r#"dir="$RUNNER_TEMP/node-{version}-linux-x64""#);
+    let archive = format!(r#"archive="$dir/node-{version}-linux-x64.tar.gz""#);
+    let url_prefix =
+        format!("https://github.com/actions/node-versions/releases/download/{version}-");
+    let url_suffix = format!("/node-{version}-linux-x64.tar.gz || {{");
+    let release = lines[6]
+        .strip_prefix(&url_prefix)
+        .and_then(|s| s.strip_suffix(&url_suffix));
+    let checksum = lines[10]
+        .strip_prefix(r#"printf '%s  %s\n' '"#)
+        .and_then(|s| s.strip_suffix(r#"' "$archive" | sha256sum --check"#));
+    lines[0] == "set -euo pipefail"
+        && lines[1] == dir
+        && lines[2] == r#"mkdir -m 0700 -- "$dir""#
+        && lines[3] == archive
+        && lines[4]
+            == r#"curl -q --fail --location --proto '=https' --silent --show-error --connect-timeout 10 --max-time 60 \"#
+        && lines[5] == r#"--retry 2 --retry-delay 2 --retry-all-errors --output "$archive" \"#
+        && release.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        && lines[7] == "echo '::error::Node download exhausted its retries'"
+        && lines[8] == "exit 1"
+        && lines[9] == "}"
+        && checksum.is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        && lines[11] == r#"tar -xzf "$archive" -C "$dir""#
+        && lines[12] == r#"rm "$archive""#
 }
 
 /// The versions a script asserts as `(tool, folder, version)`: a `test` or `[`
@@ -686,11 +747,14 @@ fn stops_on_failure(workflow: &Workflow, job: &Value, step: &Value, script: &str
         .or_else(|| job["defaults"]["run"]["shell"].as_str())
         .or_else(|| workflow.root["defaults"]["run"]["shell"].as_str());
     let by_shell = match shell {
-        // The runner's default and `bash` both pass `-e`.
-        None | Some("bash") => true,
-        Some(custom) => custom
-            .split_whitespace()
-            .any(|word| word.starts_with('-') && !word.starts_with("--") && word.contains('e')),
+        // Only templates known to execute the script count. An arbitrary shell
+        // may contain `-e` and still suppress execution (for example `bash -ne`).
+        None
+        | Some("bash")
+        | Some("bash -e {0}")
+        | Some("bash --noprofile --norc -e -o pipefail {0}") => true,
+        Some("bash {0}") => false,
+        Some(_) => return false,
     };
     let by_script = script.lines().map(str::trim).any(|line| {
         line.strip_prefix("set -").is_some_and(|flags| {
@@ -844,6 +908,16 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_ci_version_refuses_both_platforms() {
+        let installed = Installed {
+            tools: BTreeMap::new(),
+            unknown: Some("node version is not exact".into()),
+        };
+        assert!(installed.refusal("node t.js", false).is_some());
+        assert!(installed.refusal("node t.js", true).is_some());
+    }
+
+    #[test]
     fn installs_are_read_from_steps_that_prove_their_version() {
         let leg = leg();
         let mut tree = GitTree::load(std::path::Path::new(env!("CARGO_MANIFEST_DIR")), "HEAD")
@@ -865,7 +939,7 @@ mod tests {
             (tools, found.unknown.is_some())
         };
         let checked = json!({"name": "Set up Node", "shell": "bash -e {0}", "run":
-            "set -euo pipefail\ntar -xzf n.tar.gz -C \"$dir\"\ntest \"$(\"$dir/bin/node\" --version)\" = v22.24.0\nprintf '%s\\n' \"$dir/bin\" >> \"$GITHUB_PATH\""});
+            "set -euo pipefail\ntest \"$(\"$dir/bin/node\" --version)\" = v22.24.0\nprintf '%s\\n' \"$dir/bin\" >> \"$GITHUB_PATH\""});
         let check = r#"test "$("$dir/bin/node" --version)" = v22.24.0"#;
         let add = r#"echo "$dir/bin" >> "$GITHUB_PATH""#;
         let pnpm = json!({"uses": "pnpm/action-setup@0123", "with": {"version": "10.25.0"}});
@@ -888,11 +962,47 @@ mod tests {
             format!("{check}\necho \"$other/bin\" >> \"$GITHUB_PATH\""),
             format!("{check}\n{add}\necho \"$other\" >> \"$GITHUB_PATH\""),
             format!("test \"$(node --version)\" = v22.24.0\n{add}"),
+            format!("if false; then\n{check}\nfi\n{add}"),
+            format!("cat <<'EOF'\n{check}\nEOF\n{add}"),
+            format!("false && {{\n{check}\n}}\n{add}"),
+            format!("false && {{ :;\n{check}\n}}\n{add}"),
+            format!("false && ( :;\n{check}\n)\n{add}"),
+            format!("f() {{\n{check}\n}}\n{add}"),
+            format!("while false; do\n{check}\ndone\n{add}"),
+            format!("false && \\\n{check}\n{add}"),
+            format!("if(false); then\n{check}\nfi\n{add}"),
+            format!("{add}\n{check}"),
         ] {
             assert_eq!(read(json!([{"run": script}])), unproven, "{script}");
         }
         let no_errexit = json!({"shell": "bash {0}", "run": format!("{check}\n{add}")});
         assert_eq!(read(json!([no_errexit])), unproven);
+        let syntax_only =
+            json!({"shell": "bash -ne {0}", "run": format!("set -euo pipefail\n{check}\n{add}")});
+        assert_eq!(read(json!([syntax_only])), unproven);
+        let phoneware = r#"set -euo pipefail
+dir="$RUNNER_TEMP/node-22.24.0-linux-x64"
+mkdir -m 0700 -- "$dir"
+archive="$dir/node-22.24.0-linux-x64.tar.gz"
+curl -q --fail --location --proto '=https' --silent --show-error --connect-timeout 10 --max-time 60 \
+  --retry 2 --retry-delay 2 --retry-all-errors --output "$archive" \
+  https://github.com/actions/node-versions/releases/download/22.24.0-48338058216/node-22.24.0-linux-x64.tar.gz || {
+    echo '::error::Node download exhausted its retries'
+    exit 1
+  }
+printf '%s  %s\n' 'b66ad78c49f585ad681043b560a050821249d567aa3a0af8b38d6b4987677506' "$archive" | sha256sum --check
+tar -xzf "$archive" -C "$dir"
+rm "$archive"
+test "$("$dir/bin/node" --version)" = v22.24.0
+printf '%s\n' "$dir/bin" >> "$GITHUB_PATH""#;
+        assert_eq!(
+            read(json!([{"shell": "bash -e {0}", "run": phoneware}])),
+            node("node@22.24.0")
+        );
+        assert_eq!(
+            read(json!([{"shell": "bash -ne {0}", "run": phoneware}])),
+            unproven
+        );
         let mut unsure = checked.clone();
         unsure["if"] = json!("env.NEW == '1'");
         assert_eq!(read(json!([unsure])), unproven);
@@ -900,6 +1010,17 @@ mod tests {
         let setup = |version: &str| json!({"uses": "actions/setup-node@0123", "with": {"node-version": version}});
         assert_eq!(read(json!([checked, setup("20")])), unproven);
         assert_eq!(read(json!([checked, setup("20.1.0")])), node("node@20.1.0"));
+    }
+
+    #[test]
+    fn command_step_refuses_an_ordinary_step_with_the_same_name() {
+        let leg = leg();
+        let job = json!({"steps": [
+            {"name": "Test", "run": "echo setup"},
+            {"uses": "actions/setup-node@123", "with": {"node-version": "22.24.0"}},
+            {"name": "Test", "run": "node t.js"}
+        ]});
+        assert!(command_step(&job, &leg, 0).is_none());
     }
 
     fn leg() -> Leg {

@@ -186,12 +186,64 @@ fn a_report_allows_the_known_native_families_and_lists_what_was_read() {
     assert_eq!(status, 0, "{stderr}");
     assert!(!stderr.contains(REFUSED) && !proofs.is_empty(), "{stderr}");
     let listed = fs::read_to_string(&report).unwrap();
-    assert!(
-        listed
-            .lines()
-            .all(|line| line == "@esbuild/darwin-arm64@0.28.1")
-            && !listed.is_empty(),
+    let executable = package.join("bin/esbuild");
+    let digest = blake3::hash(&fs::read(&executable).unwrap())
+        .to_hex()
+        .to_string();
+    assert_eq!(
+        listed.lines().filter(|line| *line == "ran").count(),
+        1,
         "{listed}"
+    );
+    assert!(
+        listed.lines().any(|line| {
+            let fields: Vec<_> = line.split('\t').collect();
+            fields.len() == 4
+                && fields[0] == "native"
+                && fields[1] == digest
+                && fields[2] == "@esbuild/darwin-arm64@0.28.1"
+                && fields[3] == executable.to_str().unwrap()
+        }),
+        "{listed}"
+    );
+}
+
+#[test]
+fn unavailable_overlay_does_not_launch_or_record() {
+    let Some(_serial) = serial() else { return };
+    let w = Workspace::new();
+    let report = w.0.join("report");
+    let allow = fs::read_to_string(w.0.join("allow")).unwrap();
+    fs::write(
+        w.0.join("allow"),
+        format!("{allow}report {}\n", report.display()),
+    )
+    .unwrap();
+    let script = w.0.join("script.sh");
+    fs::write(&script, "echo ran > side-effect\n").unwrap();
+    let store = w.0.join("store");
+    let mut command = support::stoop();
+    command
+        .arg("sh")
+        .arg(script)
+        .current_dir(w.0.join("repo"))
+        .env("PATH", "/bin:/usr/bin")
+        .env("STOOP_STORE", &store)
+        .env("STOOP_PORTABLE", w.0.join("allow"))
+        .env_remove("STOOP_OFF")
+        .env_remove("STOOP_FULL")
+        .env_remove("GITHUB_ACTIONS");
+    support::fail_overlay_start(&mut command, &w.0);
+    let output = command.output().unwrap();
+    assert!(!output.status.success());
+    assert!(!w.0.join("repo/side-effect").exists());
+    assert!(!report.exists() || fs::read_to_string(report).unwrap().is_empty());
+    assert_eq!(
+        fs::read_dir(store.join("proofs"))
+            .into_iter()
+            .flatten()
+            .count(),
+        0
     );
 }
 
@@ -239,13 +291,16 @@ fn only_listed_programs_and_loopback_are_reachable() {
 }
 
 #[test]
-fn an_unlisted_shell_is_refused_and_the_command_still_runs() {
+fn an_unlisted_shell_is_refused_without_running_the_command() {
     let Some(_serial) = serial() else { return };
     let w = Workspace::new();
     fs::write(w.0.join("allow"), "/bin/cat\n").unwrap();
     let (status, stdout, stderr, proofs) = w.sh("cat foo.txt\nexit 7\n", true);
-    assert_eq!((status, stdout.as_str()), (7, "foo\n"), "{stderr}");
-    let refused = format!("{REFUSED}/bin/bash is not in the allowed list");
-    assert!(stderr.lines().any(|line| line == refused), "{stderr}");
+    assert_eq!((status, stdout.as_str()), (126, ""), "{stderr}");
+    assert!(
+        stderr.contains("portable pass refused: /bin/bash is not in the allowed list"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("the command was not started"), "{stderr}");
     assert!(proofs.is_empty(), "{stderr}");
 }

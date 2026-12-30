@@ -134,7 +134,8 @@ pub(crate) fn for_leg(
         }
         let body = step["run"].as_str();
         let command = next < leg.steps.len()
-            && model::step_name(step, value).as_deref() == Some(&leg.steps[next]);
+            && super::runner::command_step(job, &leg, next)
+                .is_some_and(|(_, at)| std::ptr::eq(step, &steps[at]));
         if next > 0 && !command && !model::cleanup_only(step) {
             return Err("untraced step after command".into());
         }

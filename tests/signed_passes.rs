@@ -291,7 +291,7 @@ fn without_a_policy_or_keygen_a_recorded_pass_skips_the_leg() {
         failed.contains("created your signing key ed25519:"),
         "{failed}"
     );
-    assert!(failed.contains("the command failed"), "{failed}");
+    assert!(failed.contains("CI would run it: the command"), "{failed}");
     assert!(!failed.contains("published refs/"), "{failed}");
 
     fs::write(dev.join("input"), "hello\n").unwrap();
@@ -383,12 +383,13 @@ fn a_leg_of_two_commands_needs_both_passes_under_the_repositorys_salt() {
         text(&out)
     };
 
-    // The first command fails, so the second is not one CI could skip alone.
+    // The first command fails, so CI would not start the second command either.
     let recorded = record();
     assert!(
-        recorded.contains("an earlier command of the leg has no accepted pass"),
+        recorded.contains("CI would run it: the command"),
         "{recorded}"
     );
+    assert_eq!(recorded.matches("stoop: run sh-").count(), 1, "{recorded}");
     assert_eq!(world.plan_with("push", &salt).0, ",");
 
     fs::write(dev.join("sub/input"), "hello\n").unwrap();

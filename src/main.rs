@@ -88,6 +88,9 @@ fn set_panic_intent(intent: PanicIntent) {
 }
 
 fn panic_may_launch() -> bool {
+    if crate::overlay::portable::active() {
+        return false;
+    }
     let intent = match PANIC_INTENT.try_lock() {
         Ok(intent) => intent.clone(),
         Err(_) => return false,
