@@ -234,6 +234,7 @@ impl Admission<'_> {
     }
 
     /// Another platform's pass requires matching guards and verified native packages.
+    #[allow(clippy::too_many_arguments)]
     fn portable(
         &self,
         tree: &mut GitTree,
