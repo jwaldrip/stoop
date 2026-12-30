@@ -16,7 +16,11 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.25.0</h2>
+<h2 id="shipped">Released in 0.26.0</h2>
+<p><strong>Signed local passes.</strong> Record a CI leg on your own machine with <code>stoop pass record --publish</code>, and <code>stoop plan --ci</code> leaves that leg out without starting a runner. A repository opts in with <code>.stoop-passes.toml</code> on its default branch, which names the trusted signers and the legs whose result does not depend on the platform.</p>
+<p>A policy can also list, by exact version, the npm packages whose native binaries a macOS recording may read, so legs that run <code>esbuild</code> or <code>rollup</code> can pass. Writing a native binary still records nothing.</p>
+
+<h2 id="release-0-25-0">Released in 0.25.0</h2>
 <p>A command's candidate inputs are now the files Git lists as they are: tracked files plus untracked files Git does not ignore. A new file a command read reruns it before anyone adds it, and so does deleting it. Files outside the project never count. A job that writes output Git does not ignore can lose some reuse; ignore that output to keep it.</p>
 
 <h2 id="release-0-24-2">Released in 0.24.2</h2>
