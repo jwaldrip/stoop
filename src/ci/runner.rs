@@ -319,6 +319,22 @@ pub(super) fn command_step<'a>(
     i: usize,
 ) -> Option<(&'a [Value], usize)> {
     let steps = job["steps"].as_array()?;
+    // Display names are not unique in GitHub Actions. Never bind evidence to
+    // an arbitrary occurrence, including an ordinary, untraced setup step.
+    for name in &leg.steps {
+        if steps
+            .iter()
+            .filter(|step| {
+                !model::setup_condition_false(&step["if"], &leg.value)
+                    && !model::optional_lookup_step(job, step)
+                    && model::step_name(step, &leg.value).as_deref() == Some(name)
+            })
+            .count()
+            != 1
+        {
+            return None;
+        }
+    }
     let mut next = 0;
     for (at, step) in steps.iter().enumerate() {
         if model::setup_condition_false(&step["if"], &leg.value)
@@ -615,10 +631,36 @@ fn action_version(
 /// The tools a script puts on `PATH` at a version it checks, and whether every
 /// folder it adds is one a tool was checked in.
 fn added_to_path(script: &str) -> (Vec<(String, String)>, bool) {
-    let asserted = asserted_versions(script);
+    // Only accept straight-line assertions. Shell branches and here-documents
+    // can contain text that looks like a check but is never executed.
+    if script.lines().any(|line| {
+        let line = line.trim();
+        !line.starts_with('#')
+            && (line.contains("<<")
+                || line.trim_end_matches('\\').trim_end().ends_with("&&")
+                || line.trim_end_matches('\\').trim_end().ends_with("||")
+                || [
+                    "if", "elif", "else", "fi", "for", "while", "until", "case", "esac", "function",
+                ]
+                .iter()
+                .any(|word| line == *word || line.starts_with(&format!("{word} "))))
+    }) {
+        return (Vec::new(), false);
+    }
+    let mut asserted = Vec::new();
+    let mut depth = 0usize;
     let mut found = Vec::new();
     let mut all_checked = true;
     for line in script.lines().map(str::trim) {
+        if depth == 0 {
+            asserted.extend(asserted_versions(line));
+        }
+        if line.ends_with('{') || line.ends_with('(') {
+            depth += 1;
+        }
+        if line == "}" || line.starts_with("};") || line == ")" || line.starts_with(");") {
+            depth = depth.saturating_sub(1);
+        }
         if line.starts_with('#') || !line.contains("GITHUB_PATH") {
             continue;
         }
@@ -905,11 +947,21 @@ mod tests {
             format!("{check}\necho \"$other/bin\" >> \"$GITHUB_PATH\""),
             format!("{check}\n{add}\necho \"$other\" >> \"$GITHUB_PATH\""),
             format!("test \"$(node --version)\" = v22.24.0\n{add}"),
+            format!("if false; then\n{check}\nfi\n{add}"),
+            format!("cat <<'EOF'\n{check}\nEOF\n{add}"),
+            format!("false && {{\n{check}\n}}\n{add}"),
+            format!("{add}\n{check}"),
         ] {
             assert_eq!(read(json!([{"run": script}])), unproven, "{script}");
         }
         let no_errexit = json!({"shell": "bash {0}", "run": format!("{check}\n{add}")});
         assert_eq!(read(json!([no_errexit])), unproven);
+        let phoneware =
+            format!("set -euo pipefail\ncurl -q example || {{\n  exit 1\n}}\n{check}\n{add}");
+        assert_eq!(
+            read(json!([{"shell": "bash -e {0}", "run": phoneware}])),
+            node("node@22.24.0")
+        );
         let mut unsure = checked.clone();
         unsure["if"] = json!("env.NEW == '1'");
         assert_eq!(read(json!([unsure])), unproven);
@@ -917,6 +969,17 @@ mod tests {
         let setup = |version: &str| json!({"uses": "actions/setup-node@0123", "with": {"node-version": version}});
         assert_eq!(read(json!([checked, setup("20")])), unproven);
         assert_eq!(read(json!([checked, setup("20.1.0")])), node("node@20.1.0"));
+    }
+
+    #[test]
+    fn command_step_refuses_an_ordinary_step_with_the_same_name() {
+        let leg = leg();
+        let job = json!({"steps": [
+            {"name": "Test", "run": "echo setup"},
+            {"uses": "actions/setup-node@123", "with": {"node-version": "22.24.0"}},
+            {"name": "Test", "run": "node t.js"}
+        ]});
+        assert!(command_step(&job, &leg, 0).is_none());
     }
 
     fn leg() -> Leg {

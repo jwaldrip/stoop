@@ -744,7 +744,7 @@ impl Recording<'_> {
         earlier: &[Proof],
         dir: &Path,
         publish: bool,
-    ) -> Result<(Option<Proof>, u64), String> {
+    ) -> Result<(Option<Proof>, u64, bool), String> {
         let name = leg_ref(self.job, self.leg);
         let policy = &self.session.policy;
         let started_ns = now_ns();
@@ -753,7 +753,7 @@ impl Recording<'_> {
             (Some(proof), true) => proof.shared_bytes(&[], None),
             (None, true) => {
                 eprintln!("stoop: {name}: passed, but nothing was recorded; nothing published");
-                return Ok((None, 0));
+                return Ok((None, 0, true));
             }
             (_, false) => Vec::new(),
         };
@@ -838,7 +838,7 @@ impl Recording<'_> {
             self.session.remote.publish(&reference, &sealed)?;
             eprintln!("stoop: {name}: published {reference}");
         }
-        Ok((verdict.ok(), statement.wall_ns()))
+        Ok((verdict.ok(), statement.wall_ns(), passed))
     }
 }
 
@@ -971,15 +971,22 @@ fn record(args: &RecordArgs) -> Result<bool, String> {
                 };
                 // A fresh folder no earlier command could write or plant links in.
                 let dir = crate::sys::CheckScratch::new()?;
-                match recording.record(&earlier, &dir.0, *publish) {
-                    Ok((proof, wall_ns)) => {
+                let passed = match recording.record(&earlier, &dir.0, *publish) {
+                    Ok((proof, wall_ns, passed)) => {
                         skipped += usize::from(proof.is_some());
                         earlier_ns += wall_ns;
                         earlier.extend(proof);
+                        passed
                     }
-                    Err(error) => eprintln!("stoop: {}: {}", leg_ref(job, leg), run::safe(&error)),
-                }
+                    Err(error) => {
+                        eprintln!("stoop: {}: {}", leg_ref(job, leg), run::safe(&error));
+                        false
+                    }
+                };
                 reseal(&clone.repo, &clone.sha, &origin, &leg.directories[index])?;
+                if !passed {
+                    break;
+                }
             }
         }
         eprintln!("stoop: CI would skip {skipped} of {commands} recorded commands");
