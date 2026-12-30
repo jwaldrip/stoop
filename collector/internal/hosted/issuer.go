@@ -70,8 +70,6 @@ type loginRequest struct {
 	Source     string `firestore:"source,omitempty"`
 	// Secret is the hash of the half of the device code only the CLI holds.
 	Secret string `firestore:"secret"`
-	// Account is the name of the user who signed in, shown before consent.
-	Account string `firestore:"account,omitempty"`
 	// Browser names the browser that signed in, which alone may approve.
 	Browser      string    `firestore:"browser,omitempty"`
 	User         string    `firestore:"user,omitempty"`
@@ -538,7 +536,7 @@ func (h *Handler) devicePage(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusServiceUnavailable)
 		return
 	}
-	renderDevice(w, http.StatusOK, devicePageData{Code: shownCode(cookie.Device), Host: req.Host, Account: req.Account, Repository: req.Repository})
+	renderDevice(w, http.StatusOK, devicePageData{Code: shownCode(cookie.Device), Host: req.Host, Account: cookie.Account, Repository: req.Repository})
 }
 
 // ownForm reports whether a POST came from this site's own page, and bounds it.
@@ -641,12 +639,12 @@ func (h *Handler) deviceSigned(w http.ResponseWriter, r *http.Request, state ses
 				return ErrNotFound
 			}
 			req.Tenant, req.Source = repo.Tenant, repo.Source
-			req.Browser, req.User, req.Account, req.Access, req.Refresh, req.AccessExpiry = browser, account.user, account.name, access, refresh, account.expiry.Unix()
+			req.Browser, req.User, req.Access, req.Refresh, req.AccessExpiry = browser, account.user, access, refresh, account.expiry.Unix()
 			return nil
 		})
 	}
 	if err == nil {
-		err = h.Sessions.set(w, sessionData{Kind: "approve", Device: state.Device, Nonce: browser, Expiry: req.ExpireAt.Unix()})
+		err = h.Sessions.set(w, sessionData{Kind: "approve", Device: state.Device, Nonce: browser, Account: account.name, Expiry: req.ExpireAt.Unix()})
 	}
 	if err != nil {
 		fail(w, http.StatusServiceUnavailable)

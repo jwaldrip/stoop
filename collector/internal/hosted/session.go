@@ -27,7 +27,10 @@ type sessionData struct {
 	Token    string `json:"token,omitempty"`
 	// Device is the user code of a `stoop login` request being signed in.
 	Device string `json:"device,omitempty"`
-	Expiry int64  `json:"expiry"`
+	// Account names who signed in for it, shown before consent. Only the
+	// browser holds it, so it is gone when the request expires.
+	Account string `json:"account,omitempty"`
+	Expiry  int64  `json:"expiry"`
 }
 type sessions struct {
 	aead cipher.AEAD
