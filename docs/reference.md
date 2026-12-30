@@ -196,7 +196,7 @@ Bundles are read through the proof store they were recorded with: the outputs st
 
 ## Signed local passes
 
-A developer with push access can record a CI leg on their own machine and publish it, so `stoop plan --ci` omits that leg. There is nothing to configure:
+A developer with push access can record a CI leg on their own machine and publish it, so `stoop plan --ci` omits that leg. Same-platform signed passes are currently refused because the effective executables cannot be verified. There is nothing to configure:
 
 ```sh
 stoop pass record --all --publish          # every leg CI plans
@@ -211,7 +211,7 @@ Stoop works the rest out:
 
 - **Legs and commands** come from the workflow and its matrix files. `record` runs the plan job's steps that write those files.
 - **Install** is the frozen install of the package manager the leg's job runs.
-- **Tool versions** come from the leg's steps: a setup action with an exact version (or a version file, or `packageManager` for pnpm), or a script that changes `PATH` and checks `tool --version` against an exact version with `test` or `[`, under `errexit`. Your machine must have the same versions.
+- **Tool versions** come from setup actions with an exact version (or a version file, or `packageManager` for pnpm). Scripts that change `PATH` or can replace tools are refused unless covered by an explicit pinned policy. Your machine must have the same versions.
 - **The signing key** is created on first use and travels in the record.
 
 `record` runs the leg's commands in a clean clone of the committed tree with only the job's declared environment and the variables every GitHub runner gives the job (`CI`, `GITHUB_ACTIONS`, `GITHUB_REPOSITORY`, `GITHUB_JOB`, `RUNNER_OS` and the like), then applies the planner's own checks and prints whether CI would skip it. A failing command publishes a failure when you had published a pass for that command, which cancels your earlier passes. Records are refs under `refs/stoop-passes/`, pushed with your normal Git access, encrypted to the repository's CI and signed with your key.
@@ -238,12 +238,12 @@ A macOS pass can skip a Linux leg only when nothing it did depends on the platfo
 - The job's steps state every tool version, and no step changes `PATH` in a way stoop cannot read.
 - The command and the files it read do not ask which platform they run on (`process.platform`, `process.arch`, `os.platform(`, `sys.platform`, `runtime.GOOS`, `uname`, `OSTYPE` and the like).
 - The recording ran under `sandbox-exec`: no network beyond loopback, no program outside the job's tools, the repository and the usual shell utilities, and a file name must match byte for byte, as on Linux.
-- It read no native binary except esbuild's and rollup's platform builds, whose Linux build of the same version a committed lockfile installs, and wrote none. Stoop assumes those vendors' builds behave the same and cannot check the bytes CI would install.
+- It did not read a native package binary. Portable signed passes that report one are refused because package metadata does not verify the binary's provenance.
 - The command uses no `--allow-network`, probes or declared outputs.
 
 This is inference, not proof. It does not see platform branches inside dependencies, a command that tolerates a denied program (`tool || true`), BSD and GNU differences, bash versions or reads outside the repository. Run such a command in CI after its inputs change, or keep it out of stoop.
 
-`STOOP_PORTABLE` is how the recorder turns these guards on; it names a file listing the allowed executables, plus `read` and `write` lines that confine the command's files, `native` lines for the allowance and a `report` line.
+`STOOP_PORTABLE` is how the recorder turns these guards on; it names a file listing the allowed executables, plus `read` and `write` lines that confine the command's files and a `report` line. If sandbox preflight fails, the command does not run and no failure is published. A sandbox failure after preflight cannot yet be distinguished from a command failure.
 
 ### Overrides
 

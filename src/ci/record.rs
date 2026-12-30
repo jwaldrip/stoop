@@ -416,6 +416,10 @@ fn needs(
         .filter(|entry| entry.run == script.body);
     let installed = runner::installed(workflow, job, leg, i, tree)?;
     let (os, arch) = host();
+    let cross = leg.platform != Some(format!("{os}/{arch}"));
+    if !cross {
+        return Err("same-platform recording does not establish the effective executables".into());
+    }
     let mut needs = Needs::default();
     if let Some(entry) = vouched {
         for name in &entry.tools {
@@ -428,11 +432,8 @@ fn needs(
             });
         }
         needs.host = entry.host_tools.clone();
-    } else if leg.platform != Some(format!("{os}/{arch}")) {
-        // CI would refuse the record, so the command is not worth running.
-        if let Some(reason) = installed.unknown {
-            return Err(reason);
-        }
+    } else if let Some(reason) = installed.refusal(&script.body, cross) {
+        return Err(reason);
     }
     for (name, version) in installed.tools {
         if needs.checks.iter().any(|check| check.tool == name) {
@@ -545,6 +546,9 @@ impl Recording<'_> {
 
     /// Run it; `Ok(None)` when it passed but stoop stored no proof.
     fn run(&self, dir: &Path) -> Result<(bool, Option<Proof>), String> {
+        if self.portable() && !cfg!(target_os = "macos") {
+            return Err("portable recording requires the macOS sandbox; nothing published".into());
+        }
         let leg = self.leg;
         let script = leg
             .scripts
@@ -600,6 +604,12 @@ impl Recording<'_> {
             // Stopped is not failed: publishing it would cancel a good pass.
             .ok_or("it ran past the time limit; nothing published")?
             .success();
+        if self.portable()
+            && !fs::read_to_string(dir.join(NATIVE_REPORT))
+                .is_ok_and(|report| report.lines().any(|line| line == "ran"))
+        {
+            return Err("the command was not started in the sandbox; nothing published".into());
+        }
         let proof = Store::new(dir.join("store"))
             .load(&leg.commands[self.index])
             .into_iter()
@@ -753,7 +763,11 @@ impl Recording<'_> {
         // What the overlay let through, which only it can write. It creates the
         // file with the first package.
         let native: BTreeSet<String> = match fs::read_to_string(dir.join(NATIVE_REPORT)) {
-            Ok(text) => text.lines().map(str::to_owned).collect(),
+            Ok(text) => text
+                .lines()
+                .filter(|line| *line != "ran")
+                .map(str::to_owned)
+                .collect(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
             Err(error) => return Err(format!("cannot read the native package report: {error}")),
         };

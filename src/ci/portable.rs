@@ -5,7 +5,7 @@ use crate::gittree::{Entry, GitTree};
 
 /// Bumped whenever the programs, native families or platform names below change,
 /// so a planner refuses a pass recorded under other guards.
-pub(super) const GUARDS: u32 = 1;
+pub(super) const GUARDS: u32 = 2;
 
 /// Programs a portable recording may start, besides the tools CI installs.
 pub(super) const HOST_PROGRAMS: &[&str] = &[

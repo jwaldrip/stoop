@@ -12,7 +12,7 @@
 //! - the command runs under `sandbox-exec`, with no network beyond loopback and no program outside
 //!   the list and the observed roots.
 //!
-//! A refusal never changes what the command does: it stores no proof and says why on one line.
+//! A pre-launch refusal does not run the command. Later refusals store no proof.
 //! The sandbox reports nothing to stoop, so a command that survives a denial is still recorded.
 
 use std::fs::Metadata;
@@ -60,6 +60,24 @@ pub(crate) fn capture_env() {
 
 pub(crate) fn active() -> bool {
     CONFIG.get().is_some_and(Option::is_some)
+}
+
+/// Mark a completed sandbox launch in the report controlled by the observer.
+#[cfg(target_os = "macos")]
+pub(crate) fn report_started() -> io::Result<()> {
+    let Some(Some(Ok(config))) = CONFIG.get() else {
+        return Err(io::Error::other(
+            "portable pass refused: invalid sandbox configuration",
+        ));
+    };
+    let Some(report) = &config.report else {
+        return Ok(());
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(report)?;
+    io::Write::write_all(&mut file, b"ran\n")
 }
 
 /// One absolute executable path per line. `read PATH` and `write PATH` lines also confine the

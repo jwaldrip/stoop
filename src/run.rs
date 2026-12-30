@@ -1955,6 +1955,10 @@ pub(crate) fn install_plain_guard(guard: PlainGuard) -> bool {
 
 pub(crate) fn plain(argv: &[std::ffi::OsString], pass_env: &[&str]) -> i32 {
     claim_launch();
+    if crate::overlay::portable::active() {
+        eprintln!("stoop: portable pass refused: the command was not started");
+        return 126;
+    }
     #[cfg(feature = "fault-injection")]
     match std::env::var("STOOP_TEST_PANIC").as_deref() {
         Ok("after-launch-claim") => panic!("injected after launch claim"),
@@ -9100,8 +9104,6 @@ fn launch_overlay(
     #[cfg(target_os = "macos")]
     let portable = crate::overlay::portable::active();
     #[cfg(target_os = "macos")]
-    let mut refused = None;
-    #[cfg(target_os = "macos")]
     let wrapped;
     #[cfg(target_os = "macos")]
     let argv = if portable {
@@ -9111,8 +9113,10 @@ fn launch_overlay(
                 &wrapped
             }
             Err(reason) => {
-                refused = Some(reason);
-                argv
+                return Err(std::io::Error::other(format!(
+                    "{}{reason}",
+                    crate::overlay::portable::REFUSED
+                )));
             }
         }
     } else {
@@ -9166,6 +9170,10 @@ fn launch_overlay(
     let (result, shutdown, overlay_frontend) = launch_linux_overlay(&spec, host_for_server);
     let hidden = host.hidden().clone();
     let (status, mut refusal) = overlay_result(result, shutdown)?;
+    #[cfg(target_os = "macos")]
+    if portable && status.is_some() {
+        crate::overlay::portable::report_started()?;
+    }
     let (code, kind) = match status {
         Some(status) if status.code().is_some() => {
             (status.code().unwrap_or(1), trace::ExitKind::Exited)
@@ -9192,12 +9200,6 @@ fn launch_overlay(
     #[cfg(target_os = "linux")]
     {
         trace.overlay_frontend = overlay_frontend;
-    }
-    #[cfg(target_os = "macos")]
-    if let Some(reason) = refused {
-        trace
-            .unsound
-            .push(format!("{}{reason}", crate::overlay::portable::REFUSED));
     }
     if let Some(reason) = refusal {
         // A refusal the launcher chose keeps its own wording; a teardown or observation failure
@@ -9301,6 +9303,13 @@ fn launch_observed(
     ignore: &Ignore,
     fallback: &mut Option<String>,
 ) -> std::io::Result<Trace> {
+    if crate::overlay::portable::active()
+        && (!cfg!(target_os = "macos") || cx.o.observer == Observer::Ptrace)
+    {
+        return Err(std::io::Error::other(
+            "portable pass refused: the command was not started in the sandbox",
+        ));
+    }
     if cx.o.observer == Observer::Ptrace {
         return launch_ptrace(cx, argv, real_root, ignore);
     }
@@ -9316,6 +9325,7 @@ fn launch_observed(
         // command that cannot start fails the same way under either observer.
         Err(error)
             if cx.o.observer == Observer::Auto
+                && !crate::overlay::portable::active()
                 && trace::supported()
                 && !command_failed_to_start(&error) =>
         {

@@ -184,6 +184,11 @@ impl Admission<'_> {
             .and_then(Option::as_ref)
             .ok_or("not a shell command")?;
         let cross = Some(format!("{}/{}", statement.os, statement.arch)) != leg.platform;
+        if !cross {
+            return Err(
+                "same-platform recording does not establish the effective executables".into(),
+            );
+        }
         // An override entry vouches for this exact command on any platform.
         let vouched = policy
             .portable
@@ -214,10 +219,8 @@ impl Admission<'_> {
                 }
                 runner::installs(&self.workflow.root["jobs"][job], leg, i, tool_name, tool)?;
             }
-        } else if cross {
-            if let Some(reason) = &installed.unknown {
-                return Err(reason.clone());
-            }
+        } else if let Some(reason) = installed.refusal(&script.body, cross) {
+            return Err(reason);
         }
         for (tool_name, version) in &installed.tools {
             if vouched.is_some_and(|entry| entry.tools.contains(tool_name)) {
@@ -247,6 +250,11 @@ impl Admission<'_> {
     ) -> Result<(), String> {
         if statement.guards != Some(portable::GUARDS) {
             return Err("it was recorded without the portable guards this planner knows".into());
+        }
+        if !statement.native.is_empty() {
+            return Err(
+                "native package provenance cannot be verified; portable pass refused".into(),
+            );
         }
         let allowed = self.policy.native_packages();
         let platform = leg

@@ -239,12 +239,12 @@ fn only_listed_programs_and_loopback_are_reachable() {
 }
 
 #[test]
-fn an_unlisted_shell_is_refused_and_the_command_still_runs() {
+fn an_unlisted_shell_is_refused_without_running_the_command() {
     let Some(_serial) = serial() else { return };
     let w = Workspace::new();
     fs::write(w.0.join("allow"), "/bin/cat\n").unwrap();
     let (status, stdout, stderr, proofs) = w.sh("cat foo.txt\nexit 7\n", true);
-    assert_eq!((status, stdout.as_str()), (7, "foo\n"), "{stderr}");
+    assert_eq!((status, stdout.as_str()), (126, ""), "{stderr}");
     let refused = format!("{REFUSED}/bin/bash is not in the allowed list");
     assert!(stderr.lines().any(|line| line == refused), "{stderr}");
     assert!(proofs.is_empty(), "{stderr}");
