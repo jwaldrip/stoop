@@ -31,7 +31,7 @@ pub(super) fn verify(
             .map_err(|e| e.0)?;
         let bytes = tree.blob_bounded(&oid, 4 * 1024 * 1024).map_err(|e| e.0)?;
         let text = std::str::from_utf8(&bytes).map_err(|_| "invalid package configuration")?;
-        if unsupported_config(text) {
+        if unsupported_config(path, text)? {
             return Err(format!(
                 "unsupported native package configuration in {path}"
             ));
@@ -174,7 +174,7 @@ pub(in crate::ci) fn revalidate(
                 .map_err(|e| e.0)?;
             let bytes = tree.blob_bounded(&oid, 4 * 1024 * 1024).map_err(|e| e.0)?;
             let text = std::str::from_utf8(&bytes).map_err(|_| "invalid package configuration")?;
-            if unsupported_config(text) {
+            if unsupported_config(path, text)? {
                 return Err(format!(
                     "unsupported native package configuration in {path}"
                 ));
@@ -263,12 +263,56 @@ fn valid_integrity(value: &str) -> bool {
         .is_ok_and(|bytes| bytes.len() == 64 && crate::signed::base64(&bytes) == encoded)
 }
 
-fn unsupported_config(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    let compact: String = lower.chars().filter(|ch| !ch.is_whitespace()).collect();
-    compact.contains("supportedarchitectures")
-        || compact.contains("optional=false")
-        || compact.contains("omit")
+fn unsupported_config(path: &str, text: &str) -> Result<bool, String> {
+    fn bad_key(key: &str, false_value: bool) -> bool {
+        key.eq_ignore_ascii_case("supportedArchitectures")
+            || key.eq_ignore_ascii_case("omit")
+            || key.eq_ignore_ascii_case("optional") && false_value
+    }
+    fn json_has(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
+                bad_key(key, value == &serde_json::Value::Bool(false)) || json_has(value)
+            }),
+            serde_json::Value::Array(items) => items.iter().any(json_has),
+            _ => false,
+        }
+    }
+    fn yaml_has(value: &yaml_rust2::Yaml) -> bool {
+        match value {
+            yaml_rust2::Yaml::Hash(map) => map.iter().any(|(key, value)| {
+                key.as_str()
+                    .is_some_and(|key| bad_key(key, value.as_bool() == Some(false)))
+                    || yaml_has(value)
+            }),
+            yaml_rust2::Yaml::Array(items) => items.iter().any(yaml_has),
+            _ => false,
+        }
+    }
+    match path {
+        "package.json" => serde_json::from_str(text)
+            .map(|value| json_has(&value))
+            .map_err(|_| "invalid package.json".into()),
+        "pnpm-workspace.yaml" => {
+            let documents = yaml_rust2::YamlLoader::load_from_str(text)
+                .map_err(|_| "invalid pnpm-workspace.yaml")?;
+            if documents.len() != 1 {
+                return Err("invalid pnpm-workspace.yaml".into());
+            }
+            Ok(yaml_has(&documents[0]))
+        }
+        ".npmrc" => Ok(text.lines().any(|line| {
+            let line = line.trim();
+            if line.starts_with(['#', ';']) {
+                return false;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                return false;
+            };
+            bad_key(key.trim(), value.trim().eq_ignore_ascii_case("false"))
+        })),
+        _ => Err("unsupported package configuration file".into()),
+    }
 }
 
 /// Admit only an unconditionally executed root pnpm install with a small set of
@@ -303,19 +347,48 @@ fn root_install(
         crate::ci::runner::command_step(job, leg, index).ok_or("cannot locate native command")?;
     let mut installs = 0;
     for step in &steps[..at] {
-        let Some(script) = step["run"].as_str() else {
+        let Some(raw) = step["run"].as_str() else {
             continue;
         };
-        let mentions_install = script.contains("pnpm") && script.contains("install")
-            || script.contains("npm") && script.contains("ci");
+        if crate::ci::model::setup_condition_false(&step["if"], &leg.value) {
+            continue;
+        }
+        let mentions_install = raw.contains("pnpm") && raw.contains("install")
+            || raw.contains("npm") && raw.contains("ci");
         if !mentions_install {
             continue;
         }
+        // This generated loop installs npm services outside the root pnpm workspace.
+        if raw.trim()
+            == "for dir in $NPM_CI_DIRS; do npm ci --prefix \"$dir\" --ignore-scripts; done"
+            && step["env"]["NPM_CI_DIRS"].as_str()
+                == Some("${{ join(matrix.leg.setup.npmCi, ' ') }}")
+        {
+            let dirs = leg.value["leg"]["setup"]["npmCi"]
+                .as_array()
+                .ok_or("unresolved nested npm install directories")?;
+            if dirs.iter().any(|dir| {
+                dir.as_str().is_none_or(|dir| {
+                    dir.is_empty()
+                        || dir.split('/').any(|part| {
+                            part.is_empty()
+                                || part == "."
+                                || part == ".."
+                                || !part.bytes().all(|b| {
+                                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+                                })
+                        })
+                })
+            }) {
+                return Err("unsupported nested npm install directory".into());
+            }
+            continue;
+        }
+        if !step["working-directory"].is_null() && raw.contains("npm ci") && !raw.contains("pnpm") {
+            continue;
+        }
         if !step["working-directory"].is_null()
-            || !matches!(
-                step["if"],
-                serde_json::Value::Null | serde_json::Value::Bool(true)
-            )
+            || !crate::ci::runner::surely_runs(&step["if"], &leg.value)
             || !matches!(
                 step["continue-on-error"],
                 serde_json::Value::Null | serde_json::Value::Bool(false)
@@ -323,6 +396,8 @@ fn root_install(
         {
             return Err("native installation is conditional or not at the repository root".into());
         }
+        let script = crate::gha::matrix::render(raw, &leg.value)
+            .map_err(|_| "cannot resolve native install command")?;
         let mut words = script.split_whitespace();
         if words.next() != Some("pnpm") || words.next() != Some("install") {
             return Err("unsupported native install command".into());
@@ -333,6 +408,14 @@ fn root_install(
                 | "--offline" | "--silent" | "--no-audit" | "--no-fund" => {}
                 "--filter" | "-F" => {
                     let filter = words.next().ok_or("missing native install filter")?;
+                    let filter = if filter.starts_with('"') {
+                        filter
+                            .strip_prefix('"')
+                            .and_then(|text| text.strip_suffix('"'))
+                            .ok_or("unsupported native install filter")?
+                    } else {
+                        filter
+                    };
                     if filter.is_empty()
                         || !filter.bytes().all(|b| {
                             b.is_ascii_alphanumeric()
@@ -399,13 +482,15 @@ fn pnpm_relationship(
     for (key, snapshot) in snapshots {
         let optional = &snapshot["optionalDependencies"];
         let host_version = optional[host].as_str();
-        if host_version.is_some() {
-            if host_version != Some(version) || optional[target].as_str() != Some(version) {
+        if let Some(host_version) = host_version {
+            if optional[target].as_str() != Some(host_version) {
                 return Err("native host and target are not paired under every parent".into());
             }
-            found = true;
-            if key.as_str() == Some(format!("{owner}@{version}").as_str()) {
-                owner_found = true;
+            if host_version == version {
+                found = true;
+                if key.as_str() == Some(format!("{owner}@{version}").as_str()) {
+                    owner_found = true;
+                }
             }
         }
     }
@@ -589,11 +674,46 @@ mod tests {
         .is_err());
         assert!(check("pnpm install; echo ok", json!({})).is_err());
         assert!(unsupported_config(
+            "pnpm-workspace.yaml",
             "supportedArchitectures:\n  os: [current, linux]"
-        ));
-        assert!(unsupported_config("optional=false"));
-        assert!(unsupported_config("optional = false"));
-        assert!(unsupported_config("omit=optional"));
+        )
+        .unwrap());
+        assert!(unsupported_config(".npmrc", "optional=false").unwrap());
+        assert!(unsupported_config(".npmrc", "optional = false").unwrap());
+        assert!(unsupported_config(".npmrc", "omit=optional").unwrap());
+        assert!(!unsupported_config(
+            "pnpm-workspace.yaml",
+            "# omit the peer\npackages:\n  - apps/*\n"
+        )
+        .unwrap());
+        let mut leg = leg;
+        leg.value = json!({"leg":{"setup":{"install":"closure","npmCi":[]},"installArgs":"--filter \"@phoneware/lens-server...\" --filter \".\""}});
+        let job = json!({"steps":[
+            {"name":"Install","if":"${{ matrix.leg.setup.install != 'none' }}","shell":"bash -e {0}","run":"pnpm install --frozen-lockfile ${{ matrix.leg.installArgs }}"},
+            {"name":"Install the leg's npm services","if":"${{ matrix.leg.setup.npmCi[0] != null }}","shell":"bash -e {0}","env":{"NPM_CI_DIRS":"${{ join(matrix.leg.setup.npmCi, ' ') }}"},"run":"for dir in $NPM_CI_DIRS; do npm ci --prefix \"$dir\" --ignore-scripts; done"},
+            {"name":"Test","run":"stoop sh -- echo ok"}
+        ]});
+        assert!(root_install(&json!({}), &job, &leg, 0).is_ok());
+        leg.value["leg"]["setup"]["npmCi"] = json!(["services/netsapiens-mcp-mars"]);
+        assert!(root_install(&json!({}), &job, &leg, 0).is_ok());
+        leg.value["leg"]["installArgs"] = json!("--no-optional");
+        assert!(root_install(&json!({}), &job, &leg, 0).is_err());
+        leg.value["leg"]["setup"]["install"] = json!("none");
+        assert!(root_install(&json!({}), &job, &leg, 0).is_err());
+        leg.value["leg"]["setup"]["install"] = json!("closure");
+        leg.value["leg"]["installArgs"] = json!("--filter \"@phoneware/lens-server...\"");
+        leg.value["leg"]["setup"]["npmCi"] = json!(["."]);
+        assert!(root_install(&json!({}), &job, &leg, 0).is_err());
+        leg.value["leg"]["setup"]["npmCi"] = json!(["services/netsapiens-mcp-mars"]);
+        leg.value["leg"]["setup"]["install"] = json!(null);
+        assert!(root_install(&json!({}), &job, &leg, 0).is_err());
+        leg.value["leg"]["setup"]["install"] = json!("full");
+        leg.value["leg"]["setup"]["npmCi"] = json!([]);
+        leg.value["leg"]["installArgs"] = json!("");
+        assert!(root_install(&json!({}), &job, &leg, 0).is_ok());
+        let mut unknown = job.clone();
+        unknown["steps"][0]["if"] = json!("${{ secrets.UNKNOWN }}");
+        assert!(root_install(&json!({}), &unknown, &leg, 0).is_err());
     }
 
     #[test]
@@ -616,6 +736,8 @@ mod tests {
             )
         };
         assert!(check(&parse(text), path).is_ok());
+        let other_version = format!("{text}  esbuild@1.2.4:\n    optionalDependencies:\n      '@esbuild/darwin-arm64': 1.2.4\n      '@esbuild/linux-x64': 1.2.4\n");
+        assert!(check(&parse(&other_version), path).is_ok());
         let unrelated = text.replace("  esbuild@1.2.3:", "  another@1.2.3:");
         assert!(check(&parse(&unrelated), path).is_err());
         let wrong_version =

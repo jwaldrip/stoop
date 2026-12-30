@@ -338,7 +338,7 @@ pub(super) fn command_step<'a>(
 }
 
 /// Whether the step surely runs for this leg: its condition's negation is false.
-fn surely_runs(condition: &Value, leg: &Value) -> bool {
+pub(super) fn surely_runs(condition: &Value, leg: &Value) -> bool {
     match condition {
         Value::Null => true,
         Value::Bool(run) => *run,
