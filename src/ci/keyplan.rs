@@ -4,7 +4,8 @@ use crate::ci::environment::{self, CommandEnvironment, PlanArgs, TreeEntry};
 use crate::ci::signed::{self, declared_values_match};
 use crate::pass::{Candidate, CandidateQuery, Client as PassClient};
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Blob reads in flight at once. The pass service allows 10 requests per caller.
@@ -26,6 +27,11 @@ struct KeySource {
     current: String,
     scope: String,
     root: PathBuf,
+    /// Shared by every leg: planning changes nothing on disk, and reading the index
+    /// and each file once per leg spent most of the budget.
+    observations: RefCell<crate::input::Observations>,
+    /// Listings of a sparse checkout, by checkout, ignore rules and directory.
+    listings: RefCell<HashMap<(usize, String, String), Option<String>>>,
     index_requests: Cell<u64>,
     index_pages: Cell<u64>,
     rechecks: Cell<u64>,
@@ -331,7 +337,7 @@ impl KeySource {
         let mut downloads = 0;
         let mut views: BTreeMap<String, Option<proof::PathsetView>> = BTreeMap::new();
         let ignore = crate::ignore::catalog_ignore(&self.root, &leg.ignores[i], &[]).ok();
-        let mut observations = crate::input::Observations::new();
+        let rules = ignore.as_ref().map(|ignore| ignore.patterns().join("\n"));
         let rounds = if i == 0 { 1 } else { 2 };
         'choices: for round in 0..rounds {
             for row in rows.iter().copied() {
@@ -342,25 +348,38 @@ impl KeySource {
                     if proof::pathset_id(&paths) != row.pathset.id {
                         return None;
                     }
-                    let sparse = ctx.tree.checkout().is_some();
+                    let checkout = ctx
+                        .tree
+                        .checkout()
+                        .map(|c| std::sync::Arc::as_ptr(c) as usize);
                     Some(
                         ignore
                             .as_ref()
-                            .and_then(|ignore| {
+                            .zip(rules.as_ref())
+                            .and_then(|(ignore, rules)| {
                                 proof::pathset_view_with(
                                     &self.root,
                                     &paths,
                                     ignore,
-                                    &mut observations,
+                                    &mut self.observations.borrow_mut(),
                                     &|| Instant::now() >= self.proof_deadline,
                                     &mut |entry| {
-                                        sparse
-                                            .then(|| {
-                                                crate::plan::eval::sparse_entry_id(
-                                                    ctx.tree, ignore, entry,
-                                                )
-                                            })
-                                            .flatten()
+                                        let checkout = checkout?;
+                                        let mut observe = || {
+                                            crate::plan::eval::sparse_entry_id(
+                                                ctx.tree, ignore, entry,
+                                            )
+                                        };
+                                        // A file is one lookup; a listing walks the tree.
+                                        if !entry.listed {
+                                            return observe();
+                                        }
+                                        let key = (checkout, rules.clone(), entry.path.clone());
+                                        self.listings
+                                            .borrow_mut()
+                                            .entry(key)
+                                            .or_insert_with(observe)
+                                            .clone()
                                     },
                                 )
                             })
@@ -531,6 +550,8 @@ pub(super) fn decide(
         current: current.to_owned(),
         scope: scope.to_owned(),
         root: root.to_path_buf(),
+        observations: RefCell::new(crate::input::Observations::new()),
+        listings: RefCell::default(),
         index_requests: Cell::new(0),
         index_pages: Cell::new(0),
         rechecks: Cell::new(0),

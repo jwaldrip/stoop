@@ -627,6 +627,7 @@ pub(crate) fn pathset_view_with(
     observed: &mut dyn FnMut(&crate::pass::PathEntry) -> Option<String>,
 ) -> Option<PathsetView> {
     let mut choices: Vec<Vec<String>> = Vec::with_capacity(paths.len());
+    let rules = ignore.patterns().join("\n");
     for entry in paths {
         if abandoned() {
             return None;
@@ -635,7 +636,7 @@ pub(crate) fn pathset_view_with(
             choices.push(vec![id]);
             continue;
         }
-        match crate::input::entry_ids(root, entry, ignore, obs) {
+        match obs.ids(root, entry, ignore, &rules) {
             crate::input::EntryIds::Unknown => return Some(PathsetView::Unknown),
             // A failed read of the index leaves an id out for a reason that is not the disk's.
             crate::input::EntryIds::Ids(ids) if ids.is_empty() => {

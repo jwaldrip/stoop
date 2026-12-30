@@ -1183,14 +1183,42 @@ pub fn verify_with(
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct Observations {
     names: std::sync::OnceLock<Result<TrackedNames, String>>,
+    /// Entry ids already read, by ignore rules and then entry. Path lists share most
+    /// of their entries, and whoever holds this drops it when the disk can change.
+    seen: std::collections::HashMap<String, std::collections::HashMap<EntryKey, EntryIds>>,
 }
+
+/// A path list entry's path and its `listed` and `presence` flags.
+#[cfg_attr(not(unix), allow(dead_code))]
+type EntryKey = (String, bool, bool);
 
 #[cfg_attr(not(unix), allow(dead_code))]
 impl Observations {
     pub(crate) fn new() -> Self {
         Self {
             names: std::sync::OnceLock::new(),
+            seen: std::collections::HashMap::new(),
         }
+    }
+
+    /// `entry_ids` under `rules`, the patterns of `ignore`, reading each entry once.
+    pub(crate) fn ids(
+        &mut self,
+        root: &Path,
+        entry: &crate::pass::PathEntry,
+        ignore: &crate::ignore::Ignore,
+        rules: &str,
+    ) -> EntryIds {
+        let key = (entry.path.clone(), entry.listed, entry.presence);
+        if let Some(ids) = self.seen.get(rules).and_then(|seen| seen.get(&key)) {
+            return ids.clone();
+        }
+        let ids = entry_ids(root, entry, ignore, self);
+        self.seen
+            .entry(rules.to_owned())
+            .or_default()
+            .insert(key, ids.clone());
+        ids
     }
 
     /// Whether an entry needed the Git index and it could not be read. Every entry that needed it then
@@ -1202,6 +1230,7 @@ impl Observations {
 
 /// The ids one entry of a path list can have, as `entry_ids` answers.
 #[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Clone)]
 pub(crate) enum EntryIds {
     /// Every id `pathset_matches` would accept for the entry now, in order and without repeats. Empty when
     /// it would refuse the entry whatever the recording held.
