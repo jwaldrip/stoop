@@ -297,8 +297,10 @@ fn an_unlisted_shell_is_refused_without_running_the_command() {
     fs::write(w.0.join("allow"), "/bin/cat\n").unwrap();
     let (status, stdout, stderr, proofs) = w.sh("cat foo.txt\nexit 7\n", true);
     assert_eq!((status, stdout.as_str()), (126, ""), "{stderr}");
-    let refused = format!("{REFUSED}/bin/bash is not in the allowed list");
-    assert!(stderr.contains(&refused), "{stderr}");
+    assert!(
+        stderr.contains("portable pass refused: /bin/bash is not in the allowed list"),
+        "{stderr}"
+    );
     assert!(stderr.contains("the command was not started"), "{stderr}");
     assert!(proofs.is_empty(), "{stderr}");
 }
