@@ -12,10 +12,31 @@ pub(super) fn verify(
     repo: &Path,
     reports: &BTreeSet<String>,
     target: Option<&str>,
-) -> Result<(), String> {
+    workflow: &serde_json::Value,
+    job_name: &str,
+    leg: &crate::ci::model::Leg,
+    index: usize,
+) -> Result<BTreeSet<String>, String> {
     use crate::gittree::{Entry, GitTree};
 
     let mut tree = GitTree::load(repo, "HEAD").map_err(|e| e.0)?;
+    let job = &workflow["jobs"][job_name];
+    root_install(workflow, job, leg, index)?;
+    for path in ["package.json", "pnpm-workspace.yaml", ".npmrc"] {
+        let Some(Entry::Blob { oid, .. }) = tree.entry(path) else {
+            continue;
+        };
+        let oid = oid.clone();
+        tree.ensure_present(std::slice::from_ref(&oid))
+            .map_err(|e| e.0)?;
+        let bytes = tree.blob_bounded(&oid, 4 * 1024 * 1024).map_err(|e| e.0)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| "invalid package configuration")?;
+        if unsupported_config(text) {
+            return Err(format!(
+                "unsupported native package configuration in {path}"
+            ));
+        }
+    }
     let Some(Entry::Blob { oid, .. }) = tree.entry("pnpm-lock.yaml") else {
         return Err("native package verification requires a committed pnpm lockfile".into());
     };
@@ -35,6 +56,7 @@ pub(super) fn verify(
     let (os, arch) = super::host();
     let platform = format!("{os}/{arch}");
     let mut archives = HashMap::new();
+    let mut verified = BTreeSet::new();
     for report in reports {
         let mut fields = report.split('\t');
         let (Some("native"), Some(hash), Some(label), Some(path), None) = (
@@ -79,6 +101,27 @@ pub(super) fn verify(
         let target = crate::ci::portable::sibling(package, target.ok_or("unknown native target")?)
             .ok_or("unsupported native target")?;
         pnpm_relationship(lock, relative, package, &host, &target, version)?;
+        let target_entry = &lock["packages"][format!("{target}@{version}").as_str()];
+        let target_integrity = target_entry["resolution"]["integrity"]
+            .as_str()
+            .filter(|value| value.starts_with("sha512-"))
+            .ok_or("native target has no supported integrity")?;
+        if target_integrity.len() != "sha512-".len() + 88 {
+            return Err("invalid native target integrity".into());
+        }
+        let arch = match leg.platform.as_deref() {
+            Some("linux/x86_64") => "x64",
+            Some("linux/aarch64") => "arm64",
+            _ => return Err("unsupported native target platform".into()),
+        };
+        let includes = |field: &yaml_rust2::Yaml, value: &str| {
+            field
+                .as_vec()
+                .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(value)))
+        };
+        if !includes(&target_entry["os"], "linux") || !includes(&target_entry["cpu"], arch) {
+            return Err("native target platform metadata does not match CI".into());
+        }
 
         let key = format!("{host}@{version}");
         let integrity = lock["packages"][key.as_str()]["resolution"]["integrity"]
@@ -109,6 +152,186 @@ pub(super) fn verify(
         if !archive_has(&archives[integrity], integrity, hash)? {
             return Err(format!("observed native bytes do not match {key}"));
         }
+        let relative = relative.to_str().ok_or("native path is not UTF-8")?;
+        verified.insert(format!("native\t{hash}\t{label}\t{relative}\t{integrity}"));
+    }
+    Ok(verified)
+}
+
+/// Re-check the signed archive identity and package relationship against the
+/// planner's committed tree. This does not by itself admit a native pass.
+pub(in crate::ci) fn revalidate(
+    tree: &mut crate::gittree::GitTree,
+    workflow: &serde_json::Value,
+    job: &str,
+    leg: &crate::ci::model::Leg,
+    index: usize,
+    statement: &crate::signed::Statement,
+) -> Result<(), String> {
+    use crate::gittree::Entry;
+    root_install(workflow, &workflow["jobs"][job], leg, index)?;
+    for path in ["package.json", "pnpm-workspace.yaml", ".npmrc"] {
+        if let Some(Entry::Blob { oid, .. }) = tree.entry(path) {
+            let oid = oid.clone();
+            tree.ensure_present(std::slice::from_ref(&oid))
+                .map_err(|e| e.0)?;
+            let bytes = tree.blob_bounded(&oid, 4 * 1024 * 1024).map_err(|e| e.0)?;
+            let text = std::str::from_utf8(&bytes).map_err(|_| "invalid package configuration")?;
+            if unsupported_config(text) {
+                return Err(format!(
+                    "unsupported native package configuration in {path}"
+                ));
+            }
+        }
+    }
+    let Some(Entry::Blob { oid, .. }) = tree.entry("pnpm-lock.yaml") else {
+        return Err("native package verification requires a committed pnpm lockfile".into());
+    };
+    let oid = oid.clone();
+    tree.ensure_present(std::slice::from_ref(&oid))
+        .map_err(|e| e.0)?;
+    let bytes = tree.blob_bounded(&oid, ARCHIVE_LIMIT).map_err(|e| e.0)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| "native lockfile is not UTF-8")?;
+    let documents =
+        yaml_rust2::YamlLoader::load_from_str(text).map_err(|_| "cannot parse native lockfile")?;
+    let [lock] = documents.as_slice() else {
+        return Err("unsupported native lockfile".into());
+    };
+    if lock["lockfileVersion"].as_str() != Some("9.0") {
+        return Err("unsupported native lockfile version".into());
+    }
+    let host_platform = format!("{}/{}", statement.os, statement.arch);
+    let target_platform = leg.platform.as_deref().ok_or("unknown native target")?;
+    for report in &statement.native {
+        let mut fields = report.split('\t');
+        let (Some("native"), Some(hash), Some(label), Some(path), Some(integrity), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return Err("invalid signed native report".into());
+        };
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid signed native hash".into());
+        }
+        let (package, version) = label
+            .rsplit_once('@')
+            .ok_or("invalid native package label")?;
+        let host = crate::ci::portable::sibling(package, &host_platform)
+            .ok_or("unsupported native package")?;
+        let target = crate::ci::portable::sibling(package, target_platform)
+            .ok_or("unsupported native target")?;
+        pnpm_relationship(lock, Path::new(path), package, &host, &target, version)?;
+        let host_key = format!("{host}@{version}");
+        if lock["packages"][host_key.as_str()]["resolution"]["integrity"].as_str()
+            != Some(integrity)
+        {
+            return Err("signed native integrity differs from the committed lockfile".into());
+        }
+        let target_key = format!("{target}@{version}");
+        let target_entry = &lock["packages"][target_key.as_str()];
+        let digest = target_entry["resolution"]["integrity"]
+            .as_str()
+            .filter(|digest| digest.starts_with("sha512-") && digest.len() == 95)
+            .ok_or("native target has no supported integrity")?;
+        let _ = digest;
+        let arch = match target_platform {
+            "linux/x86_64" => "x64",
+            "linux/aarch64" => "arm64",
+            _ => return Err("unsupported native target platform".into()),
+        };
+        let contains = |value: &yaml_rust2::Yaml, text: &str| {
+            value
+                .as_vec()
+                .is_some_and(|values| values.iter().any(|value| value.as_str() == Some(text)))
+        };
+        if !contains(&target_entry["os"], "linux") || !contains(&target_entry["cpu"], arch) {
+            return Err("native target platform metadata does not match CI".into());
+        }
+    }
+    Ok(())
+}
+
+fn unsupported_config(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("supportedarchitectures")
+        || lower.contains("optional=false")
+        || lower.contains("omit")
+}
+
+/// Admit only an unconditionally executed root pnpm install with a small set of
+/// literal options. Other steps mentioning a package install make it ambiguous.
+fn root_install(
+    workflow: &serde_json::Value,
+    job: &serde_json::Value,
+    leg: &crate::ci::model::Leg,
+    index: usize,
+) -> Result<(), String> {
+    fn config_env(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
+                let key = key.to_ascii_lowercase();
+                key.starts_with("npm_config_")
+                    || key.starts_with("pnpm_config_")
+                    || config_env(value)
+            }),
+            serde_json::Value::Array(values) => values.iter().any(config_env),
+            _ => false,
+        }
+    }
+    if config_env(&workflow["env"]) || config_env(job) {
+        return Err("native installation uses package manager environment configuration".into());
+    }
+    if !workflow["defaults"]["run"]["working-directory"].is_null()
+        || !job["defaults"]["run"]["working-directory"].is_null()
+    {
+        return Err("native installation has a working directory override".into());
+    }
+    let (steps, at) =
+        crate::ci::runner::command_step(job, leg, index).ok_or("cannot locate native command")?;
+    let mut installs = 0;
+    for step in &steps[..at] {
+        let Some(script) = step["run"].as_str() else {
+            continue;
+        };
+        let mentions_install = script.contains("pnpm") && script.contains("install")
+            || script.contains("npm") && script.contains("ci");
+        if !mentions_install {
+            continue;
+        }
+        if !step["working-directory"].is_null()
+            || !matches!(
+                step["if"],
+                serde_json::Value::Null | serde_json::Value::Bool(true)
+            )
+            || !matches!(
+                step["continue-on-error"],
+                serde_json::Value::Null | serde_json::Value::Bool(false)
+            )
+        {
+            return Err("native installation is conditional or not at the repository root".into());
+        }
+        let mut words = script.split_whitespace();
+        if words.next() != Some("pnpm") || words.next() != Some("install") {
+            return Err("unsupported native install command".into());
+        }
+        while let Some(word) = words.next() {
+            match word {
+                "--frozen-lockfile" | "-r" | "--ignore-scripts" | "--prefer-offline"
+                | "--offline" | "--silent" | "--no-audit" | "--no-fund" => {}
+                "--filter" | "-F" => {
+                    return Err("native install filter reachability is not established".into());
+                }
+                _ => return Err("unsupported native install option".into()),
+            }
+        }
+        installs += 1;
+    }
+    if installs != 1 {
+        return Err("native recording requires exactly one root pnpm install".into());
     }
     Ok(())
 }
@@ -232,6 +455,49 @@ mod tests {
         let digest = ring::digest::digest(&ring::digest::SHA512, &archive);
         let integrity = format!("sha512-{}", crate::signed::base64(digest.as_ref()));
         (archive, integrity)
+    }
+
+    #[test]
+    fn root_install_rejects_unsupported_options_and_configuration() {
+        use serde_json::{json, Value};
+        let leg = crate::ci::model::Leg {
+            key: String::new(),
+            commands: vec!["command".into()],
+            unresolved: None,
+            digest: None,
+            platform: Some("linux/x86_64".into()),
+            name: String::new(),
+            dimension: None,
+            value: json!({}),
+            runner: String::new(),
+            declared_runner_class: None,
+            steps: vec!["Test".into()],
+            identities: vec![],
+            directories: vec![],
+            max_ages: vec![],
+            ignores: vec![],
+            restore_safe: false,
+            scripts: vec![],
+        };
+        let check = |install: &str, extra: Value| {
+            let job = json!({"steps": [{"run": install}, {"name": "Test", "run": "stoop sh -- echo ok"}], "env": extra});
+            root_install(&json!({}), &job, &leg, 0)
+        };
+        assert!(check("pnpm install --frozen-lockfile", json!({})).is_ok());
+        assert!(check("pnpm install --no-optional", json!({})).is_err());
+        assert!(check("pnpm install --filter web", json!({})).is_err());
+        assert!(check("pnpm install --dir elsewhere", json!({})).is_err());
+        assert!(check(
+            "pnpm install --frozen-lockfile",
+            json!({"npm_config_omit": "optional"})
+        )
+        .is_err());
+        assert!(check("pnpm install; echo ok", json!({})).is_err());
+        assert!(unsupported_config(
+            "supportedArchitectures:\n  os: [current, linux]"
+        ));
+        assert!(unsupported_config("optional=false"));
+        assert!(unsupported_config("omit=optional"));
     }
 
     #[test]

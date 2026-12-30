@@ -1,7 +1,7 @@
 //! `stoop pass`: run a CI leg's commands in a clean clone of the current commit,
 //! sign what they observed and publish it for the planner.
 mod derive;
-mod native;
+pub(super) mod native;
 
 use super::{
     environment::{self, CommandEnvironment},
@@ -760,7 +760,7 @@ impl Recording<'_> {
         let (os, arch) = host();
         // What the overlay let through, which only it can write. It creates the
         // file with the first package.
-        let native: BTreeSet<String> = match fs::read_to_string(dir.join(NATIVE_REPORT)) {
+        let mut native: BTreeSet<String> = match fs::read_to_string(dir.join(NATIVE_REPORT)) {
             Ok(text) => text
                 .lines()
                 .filter(|line| *line != "ran")
@@ -770,7 +770,15 @@ impl Recording<'_> {
             Err(error) => return Err(format!("cannot read the native package report: {error}")),
         };
         if passed && self.portable() && !native.is_empty() {
-            native::verify(&self.clone.repo, &native, self.leg.platform.as_deref())?;
+            native = native::verify(
+                &self.clone.repo,
+                &native,
+                self.leg.platform.as_deref(),
+                &self.clone.workflow.root,
+                self.job,
+                self.leg,
+                self.index,
+            )?;
         }
 
         let statement = Statement {

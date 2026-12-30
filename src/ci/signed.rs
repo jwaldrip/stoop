@@ -228,7 +228,7 @@ impl Admission<'_> {
             }
         }
         if cross {
-            self.portable(tree, leg, script, statement, &proof)?;
+            self.portable(tree, job, leg, i, script, statement, &proof)?;
         }
         Ok(proof)
     }
@@ -238,7 +238,9 @@ impl Admission<'_> {
     fn portable(
         &self,
         tree: &mut GitTree,
+        job: &str,
         leg: &Leg,
+        index: usize,
         script: &super::model::Script,
         statement: &Statement,
         proof: &Proof,
@@ -247,6 +249,14 @@ impl Admission<'_> {
             return Err("it was recorded without the portable guards this planner knows".into());
         }
         if !statement.native.is_empty() {
+            super::record::native::revalidate(
+                tree,
+                &self.workflow.root,
+                job,
+                leg,
+                index,
+                statement,
+            )?;
             return Err(
                 "native package provenance cannot be verified; portable pass refused".into(),
             );
