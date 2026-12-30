@@ -1,5 +1,6 @@
 use super::format::fmt_duration;
 use super::measure::Counters;
+use crate::sys::{create_store_dir_all, Stored};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -79,9 +80,14 @@ fn load(path: &Path) -> Result<Days, LoadError> {
 }
 
 fn lock(dir: &Path) -> io::Result<File> {
-    fs::create_dir_all(dir)?;
+    create_store_dir_all(dir)?;
     let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
+    options
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .stored();
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -114,7 +120,7 @@ fn lock(dir: &Path) -> io::Result<File> {
 
 fn child_directory(parent: &Path, name: &str) -> io::Result<PathBuf> {
     let dir = parent.join(name);
-    match fs::create_dir(&dir) {
+    match fs::DirBuilder::new().stored().create(&dir) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
@@ -129,13 +135,14 @@ fn child_directory(parent: &Path, name: &str) -> io::Result<PathBuf> {
 }
 
 fn update(store: &Path, contribution: Counters) -> io::Result<()> {
-    fs::create_dir_all(store)?;
+    create_store_dir_all(store)?;
     let metrics = child_directory(store, super::exclusion::directory())?;
     let dir = child_directory(&metrics, "v1")?;
     let _guard = lock(&dir)?;
     match OpenOptions::new()
         .write(true)
         .create_new(true)
+        .stored()
         .open(store.join(".gitignore"))
     {
         Ok(mut file) => file.write_all(b"*\n")?,
@@ -169,6 +176,7 @@ fn update(store: &Path, contribution: Counters) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
+        .stored()
         .open(&temporary)?;
     file.write_all(&body)?;
     drop(file);

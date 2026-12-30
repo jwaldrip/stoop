@@ -18,7 +18,7 @@
 //! Every invocation that reaches the decision is an observation, skips included. A skipped run's
 //! value equals an earlier proof's value, so counting only recorded runs would miss a repeat.
 
-use crate::sys::Private;
+use crate::sys::{create_store_dir_all, Private};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -1187,7 +1187,7 @@ fn read_catalog(store: &Path) -> Result<Catalog, Damage> {
 
 /// An exclusive lock on the store, held for one read-modify-write. The store is created if absent.
 fn lock(store: &Path) -> io::Result<File> {
-    fs::create_dir_all(store)?;
+    create_store_dir_all(store)?;
     match OpenOptions::new()
         .write(true)
         .create_new(true)

@@ -1,6 +1,8 @@
 //! Small platform helpers that behave the same on Unix and Windows.
 
-use std::fs::OpenOptions;
+use std::fs::{DirBuilder, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitStatus;
 
 /// A private top-level directory with an engine-safe mount name.
@@ -51,6 +53,58 @@ impl Private for OpenOptions {
             self
         }
     }
+}
+
+/// What stoop creates in its proof store. Stoop refuses a store other users can write, so it
+/// is never group- or world-writable, whatever the umask: CircleCI's machine images and
+/// Ubuntu desktops run with umask 0002. Who may read it is still the umask's decision.
+pub trait Stored {
+    /// At most `0644` for a file and `0755` for a directory on Unix. Nothing on Windows.
+    fn stored(&mut self) -> &mut Self;
+}
+
+impl Stored for OpenOptions {
+    fn stored(&mut self) -> &mut Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            self.mode(0o644)
+        }
+        #[cfg(windows)]
+        {
+            self
+        }
+    }
+}
+
+impl Stored for DirBuilder {
+    fn stored(&mut self) -> &mut Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            self.mode(0o755)
+        }
+        #[cfg(windows)]
+        {
+            self
+        }
+    }
+}
+
+/// [`std::fs::create_dir_all`] for a directory in the proof store.
+pub fn create_store_dir_all(path: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).stored().create(path)
+}
+
+/// [`std::fs::write`] for a file in the proof store.
+pub fn write_store_file(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .stored()
+        .open(path)?
+        .write_all(bytes.as_ref())
 }
 
 /// The exit code stoop reports for a finished command: its own code, or 128 plus the signal

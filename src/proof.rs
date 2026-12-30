@@ -16,6 +16,7 @@ static REFUSAL_SERIAL: AtomicU64 = AtomicU64::new(0);
 /// between branches does not evict the proof the other branch still matches.
 pub(crate) const MAX_PROOFS: usize = 8;
 
+use crate::sys::{create_store_dir_all, write_store_file, Stored};
 use crate::trace::version::PROOF_VERSION;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1290,7 +1291,7 @@ impl Store {
 
         let dir = self.refusal(key);
         for _ in 0..16 {
-            match fs::create_dir(&dir) {
+            match fs::DirBuilder::new().stored().create(&dir) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     if !fs::symlink_metadata(&dir)?.file_type().is_dir() {
@@ -1305,7 +1306,7 @@ impl Store {
                 REFUSAL_SERIAL.fetch_add(1, Ordering::Relaxed)
             );
             let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
+            options.write(true).create_new(true).stored();
             #[cfg(unix)]
             options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
             match options.open(dir.join(name)) {
@@ -1379,16 +1380,17 @@ impl Store {
     /// Every same-key writer shares this lock, which remains in place after forget.
     pub(crate) fn lock_key(&self, key: &str) -> io::Result<File> {
         let dir = self.dir.join("locks");
-        fs::create_dir_all(&dir)?;
+        create_store_dir_all(&dir)?;
         let ignore = self.dir.join(".gitignore");
         if !ignore.exists() {
-            let _ = fs::write(ignore, "*\n");
+            let _ = write_store_file(&ignore, "*\n");
         }
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
+            .stored()
             .open(dir.join(format!("{}.lock", sanitize(key))))?;
         file.lock()?;
         Ok(file)
@@ -1400,9 +1402,14 @@ impl Store {
         use std::os::unix::fs::OpenOptionsExt;
 
         let dir = self.dir.join("locks");
-        fs::create_dir_all(&dir)?;
+        create_store_dir_all(&dir)?;
         let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
+        options
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .stored();
         #[cfg(unix)]
         options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC);
         let file = options.open(dir.join(format!("{}.lock", sanitize(key))))?;
@@ -1452,11 +1459,11 @@ impl Store {
         files: &BTreeMap<String, SeenStat>,
     ) -> io::Result<()> {
         let path = self.stats_file(key);
-        fs::create_dir_all(path.parent().unwrap())?;
+        create_store_dir_all(path.parent().unwrap())?;
         let body =
             serde_json::to_vec(&StatsFileRef { v: 1, key, files }).map_err(io::Error::other)?;
         let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-        fs::write(&tmp, body)?;
+        write_store_file(&tmp, body)?;
         fs::rename(tmp, path)
     }
 
@@ -1520,10 +1527,10 @@ impl Store {
     fn write_proofs(&self, key: &str, mut proofs: Vec<Proof>) -> io::Result<()> {
         proofs.truncate(MAX_PROOFS);
         let path = self.file(key);
-        fs::create_dir_all(path.parent().unwrap())?;
+        create_store_dir_all(path.parent().unwrap())?;
         let ignore = self.dir.join(".gitignore");
         if !ignore.exists() {
-            let _ = fs::write(ignore, "*\n");
+            let _ = write_store_file(&ignore, "*\n");
         }
         let body = serde_json::to_vec(&ProofFile {
             v: PROOF_VERSION,
@@ -1532,7 +1539,7 @@ impl Store {
         })
         .map_err(io::Error::other)?;
         let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-        fs::write(&tmp, body)?;
+        write_store_file(&tmp, body)?;
         fs::rename(tmp, path)
     }
 
@@ -1640,7 +1647,7 @@ impl Store {
             Ok(root) => root,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    fs::create_dir_all(parent)?;
+                    create_store_dir_all(parent)?;
                 }
                 match fs::DirBuilder::new().mode(0o700).create(&dir) {
                     Ok(()) => {}

@@ -1,4 +1,5 @@
 use crate::proof::sanitize;
+use crate::sys::{create_store_dir_all, write_store_file};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io, path::PathBuf};
 
@@ -128,10 +129,10 @@ impl JobStore {
         records.truncate(MAX_RECORDS);
         records.sort_by(|a, b| b.order_key().cmp(&a.order_key()));
         let path = self.file(key);
-        fs::create_dir_all(path.parent().unwrap())?;
+        create_store_dir_all(path.parent().unwrap())?;
         let ignore = self.dir.join(".gitignore");
         if !ignore.exists() {
-            let _ = fs::write(ignore, "*\n");
+            let _ = write_store_file(&ignore, "*\n");
         }
         let bytes = serde_json::to_vec(&JobFile {
             v: 2,
@@ -141,7 +142,7 @@ impl JobStore {
         })
         .map_err(io::Error::other)?;
         let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-        fs::write(&tmp, bytes)?;
+        write_store_file(&tmp, bytes)?;
         fs::rename(tmp, path)
     }
     pub fn save(&self, key: &str, record: JobRecord) -> io::Result<()> {

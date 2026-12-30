@@ -1340,7 +1340,7 @@ mod unix {
             match open_at(root, name, flags, 0) {
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    let made = mkdir_at(root, name, 0o777).map_err(store_error)?;
+                    let made = mkdir_at(root, name, 0o755).map_err(store_error)?;
                     let dir = open_at(root, name, flags, 0).map_err(store_error)?;
                     if made {
                         dir.sync_all().map_err(store_error)?;
