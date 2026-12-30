@@ -523,9 +523,47 @@ pub(crate) fn flush_at(socket: &Path, deadline: Duration) -> Option<pass::FlushS
     }
 }
 
+/// The short directory that holds the socket `name` when the job state directory's path is too
+/// long for one.
+fn short_socket_directory(state: &crate::journal::JobState, name: &str) -> Option<PathBuf> {
+    match pass::socket_location(&state.directory_path().join(name)) {
+        std::borrow::Cow::Owned(socket) => socket.parent().map(PathBuf::from),
+        std::borrow::Cow::Borrowed(_) => None,
+    }
+}
+
+/// The directory that holds the socket `name`: the job state directory, or the private short
+/// one, made here if need be.
+fn socket_directory(state: &crate::journal::JobState, name: &str) -> Result<File, String> {
+    let job = state.relay_directory()?;
+    let Some(short) = short_socket_directory(state, name) else {
+        return Ok(job);
+    };
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(&short) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(format!(
+                "the job directory's path is too long for a socket, and {} cannot be made",
+                short.display()
+            ));
+        }
+        _ => {}
+    }
+    let refused = || format!("{} is not this user's private directory", short.display());
+    let directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&short)
+        .map_err(|_| refused())?;
+    if !pass::private_to_this_user(&short) {
+        return Err(refused());
+    }
+    Ok(directory)
+}
+
 fn control(request: Request, timeout: Duration) -> Result<(), String> {
     let state = crate::journal::JobState::open()?;
-    let directory = state.relay_directory()?;
+    let directory = socket_directory(&state, EXPLICIT_SOCKET)?;
     let stat = match socket_stat(&directory, EXPLICIT_SOCKET_C).map_err(|_| "relay unavailable")? {
         Some(stat) => stat,
         // `relay start` declined a job with no key, so there is nothing to flush or stop.
@@ -694,7 +732,8 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
     let idle = startup.idle_ms.map(Duration::from_millis);
     let lease_directory = state.directory_path();
     let guard = state.lock()?;
-    let directory = state.relay_directory()?;
+    let short = short_socket_directory(&state, &startup.socket);
+    let directory = socket_directory(&state, &startup.socket)?;
     let name = std::ffi::CString::new(startup.socket).map_err(|_| "invalid relay socket name")?;
     let (listener, socket_id) = bind_socket(&directory, &name)?;
     listener
@@ -804,6 +843,10 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
         {
             // SAFETY: the directory descriptor and NUL-terminated name are valid.
             unsafe { libc::unlinkat(server.directory.as_raw_fd(), name.as_ptr(), 0) };
+        }
+        // Another target's socket may still be in it, which keeps it.
+        if let Some(short) = short {
+            let _ = std::fs::remove_dir(short);
         }
     }
     Ok(())

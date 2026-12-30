@@ -8,6 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -1717,8 +1719,11 @@ impl GitLabJobs {
         fs::read_dir(&self.root)
             .unwrap()
             .filter_map(|entry| {
-                let state = fs::read_dir(entry.ok()?.path().join("stoop")).ok()?;
-                state
+                let state = entry.ok()?.path().join("stoop");
+                [short_socket_directory(&state)?, state]
+                    .into_iter()
+                    .filter_map(|directory| fs::read_dir(directory).ok())
+                    .flatten()
                     .filter_map(|file| Some(file.ok()?.path()))
                     .find(|path| path.extension().is_some_and(|found| found == "sock"))
             })
@@ -1741,6 +1746,94 @@ impl GitLabJobs {
 impl Drop for GitLabJobs {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Where stoop serves the sockets of a state directory whose path is too long for one. `None`
+/// when there is no state directory.
+fn short_socket_directory(state: &Path) -> Option<PathBuf> {
+    let state = fs::canonicalize(state).ok()?;
+    let uid = fs::metadata(&state).ok()?.uid();
+    let hash = blake3::hash(state.as_os_str().as_bytes()).to_hex();
+    Some(PathBuf::from(format!("/tmp/stoop-{uid}-s{}", &hash[..16])))
+}
+
+fn goes_away(path: &Path) -> bool {
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    while path.exists() {
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+/// A directory deep enough that no socket under it fits in a Unix socket address.
+fn long_directory(root: &Path) -> PathBuf {
+    let directory = root.join("t".repeat(60)).join("u".repeat(60));
+    fs::create_dir_all(&directory).unwrap();
+    directory
+}
+
+#[test]
+fn a_job_path_too_long_for_a_socket_still_serves_a_relay() {
+    let service = FakeService::with_sealing(true);
+    let jobs = GitLabJobs::new(&service);
+    let temp = long_directory(&jobs.root);
+    let relay = |action: &str| {
+        let output = jobs
+            .command("950", "a")
+            .env("STOOP_JOB_TEMP", &temp)
+            .args(["relay", action])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{action}: {}",
+            text(&output.stderr)
+        );
+        text(&output.stderr)
+    };
+    relay("start");
+    let short = short_socket_directory(&temp.join("stoop")).unwrap();
+    assert!(short.join("relay.sock").exists());
+    assert_eq!(
+        fs::metadata(&short).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    relay("flush");
+    relay("stop");
+    assert!(goes_away(&short), "an empty socket directory was left");
+}
+
+#[test]
+fn a_long_temporary_directory_still_shares() {
+    let service = FakeService::with_sealing(true);
+    let jobs = GitLabJobs::new(&service);
+    let temp = long_directory(&jobs.root);
+    let script = "cat input >/dev/null; printf ran";
+    let run = |job: &str, checkout: &str| {
+        let output = jobs
+            .command(job, checkout)
+            .env("TMPDIR", &temp)
+            .args(["run", "--root", ".", "--", "sh", "-c", script])
+            .output()
+            .unwrap();
+        let stderr = text(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(!stderr.contains("shared passes off"), "{stderr}");
+        stderr
+    };
+    let first = run("960", "a");
+    assert_eq!(service.published_passes.lock().unwrap().len(), 1, "{first}");
+    let second = run("961", "b");
+    assert!(second.contains("stoop: skip"), "{second}");
+    // The relays idle out and take their short directories with them.
+    for job in fs::read_dir(&temp).unwrap() {
+        let state = job.unwrap().path().join("stoop");
+        let short = short_socket_directory(&state).unwrap();
+        assert!(goes_away(&short), "{}", short.display());
     }
 }
 
