@@ -763,7 +763,7 @@ mod tests {
         assert!(!archive_has(
             &archive,
             &integrity,
-            &blake3::hash(b"tampered").to_hex().to_string()
+            blake3::hash(b"tampered").to_hex().as_ref()
         )
         .unwrap());
         let mut altered = archive;
