@@ -385,7 +385,7 @@ variable "passes_key_release_providers" {
 variable "passes_admission" {
   description = "allowlist admits the listed tenants. open also admits any verified project, within the open limits."
   type        = string
-  default     = "allowlist"
+  default     = "open"
   nullable    = false
   validation {
     condition     = contains(["allowlist", "open"], var.passes_admission)
@@ -396,7 +396,7 @@ variable "passes_admission" {
 variable "passes_open_daily_bytes" {
   description = "Upload bytes all unlisted tenants share per UTC date, or 0 while admission is closed."
   type        = number
-  default     = 0
+  default     = 5368709120
   nullable    = false
   validation {
     condition     = var.passes_open_daily_bytes >= 0 && floor(var.passes_open_daily_bytes) == var.passes_open_daily_bytes

@@ -124,75 +124,42 @@ test("the discovery text has no en or em dash, and the index carries the install
   assert.deepEqual(Object.keys(data.recipes).sort(), ["buildkite", "circleci", "github", "gitlab"]);
 });
 
-test("each copyable recipe connects to the customer's service on the homepage, in the guide and through WebMCP", () => {
+test("each quick setup uses the hosted pass service: a check through stoop, with no pass URL, relay command or cleanup", () => {
   const recipes = index().recipes;
-  const auth = {
+  const identity = {
     github: "id-token: write",
-    gitlab: "aud: $STOOP_PASS_URL",
-    circleci: "circleci run oidc get --aud",
-    buildkite: "buildkite-agent oidc request-token --audience",
+    gitlab: "https://stoop.build/ci/gitlab-v1.yml",
+    circleci: "curl -fsSL https://stoop.build/install.sh | sh",
+    buildkite: "~/.local/bin/stoop run",
   };
   for (const path of ["index.html", "docs/ci.html"]) {
     const nodes = findAll(parseHtml(read(path)), (n) => n.tag === "pre" && n.attrs["data-recipe"]);
-    assert.equal(nodes.length, Object.keys(auth).length);
-    for (const [provider, token] of Object.entries(auth)) {
+    assert.equal(nodes.length, Object.keys(identity).length);
+    for (const [provider, needed] of Object.entries(identity)) {
       const block = nodes.find((n) => n.attrs["data-recipe"] === provider);
       assert.ok(block, `${path} has a ${provider} example`);
       const code = textOf(block);
       assert.equal(code, recipes[provider].code);
-      assert.ok(code.includes(token));
-      assert.match(code, /stoop relay start --url [^\n]*STOOP_PASS_URL[\s\S]*cargo test/);
-      assert.match(code, /stoop relay flush[\s\S]*stoop relay stop/);
-      assert.doesNotMatch(code, /STOOP_SYNC|stoop pull/);
+      assert.ok(code.includes(needed), `${provider} has ${needed}`);
+      assert.match(code, /stoop run -- cargo test/);
+      assert.doesNotMatch(code, /STOOP_PASS|relay|passes\.|https?:\/\/(?!stoop\.build\/)/i, `${path} ${provider} names no pass URL or relay`);
+      assert.doesNotMatch(code, /secret/i, `${path} ${provider} needs no secret for a public project`);
     }
   }
 });
 
-test("job scripts preserve check results when sharing fails and flush failed checks", () => {
-  const recipes = index().recipes;
-  assert.match(recipes.gitlab.code, /image: rust:1/);
-  for (const provider of ["gitlab", "circleci", "buildkite"]) {
-    const code = recipes[provider].code.replaceAll("$$", () => "$");
-    const script = code.match(/^ +set -e\n[\s\S]*?stoop run -- cargo test$/m)?.[0];
-    assert.ok(script, provider);
-    // No real provider CLI, installer or network in this job.
-    const shell = `
-      curl() { echo "install \${STOOP_PASS_TOKEN:+leaked}" >&2; }
-      sh() { :; }
-      mktemp() { echo /private/job; }
-      circleci() { [ "$CASE" != mint ] && echo fixture; }
-      buildkite-agent() { circleci; }
-      stoop() {
-        case "$1 $2" in
-          'relay start') echo "start \${STOOP_PASS_TOKEN:+present}"; [ "$CASE" != start ] ;;
-          'run --') echo "check $STOOP_PASS_MODE \${STOOP_PASS_TOKEN:+leaked}"; return "$CHECK" ;;
-          'relay flush') echo flush; return 1 ;;
-          'relay stop') echo stop; return 1 ;;
-          *) exit 100 ;;
-        esac
-      }
-      ${script}`;
-    for (const phase of ["mint", "start", "delivery"]) {
-      for (const result of [0, 42]) {
-        const run = spawnSync("/bin/bash", ["-c", shell], {
-          encoding: "utf8",
-          env: {
-            PATH: "/nonexistent", HOME: "/nonexistent", STOOP_PASS_URL: "https://passes.example",
-            CASE: phase, CHECK: String(result),
-            STOOP_PASS_TOKEN: provider === "gitlab" && phase !== "mint" ? "fixture" : "",
-          },
-        });
-        const label = `${provider} ${phase}: ${run.stderr}`;
-        assert.equal(run.status, result, label);
-        assert.doesNotMatch(run.stderr, /leaked/, label);
-        const expected = phase === "mint" ? [] : ["start present"];
-        if (phase === "delivery") expected.push("check on", "flush", "stop");
-        else expected.push("check off");
-        assert.deepEqual(run.stdout.trim().split("\n").map((s) => s.trim()), expected, label);
-        if (provider === "gitlab") assert.match(run.stderr, /install /);
-      }
-    }
-  }
+test("the GitLab include declares both job tokens and installs stoop without handing them to the installer", () => {
+  const template = read("ci/gitlab-v1.yml");
+  assert.match(template, /^\.stoop:$/m);
+  assert.match(template, /STOOP_PASS_TOKEN:\n +aud: https:\/\/passes\.stoop\.build$/m);
+  assert.match(template, /STOOP_REPORT_TOKEN:\n +aud: https:\/\/reports\.stoop\.build\/v1\/jobs$/m);
+  const lines = template.split("before_script:\n").at(-1).trim().split("\n").map((line) => line.trim().replace(/^- /, ""));
+  // The installer is a stand-in: it reports what it was given and installs nothing.
+  const run = spawnSync("/bin/bash", ["-c", ['curl() { echo "echo installed \\${STOOP_PASS_TOKEN-}\\${STOOP_REPORT_TOKEN-}"; }', ...lines, 'echo "$STOOP_PASS_TOKEN $STOOP_REPORT_TOKEN ${PATH%%:*}"'].join("\n")], {
+    encoding: "utf8",
+    env: { PATH: "/usr/bin:/bin", HOME: "/home/job", STOOP_PASS_TOKEN: "pass", STOOP_REPORT_TOKEN: "report" },
+  });
+  assert.equal(run.stdout, "installed\npass report /home/job/.local/bin\n", run.stderr);
 });
 
 test("the verbatim agent guide recommends the same published Action as the README", () => {

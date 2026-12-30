@@ -4,7 +4,7 @@ The main-branch deployment rail runs for pushes that change collector inputs aft
 
 ## Shared passes setup
 
-For the closed [managed passes pilot](https://stoop.build/docs/ci.html#managed-passes), configure only the approved repository's GitHub Actions workflow and CI key. The following infrastructure steps are for operators running their own service.
+The [hosted pass service](https://stoop.build/docs/ci.html#managed-passes) is in public beta. To use it, configure only your CI; a project it does not admit uses the local store. The following infrastructure steps are for operators running their own service.
 
 Use a Google Cloud project you control. The service stores the pass index in Firestore and verified proofs, path lists, files and replay logs in a private Cloud Storage bucket. Use the service and CLI from the same release (0.19.0 or newer). You do not need the metrics collector or its repository setup script.
 
@@ -135,8 +135,8 @@ Hosted settings are Terraform variable defaults in `collector/terraform/runtime/
 | `passes_ci_issuers` | GitLab.com, CircleCI, Buildkite | Accepts jobs from these providers. The guard requires the session with it, and each listed key's provider to be on |
 | `passes_repositories` | the pilot and proof projects | Admits listed keys. Changing the set needs the new digest in `check-plan.py` and `collector-deploy.yml` |
 | `passes_deny` | `[]` | Refuses keys |
-| `passes_admission` | `allowlist` | `open` also admits any verified project. It needs a daily ceiling |
-| `passes_open_daily_bytes` | `0` | Upload bytes all unlisted projects share per UTC date. Guard maximum 10 GiB |
+| `passes_admission` | `open` | `open` also admits any verified project. It needs a daily ceiling |
+| `passes_open_daily_bytes` | `5368709120` | Upload bytes all unlisted projects share per UTC date. Guard maximum 10 GiB |
 | `passes_open_ceilings` | `{}` | The daily ceilings and maximum age under [Usage and limits](#usage-and-limits). The guard allows lowering them, not raising them |
 | `passes_open_quota_bytes` | 1 GiB | Each unlisted project's allowance over ten UTC dates. Guard maximum 10 GiB |
 | `passes_open_requests_per_second` | `10` | Each unlisted project's request rate, 1 to 30 |
@@ -144,7 +144,7 @@ Hosted settings are Terraform variable defaults in `collector/terraform/runtime/
 | `passes_key_release` | `true` | Gives listed public projects without their own key a hosted key |
 | `passes_key_release_providers` | all four | Providers whose public projects may get one |
 
-Open admission is opened by setting `passes_admission` and `passes_open_daily_bytes` after the live provider tests. See the open admission cost under Spending and containment.
+Admission is open, with a 5 GiB daily ceiling; set `passes_admission` to `allowlist` to close it. See the open admission cost under Spending and containment.
 
 Released clients use the `run.app` audience, which stays accepted whatever these settings are. To roll one back, revert it and deploy.
 

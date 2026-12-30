@@ -22,12 +22,13 @@
 <table>
   <thead><tr><th>Command</th><th>What it does</th></tr></thead>
   <tbody>
-    <tr><td><code>stoop relay start --url ORIGIN</code></td><td>Start the plaintext relay for a <a href="ci.html#shared-passes">customer-operated pass service</a>. Use its HTTPS origin as the OIDC audience. Stoop-operated origins are refused.</td></tr>
-    <tr><td><code>stoop relay start --managed</code></td><td>Start the encrypted relay for the <a href="ci.html#managed-passes">closed managed pilot</a>. Requires the release's configured origin and a valid <code>STOOP_SECRET_KEY</code>; there is no plaintext fallback.</td></tr>
+    <tr><td><code>stoop ci key</code></td><td>Print a new <code>STOOP_SECRET_KEY</code>. Pipe it into your CI provider's <a href="ci.html#ci-key">secret store</a>.</td></tr>
+    <tr><td><code>stoop relay start</code></td><td>Start the encrypted relay for the <a href="ci.html#managed-passes">hosted pass service</a> (public beta). Requires a release build. Seals with <code>STOOP_SECRET_KEY</code>, or for a public project without one with a key Stoop holds; there is no plaintext fallback. <code>stoop run</code> and <code>stoop sh</code> start it for you in CI.</td></tr>
+    <tr><td><code>stoop relay start --url ORIGIN</code></td><td>Start the plaintext relay for a <a href="ci.html#shared-passes">customer-run pass service</a>. Use its HTTPS origin as the OIDC audience. Stoop-operated origins are refused.</td></tr>
     <tr><td><code>stoop relay flush [--deadline-ms N]</code></td><td>Wait for queued passes and report the confirmed count. The default is 30,000 ms. A timeout or delivery failure returns nonzero.</td></tr>
     <tr><td><code>stoop relay stop</code></td><td>Stop the relay. Flush first if you want confirmation of pending uploads.</td></tr>
     <tr><td><code>stoop pull [--sync git[:remote]]</code></td><td>Fetch proof refs from a <a href="ci.html#sync">Git-backed store</a>. The pass service does not use this command.</td></tr>
-    <tr><td><code>stoop ci setup</code></td><td>Preview proposed GitHub Actions changes and command keys. Use <code>--write</code> to apply them or <code>--check</code> to detect drift. <code>--shared-passes managed</code> selects the closed managed pilot. See <a href="ci.html#ci-setup">CI setup</a>.</td></tr>
+    <tr><td><code>stoop ci setup</code></td><td>Preview proposed GitHub Actions changes and command keys. Use <code>--write</code> to apply them or <code>--check</code> to detect drift. <code>--shared-passes managed</code> selects hosted passes and requires the key. See <a href="ci.html#ci-setup">CI setup</a>.</td></tr>
     <tr><td><code>stoop plan --ci</code></td><td>Plan Actions jobs against prior command proofs. On Unix only.</td></tr>
     <tr><td><code>stoop ci verify --needs FILE</code></td><td>Check the plan, matrix outputs and dependency results against the original <a href="ci.html#dynamic-planning">inventory</a>. Repeat <code>--matrix JOB=FILE</code> for each generated matrix. <code>--format json</code> lists the omitted checks and their source logs.</td></tr>
     <tr><td><code>stoop plan [options]</code></td><td>Evaluate experimental GitHub Actions job skips. See <a href="ci.html#experimental-planning">the planner contract</a>.</td></tr>
@@ -305,12 +306,14 @@ stoop report ci --input ci.json --output run.html</code></pre>
   <thead><tr><th>Variable</th><th>Effect</th></tr></thead>
   <tbody>
     <tr><td><code>STOOP_FULL=1</code></td><td>Never skip; still record.</td></tr>
-    <tr><td><code>STOOP_PASS_MODE=on</code></td><td>Use a pass service through the job's relay.</td></tr>
+    <tr><td><code>STOOP_SECRET_KEY</code></td><td>Your own key for <a href="ci.html#managed-passes">hosted passes</a>, from <code>stoop ci key</code>. A private project needs one to share. Stoop takes it out of the environment before it runs a command. Never put it in logs or command arguments.</td></tr>
+    <tr><td><code>STOOP_PASS_URL</code></td><td>Origin of a <a href="ci.html#shared-passes">customer-run pass service</a>. When set, Stoop uses it instead of the hosted service.</td></tr>
+    <tr><td><code>STOOP_HISTORY</code></td><td>In GitLab CI, CircleCI and Buildkite, job history is <a href="privacy.html#hosted-history">on by default and private</a> for jobs that use hosted passes. <code>off</code> stops it. <code>public</code> publishes it publicly when the source repository is <a href="privacy.html#hosted-history">publicly readable</a>.</td></tr>
+    <tr><td><code>STOOP_PASS_MODE</code></td><td><code>off</code> turns sharing off. <code>on</code> uses the relay socket named by <code>STOOP_PASS</code>. Leave it unset to let Stoop start the relay.</td></tr>
     <tr><td><code>STOOP_PASS_SEALED=1</code></td><td>Managed-job marker selecting encrypted sharing, even if a job must run locally.</td></tr>
-    <tr><td><code>STOOP_SECRET_KEY</code></td><td>Repository-specific managed-pass key, supplied only to the trusted action setup step or relay startup. Never expose it to wrapped commands, logs or command arguments.</td></tr>
     <tr><td><code>STOOP_PASS</code></td><td>Path to the relay socket, <code>stoop/relay.sock</code> under the job's temporary directory.</td></tr>
-    <tr><td><code>STOOP_JOB_TEMP</code></td><td>A private temporary directory for this job when <code>RUNNER_TEMP</code> is absent. Use the same directory for start, flush and stop.</td></tr>
-    <tr><td><code>STOOP_PASS_TOKEN</code></td><td>A provider-issued OIDC token for the service origin. Supply it to <code>stoop relay start</code> outside GitHub Actions, then unset it. Never put the token on the command line.</td></tr>
+    <tr><td><code>STOOP_JOB_TEMP</code></td><td>A private temporary directory for this job when <code>RUNNER_TEMP</code> is absent. Stoop picks one per job if neither is set. If you run the relay yourself, use the same directory for start, flush and stop.</td></tr>
+    <tr><td><code>STOOP_PASS_TOKEN</code></td><td>The GitLab job's ID token for the pass service, declared by <a href="ci.html#gitlab">Stoop's template</a> or your <code>id_tokens</code>. Never put the token on the command line.</td></tr>
     <tr><td><code>STOOP_NO_RECORD=1</code></td><td>Same check role as <code>--no-record</code>: check for a skip, then run a miss without recording.</td></tr>
     <tr><td><code>STOOP_DROP_ON_FAILURE=1</code></td><td>On a failed recording run, drop all local proofs for that command key, including other input versions. The Action leaves this choice to you.</td></tr>
     <tr><td>Forced runs</td><td><code>STOOP_FULL</code> forces a run. A matching proof that would restore outputs counts as a match.</td></tr>
