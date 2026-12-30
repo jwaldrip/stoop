@@ -747,11 +747,14 @@ fn stops_on_failure(workflow: &Workflow, job: &Value, step: &Value, script: &str
         .or_else(|| job["defaults"]["run"]["shell"].as_str())
         .or_else(|| workflow.root["defaults"]["run"]["shell"].as_str());
     let by_shell = match shell {
-        // The runner's default and `bash` both pass `-e`.
-        None | Some("bash") => true,
-        Some(custom) => custom
-            .split_whitespace()
-            .any(|word| word.starts_with('-') && !word.starts_with("--") && word.contains('e')),
+        // Only templates known to execute the script count. An arbitrary shell
+        // may contain `-e` and still suppress execution (for example `bash -ne`).
+        None
+        | Some("bash")
+        | Some("bash -e {0}")
+        | Some("bash --noprofile --norc -e -o pipefail {0}") => true,
+        Some("bash {0}") => false,
+        Some(_) => return false,
     };
     let by_script = script.lines().map(str::trim).any(|line| {
         line.strip_prefix("set -").is_some_and(|flags| {
@@ -974,6 +977,9 @@ mod tests {
         }
         let no_errexit = json!({"shell": "bash {0}", "run": format!("{check}\n{add}")});
         assert_eq!(read(json!([no_errexit])), unproven);
+        let syntax_only =
+            json!({"shell": "bash -ne {0}", "run": format!("set -euo pipefail\n{check}\n{add}")});
+        assert_eq!(read(json!([syntax_only])), unproven);
         let phoneware = r#"set -euo pipefail
 dir="$RUNNER_TEMP/node-22.24.0-linux-x64"
 mkdir -m 0700 -- "$dir"
@@ -992,6 +998,10 @@ printf '%s\n' "$dir/bin" >> "$GITHUB_PATH""#;
         assert_eq!(
             read(json!([{"shell": "bash -e {0}", "run": phoneware}])),
             node("node@22.24.0")
+        );
+        assert_eq!(
+            read(json!([{"shell": "bash -ne {0}", "run": phoneware}])),
+            unproven
         );
         let mut unsure = checked.clone();
         unsure["if"] = json!("env.NEW == '1'");
