@@ -95,6 +95,17 @@ stoop_install() {
   chmod 755 "$staged"
   mv -f "$staged" "$dir/stoop"
   printf 'Installed %s/stoop\n' "$dir"
-  case ":${PATH-}:" in *":$dir:"*) ;; *) printf 'Add %s to PATH.\n' "$dir";; esac
+  case ":${PATH-}:" in
+    *":$dir:"*) ;;
+    *)
+      # CircleCI runs each step in a new shell and loads BASH_ENV into it.
+      if [ "${CIRCLECI-}" = true ] && [ -n "${BASH_ENV-}" ]; then
+        quoted=$(printf '%s' "$dir" | sed "s/'/'\\\\''/g")
+        printf "export PATH='%s':\"\$PATH\"\n" "$quoted" >> "$BASH_ENV"
+        printf 'Added %s to PATH for later steps.\n' "$dir"
+      else
+        printf 'Add %s to PATH.\n' "$dir"
+      fi ;;
+  esac
 }
 stoop_install "$@"

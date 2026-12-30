@@ -30,7 +30,8 @@ The installer puts `stoop` in `~/.local/bin` unless `STOOP_INSTALL_DIR` names an
 | `stoop prune --local [--max-age DUR] [--max-size SIZE]` | Prune the local store, retaining locked keys and unrecognized files. |
 | `stoop summary` | Print CI ledger totals and append a GitHub job summary when available. |
 | `stoop report ci --repo OWNER/REPO --run ID [--compare ID] --output FILE` | Read Actions using gh and write a standalone HTML report. Add `--format json` to save data for `stoop report ci --input FILE`. This does not send metrics. |
-| `stoop relay start --url ORIGIN` | Start a job relay to your own pass service. Use `stoop relay flush` to confirm deliveries and `stoop relay stop` to stop it. |
+| `stoop ci key` | Print a new `STOOP_SECRET_KEY` to pipe into the CI provider's secret store. |
+| `stoop relay start --url ORIGIN` | Start a relay to your own pass service by hand. `stoop run` starts one itself, so CI setups need no relay commands. |
 | `stoop store attest --scope SCOPE` | Request a GitHub OIDC attestation for the selected store and scope. Check the printed result. |
 | `stoop store verify --scope SCOPE` | Verify a store's attestation; exits 1 on refusal. |
 | `stoop outputs list [--store DIR] [--outputs-store DIR]` | Print one tab-separated line per set of outputs a stored proof names and the outputs store holds in full: content digest, object count, bytes. Proofs that recorded the same outputs share a line. Used by CI integrations that publish bundles. |
@@ -107,7 +108,7 @@ On tested Ubuntu 26.04 images, forced unprivileged `fuse-host` runs the command 
 
 `ubuntu-slim` cannot start the overlay. On Linux x86-64 and arm64, stoop tries the tracer if no overlay tier starts the command; if that cannot start either, the command runs once without a proof.
 
-For GitHub Actions, GitLab CI, CircleCI and Buildkite, use https://stoop.build/docs/ci.html#shared-passes for a customer-deployed pass service. The service checks the issuer, audience and project identity. Only give trusted jobs access. Use the default checkout store with a fresh runner. GitHub can also use its native cache and artifacts without that service. The hosted metrics collector never stores passes.
+In CI, `stoop run` and `stoop sh` share passes through Stoop's hosted pass service, which is in public beta. A project the service does not admit uses the local store. There is no URL to set and no relay to start. A public project needs no secret: Stoop holds its key and can read its logs and outputs. A private project needs `STOOP_SECRET_KEY`, and only that key decrypts its passes; without it checks still run and exit normally, and nothing is shared through the hosted service. The person who owns the repository creates the key with `stoop ci key` and saves it as a CI secret; never print or commit it. On Buildkite, keep builds from third-party forks off and "Prefix third-party fork branch names" on. Setups for GitHub Actions, GitLab CI, CircleCI and Buildkite are at https://stoop.build/docs/ci.html#shape, and the GitLab include is https://stoop.build/ci/gitlab-v1.yml. A customer-run service is used when `STOOP_PASS_URL` is set: https://stoop.build/docs/ci.html#shared-passes. Only give trusted jobs access. The hosted metrics collector never stores passes.
 
 CI ledger rows are advisory and can be changed by a same-user process. On Windows the ledger is a no-op, `summary` and `prune --local` exit 2, and `stoop sh` publishes no job journal. See https://stoop.build/docs/cli.html#ci-ledger.
 

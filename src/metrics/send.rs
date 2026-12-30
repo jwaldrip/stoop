@@ -40,7 +40,7 @@ pub(crate) fn url() -> Option<(String, bool)> {
     valid_url(&value).map(|loopback| (value, loopback))
 }
 
-fn valid_url(value: &str) -> Option<bool> {
+pub(crate) fn valid_url(value: &str) -> Option<bool> {
     if value.len() > 1024
         || value.bytes().any(|byte| {
             byte.is_ascii_control() || byte.is_ascii_whitespace() || byte == b'\\' || byte == b'"'
@@ -220,6 +220,28 @@ pub(crate) fn post(
     token: &str,
     deadline: Instant,
 ) -> Response {
+    send(url, loopback_http, body, token, deadline, false).0
+}
+
+/// [`post`] that also returns the response body.
+pub(crate) fn post_for_body(
+    url: &str,
+    loopback_http: bool,
+    body: &str,
+    token: &str,
+    deadline: Instant,
+) -> (Response, Vec<u8>) {
+    send(url, loopback_http, body, token, deadline, true)
+}
+
+fn send(
+    url: &str,
+    loopback_http: bool,
+    body: &str,
+    token: &str,
+    deadline: Instant,
+    capture_body: bool,
+) -> (Response, Vec<u8>) {
     let config = format!("url = {}\nheader = \"Content-Type: application/json\"\nheader = {}\nuser-agent = \"stoop\"\ndata-binary = {}\n",
         crate::http::quote(url),
         crate::http::quote(&format!("Authorization: Bearer {token}")),
@@ -228,10 +250,9 @@ pub(crate) fn post(
         &config,
         loopback_http,
         deadline,
-        false,
+        capture_body,
         std::path::Path::new("curl"),
     )
-    .0
 }
 
 fn curl(

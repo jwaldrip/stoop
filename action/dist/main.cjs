@@ -12032,12 +12032,12 @@ var require_headers = __commonJS({
       append(name, value, isLowerCase) {
         this[kHeadersSortedMap] = null;
         const lowercaseName = isLowerCase ? name : name.toLowerCase();
-        const exists3 = this[kHeadersMap].get(lowercaseName);
-        if (exists3) {
+        const exists4 = this[kHeadersMap].get(lowercaseName);
+        if (exists4) {
           const delimiter4 = lowercaseName === "cookie" ? "; " : ", ";
           this[kHeadersMap].set(lowercaseName, {
-            name: exists3.name,
-            value: `${exists3.value}${delimiter4}${value}`
+            name: exists4.name,
+            value: `${exists4.value}${delimiter4}${value}`
           });
         } else {
           this[kHeadersMap].set(lowercaseName, { name, value });
@@ -115166,17 +115166,52 @@ function identityNames(raw) {
   }
   return [...new Set(names)].sort().join("\n");
 }
+async function exists3(file) {
+  return (0, import_promises10.access)(file).then(() => true, () => false);
+}
+async function privateDirectory(directory, supported) {
+  await (0, import_promises10.mkdir)(directory, { mode: 448 }).catch((error2) => {
+    if (error2.code !== "EEXIST") throw error2;
+  });
+  if (!supported) return;
+  const stat2 = await (0, import_promises10.lstat)(directory);
+  if (!stat2.isDirectory() || stat2.isSymbolicLink() || stat2.uid !== process.getuid()) {
+    throw new Error("stoop managed directory is not owned by the runner");
+  }
+  await (0, import_promises10.chmod)(directory, 448);
+}
+async function startHosted({ file, env, key, base }) {
+  const options = { timeout: COMMAND_TIMEOUT_MS2, windowsHide: true, maxBuffer: 4 * 1024 * 1024 };
+  try {
+    echo(await runBinary(file, ["relay", "start", "--managed"], {
+      ...options,
+      env: { ...childEnv(env, { oidc: true }), ...key ? { STOOP_SECRET_KEY: key } : {} }
+    }));
+    if (await exists3(import_node_path6.default.join(base, "relay.sock"))) return true;
+  } catch (error2) {
+    if (key) echo(error2);
+  }
+  try {
+    await runBinary(file, ["relay", "stop"], { ...options, env: childEnv(env) });
+  } catch {
+  }
+  return false;
+}
 function exportEnvironment(coreApi, env, state3) {
   const set = (name, value) => {
     env[name] = value;
     coreApi.exportVariable(name, value);
   };
   if (state3.managed) {
+    const on = state3.managedStarted || state3.relayShared;
     set("STOOP_OUTPUTS_RELAY", "");
     set("STOOP_PEER_RELAY", "");
-    set("STOOP_PASS_SEALED", "1");
-    set("STOOP_PASS_MODE", state3.managedStarted ? "on" : "off");
-    set("STOOP_PASS", state3.managedStarted ? import_node_path6.default.join(state3.base, "relay.sock") : "");
+    set("STOOP_PASS_SEALED", state3.gitSync ? "" : "1");
+    set("STOOP_PASS_MODE", on ? "on" : "off");
+    set("STOOP_PASS", on ? import_node_path6.default.join(state3.base, "relay.sock") : "");
+    set("STOOP_PASS_FINALIZER", on ? "1" : "");
+  } else if (state3.passOff) {
+    set("STOOP_PASS_MODE", "off");
   }
   set("STOOP_STORE", state3.store);
   set("STOOP_SCOPE", state3.scope);
@@ -115198,8 +115233,9 @@ async function setup(options) {
     coreApi.exportVariable("STOOP_PLAN_PROTECTED_FROM_GIT", "1");
   }
   const managed = options.inputSharedPasses === "managed";
-  const key = env.STOOP_SECRET_KEY;
+  const key = env.STOOP_SECRET_KEY?.trim() ? env.STOOP_SECRET_KEY : void 0;
   delete env.STOOP_SECRET_KEY;
+  const passOff = !env.STOOP_PASS_MODE && !env.STOOP_PASS_URL;
   if (options.inputSharedPasses && !managed) {
     const error2 = new Error("shared-passes must be empty or managed");
     error2.managedConfiguration = true;
@@ -115245,7 +115281,7 @@ async function setup(options) {
       coreApi.exportVariable(name, value);
     }
   }
-  const scope = options.inputScope ?? "";
+  const scope = options.inputScope || env.GITHUB_JOB || "";
   const resolved = resolveMode(inputMode, scope);
   if (resolved.warning) warn(coreApi, resolved.warning);
   let matrix, identityEnv;
@@ -115267,16 +115303,12 @@ async function setup(options) {
     resolved.mode = "off";
   }
   const active = managed && supported && resolved.mode !== "off";
-  const payload = active ? options.payload ?? await eventPayload(env) : void 0;
-  let trusted = active && ownRun(env, payload);
-  if (trusted && !validManagedKey(key)) {
-    if (key || !/^dependabot(\[bot\])?$/i.test(env.GITHUB_ACTOR ?? "")) {
-      const error2 = new Error("managed shared passes require a valid STOOP_SECRET_KEY");
-      error2.managedConfiguration = true;
-      throw error2;
-    }
-    coreApi.notice("stoop: no STOOP_SECRET_KEY for Dependabot; add it to Dependabot secrets to share passes");
-    trusted = false;
+  let payload = active ? options.payload ?? await eventPayload(env) : void 0;
+  const trusted = active && ownRun(env, payload);
+  if (trusted && key && !validManagedKey(key)) {
+    const error2 = new Error("shared-passes: managed needs a valid STOOP_SECRET_KEY, or none at all");
+    error2.managedConfiguration = true;
+    throw error2;
   }
   const role = resolveRole(env);
   if (trusted) role.role = "record";
@@ -115290,6 +115322,9 @@ async function setup(options) {
     fingerprint: "",
     managed,
     managedStarted: false,
+    relayShared: false,
+    passOff,
+    gitSync: false,
     matrix,
     identityEnv,
     postOutputsStore: env.STOOP_OUTPUTS_STORE || "",
@@ -115310,16 +115345,7 @@ async function setup(options) {
   }
   if (managed) {
     if (!supported) await (0, import_promises10.mkdir)(base, { recursive: true });
-    await (0, import_promises10.mkdir)(managedDir, { mode: 448 }).catch((error2) => {
-      if (error2.code !== "EEXIST") throw error2;
-    });
-    if (supported) {
-      const stat2 = await (0, import_promises10.lstat)(managedDir);
-      if (!stat2.isDirectory() || stat2.isSymbolicLink() || stat2.uid !== process.getuid()) {
-        throw new Error("stoop managed directory is not owned by the runner");
-      }
-      await (0, import_promises10.chmod)(managedDir, 448);
-    }
+    await privateDirectory(managedDir, supported);
   }
   await clearStore(store);
   let state3;
@@ -115342,7 +115368,35 @@ async function setup(options) {
     }
     const keys = cacheKeys(installed.version ?? "unreleased", env, scope, installed.cacheGeneration);
     state3 = { ...common, ...installed, ...keys };
-    if (!validScope(keys.scope) && resolved.mode !== "off") {
+    let hosted = false;
+    if (!managed && supported && resolved.mode !== "off" && !installed.shim && validScope(keys.scope) && env.ACTIONS_ID_TOKEN_REQUEST_URL && /^https:\/\/github\.com\/?$/i.test(env.GITHUB_SERVER_URL ?? "")) {
+      payload = options.payload ?? await eventPayload(env);
+      const socket = import_node_path6.default.join(base, "relay.sock");
+      const running = env.STOOP_PASS_MODE === "on" && env.STOOP_PASS === socket && await exists3(socket);
+      if (ownRun(env, payload) && (running || passOff)) {
+        const private_ = import_node_path6.default.join(managedDir, "store");
+        await privateDirectory(managedDir, supported);
+        const sealed = {
+          ...state3,
+          managed: true,
+          role: "record",
+          store: private_,
+          outputs: { store: import_node_path6.default.join(managedDir, "outputs") },
+          gitSync: Boolean(env.STOOP_SYNC),
+          managedStarted: !running,
+          relayShared: running
+        };
+        saveState2(coreApi, sealed);
+        if (running || await startHosted({ file: installed.file, env, key, base })) {
+          hosted = true;
+          state3 = sealed;
+          await clearStore(private_);
+          await (0, import_promises10.rm)(state3.outputs.store, { recursive: true, force: true });
+        }
+      }
+    }
+    if (hosted) {
+    } else if (!validScope(keys.scope) && resolved.mode !== "off") {
       await clearStore(store);
       state3.storeState = "untrusted";
       if (managed) {
@@ -115366,31 +115420,20 @@ async function setup(options) {
       }));
     }
     let cacheFingerprint;
-    if (managed) {
+    if (hosted) {
+    } else if (managed) {
       const outputStore = import_node_path6.default.join(managedDir, "outputs");
       await (0, import_promises10.rm)(outputStore, { recursive: true, force: true });
       state3.outputs = { store: outputStore };
       if (trusted && !installed.shim && validScope(keys.scope)) {
         state3.managedStarted = true;
         saveState2(coreApi, state3);
-        try {
-          await runBinary(installed.file, ["relay", "start", "--managed"], {
-            env: { ...childEnv(env, { oidc: true }), STOOP_SECRET_KEY: key },
-            timeout: COMMAND_TIMEOUT_MS2,
-            windowsHide: true,
-            maxBuffer: 4 * 1024 * 1024
-          });
-        } catch {
+        if (!await startHosted({ file: installed.file, env, key, base })) {
           state3.managedStarted = false;
-          try {
-            await runBinary(installed.file, ["relay", "stop"], {
-              env: childEnv(env),
-              timeout: COMMAND_TIMEOUT_MS2,
-              windowsHide: true
-            });
-          } catch {
-          }
           console.log("stoop: managed relay unavailable; commands run locally");
+          if (!key && /^dependabot(\[bot\])?$/i.test(env.GITHUB_ACTOR ?? "")) {
+            coreApi.notice("stoop: no STOOP_SECRET_KEY for Dependabot; add it to Dependabot secrets to share passes");
+          }
         }
       }
     } else if (!installed.shim && resolved.mode !== "off" && validScope(keys.scope)) {
