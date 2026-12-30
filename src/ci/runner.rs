@@ -639,6 +639,7 @@ fn added_to_path(script: &str) -> (Vec<(String, String)>, bool) {
             && (line.contains("<<")
                 || line.trim_end_matches('\\').trim_end().ends_with("&&")
                 || line.trim_end_matches('\\').trim_end().ends_with("||")
+                || line.starts_with("if(")
                 || [
                     "if", "elif", "else", "fi", "for", "while", "until", "case", "esac", "function",
                 ]
@@ -655,8 +656,12 @@ fn added_to_path(script: &str) -> (Vec<(String, String)>, bool) {
         if depth == 0 {
             asserted.extend(asserted_versions(line));
         }
-        if (line.ends_with('{') || line.contains(" {") || line.ends_with('('))
+        if (line.ends_with('{')
+            || line.contains(" {")
+            || line.ends_with('(')
+            || line.contains(" ("))
             && !line.ends_with('}')
+            && !line.ends_with(')')
         {
             depth += 1;
         }
@@ -953,6 +958,7 @@ mod tests {
             format!("cat <<'EOF'\n{check}\nEOF\n{add}"),
             format!("false && {{\n{check}\n}}\n{add}"),
             format!("false && {{ :;\n{check}\n}}\n{add}"),
+            format!("false && ( :;\n{check}\n)\n{add}"),
             format!("{add}\n{check}"),
         ] {
             assert_eq!(read(json!([{"run": script}])), unproven, "{script}");
