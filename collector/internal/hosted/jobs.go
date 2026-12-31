@@ -30,7 +30,8 @@ type Providers struct {
 	// BitbucketClientID and its secret turn on sign-in with Bitbucket. Empty
 	// serves only public reports of Bitbucket projects.
 	BitbucketClientID, BitbucketClientSecret string
-	// Projects are the tenant keys admitted to publish and be read.
+	// Projects are the listed tenant keys. They publish and are read whatever
+	// Admission says, outside its ceilings.
 	Projects map[string]bool
 	// Public proves a CircleCI or Buildkite project's source public, which
 	// their tokens do not sign. Nil allows none of their reports to be public.
@@ -126,7 +127,8 @@ func (h *Handler) publishJob(w http.ResponseWriter, r *http.Request) {
 		refuseReport(w, 403, "provider")
 		return
 	}
-	if !p.Projects[id.Tenant] {
+	admitted, listed := h.admits(id.Tenant)
+	if !admitted {
 		refuseReport(w, 403, "tenant")
 		return
 	}
@@ -210,6 +212,13 @@ func (h *Handler) publishJob(w http.ResponseWriter, r *http.Request) {
 	record := JobRecord{Run: id.RunID, Job: id.JobID, Shard: rep.Shard, Seq: rep.Seq, SHA: id.SHA, Ref: id.Ref, Totals: rep.Totals, UpdatedAt: time.Now().Unix()}
 	if record.SHA == "" {
 		record.SHA, record.Reported = rep.SHA, rep.SHA != ""
+	}
+	if ok, err := h.spend(r.Context(), id.Tenant, listed, len(raw)); err != nil {
+		fail(w, 503)
+		return
+	} else if !ok {
+		refuseReport(w, 429, "quota")
+		return
 	}
 	switch err := p.store.PublishJob(r.Context(), project, record); {
 	case errors.Is(err, errSource):

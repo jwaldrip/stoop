@@ -51,7 +51,17 @@ variable "issuer" {
   default     = false
 }
 variable "projects" {
-  description = "Tenant keys of the projects outside GitHub that may publish reports."
+  description = "Tenant keys of the listed projects outside GitHub."
+  type        = list(string)
+  default     = []
+}
+variable "admission" {
+  description = "allowlist, or open to admit any verified project within daily ceilings."
+  type        = string
+  default     = "allowlist"
+}
+variable "deny" {
+  description = "Tenant keys and GitHub repository IDs refused even when listed."
   type        = list(string)
   default     = []
 }
@@ -71,6 +81,8 @@ locals {
     var.bitbucket_client == "" ? {} : { REPORTS_BITBUCKET_CLIENT_ID = var.bitbucket_client },
     var.issuer ? { REPORTS_ISSUER = "true" } : {},
     length(var.projects) == 0 ? {} : { REPORTS_PROJECTS = join(",", var.projects) },
+    var.admission == "allowlist" ? {} : { REPORTS_ADMISSION = var.admission },
+    length(var.deny) == 0 ? {} : { REPORTS_DENY = join(",", var.deny) },
     var.passes_pins == null ? {} : { REPORTS_PASSES_PINS = var.passes_pins },
   )
 }

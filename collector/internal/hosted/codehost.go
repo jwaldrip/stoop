@@ -68,7 +68,8 @@ func (h *Handler) gitlabView(w http.ResponseWriter, r *http.Request, route proje
 		fail(w, 503)
 		return
 	}
-	found := err == nil && p.Projects[project.Tenant]
+	admitted, _ := h.admits(project.Tenant)
+	found := err == nil && admitted
 	if found && project.Mode == "public" {
 		if !h.permit("project:"+project.Tenant, 200) {
 			fail(w, 429)
@@ -116,7 +117,8 @@ func (h *Handler) sourceView(w http.ResponseWriter, r *http.Request, route proje
 		fail(w, 503)
 		return
 	}
-	found := err == nil && p.Projects[project.Tenant]
+	admitted, _ := h.admits(project.Tenant)
+	found := err == nil && admitted
 	if found && project.Mode == "public" {
 		if !h.permit("project:"+project.Tenant, 200) {
 			fail(w, 429)

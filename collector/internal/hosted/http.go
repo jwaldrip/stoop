@@ -32,6 +32,7 @@ type Handler struct {
 	ClientID                       string
 	Owners                         map[string]struct{}
 	Repositories                   map[string]string // repository ID to owner ID
+	Admission                      Admission
 	metrics                        *metricsReader
 	providers                      *providers // Nil unless a provider beyond GitHub is on.
 	issuer                         *issuer    // Nil unless Stoop issues its own identity.
@@ -55,15 +56,21 @@ func NewHandler(store Store, v *oidc.Verifier, github githubAPI, key []byte, cli
 }
 
 // Check the identity before reading a publish body, then check its mode.
-type reportAccess struct{ admitted, allowPublic bool }
+type reportAccess struct{ admitted, allowPublic, listed bool }
 
 func (h *Handler) access(ownerID, repoID, visibility string) reportAccess {
-	// A pinned repository cannot fall back to owner-wide access after a transfer.
+	if h.denied(repoID) {
+		return reportAccess{}
+	}
+	// A pinned repository cannot fall back to owner-wide access after a transfer,
+	// or to open admission.
 	if owner, pinned := h.Repositories[repoID]; pinned {
-		return reportAccess{admitted: owner == ownerID && visibility == "private"}
+		ok := owner == ownerID && visibility == "private"
+		return reportAccess{admitted: ok, listed: ok}
 	}
 	_, listed := h.Owners[ownerID]
-	return reportAccess{admitted: listed, allowPublic: listed && visibility == "public"}
+	admitted := listed || h.Admission.Open
+	return reportAccess{admitted: admitted, allowPublic: admitted && visibility == "public", listed: listed}
 }
 
 func (a reportAccess) allows(mode string) bool {
@@ -325,6 +332,13 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request) {
 	run, err := h.GitHub.Run(r.Context(), id.Repository, token, rec.Run.ID, rec.Run.Attempt)
 	if err != nil || run.ID != rec.Run.ID || run.Attempt != rec.Run.Attempt || run.HeadSHA != rec.Run.HeadSHA {
 		fail(w, 422)
+		return
+	}
+	if ok, err := h.spend(r.Context(), id.RepositoryID, access.listed, len(raw)); err != nil {
+		fail(w, 503)
+		return
+	} else if !ok {
+		refuseReport(w, 429, "quota")
 		return
 	}
 	if err = h.Store.Publish(r.Context(), id.Repository, Repository{ID: id.RepositoryID, OwnerID: id.OwnerID, InstallationID: inst, Mode: rec.Mode, Visibility: repo.Visibility}, rec); err != nil {
