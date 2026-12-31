@@ -22,6 +22,7 @@ type gitlabAPI interface {
 	User(ctx context.Context, host, token string) (int64, error)
 	// Project takes a project's ID or full path.
 	Project(ctx context.Context, host, token, ref string) (gitlabProject, error)
+	PublicReport(ctx context.Context, id, path, run string, includeFacts bool) (*publicGitLabReport, error)
 	// Pipelines and Branches succeed when the reader may list them.
 	Pipelines(ctx context.Context, host, token string, id int64) error
 	Branches(ctx context.Context, host, token string, id int64) error

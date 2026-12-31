@@ -108,13 +108,17 @@ func gitlabOutcome(status string) string {
 }
 
 func (p *gitlabPipeline) apply(row *projectRow, id int64) bool {
-	if p.ProjectID != id || p.ID <= 0 || strconv.FormatInt(p.ID, 10) != row.Key ||
-		(row.Commit != nil && p.SHA != *row.Commit) || p.Status == "" {
+	return p.ProjectID == id && p.ID > 0 && strconv.FormatInt(p.ID, 10) == row.Key &&
+		applyGitLabFacts(row, p.SHA, p.Status, p.Name)
+}
+
+func applyGitLabFacts(row *projectRow, sha, status, name string) bool {
+	if (row.Commit != nil && sha != *row.Commit) || status == "" {
 		return false
 	}
-	row.Facts = &runFacts{Conclusion: gitlabOutcome(p.Status)}
-	if p.Name != "" && len(p.Name) <= 255 && !strings.ContainsAny(p.Name, "\r\n\x00") {
-		row.Workflow = &p.Name
+	row.Facts = &runFacts{Conclusion: gitlabOutcome(strings.ToLower(status))}
+	if name != "" && len(name) <= 255 && !strings.ContainsAny(name, "\r\n\x00") {
+		row.Workflow = &name
 	}
 	return true
 }
