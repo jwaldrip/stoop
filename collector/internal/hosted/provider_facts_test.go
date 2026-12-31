@@ -1,6 +1,7 @@
 package hosted
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -137,6 +138,45 @@ func TestBitbucketPipelineFacts(t *testing.T) {
 	h.enrichProject(t.Context(), r, route, project, rows, true)
 	if requests.Load() != 5 || rows[0].Facts != nil {
 		t.Fatal("a public report used reader access or invented a result on refusal")
+	}
+}
+
+func TestPublicBitbucketNameFollowsTheSignedIDs(t *testing.T) {
+	f, _ := newBitbucketFixture(t)
+	f.public[bbSource] = true
+	const key = "88888888-8888-4888-8888-888888888888"
+	bb := f.jobs["bitbucket"]
+	bb.RunID = key
+	f.jobs["bitbucket"] = bb
+	f.published("bitbucket", jobBody("public", 1, 1, 0), bbReport)
+	for _, tc := range []struct {
+		repo, workspace string
+		match           bool
+	}{
+		{bbRepo, bbWorkspace, true},
+		{key, bbWorkspace, false},
+		{bbRepo, key, false},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "" {
+				t.Error("used a reader's token on a public report")
+			}
+			fmt.Fprintf(w, `{"values":[{"uuid":"{%s}","repository":{"full_name":"team/app","uuid":"{%s}","workspace":{"uuid":"{%s}"}}}]}`, key, tc.repo, tc.workspace)
+		}))
+		f.h.providers.bitbucket.(*bitbucketClient).api = server.URL
+		w := f.get(bbReport+"/data.json?view=report", nil)
+		server.Close()
+		var report projectReport
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &report) != nil || report.Provider.Path != bbReport || len(report.Rows) != 1 || report.Rows[0].Key != key {
+			t.Fatalf("the report changed identity: %d %.240s", w.Code, w.Body.String())
+		}
+		if tc.match {
+			if report.Repo != "bitbucket.org/team/app" || report.Provider.Home == nil || *report.Provider.Home != "https://bitbucket.org/team/app" || report.Provider.Commits == nil {
+				t.Fatalf("no source links for a confirmed name: %+v", report.Provider)
+			}
+		} else if report.Repo != bbSource || report.Provider.Home != nil || report.Provider.Commits != nil || report.Provider.Changes != nil {
+			t.Fatalf("wrong repository received links: %+v", report.Provider)
+		}
 	}
 }
 
