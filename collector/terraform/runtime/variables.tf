@@ -217,7 +217,7 @@ variable "reports_bitbucket_client_id" {
 variable "reports_issuer" {
   description = "Issue Stoop identities for project tokens and stoop login. Setting it mounts stoop-reports-signing-key version 1."
   type        = bool
-  default     = false
+  default     = true
   nullable    = false
 }
 
@@ -427,6 +427,7 @@ variable "passes_ci_issuers" {
     circleci  = {}
     buildkite = {}
     bitbucket = {}
+    stoop     = {}
   }
   nullable = false
 }
