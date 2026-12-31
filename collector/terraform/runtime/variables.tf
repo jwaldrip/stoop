@@ -221,8 +221,19 @@ variable "reports_issuer" {
   nullable    = false
 }
 
+variable "reports_admission" {
+  description = "allowlist publishes and serves only listed reports. open also admits any verified project, within daily ceilings. passes_deny applies to both."
+  type        = string
+  default     = "open"
+  nullable    = false
+  validation {
+    condition     = contains(["allowlist", "open"], var.reports_admission)
+    error_message = "Admission must be allowlist or open."
+  }
+}
+
 variable "reports_projects" {
-  description = "Tenant keys of the projects outside GitHub that may publish reports."
+  description = "Tenant keys of the projects outside GitHub whose reports are listed, outside the open ceilings."
   type        = list(string)
   default = [
     "gitlab:gitlab.com:90899395",

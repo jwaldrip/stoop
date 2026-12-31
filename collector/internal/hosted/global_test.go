@@ -12,7 +12,7 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/totals"
 )
 
-func (f *fakeStore) Planned(_ context.Context, admit func(Repository) bool) (map[int64]int64, error) {
+func (f *fakeStore) Planned(_ context.Context, _ []string, admit func(Repository) bool) (map[int64]int64, error) {
 	if f.err != nil || !admit(f.repo) {
 		return nil, f.err
 	}

@@ -175,7 +175,7 @@ An empty bucket, empty Firestore collections, and a Cloud Run service with zero 
 
 On the Reports origin, a valid repository page without readable history serves setup and a sign-in link. The browser can show GitHub’s public Actions rows without authentication. A setup page returning 200 does not establish publication. Check the actual report rows and attempt identity. The JSON routes retain their access checks.
 
-`GET https://reports.stoop.build/v1/totals` serves the combined public reading used by both homepages. Each window includes `planned.from` and `planned.saved_ms`. The amount is already in `saved_ms` and `net_saved_ms`. It comes from measured, unexpired attempts in admitted histories, including private histories, and uses the UTC day the attempt started. Other counters and `work` still cover job submissions only. The Metrics origin keeps its job-only contract. Reports returns 503 if it cannot read either source.
+`GET https://reports.stoop.build/v1/totals` serves the combined public reading used by both homepages. Each window includes `planned.from` and `planned.saved_ms`. The amount is already in `saved_ms` and `net_saved_ms`. It comes from measured, unexpired attempts in the histories of listed repositories, including private histories, and uses the UTC day the attempt started. Other counters and `work` still cover job submissions only. The Metrics origin keeps its job-only contract. Reports returns 503 if it cannot read either source.
 
 Provision in this order. Use the protected deployment pipelines for infrastructure changes. Do not put App keys, OAuth secrets or session keys in Git, Terraform variables or workflow output.
 
@@ -202,13 +202,32 @@ A repeat upload replaces that run attempt. An identity, installation, visibility
 
 To stop new uploads, remove `publish` from the reporter. To withdraw access, uninstall the App. To exclude one paired repository, remove its pair. To exclude an owner, remove its ID from the owner list or all its pairs from the repository list. Delete the optional secret when its last pair is removed. Deploy through CI with a valid remaining owner list. To contain a service-wide issue or stop the last listed owner, disable both acceptance switches while keeping the service provisioned. Removing provisioning would request deletion.
 
-### Reports for GitLab, CircleCI and Buildkite
+### Who may publish reports
+
+`reports_admission = "open"` (`REPORTS_ADMISSION`), the default, lets any project whose identity verifies publish and be read: any GitHub repository with the reports App installed and a reporter workflow, and any job of an enabled provider. `allowlist` limits reports to the listed owners, repositories and projects. Reports already stored for the others stop being served and expire.
+
+Listed publishers have no daily ceiling. Each unlisted project may publish 1,000 reports and 32 MiB per UTC date, and all unlisted projects together 10,000 reports and 256 MiB; past either, publishing gets 429 `{"refusal":"quota"}`. The counts are in the `usage` collection of the `reports` database, one document per project and date. With 90-day retention the shared ceiling bounds what unlisted projects can hold to about 23 GiB before indexes. A publish is charged before the service asks a provider anything, so one that fails a later check still counts.
+
+The instance also holds these shared limits, each past which the answer is 429. Listed projects are outside all but the last.
+
+| Limit, per minute unless stated | Value |
+|---|---|
+| Publishes of one unlisted project, and of all together | 60, 600 |
+| Views of all unlisted reports together | 120 |
+| Reads of unlisted job rows from the store | 20, each of the latest 200 rows, served again for one minute |
+| Signed-out lookups of a report that no `reports_projects` entry names, listed GitHub and GitLab reports included | 600 |
+
+All ceilings and limits are in `collector/internal/hosted/admission.go`. They live in one instance's memory, apart from the daily counts.
+
+`passes_deny` also refuses reports (`REPORTS_DENY`): a denied GitHub repository ID or project key can neither publish nor be read. Public totals count listed repositories only, so unlisted publishers can't change them.
+
+### Reports for GitLab, CircleCI, Buildkite and Bitbucket
 
 Jobs on these providers post their own totals to `https://reports.stoop.build/v1/jobs`, described by `collector/schema/report-job-v1.json`, with an identity token whose audience is that URL. No pass key is involved, and publishing and signing in work the same whether or not the job has `STOOP_SECRET_KEY`. GitHub repositories keep using the reporter workflow and are refused at this route.
 
-Each provider is off until its variable is set, and a provider that is on still admits only the listed projects. GitLab.com, CircleCI, Buildkite and Bitbucket are set for the proof projects. Both acceptance switches apply to these routes too. Change the defaults in `collector/terraform/runtime/variables.tf` in a reviewed pull request.
+Each provider is off until its variable is set. GitLab.com, CircleCI, Buildkite and Bitbucket are on; `reports_projects` lists the proof projects, which are outside the open ceilings. Both acceptance switches apply to these routes too. Change the defaults in `collector/terraform/runtime/variables.tf` in a reviewed pull request.
 
-| Variable | Value | Project key to list in `reports_projects` |
+| Variable | Value | Project key, as listed or denied |
 |---|---|---|
 | `reports_gitlab` | `{ "gitlab.com" = "<OAuth application ID>" }`, one entry per instance | `gitlab:<host>:<project ID>` |
 | `reports_circleci` | `true` | `circleci:<organization ID>:<project ID>:<source>`, such as `...:github.com~owner~repo` |
@@ -216,7 +235,7 @@ Each provider is off until its variable is set, and a provider that is on still 
 
 For each GitLab instance, register an OAuth application with redirect URI `https://reports.stoop.build/auth/gitlab/callback` for gitlab.com, or `https://reports.stoop.build/auth/gitlab/callback/<instance host>` for any other instance, scope `read_api`, and **Confidential** unchecked. The separate paths keep one instance from obtaining another's sign-in code. Sign-in uses the authorization code flow with PKCE, so the service holds no GitLab secret. The application ID is public. The service must reach the instance over public HTTPS.
 
-CircleCI and Buildkite have no sign-in of their own here. Readers sign in to the host of the source repository, either GitHub or a listed GitLab instance. A GitHub source also needs the reports GitHub App installed on that repository, which pins its ID when the first private report arrives. A GitLab source is pinned by the first authorized read, and never to a project created after the first report was stored. CircleCI names the source in its token and in its project key, so a forked build is a different, unlisted project. Buildkite does not name it, so the job names it, and passes and reports hold the pipeline to the first value.
+CircleCI and Buildkite have no sign-in of their own here. Readers sign in to the host of the source repository, either GitHub or a listed GitLab instance. A GitHub source also needs the reports GitHub App installed on that repository, which pins its ID when the first private report arrives. A GitLab source is pinned by the first authorized read, and never to a project created after the first report was stored. CircleCI names the source in its token and in its project key, so a forked build is a different project with its own report. Buildkite does not name it, so the job names it, and passes and reports hold the pipeline to the first value.
 
 No project may have a path segment named `data.json`, which the report pages use for their data.
 
@@ -229,7 +248,7 @@ Who can read a report:
 
 Buildkite refuses builds whose branch holds a colon, which is how it names fork branches. Keep that prefix setting on for pipelines that build forks. A report a Buildkite job publishes names its source repository on the job's word, so it shows what that pipeline sent, not something the source repository vouched for.
 
-Rows are kept for 90 days. A project's source cannot change once set, except that a renamed GitLab project follows its signed path. A moved CircleCI repository has a new project key, so list that one. To reset a Buildkite project after a repository move, delete the Firestore document `repos/p-<SHA-256 of the project key>` in the `reports` database. To withdraw a project, remove it from `reports_projects` and deploy.
+Rows are kept for 90 days. A project's source cannot change once set, except that a renamed GitLab project follows its signed path. A moved CircleCI repository has a new project key. To reset a Buildkite project after a repository move, delete the Firestore document `repos/p-<SHA-256 of the project key>` in the `reports` database. To withdraw a project, add its key to `passes_deny` (which also refuses its passes) and deploy.
 
 ### Stoop-issued identities and the signing key
 

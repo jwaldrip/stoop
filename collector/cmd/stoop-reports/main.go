@@ -34,6 +34,9 @@ type config struct {
 	providers                                 hosted.Providers
 	// pins is the pass service's /v1/pins address.
 	pins string
+	// open admits projects beside the listed ones; deny refuses some.
+	open bool
+	deny map[string]bool
 	// issue turns on project tokens and `stoop login`, signed with signingKey.
 	issue      bool
 	signingKey string
@@ -45,7 +48,7 @@ var (
 	hostPattern   = regexp.MustCompile(`^[a-z0-9.-]+(:[0-9]+)?$`)
 	clientPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
 	pinsPattern   = regexp.MustCompile(`^https://[a-z0-9.-]+/v1/pins$`)
-	// GitHub repositories are admitted by owner and repository ID instead.
+	// Listed GitHub repositories are named by owner and repository ID instead.
 	projectPattern = regexp.MustCompile(`^(gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}|(buildkite|bitbucket):` + uuidPattern + `:` + uuidPattern +
 		`|circleci:` + uuidPattern + `:` + uuidPattern + `:[a-z0-9.-]+(:[0-9]+)?(~[A-Za-z0-9_.-]+)+)$`)
 )
@@ -179,6 +182,22 @@ func readConfig() (config, error) {
 	if err != nil {
 		return config{}, err
 	}
+	switch os.Getenv("REPORTS_ADMISSION") {
+	case "", "allowlist":
+	case "open":
+		c.open = true
+	default:
+		return config{}, errors.New("invalid report admission")
+	}
+	if raw := os.Getenv("REPORTS_DENY"); raw != "" {
+		c.deny = map[string]bool{}
+		for tenant := range strings.SplitSeq(raw, ",") {
+			if tenant == "" {
+				return config{}, errors.New("invalid report deny list")
+			}
+			c.deny[tenant] = true
+		}
+	}
 	if value := os.Getenv("REPORTS_ISSUER"); value != "" {
 		c.issue, err = strconv.ParseBool(value)
 		if err != nil {
@@ -217,6 +236,10 @@ func run() error {
 		if e != nil {
 			return errors.New("invalid session configuration")
 		}
+		if cfg.open {
+			reports.Admission = hosted.OpenAdmission(hosted.NewUsage(db))
+		}
+		reports.Admission.Deny = cfg.deny
 		reports.EnableMetrics()
 		cfg.providers.Public = publicrepo.New(http.DefaultTransport)
 		if cfg.pins != "" {

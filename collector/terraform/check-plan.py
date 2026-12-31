@@ -565,6 +565,16 @@ def report_provider_env(plan):
             "invalid reports project list")
     if projects:
         env["REPORTS_PROJECTS"] = ",".join(projects)
+    admission = variable(plan, "reports_admission")
+    require(admission in ("allowlist", "open"), "invalid reports admission")
+    if admission == "open":
+        env["REPORTS_ADMISSION"] = "open"
+    # The pass deny list refuses the same tenants reports.
+    deny = variable(plan, "passes_deny")
+    require(isinstance(deny, list) and all(isinstance(t, str) and re.fullmatch(DENY, t) for t in deny),
+            "invalid reports deny list")
+    if deny:
+        env["REPORTS_DENY"] = ",".join(deny)
     if buildkite_pins(plan):
         env["REPORTS_PASSES_PINS"] = f"https://stoop-passes-{variable(plan, 'project_number')}.us-central1.run.app/v1/pins"
     return env
@@ -711,7 +721,7 @@ def check_after(kind, after, change, project, switches, plan):
         database, collection, field = after.get("database"), after.get("collection"), after.get("field")
         require(after.get("project") == project and (
             (database == "(default)" and collection in {"jobs", "projects", "passes", "pathsets", "reservations"} and field == "expire_at")
-            or (database == "reports" and collection in {"repos", "names", "runs", "login_states", "login_requests", "logins"} and field == "expire_at")
+            or (database == "reports" and collection in {"repos", "names", "runs", "login_states", "login_requests", "logins", "usage"} and field == "expire_at")
             or (database == "reports" and collection == "runs" and field == "record")
         ), "incorrect Firestore field")
         mask = change.get("after_unknown") or {}
@@ -919,7 +929,7 @@ def check_plan(root, plan):
                 "reports substrate must include its database, rules, site, domain and logging exclusions")
         require(reports_fields == ({("repos", "expire_at"), ("names", "expire_at"),
                                    ("runs", "expire_at"), ("login_states", "expire_at"),
-                                   ("login_requests", "expire_at"), ("logins", "expire_at"),
+                                   ("login_requests", "expire_at"), ("logins", "expire_at"), ("usage", "expire_at"),
                                    ("runs", "record")} if reports_enabled else set()),
                 "reports Firestore fields must match the retention and index contract")
     return count, first_plan, switches

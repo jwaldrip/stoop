@@ -878,6 +878,7 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
             "commit_sha": "a" * 40, "image": image,
             "reports_gitlab": {}, "reports_circleci": False, "reports_buildkite": False, "reports_projects": [],
             "reports_bitbucket": False, "reports_bitbucket_client_id": "", "reports_issuer": False,
+            "reports_admission": "allowlist", "passes_deny": [],
         }
         candidate["variables"].update({key: {"value": value} for key, value in values.items()})
         env_values = {
@@ -1090,6 +1091,14 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
             {"secret_key_ref": [{"secret": "stoop-reports-signing-key", "version": "1"}]}]})
         result = check("runtime", issuing)
         self.assertEqual(result.returncode, 0, result.stderr)
+        # Open admission and the pass deny list reach the service, or neither does.
+        opened, env = candidate()
+        opened["variables"].update(reports_admission={"value": "open"}, passes_deny={"value": ["42", "gitlab:gitlab.com:42"]})
+        self.assertIn("names must match", check("runtime", opened).stderr)
+        env.extend([{"name": "REPORTS_ADMISSION", "value": "open"},
+                    {"name": "REPORTS_DENY", "value": "42,gitlab:gitlab.com:42"}])
+        result = check("runtime", opened)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_hosting_log_exclusion_is_scoped_to_reports(self):
         candidate = plan("bootstrap", existing=True)
@@ -1114,7 +1123,7 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
                 "filter": 'resource.type="cloud_run_revision" AND resource.labels.service_name="stoop-reports" AND log_id("run.googleapis.com/requests")',
             }),
         ])
-        for collection in ("repos", "names", "runs", "login_states", "login_requests", "logins"):
+        for collection in ("repos", "names", "runs", "login_states", "login_requests", "logins", "usage"):
             candidate["resource_changes"].append(change("google_firestore_field", {
                 "project": PROJECT, "database": "reports", "collection": collection, "field": "expire_at",
                 "ttl_config": [{}], "index_config": [{"indexes": []}],

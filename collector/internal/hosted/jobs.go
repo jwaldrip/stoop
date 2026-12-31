@@ -30,7 +30,8 @@ type Providers struct {
 	// BitbucketClientID and its secret turn on sign-in with Bitbucket. Empty
 	// serves only public reports of Bitbucket projects.
 	BitbucketClientID, BitbucketClientSecret string
-	// Projects are the tenant keys admitted to publish and be read.
+	// Projects are the listed tenant keys. They publish and are read whatever
+	// Admission says, outside its ceilings.
 	Projects map[string]bool
 	// Public proves a CircleCI or Buildkite project's source public, which
 	// their tokens do not sign. Nil allows none of their reports to be public.
@@ -126,7 +127,8 @@ func (h *Handler) publishJob(w http.ResponseWriter, r *http.Request) {
 		refuseReport(w, 403, "provider")
 		return
 	}
-	if !p.Projects[id.Tenant] {
+	admitted, listed := h.admits(id.Tenant)
+	if !admitted {
 		refuseReport(w, 403, "tenant")
 		return
 	}
@@ -155,6 +157,14 @@ func (h *Handler) publishJob(w http.ResponseWriter, r *http.Request) {
 		fail(w, 422)
 		return
 	}
+	// Charged here, before anything asks a provider or writes a pin.
+	if ok, err := h.reserve(r.Context(), id.Tenant, listed, len(raw)); err != nil {
+		fail(w, 503)
+		return
+	} else if !ok {
+		refuseReport(w, 429, "quota")
+		return
+	}
 	// Reports are private unless asked. A public one needs GitLab's signed
 	// visibility claim, or proof that anyone can read the source.
 	visibility := "private"
@@ -180,6 +190,18 @@ func (h *Handler) publishJob(w http.ResponseWriter, r *http.Request) {
 		refuseReport(w, 403, "source")
 		return
 	}
+	// A public report needs no reader to sign in at the source.
+	if rep.Mode != "public" {
+		if err := h.pinGitHubSource(r.Context(), &project); err != nil {
+			if errors.Is(err, errGitHubTransient) || errors.Is(err, errGitHubQuota) {
+				fail(w, 503)
+			} else {
+				refuseReport(w, 403, "source")
+			}
+			return
+		}
+	}
+	// The pin is durable, so it comes after every other check of the source.
 	if id.Provider == ciauth.Buildkite {
 		if p.Pin == nil {
 			refuseReport(w, 403, "source")
@@ -192,17 +214,6 @@ func (h *Handler) publishJob(w http.ResponseWriter, r *http.Request) {
 		}
 		if !pinned {
 			refuseReport(w, 403, "source")
-			return
-		}
-	}
-	// A public report needs no reader to sign in at the source.
-	if rep.Mode != "public" {
-		if err := h.pinGitHubSource(r.Context(), &project); err != nil {
-			if errors.Is(err, errGitHubTransient) || errors.Is(err, errGitHubQuota) {
-				fail(w, 503)
-			} else {
-				refuseReport(w, 403, "source")
-			}
 			return
 		}
 	}

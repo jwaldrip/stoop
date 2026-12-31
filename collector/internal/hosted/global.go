@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strings"
+	"slices"
 	"sync"
 	"time"
 
@@ -35,19 +35,30 @@ func (h *Handler) serveTotals(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) plannedTotals(ctx context.Context) (map[int64]int64, error) {
-	return h.Store.Planned(ctx, func(repo Repository) bool {
-		return h.access(repo.OwnerID, repo.ID, repo.Visibility).allows(repo.Mode)
+	// Public totals count listed repositories only: anyone can publish under
+	// open admission, and the reading must neither take their word nor grow
+	// with their number.
+	var owners []string
+	for owner := range h.Owners {
+		owners = append(owners, owner)
+	}
+	for _, owner := range h.Repositories {
+		if _, listed := h.Owners[owner]; !listed && !slices.Contains(owners, owner) {
+			owners = append(owners, owner)
+		}
+	}
+	return h.Store.Planned(ctx, owners, func(repo Repository) bool {
+		a := h.access(repo.OwnerID, repo.ID, repo.Visibility)
+		return a.listed && a.allows(repo.Mode)
 	})
 }
 
 // Planned reads the same generation and command-free index as a repository
 // view. Listing the runs collection group would also include old generations
 // and index blocks. Only the UTC day and its combined credit leave this read.
-func (s *firestoreStore) Planned(parent context.Context, admit func(Repository) bool) (map[int64]int64, error) {
+func (s *firestoreStore) Planned(parent context.Context, owners []string, admit func(Repository) bool) (map[int64]int64, error) {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
-	it := s.client.Collection("repos").Documents(ctx)
-	defer it.Stop()
 	days := make(map[int64]int64)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -74,35 +85,37 @@ func (s *firestoreStore) Planned(parent context.Context, admit func(Repository) 
 			}
 		})
 	}
-	for ctx.Err() == nil {
-		snap, err := it.Next()
-		if err == iterator.Done {
-			break
+	// A Firestore "in" filter takes 30 values. Projects outside GitHub have no
+	// owner_id, so they are never read.
+	for chunk := range slices.Chunk(owners, 30) {
+		it := s.client.Collection("repos").Where("owner_id", "in", chunk).Documents(ctx)
+		for ctx.Err() == nil {
+			snap, err := it.Next()
+			if err == iterator.Done {
+				break
+			}
+			if err != nil {
+				cancel(err)
+				break
+			}
+			var d repositoryDoc
+			if err := snap.DataTo(&d); err != nil {
+				cancel(err)
+				break
+			}
+			if d.Mode == "withdrawn" || !d.ExpireAt.After(time.Now()) || !admit(d.repo()) {
+				continue
+			}
+			if d.ID != snap.Ref.ID || !validRepo(d.repo()) {
+				cancel(errors.New("invalid report repository"))
+				break
+			}
+			select {
+			case work <- d.repo():
+			case <-ctx.Done():
+			}
 		}
-		if err != nil {
-			cancel(err)
-			break
-		}
-		if strings.HasPrefix(snap.Ref.ID, projectPrefix) {
-			// Projects outside GitHub have no planner credit.
-			continue
-		}
-		var d repositoryDoc
-		if err := snap.DataTo(&d); err != nil {
-			cancel(err)
-			break
-		}
-		if d.Mode == "withdrawn" || !d.ExpireAt.After(time.Now()) || !admit(d.repo()) {
-			continue
-		}
-		if d.ID != snap.Ref.ID || !validRepo(d.repo()) {
-			cancel(errors.New("invalid report repository"))
-			break
-		}
-		select {
-		case work <- d.repo():
-		case <-ctx.Done():
-		}
+		it.Stop()
 	}
 	close(work)
 	wg.Wait()

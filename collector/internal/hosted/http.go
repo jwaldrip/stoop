@@ -32,12 +32,15 @@ type Handler struct {
 	ClientID                       string
 	Owners                         map[string]struct{}
 	Repositories                   map[string]string // repository ID to owner ID
+	Admission                      Admission
 	metrics                        *metricsReader
 	providers                      *providers // Nil unless a provider beyond GitHub is on.
 	issuer                         *issuer    // Nil unless Stoop issues its own identity.
 	sources                        githubSources
 	mu                             sync.Mutex
 	limits                         map[string]window
+	full                           map[string]string // unlisted tenant to the date its allowance ran out
+	rows                           map[string]heldRows
 }
 type window struct {
 	start time.Time
@@ -55,15 +58,21 @@ func NewHandler(store Store, v *oidc.Verifier, github githubAPI, key []byte, cli
 }
 
 // Check the identity before reading a publish body, then check its mode.
-type reportAccess struct{ admitted, allowPublic bool }
+type reportAccess struct{ admitted, allowPublic, listed bool }
 
 func (h *Handler) access(ownerID, repoID, visibility string) reportAccess {
-	// A pinned repository cannot fall back to owner-wide access after a transfer.
+	if h.denied(repoID) {
+		return reportAccess{}
+	}
+	// A pinned repository cannot fall back to owner-wide access after a transfer,
+	// or to open admission.
 	if owner, pinned := h.Repositories[repoID]; pinned {
-		return reportAccess{admitted: owner == ownerID && visibility == "private"}
+		ok := owner == ownerID && visibility == "private"
+		return reportAccess{admitted: ok, listed: ok}
 	}
 	_, listed := h.Owners[ownerID]
-	return reportAccess{admitted: listed, allowPublic: listed && visibility == "public"}
+	admitted := listed || h.Admission.Open
+	return reportAccess{admitted: admitted, allowPublic: admitted && visibility == "public", listed: listed}
 }
 
 func (a reportAccess) allows(mode string) bool {
@@ -299,6 +308,13 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request) {
 	}
 	if !access.allows(rec.Mode) {
 		fail(w, 403)
+		return
+	}
+	if ok, err := h.reserve(r.Context(), id.RepositoryID, access.listed, len(raw)); err != nil {
+		fail(w, 503)
+		return
+	} else if !ok {
+		refuseReport(w, 429, "quota")
 		return
 	}
 	it, repo, err := h.GitHub.Installation(r.Context(), id.Repository, id.RepositoryID)
@@ -632,6 +648,10 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 			signed, readerErr = false, nil
 		}
 	}
+	if !signed && !h.permit("signed-out-lookups", signedOutLookups) {
+		fail(w, 429)
+		return
+	}
 	// missing answers for a report that is not stored or not readable here.
 	missing := func() {
 		switch {
@@ -650,7 +670,8 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 		}
 		return
 	}
-	if !h.access(repo.OwnerID, repo.ID, repo.Visibility).allows(repo.Mode) {
+	access := h.access(repo.OwnerID, repo.ID, repo.Visibility)
+	if !access.allows(repo.Mode) {
 		missing()
 		return
 	}
@@ -670,7 +691,7 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 	}
 	// Anonymous views spend the installation's GitHub API budget. Private
 	// views require a signed session and use the reader's own token.
-	if repo.Mode == "public" && !h.permitPublicView(repo.ID) {
+	if !h.permitView(access.listed) || repo.Mode == "public" && !h.permitPublicView(repo.ID) {
 		fail(w, 429)
 		return
 	}

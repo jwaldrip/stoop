@@ -787,6 +787,12 @@ run "hosted_reports_module_providers" {
     gitlab           = { "gitlab.com" = "app-id" }
     circleci         = true
     projects         = ["gitlab:gitlab.com:42"]
+    admission        = "open"
+    deny             = ["42"]
+  }
+  assert {
+    condition     = one([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : e.value if e.name == "REPORTS_ADMISSION"]) == "open" && one([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : e.value if e.name == "REPORTS_DENY"]) == "42"
+    error_message = "Reports must receive open admission and the deny list."
   }
   assert {
     condition     = jsondecode(one([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : e.value if e.name == "REPORTS_GITLAB"]))["gitlab.com"] == "app-id" && one([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : e.value if e.name == "REPORTS_CIRCLECI"]) == "true" && one([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : e.value if e.name == "REPORTS_PROJECTS"]) == "gitlab:gitlab.com:42" && !contains([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : e.name], "REPORTS_BUILDKITE")

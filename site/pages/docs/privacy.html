@@ -3,10 +3,10 @@
 <table>
   <thead><tr><th>Where</th><th>Who can read it</th><th>What they see</th></tr></thead>
   <tbody>
-    <tr><td><a href="../#totals">CI totals</a></td><td>Anyone</td><td>Combined job metrics and time saved before launch from public and private reports. The totals list no repositories.</td></tr>
+    <tr><td><a href="../#totals">CI totals</a></td><td>Anyone</td><td>Combined job metrics, and time saved before launch from public and private reports of repositories on Stoop's own list. The totals list no repositories.</td></tr>
     <tr><td><a href="#badge-access">README badge</a></td><td>Anyone with the image link</td><td>One repository's net time saved over the last 30 UTC days.</td></tr>
     <tr><td><a href="ci.html#ci-report-action">Run artifact</a></td><td>Readers GitHub allows to download the artifact</td><td>An HTML report and JSON evidence, including repository and job names, links and timings.</td></tr>
-    <tr><td><a href="#hosted-history">Hosted history</a></td><td>Public for published public reports. Private GitHub reports require current GitHub Actions access.</td><td>Published runs, their totals and any command details the repository chose to share.</td></tr>
+    <tr><td><a href="#hosted-history">Hosted history</a></td><td>Public for published public reports. Private reports require current access to the project at its code host.</td><td>Published runs, their totals and any command details the repository chose to share.</td></tr>
   </tbody>
 </table>
 <p>The collector at <code>https://metrics.stoop.build</code> accepts authenticated GitHub Actions reports unless it denies the repository or its owner. Developer reports and deletion are off.</p>
@@ -22,7 +22,7 @@
   <dt>Explicit end-of-job reporting</dt>
   <dd>With <code>STOOP_REPORT=end</code>, run <code>stoop report</code> yourself. Setting the variable disables the Action's automatic post step for reporting.</dd>
   <dt>Everywhere else</dt>
-  <dd>Stoop sends no job counts by default from developer machines, other CI providers, GitHub Enterprise Server, GHE.com or <code>act</code>. Explicit settings still apply. In GitLab CI, CircleCI and Buildkite, a job that uses hosted passes also sends its job totals to Reports, visible only to people who can read the project. Set <code>STOOP_HISTORY=off</code> to stop.</dd>
+  <dd>Stoop sends no job counts by default from developer machines, other CI providers, GitHub Enterprise Server, GHE.com or <code>act</code>. Explicit settings still apply. In GitLab CI, CircleCI and Buildkite, a job that uses hosted passes also sends its job totals to Reports, visible only to people who can read the project. Set <code>STOOP_HISTORY=off</code> to stop. Bitbucket Pipelines sends them only when <code>STOOP_HISTORY</code> is <code>private</code> or <code>public</code>.</dd>
 </dl>
 
 <h2 id="reporter">Jobs without a token</h2>
@@ -54,7 +54,7 @@
 </dl>
 
 <h2 id="totals">How the homepage counts savings</h2>
-<p>The <a href="../#totals">homepage</a> and <a href="https://reports.stoop.build/">global report</a> start with every accepted CI job, including jobs in private repositories. They add the recorded duration of work the planner kept from starting, once per published run attempt. Both public and private histories contribute. The totals include no project names or links.</p>
+<p>The <a href="../#totals">homepage</a> and <a href="https://reports.stoop.build/">global report</a> start with every accepted CI job, including jobs in private repositories. They add the recorded duration of work the planner kept from starting, once per published run attempt, for repositories on Stoop's own list. Their public and private histories contribute; histories other repositories publish don't count toward these totals. The totals include no project names or links.</p>
 <p>When a command runs, Stoop counts the time its wrapper took beyond the command’s own runtime as overhead. When a check stoops, Stoop deducts the time spent checking inputs, restoring outputs and replaying logs from the recorded duration. Only the excess counts as overhead. Without a recorded duration, the whole lookup counts as overhead. That way no cost comes off twice.</p>
 <p>The net figure deducts reported overhead. It excludes runner setup and the planner’s own runtime. The electricity and emissions estimates use positive net hours, an average draw of 5.4 W per runner and 460 g CO2e per kWh. Stoop collects no meter readings.</p>
 <p>The separate command comparison includes only jobs that reported both totals. Each period shows how many qualified.</p>
@@ -76,11 +76,12 @@
 
 <h2 id="hosted-history">Optional repository history</h2>
 <p>The <a href="ci.html#ci-report-action">CI report Action</a> keeps the HTML and JSON artifacts on GitHub. On GitHub Actions, hosted history defaults to <code>publish: 'off'</code>. An App installation alone publishes nothing.</p>
-<p>In GitLab CI, CircleCI and Buildkite, history is on by default and private for a job that uses <a href="#passes">hosted passes</a>. Set <code>STOOP_HISTORY=public</code> to publish it publicly. That needs a public GitLab project or, on CircleCI and Buildkite, a source repository anyone can read on GitHub.com, GitLab.com or Bitbucket.org.</p>
+<p>In GitLab CI, CircleCI and Buildkite, history is on by default and private for a job that uses <a href="#passes">hosted passes</a>. Set <code>STOOP_HISTORY=public</code> to publish it publicly. That needs a public GitLab project or, on CircleCI and Buildkite, a source repository anyone can read on GitHub.com, GitLab.com or Bitbucket.org. In Bitbucket Pipelines, history is off until you set <code>STOOP_HISTORY</code> to <code>private</code> or <code>public</code>, and public needs a public repository.</p>
+<p>Any project can publish. To limit use, Reports counts each project's published reports and bytes by UTC date under a hash of its identifier, and deletes the counts after about two days.</p>
 <p>If no hosted history is visible, the setup page asks GitHub for recent public Actions runs using the repository name in the address. Your browser makes that request without cookies or a token. These runs show GitHub activity, not Stoop savings.</p>
 <dl class="facts">
   <dt>Public</dt>
-  <dd>Only an enrolled public repository can choose <code>publish: public</code>. Anyone can read a published public report.</dd>
+  <dd>Only a public repository can choose <code>publish: public</code>. Anyone can read a published public report.</dd>
   <dt>Private</dt>
   <dd>With <code>publish: private</code>, report pages and JSON require GitHub sign-in and current read access to the repository's Actions runs. Removing the App cuts off access.</dd>
 </dl>

@@ -49,6 +49,13 @@ func (h *Handler) projectView(w http.ResponseWriter, r *http.Request, route proj
 		fail(w, 404)
 		return
 	}
+	// Finding a report reads the store, so anyone not signed in shares a budget
+	// unless the address names a listed project.
+	if _, err := h.Sessions.read(r, "session"); err != nil && !h.providers.Projects[route.tenant()] &&
+		!h.permit("signed-out-lookups", signedOutLookups) {
+		fail(w, 429)
+		return
+	}
 	switch route.Provider {
 	case ciauth.GitLab:
 		h.gitlabView(w, r, route)
@@ -68,9 +75,10 @@ func (h *Handler) gitlabView(w http.ResponseWriter, r *http.Request, route proje
 		fail(w, 503)
 		return
 	}
-	found := err == nil && p.Projects[project.Tenant]
+	admitted, listed := h.admits(project.Tenant)
+	found := err == nil && admitted
 	if found && project.Mode == "public" {
-		if !h.permit("project:"+project.Tenant, 200) {
+		if !h.permitView(listed) || !h.permit("project:"+project.Tenant, 200) {
 			fail(w, 429)
 			return
 		}
@@ -116,9 +124,10 @@ func (h *Handler) sourceView(w http.ResponseWriter, r *http.Request, route proje
 		fail(w, 503)
 		return
 	}
-	found := err == nil && p.Projects[project.Tenant]
+	admitted, listed := h.admits(project.Tenant)
+	found := err == nil && admitted
 	if found && project.Mode == "public" {
-		if !h.permit("project:"+project.Tenant, 200) {
+		if !h.permitView(listed) || !h.permit("project:"+project.Tenant, 200) {
 			fail(w, 429)
 			return
 		}
@@ -305,9 +314,13 @@ func projectHistory(rows []JobRecord, more bool) ([]projectRun, bool) {
 }
 
 func (h *Handler) renderProject(w http.ResponseWriter, r *http.Request, route projectRoute, project Project) {
-	rows, more, err := h.providers.store.Jobs(r.Context(), project, projectRows)
+	rows, more, err := h.jobs(r.Context(), project)
 	if errors.Is(err, ErrNotFound) {
 		h.notShown(w, route, true)
+		return
+	}
+	if errors.Is(err, errBusy) {
+		fail(w, 429)
 		return
 	}
 	if err != nil {

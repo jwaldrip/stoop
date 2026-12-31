@@ -1,6 +1,6 @@
 <!--meta {"title": "CI recipes", "description": "Share passes between CI runs through Stoop's hosted pass service, in public beta, or your own.", "lede": "A fresh runner can reuse a check that passed on a different machine. The runner still checks the inputs before it skips.", "image": "04-city", "alt": "A peregrine on the parapet of a high-rise at dawn above a hazy city."}-->
 <h2 id="shape">Set up CI</h2>
-<p>Add Stoop and put <code>stoop run --</code> in front of a check. Passes go to Stoop's hosted pass service, now in public beta, so a check that passed on one branch can skip on another. A public project needs no secret, and there is no service to deploy and no relay to manage. Pick your provider: <a href="#github-actions">GitHub Actions</a>, <a href="#gitlab">GitLab CI</a>, <a href="#circleci">CircleCI</a> or <a href="#buildkite">Buildkite</a>.</p>
+<p>Add Stoop and put <code>stoop run --</code> in front of a check. Passes go to Stoop's hosted pass service, now in public beta, so a check that passed on one branch can skip on another. A public project needs no secret, and there is no service to deploy and no relay to manage. Pick your provider: <a href="#github-actions">GitHub Actions</a>, <a href="#gitlab">GitLab CI</a>, <a href="#circleci">CircleCI</a>, <a href="#buildkite">Buildkite</a> or <a href="#bitbucket">Bitbucket Pipelines</a>. For other CI systems and your own machine, <a href="#stoop-identity">sign in with Stoop</a>.</p>
 <p class="note">For a public project without its own key, Stoop holds the key and can read the project's logs and outputs. For a private project, only your key decrypts them. See <a href="privacy.html#passes">shared pass privacy</a>. You can also <a href="#shared-passes">run your own pass service</a>.</p>
 <h3 id="ci-key">Add a key for a private project</h3>
 <p>A private project adds one <code>STOOP_SECRET_KEY</code>. Runners use it to encrypt proofs, logs and saved outputs before they leave the job, and Stoop never receives it. A public project can add one too, so that Stoop can't read its passes. <code>stoop ci key</code> prints a new one:</p>
@@ -54,6 +54,8 @@
     <tr><td><a href="#gitlab">GitLab CI</a></td><td>One include; a private project also adds one masked variable</td><td>The include declares the job's ID token.</td></tr>
     <tr><td><a href="#circleci">CircleCI</a></td><td>The install step; a private project also adds one project variable</td><td>Stoop asks the CircleCI environment CLI for a token.</td></tr>
     <tr><td><a href="#buildkite">Buildkite</a></td><td>The install line; a private project also adds one secret</td><td>Stoop asks the Buildkite agent for a token.</td></tr>
+    <tr><td><a href="#bitbucket">Bitbucket Pipelines</a></td><td>The step's <code>oidc</code> audiences; a private repository also adds one secured variable</td><td>Bitbucket puts the token in the step's environment.</td></tr>
+    <tr><td><a href="#stoop-identity">Other CI, or your machine</a></td><td>A project token, or <code>stoop login</code></td><td>Stoop signs a short-lived token after checking with your code host.</td></tr>
   </tbody>
 </table>
 <p>Each project has its own passes, even if two providers build the same Git repository. A command key finds candidates within that project. The runner checks the recorded inputs, environment, options, probes and required outputs before it skips. Keep the default <code>.stoop</code> store on fresh runners so a temporary checkout path or an authenticated clone URL doesn't change the key.</p>
@@ -67,6 +69,7 @@
   <li>On GitHub, every run of the repository shares: pushes, merge groups, same-repository pull requests and their reviews, schedules, manual and repository dispatches, releases, deployments and branch or tag events, including bot runs. Pull requests from forks do not. Nor do <code>pull_request_target</code>, <code>issue_comment</code> and <code>workflow_run</code>, which an outsider can start with the repository's secrets. Those run checks without sharing or cache use.</li>
   <li>On GitLab, a merge request pipeline from a fork shares nothing.</li>
   <li>On CircleCI, a build of a forked pull request shares nothing.</li>
+  <li>On Bitbucket, a pull request from a fork runs no pipeline in the repository it targets, and the fork's own pipelines share only with the fork.</li>
   <li>On Buildkite, Stoop shares nothing when the pull request's repository differs from the pipeline's. The service can't check this, so follow the <a href="#buildkite">fork settings</a>.</li>
 </ul>
 <p>A job the service refuses still runs its checks and exits normally, with shared passes off.</p>
@@ -258,9 +261,9 @@
           retention-days: '7'</code></pre>
 <p>Open the job summary or download <code>stoop-ci-report-ATTEMPT</code> under Artifacts. Open the HTML file locally, or use the <a href="cli.html#ci-report">JSON evidence</a> to render it again. The reporting job itself can still be running. The report marks pending work and gaps in the logs. GitHub controls who can download artifacts.</p>
 <h3 id="hosted-history">Publish a run history (opt-in)</h3>
-<p>On GitHub Actions, hosted history is off by default, including for public repositories. In GitLab CI, CircleCI and Buildkite it is <a href="privacy.html#hosted-history">on by default and private</a> for jobs that use hosted passes. If your GitHub account or organization is enrolled, <a href="https://github.com/apps/stoop-reports/installations/new">install Stoop Reports</a> for the repositories you want to publish. The App needs read access to metadata and Actions. Installing it alone publishes nothing.</p>
+<p>On GitHub Actions, hosted history is off by default, including for public repositories. In GitLab CI, CircleCI and Buildkite it is <a href="privacy.html#hosted-history">on by default and private</a> for jobs that use hosted passes. In Bitbucket Pipelines it is off until you set <code>STOOP_HISTORY</code>. Any project can publish, up to 1,000 reports or 32 MiB per UTC date. Outside GitHub, a job sends an updated report after each command, and each one counts. Projects also share daily and per-minute limits. A report or view past a limit is refused, and your checks are unaffected. A project's report page covers its latest 200 job rows. On GitHub, <a href="https://github.com/apps/stoop-reports/installations/new">install Stoop Reports</a> for the repositories you want to publish. The App needs read access to metadata and Actions. Installing it alone publishes nothing.</p>
 <ol class="steps">
-  <li>In the enrolled repository's default branch, add the <code>ci-report</code> action to <code>.github/workflows/stoop-report.yml</code>. Run it on <code>workflow_run</code> completion, as in the <a href="#report-action">reporter workflow</a>.</li>
+  <li>In that repository's default branch, add the <code>ci-report</code> action to <code>.github/workflows/stoop-report.yml</code>. Run it on <code>workflow_run</code> completion, as in the <a href="#report-action">reporter workflow</a>.</li>
   <li>Grant <code>actions: read</code>, <code>contents: read</code> and <code>id-token: write</code>. Never check out or run code from the source workflow.</li>
   <li>Use <code>publish: private</code> to require GitHub sign-in and current Actions access. Use <code>publish: public</code> only for a public repository. Leave <code>publish-commands</code> off unless you want <a href="privacy.html#hosted-history">per-command measurements</a>.</li>
 </ol>
@@ -508,6 +511,49 @@ env:
 <ul>
   <li>If a command writes <code>GITHUB_SHA</code> into its output, declare that dependency with <code>--env NAME</code> or <code>STOOP_ENV</code>.</li>
   <li>Use <code>--enable-ci-env</code> or <code>STOOP_ENABLE_CI_ENV=1</code> to apply the <a href="environment.html">ordinary relevance rules</a> to both families. Only relevant values count.</li>
+</ul>
+
+<h2 id="bitbucket">Bitbucket Pipelines</h2>
+<p>Give the step two <a href="https://support.atlassian.com/bitbucket-cloud/docs/integrate-pipelines-with-resource-servers-using-oidc/"><code>oidc</code> audiences</a>, install Stoop and wrap the check. The token Bitbucket puts in the step proves the repository.</p>
+<pre><code><span class="k">image</span>: rust:1
+<span class="k">pipelines</span>:
+  <span class="k">default</span>:
+    - <span class="k">step</span>:
+        <span class="k">oidc</span>:
+          <span class="k">audiences</span>:
+            - https://passes.stoop.build
+            - https://reports.stoop.build/v1/jobs
+        <span class="k">script</span>:
+          - curl -fsSL https://stoop.build/install.sh | sh
+          - ~/.local/bin/stoop run -- cargo test</code></pre>
+<p>Private repository: add <code>STOOP_SECRET_KEY</code> as a secured repository variable. Without it, Stoop still runs and exits normally; passes just aren't shared.</p>
+<ul>
+  <li>Every step that runs Stoop needs the <code>oidc</code> block. Without the first audience it shares no passes, and without the second it publishes no report.</li>
+  <li>To publish <a href="privacy.html#hosted-history">job history</a>, export <code>STOOP_HISTORY=private</code> or <code>STOOP_HISTORY=public</code> in the script. Public needs a repository anyone can read. Readers of a private report sign in with Bitbucket.</li>
+</ul>
+
+<h2 id="stoop-identity">Other CI and your machine</h2>
+<p>Where there is no job identity that Stoop accepts, such as on your own machine or a CI system not listed above, Stoop can check your access with your code host: GitHub.com, GitLab.com or Bitbucket Cloud. Run these in a clone whose <code>origin</code> remote is on one of them. A GitHub repository also needs <a href="https://github.com/apps/stoop-reports/installations/new">Stoop Reports</a> installed. These identities share passes; they publish no reports.</p>
+<h3 id="stoop-login">Share passes from your machine</h3>
+<pre><code><span class="p">$</span> stoop login
+<span class="p">$</span> stoop run -- cargo test
+<span class="p">$</span> stoop logout</code></pre>
+<p><code>stoop login</code> prints a link and a code. Open the link, enter the code and sign in with an account that can push to the repository. From then on <code>stoop run</code> and <code>stoop sh</code> in that repository use the hosted pass service. For a private repository, also set <code>STOOP_SECRET_KEY</code> to the key your CI uses.</p>
+<ul>
+  <li>A login covers one repository. It is kept in <code>~/.config/stoop/login.json</code>, readable only by you.</li>
+  <li><code>stoop logout</code> ends it. A login unused for 180 days is deleted.</li>
+  <li>A pass is still checked against your files, command and environment before anything skips.</li>
+</ul>
+<h3 id="project-tokens">Project tokens for CI</h3>
+<p>A project token lets a CI job share passes without a job identity. Creating one takes <code>stoop login</code> first, as a maintainer of the repository.</p>
+<pre><code><span class="p">$</span> stoop ci token --name jenkins
+<span class="p">$</span> stoop ci token list
+<span class="p">$</span> stoop ci token revoke ID</code></pre>
+<p>The first command prints the token once. Save it in your CI system's secret store and give it to the job as <code>STOOP_TOKEN</code>. A private repository's job also needs <code>STOOP_SECRET_KEY</code>.</p>
+<ul>
+  <li>A private GitHub repository can use a token. A private GitLab or Bitbucket repository can't, so use its job identity.</li>
+  <li>A project can hold 50 tokens. After you revoke one, jobs that use it run their checks without shared passes and exit normally.</li>
+  <li>Anyone holding the token can publish passes for the project. Keep it out of jobs that run code you don't trust. Stoop shares nothing when Azure Pipelines or Jenkins say a job builds a fork's code.</li>
 </ul>
 
 <h2 id="shared-passes">Customer-run pass service</h2>
