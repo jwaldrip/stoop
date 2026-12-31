@@ -30,6 +30,7 @@ type fakeVerifier struct {
 func (f fakeVerifier) Verify(context.Context, string) (oidc.Identity, error) { return f.id, f.err }
 
 type fakeStore struct {
+	counted              []Counted
 	mu                   sync.Mutex
 	nonces               map[string]time.Time
 	records, afterCursor []RunRecord

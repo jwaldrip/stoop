@@ -1123,7 +1123,7 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
                 "filter": 'resource.type="cloud_run_revision" AND resource.labels.service_name="stoop-reports" AND log_id("run.googleapis.com/requests")',
             }),
         ])
-        for collection in ("repos", "names", "runs", "login_states", "login_requests", "logins", "usage"):
+        for collection in ("repos", "names", "runs", "login_states", "login_requests", "logins", "usage", "counted", "seen"):
             candidate["resource_changes"].append(change("google_firestore_field", {
                 "project": PROJECT, "database": "reports", "collection": collection, "field": "expire_at",
                 "ttl_config": [{}], "index_config": [{"indexes": []}],

@@ -175,7 +175,7 @@ An empty bucket, empty Firestore collections, and a Cloud Run service with zero 
 
 On the Reports origin, a valid repository page without readable history serves setup and a sign-in link. The browser can show GitHub’s public Actions rows without authentication. A setup page returning 200 does not establish publication. Check the actual report rows and attempt identity. The JSON routes retain their access checks.
 
-`GET https://reports.stoop.build/v1/totals` serves the combined public reading used by both homepages. Each window includes `planned.from` and `planned.saved_ms`. The amount is already in `saved_ms` and `net_saved_ms`. It comes from measured, unexpired attempts in the histories of listed repositories, including private histories, and uses the UTC day the attempt started. Other counters and `work` still cover job submissions only. The Metrics origin keeps its job-only contract. Reports returns 503 if it cannot read either source.
+`GET https://reports.stoop.build/v1/totals` serves the combined public reading used by both homepages. Each window includes `planned.from` and `planned.saved_ms`. The amount is already in `saved_ms` and `net_saved_ms`. It comes from measured attempts in every published history, public or private, and uses the UTC day the attempt started. Jobs outside GitHub add to `jobs`, `jobs_skipping`, `checks`, `skipped`, `saved_ms`, `overhead_ms` and `projects`; their overhead is the share of lookup time spent on commands that weren't skipped. `timed` and `work` still cover job submissions only. The Metrics origin keeps its job-only contract. Reports returns 503 if it cannot read either source.
 
 Provision in this order. Use the protected deployment pipelines for infrastructure changes. Do not put App keys, OAuth secrets or session keys in Git, Terraform variables or workflow output.
 
@@ -219,7 +219,7 @@ The instance also holds these shared limits, each past which the answer is 429. 
 
 All ceilings and limits are in `collector/internal/hosted/admission.go`. They live in one instance's memory, apart from the daily counts.
 
-`passes_deny` also refuses reports (`REPORTS_DENY`): a denied GitHub repository ID or project key can neither publish nor be read. Public totals count listed repositories only, so unlisted publishers can't change them.
+`passes_deny` also refuses reports (`REPORTS_DENY`): a denied GitHub repository ID or project key can neither publish nor be read. Public totals count every report, listed or not. Listed repositories' credit is read from their histories. Everything else is tallied as it arrives, in `tallies` (kept), `counted` and `seen` (expiring), and the first totals read counts what was stored before (`tally_meta/backfill`). A publisher's numbers are its own word, so anyone can inflate the public figure; `passes_deny` stops further reports but does not take back what was counted.
 
 ### Reports for GitLab, CircleCI, Buildkite and Bitbucket
 

@@ -33,7 +33,7 @@ const (
 
 type metricsReader struct {
 	client      *http.Client
-	planned     func(context.Context) (map[int64]int64, error)
+	reported    func(context.Context) (map[int64]TallyDay, error)
 	now         func() time.Time
 	mu          sync.Mutex
 	cached      *totals.Response
@@ -57,7 +57,7 @@ func (h *Handler) EnableMetrics() {
 	h.metrics = &metricsReader{client: &http.Client{
 		Transport:     &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: metricsDialTimeout}).DialContext, TLSHandshakeTimeout: metricsDialTimeout, ResponseHeaderTimeout: badgeReadTimeout},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}, planned: h.plannedTotals, now: time.Now}
+	}, reported: h.reportedTotals, now: time.Now}
 }
 
 func boundedBody(r io.Reader) ([]byte, error) {
@@ -269,8 +269,8 @@ func (m *metricsReader) loadTotals(flight *totalsFlight) {
 	defer cancel()
 	data := m.fetchTotals(ctx)
 	if data != nil {
-		days, err := m.planned(ctx)
-		if err != nil || !includePlanned(data, days) {
+		days, err := m.reported(ctx)
+		if err != nil || !includeReports(data, days) || !includePlanned(data, days) {
 			data = nil
 		}
 	}

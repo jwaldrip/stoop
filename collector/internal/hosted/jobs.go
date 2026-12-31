@@ -227,6 +227,9 @@ func (h *Handler) publishJob(w http.ResponseWriter, r *http.Request) {
 		refuseReport(w, 403, "source")
 	case err != nil:
 		fail(w, 503)
+	case h.Store.Count(r.Context(), jobCounted(id.Tenant, record)) != nil:
+		// The job's next report carries the same counts, and more.
+		fail(w, 503)
 	default:
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(struct {
