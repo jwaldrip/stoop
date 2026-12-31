@@ -3,7 +3,7 @@
 <table>
   <thead><tr><th>Where</th><th>Who can read it</th><th>What they see</th></tr></thead>
   <tbody>
-    <tr><td><a href="../#totals">CI totals</a></td><td>Anyone</td><td>Combined job metrics, and time saved before launch from public and private reports of repositories on Stoop's own list. The totals list no repositories.</td></tr>
+    <tr><td><a href="../#totals">CI totals</a></td><td>Anyone</td><td>Combined job metrics and time saved before launch from public and private reports. The totals list no repositories.</td></tr>
     <tr><td><a href="#badge-access">README badge</a></td><td>Anyone with the image link</td><td>One repository's net time saved over the last 30 UTC days.</td></tr>
     <tr><td><a href="ci.html#ci-report-action">Run artifact</a></td><td>Readers GitHub allows to download the artifact</td><td>An HTML report and JSON evidence, including repository and job names, links and timings.</td></tr>
     <tr><td><a href="#hosted-history">Hosted history</a></td><td>Public for published public reports. Private reports require current access to the project at its code host.</td><td>Published runs, their totals and any command details the repository chose to share.</td></tr>
@@ -54,7 +54,7 @@
 </dl>
 
 <h2 id="totals">How the homepage counts savings</h2>
-<p>The <a href="../#totals">homepage</a> and <a href="https://reports.stoop.build/">global report</a> start with every accepted CI job, including jobs in private repositories. They add the recorded duration of work the planner kept from starting, once per published run attempt, for repositories on Stoop's own list. Their public and private histories contribute; histories other repositories publish don't count toward these totals. The totals include no project names or links.</p>
+<p>The <a href="../#totals">homepage</a> and <a href="https://reports.stoop.build/">global report</a> start with every accepted CI job, including jobs in private repositories. They add the recorded duration of work the planner kept from starting, once per published run attempt. Both public and private histories contribute. Jobs that report from GitLab CI, CircleCI, Buildkite and Bitbucket Pipelines count too, public or private: their number, checks, skips, time saved and projects. They send lookup time rather than overhead, so Stoop deducts the share spent on commands that ran. The totals include no project names or links.</p>
 <p>When a command runs, Stoop counts the time its wrapper took beyond the command’s own runtime as overhead. When a check stoops, Stoop deducts the time spent checking inputs, restoring outputs and replaying logs from the recorded duration. Only the excess counts as overhead. Without a recorded duration, the whole lookup counts as overhead. That way no cost comes off twice.</p>
 <p>The net figure deducts reported overhead. It excludes runner setup and the planner’s own runtime. The electricity and emissions estimates use positive net hours, an average draw of 5.4 W per runner and 460 g CO2e per kWh. Stoop collects no meter readings.</p>
 <p>The separate command comparison includes only jobs that reported both totals. Each period shows how many qualified.</p>
@@ -63,7 +63,7 @@
   <li><strong>Ran.</strong> Add the command work that actually ran. A command that stooped before it started contributes zero. Neither side includes lookup, restore or replay time.</li>
   <li><strong>Saved.</strong> Subtract Ran from Full. Divide the difference by Full for the percentage. With no positive baseline, the page shows no percentage.</li>
 </ol>
-<p>Job, check and repository counts come from Metrics. A repository’s README badge and its matching report figure count those jobs alone. The global total also counts measured prelaunch savings by the attempt’s UTC start day. Replacing an attempt replaces its credit. Projected savings and time already credited to started jobs never get added again.</p>
+<p>Job, check and repository counts come from Metrics and, outside GitHub, from job reports. A repository’s README badge and its matching report figure count those jobs alone. The global total also counts measured prelaunch savings by the attempt’s UTC start day. Replacing an attempt replaces its credit. Projected savings and time already credited to started jobs never get added again.</p>
 <p>Reports keeps 90 days of history. Once the job count spans more than 90 days, the since-launch figure gives the date its prelaunch coverage starts. Setting <code>STOOP_REPORT=off</code> stops job metrics. Set <code>publish: 'off'</code> on the CI report action to stop adding new attempts to hosted history.</p>
 <p>Parallel commands each contribute their own time. A workflow with two jobs running side by side can save more command time than the clock on the workflow shows.</p>
 <h3 id="refresh">When the figures change</h3>
@@ -77,7 +77,7 @@
 <h2 id="hosted-history">Optional repository history</h2>
 <p>The <a href="ci.html#ci-report-action">CI report Action</a> keeps the HTML and JSON artifacts on GitHub. On GitHub Actions, hosted history defaults to <code>publish: 'off'</code>. An App installation alone publishes nothing.</p>
 <p>In GitLab CI, CircleCI, Buildkite and Bitbucket Pipelines, history is on by default and private for a job that uses <a href="#passes">hosted passes</a>. Set <code>STOOP_HISTORY=public</code> to publish it publicly. That needs a public GitLab project, a public Bitbucket repository or, on CircleCI and Buildkite, a source repository anyone can read on GitHub.com, GitLab.com or Bitbucket.org.</p>
-<p>Any project can publish. To limit use, Reports counts each project's published reports and bytes by UTC date under a hash of its identifier, and deletes the counts after about two days.</p>
+<p>Any project can publish. To limit use, Reports counts each project's published reports and bytes by UTC date under a hash of its identifier, and deletes the counts after about two days. For the combined totals it keeps daily sums with no identifiers. To count each job once it holds the job's counts under a hash for 90 days, and a hash of each project for 32 days.</p>
 <p>If no hosted history is visible, the setup page asks GitHub for recent public Actions runs using the repository name in the address. Your browser makes that request without cookies or a token. These runs show GitHub activity, not Stoop savings.</p>
 <dl class="facts">
   <dt>Public</dt>

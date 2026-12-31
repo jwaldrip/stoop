@@ -224,7 +224,7 @@ test("the published build names https://metrics.stoop.build as its only collecto
 test("the section says which jobs count, that they are self-reported, and how each figure is reached, with its sources", async () => {
   const { cdp, problems } = await openHome(totalsAnswer(json(fixture("totals-populated.json"))));
   const intro = await textOf(cdp, "#totals .head");
-  assert.match(intro, /reported GitHub Actions jobs and prelaunch savings from published reports, including private repositories/);
+  assert.match(intro, /every reported job and the prelaunch savings in published reports, public and private, from GitHub Actions, GitLab CI, CircleCI, Buildkite and Bitbucket Pipelines/);
   assert.match(intro, /Jobs report their own timings\./);
   const facts = Object.fromEntries(await cdp.evaluate(`[...document.querySelectorAll("#totals .fact")].map((f) => [f.querySelector("h4").textContent, f.querySelector("p").textContent])`));
   const net = facts["Net time saved"];
@@ -237,7 +237,7 @@ test("the section says which jobs count, that they are self-reported, and how ea
   assert.match(work, /Ran measures the actual command work\. Saved is the difference\./);
   assert.match(work, /excludes runner setup, checkout, Stoop's own time and jobs without complete timings/);
   assert.doesNotMatch(work, /\bnet\b|overhead|percentage|without Stoop|with Stoop/i, "one reading of the comparison");
-  assert.match(facts["Who can report"], /GitHub verifies the sender, not the measurements/);
+  assert.match(facts["Who can report"], /The provider verifies the sender, not the measurements/);
   assert.match(facts["Reporting controls"], /STOOP_REPORT=off .*job metrics/);
   assert.match(facts["Reporting controls"], /publish: 'off' .*hosted history/);
   // The model behind the estimates, and where each average is published.

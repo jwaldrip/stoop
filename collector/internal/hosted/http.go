@@ -365,6 +365,11 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503)
 		return
 	}
+	// A listed repository's planner credit is read from its history.
+	if !access.listed && h.Store.Count(r.Context(), runCounted(id.RepositoryID, &rec)) != nil {
+		fail(w, 503)
+		return
+	}
 	w.WriteHeader(204)
 }
 

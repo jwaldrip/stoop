@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"cloud.google.com/go/firestore"
@@ -34,6 +35,8 @@ type (
 		List(context.Context, Repository, string, int) ([]RunRecord, string, error)
 		Attempts(context.Context, Repository) (string, []RunRecord, error)
 		Planned(context.Context, []string, func(Repository) bool) (map[int64]int64, error)
+		Count(context.Context, Counted) error
+		Tallies(context.Context, func(Repository) bool) (map[int64]TallyDay, error)
 		Records(context.Context, Repository, string, []RunRecord) ([]RunRecord, error)
 		Get(context.Context, Repository, int64, int64) (RunRecord, error)
 		Withdraw(context.Context, Repository) error
@@ -42,7 +45,10 @@ type (
 	}
 )
 
-type firestoreStore struct{ client *firestore.Client }
+type firestoreStore struct {
+	client     *firestore.Client
+	backfilled atomic.Bool // the stored reports are known to be tallied
+}
 
 func NewStore(client *firestore.Client) Store { return &firestoreStore{client: client} }
 
