@@ -206,7 +206,7 @@ To stop new uploads, remove `publish` from the reporter. To withdraw access, uni
 
 Jobs on these providers post their own totals to `https://reports.stoop.build/v1/jobs`, described by `collector/schema/report-job-v1.json`, with an identity token whose audience is that URL. No pass key is involved, and publishing and signing in work the same whether or not the job has `STOOP_SECRET_KEY`. GitHub repositories keep using the reporter workflow and are refused at this route.
 
-Each provider is off until its variable is set, and a provider that is on still admits only the listed projects. GitLab.com, CircleCI and Buildkite are set for the proof projects. Both acceptance switches apply to these routes too. Change the defaults in `collector/terraform/runtime/variables.tf` in a reviewed pull request.
+Each provider is off until its variable is set, and a provider that is on still admits only the listed projects. GitLab.com, CircleCI, Buildkite and Bitbucket are set for the proof projects. Both acceptance switches apply to these routes too. Change the defaults in `collector/terraform/runtime/variables.tf` in a reviewed pull request.
 
 | Variable | Value | Project key to list in `reports_projects` |
 |---|---|---|
