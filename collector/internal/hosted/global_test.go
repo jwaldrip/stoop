@@ -240,6 +240,63 @@ func TestEveryReportReachesTheTotals(t *testing.T) {
 	}
 }
 
+func TestPublicWorkFollowsLatestCompleteJob(t *testing.T) {
+	f := newProjectFixture(t)
+	f.h.Store = f.h.providers.store.(*firestoreStore)
+	now := time.Now().UTC()
+	today := now.Format(time.DateOnly)
+	projects := int64(1)
+	window := totals.Window{
+		From: now.AddDate(0, 0, -29).Format(time.DateOnly), To: today, Jobs: 1, Projects: &projects,
+		Metrics: totals.Metrics{Checks: 1}, Timed: &totals.Timed{Jobs: 1, Checks: 1, BaselineMS: 2000},
+		Work: &totals.Work{Jobs: 1, BaselineMS: 2000, WorkMS: 2000},
+	}
+	raw, err := json.Marshal(totals.Response{
+		V: 1, AsOf: now.Format(time.RFC3339), Last30: window,
+		Since: totals.SinceWindow{Window: window, Complete: true, CompleteFrom: window.From},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(want totals.Work, jobs, checks, saved, overhead int64) {
+		t.Helper()
+		f.h.metrics = testMetrics(func(*http.Request) (*http.Response, error) {
+			return metricsResponse(200, string(raw)), nil
+		})
+		f.h.metrics.now = func() time.Time { return now }
+		f.h.metrics.reported = f.h.reportedTotals
+		w := f.get("/v1/totals", nil)
+		var data totals.Response
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &data) != nil || !validTotals(&data) || strings.Contains(w.Body.String(), "group/app") {
+			t.Fatalf("bad public response: %d %s", w.Code, w.Body.String())
+		}
+		for _, got := range []totals.Window{data.Last30, data.Since.Window} {
+			if got.Work == nil || *got.Work != want || got.Timed == nil || got.Timed.Jobs != want.Jobs ||
+				got.Timed.BaselineMS != want.BaselineMS || got.Timed.Checks != checks ||
+				got.Timed.NetSavedMS != saved-overhead || got.Jobs != jobs {
+				t.Fatalf("work %+v timed %+v jobs %d; want %+v, %d", got.Work, got.Timed, got.Jobs, want, jobs)
+			}
+		}
+	}
+	// A legacy job counts, but contributes no command timing.
+	f.published("gitlab-second", jobBody("private", 1, 1, 0), gitlabReport)
+	check(*window.Work, 2, 1, 0, 0)
+	report := JobReport{
+		V: 2, Mode: "private", Seq: 2, StartedAt: now.Unix(), RefKind: "branch",
+		Totals:     JobTotals{Commands: 2, Skipped: 1, Ran: 1, SavedMS: 950, LookupMS: 100},
+		Comparison: &Comparison{Matched: 2, WithoutMS: 1300, WithMS: 300},
+	}
+	first := jobJSON(t, report)
+	f.published("gitlab", first, gitlabReport)
+	f.published("gitlab", first, gitlabReport)
+	check(totals.Work{Jobs: 2, BaselineMS: 3300, WorkMS: 2300}, 3, 3, 950, 50)
+	// Once a command has no pair, subtract the earlier job contribution.
+	report.Seq, report.Totals.Commands, report.Comparison.Unmatched = 3, 3, 1
+	f.published("gitlab", jobJSON(t, report), gitlabReport)
+	f.published("gitlab", first, gitlabReport)
+	check(*window.Work, 3, 1, 0, 0)
+}
+
 func TestHostedFirestorePlanned(t *testing.T) {
 	s := NewStore(hostedDatabase(t)).(*firestoreStore)
 	h := Handler{Store: s, Owners: map[string]struct{}{"20": {}}, Repositories: map[string]string{"11": "21"}}
