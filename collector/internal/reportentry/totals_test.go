@@ -87,7 +87,8 @@ func TestTotalsReading(t *testing.T) {
 	wants(t, text,
 		"Net CI time saved in the last 30 days", "2 weeks, 1 day, 20 hours, 14 minutes",
 		"saved by stooped checks 2w, 6d, 20h, 30m", "Stoop’s own overhead 5d, 16m", "net 2w, 1d, 20h, 14m",
-		"From 5,200 GitHub Actions jobs in 12 repositories, 2 Mar to 31 Mar 2026, UTC. Read 31 Mar 2026, 18:20:05 UTC.",
+		"From 5,200 CI jobs in 12 projects, 2 Mar to 31 Mar 2026, UTC. Read 31 Mar 2026, 18:20:05 UTC.",
+		"Each CI provider verifies the sender, not the measurements.",
 		"Since launch on 10 Jan 2026: 3w, 4d, 5m net , from 9,000 jobs and 31,000 checks, 12,000 of them stooped. Every day since then is counted for job metrics.",
 		"41.2% of checks stooped 8,250 stooped 11,750 ran 20,000 checks in all. 3,100 of 5,200 jobs had a check stooped.",
 		"33.3% of command work never ran 1w, 5d, 11h, 59m never ran 3w, 4d, 1m ran 5w, 2d, 12h in all, from the 4,000 of 5,200 jobs with complete timings. Gross:",
@@ -124,7 +125,7 @@ func TestTotalsSayWhenCountingBeganInsideThe30Days(t *testing.T) {
 	})
 	_, page := render(t, young)
 	text := words(page)
-	wants(t, text, "in 12 repositories. Read", "Counting began on 20 Mar 2026, so this is also the total since launch. Every day since then is counted for job metrics.")
+	wants(t, text, "in 12 projects. Read", "Counting began on 20 Mar 2026, so this is also the total since launch. Every day since then is counted for job metrics.")
 	refuses(t, text, "2 Mar", "Since launch on")
 
 	// A day missing from one count and not the other makes them two totals again.
@@ -230,7 +231,7 @@ func TestTotalsSayWhatIsMissing(t *testing.T) {
 		"no work group":      {func(r *totals.Response) { r.Last30.Work = nil }, "Command work is not available for these days."},
 		"no job timed":       {func(r *totals.Response) { r.Last30.Work = &totals.Work{} }, "Command work is not available for these days: 0 of 5,200 jobs had complete timings."},
 		"timed jobs idle":    {func(r *totals.Response) { r.Last30.Work = &totals.Work{Jobs: 7} }, "the 7 of 5,200 jobs with complete timings recorded none."},
-		"no repositories":    {func(r *totals.Response) { r.Last30.Projects = nil }, "From 5,200 GitHub Actions jobs, 2 Mar"},
+		"no project count":   {func(r *totals.Response) { r.Last30.Projects = nil }, "From 5,200 CI jobs, 2 Mar"},
 		"untimed skip":       {func(r *totals.Response) { r.Last30.SkippedUnknown = 1 }, "1 stooped check had no recorded time and counts as no saving."},
 		"untimed skips":      {func(r *totals.Response) { r.Last30.SkippedUnknown = 1_830 }, "1,830 stooped checks had no recorded time and count as no saving."},
 		"unverified days":    {func(r *totals.Response) { r.Since.Complete, r.Since.UnverifiedDays = false, 1 }, "incomplete: 1 day could not be verified. Days from 10 Jan 2026 on are complete."},
@@ -281,7 +282,7 @@ func TestTotalsAlwaysServeTheLookup(t *testing.T) {
 			}
 			if name != "reading" {
 				text := words(page)
-				wants(t, text, "The totals across all repositories are unavailable right now. You can still open a repository’s report.")
+				wants(t, text, "The totals across all projects are unavailable right now. You can still open a project’s report.")
 				refuses(t, text, "kWh", "Net CI time", "stooped", "Since launch")
 			}
 		})
