@@ -7,10 +7,17 @@
 // nodes, never markup strings. The page's fragment ("#ledger?source=merge_queue&page=2") holds the section in view
 // and the choice, so a drilldown or a page of runs is a link the browser's Back button undoes. The fragment never
 // leaves the browser, and a search goes to the service in a header, never in an address.
+//
+// A project whose jobs report from another CI provider gets this same page, over the same totals. What it is called
+// there, and where its links lead, comes with the data (project, below). Whatever that provider cannot tell the page
+// is said to be unknown, and nothing only GitHub has is drawn for it.
 (() => {
   // One run attempt's own page, and the report of a whole repository.
   const RUN_SCHEMA = "stoop.hosted.history/1";
   const REPORT_SCHEMA = "stoop.hosted.history/2";
+  // The same two for a project outside GitHub (projectRunPage and projectReport in collector/internal/hosted).
+  const PROJECT_RUN_SCHEMA = "stoop.project.run/1";
+  const PROJECT_REPORT_SCHEMA = "stoop.project.history/2";
   // The service's own page size, and the most lines it sends of a breakdown (collector/internal/hosted/rollup.go).
   const PAGE_SIZE = 20;
   const TOP = 8;
@@ -42,6 +49,10 @@
   const OUTCOMES = ["full", "mixed", "stooped", "not_launched", "other"];
   const CLASS_KEYS = ["class", "usd_micros_per_minute", "realized_ms", "usd_micros"];
   const BREAKDOWN_RATES = "stoop-rates/2";
+  // A project's jobs are priced only at a rate they were given, never from a sheet of published ones, and at most at
+  // ten dollars a minute: 167 millionths of a dollar for each millisecond.
+  const JOB_RATES = "job-rates/1";
+  const MAX_JOB_RATE = 167;
   // Version 2 records may also carry the README badge as the CI job that published them read it
   // (badge_snapshot), in the service's closed shape (collector/internal/hosted/schema.go): when it was read, in
   // Unix seconds up to the last second of the year 9999; how many CI jobs it counted, at least one; and its
@@ -78,12 +89,25 @@
   const FILTER_KEYS = ["source", "workflow", "q", "gaps", "interrupted", "unpriced"];
   const SORTS = ["started", "cost", "saved"];
   const MAX_SEARCH = 200;
+  // What comes with a project's data: its provider's words and addresses (providerView), and beside each run's record
+  // the provider's own key for it, its links, what the provider said of it, and what its jobs counted themselves
+  // (projectRow). A detail says which of a run's commands are listed: none were published, all, some, or on its page.
+  const PROVIDERS = ["gitlab", "circleci", "buildkite", "bitbucket"];
+  const PROVIDER_KEYS = ["id", "name", "run", "change", "mark", "path", "sign_in", "home", "changes", "commits"];
+  const PROJECT_ROW_KEYS = ["key", "url", "commit", "commit_reported", "detail", "facts", "snapshot", "shared", "net_ms"];
+  const DETAILS = ["none", "all", "some", "page"];
+  const FACT_KEYS = ["total", "not_run", "pending", "failed", "runner_ms", "truncated"];
+  const SOURCE = /^[^\s/<>"'&]+(?:\/[^\s/<>"'&]+)+$/;
+  const WORD = /^[A-Za-z][A-Za-z ]{0,39}$/;
+  const RUN_KEY = /^[A-Za-z0-9-]{1,64}$/;
   const REPO = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
   const SHA = /^[0-9a-f]{40}$/;
   const DIGEST = /^[0-9a-f]{32}$/;
   // The page's own path: owner and repository, behind "/github" (in any case) when the owner's name is
   // one the service keeps for itself, then a run attempt for a run page.
   const PAGE = /^(\/[Gg][Ii][Tt][Hh][Uu][Bb])?\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:\/runs\/([0-9]+)\/attempts\/([0-9]+))?$/;
+  // A project's path, and one run's own page under it. No name in the path starts with a dash, so it ends at "/-/".
+  const PROJECT_PAGE = /^(\/-\/[a-z]+\/.+?)(?:\/-\/runs\/([A-Za-z0-9-]+))?$/;
   // Energy and carbon come from two averages, never from a measurement or the reader. The sources are
   // cited without a scheme, since the script names no outside address:
   // - GitHub's standard private Linux runner has 2 vCPUs
@@ -147,6 +171,10 @@
   const REPORT_SECTIONS = [["overview", "Overview"], ["where", "Where"], ["trend", "Over time"], ["ledger", "Runs"], ["pricing", "Cost"], ["worth", "Energy"], ["method", "How it's counted"]];
   const SINGLE_SECTIONS = [["attempt-summary", "Summary"], ["attempt-jobs", "Jobs and commands"], ["attempt-commands", "Command timing"], ["pricing", "Cost"], ["method", "How it's counted"]];
 
+  // Whose CI the report is of, outside GitHub: the provider view its data came with, and null for a GitHub repository.
+  // It is set once, as the data is read, and the checks below hold each kind of report to its own rules.
+  let project = null;
+
   // ---------- the record shape ----------
   const isInt = (v, min, max) => Number.isSafeInteger(v) && v >= min && v <= max;
   const isObject = (o) => o !== null && typeof o === "object" && !Array.isArray(o);
@@ -155,14 +183,40 @@
   const equal = (a, b) => (Array.isArray(a) ? Array.isArray(b) && a.length === b.length && a.every((v, i) => equal(v, b[i]))
     : isObject(a) ? exactly(b, Object.keys(a)) && Object.keys(a).every((k) => equal(a[k], b[k])) : a === b);
   const isLabel = (v) => v === null || (typeof v === "string" && v.length <= 4096);
+  const isLink = (v) => v === null || (typeof v === "string" && v.length <= 4096 && /^https:\/\/[^/\s@]+\//.test(v));
+
+  // The provider's own view of a project: which it is, its words for a run and a change, and where its links lead.
+  // Its words are written into sentences and its addresses into links, so each has the one form the service gives it.
+  const validProvider = (p) => exactly(p, PROVIDER_KEYS) && PROVIDERS.includes(p.id) && [p.name, p.run, p.change].every((w) => typeof w === "string" && WORD.test(w)) &&
+    ["#", "!"].includes(p.mark) && typeof p.path === "string" && p.path.startsWith(`/-/${p.id}/`) && SOURCE.test(p.path.slice(1)) &&
+    typeof p.sign_in === "string" && (p.sign_in === "" || /^\/[^/]/.test(p.sign_in)) && [p.home, p.changes, p.commits].every(isLink);
+  // What the provider said of a run: how it stands, and its jobs, each counted once. The time is there only when it was
+  // given. Pending jobs and ones that did not run are the provider's own, and no saving by Stoop.
+  function validFacts(f) {
+    if (f === null) return true;
+    if (!exactly(f, ["conclusion", "jobs"]) || !(CONCLUSIONS.includes(f.conclusion) || f.conclusion === "running")) return false;
+    const j = f.jobs;
+    return j === null || (exactly(j, FACT_KEYS) && isInt(j.total, 0, MAX_COUNT) && ["not_run", "pending", "failed"].every((k) => isInt(j[k], 0, j.total)) &&
+      j.not_run + j.pending + j.failed <= j.total && (j.runner_ms === null || isInt(j.runner_ms, 0, MAX_MS)) && typeof j.truncated === "boolean");
+  }
+  // What a project's row holds beside its record. The commands are listed exactly when its detail says so, and all of
+  // them when it says all.
+  function validProjectRow(r) {
+    const listed = r.detail === "all" || r.detail === "some";
+    return typeof r.key === "string" && RUN_KEY.test(r.key) && isLink(r.url) && (r.commit === null || (typeof r.commit === "string" && SHA.test(r.commit))) &&
+      typeof r.commit_reported === "boolean" && DETAILS.includes(r.detail) && listed === Array.isArray(r.commands) &&
+      (r.detail !== "all" || r.commands.length === r.totals.commands) && validFacts(r.facts) && typeof r.snapshot === "boolean" &&
+      (!r.snapshot || (r.facts !== null && r.mode === "private")) && isInt(r.shared, 0, r.totals.skipped) && isInt(r.net_ms, 0, MAX_MS);
+  }
 
   // A cost holds whole numbers that split each saved time into priced and not priced, with no more
   // than ten millionths of a dollar for each priced millisecond (60 cents a minute): a sanity bound.
   function validCost(c, s) {
-    if (!exactly(c, COST_KEYS) || typeof c.rates !== "string" || !RATES.test(c.rates)) return false;
+    if (!exactly(c, COST_KEYS) || typeof c.rates !== "string" || !(project ? c.rates === JOB_RATES : RATES.test(c.rates))) return false;
+    const most = project ? MAX_JOB_RATE : 10;
     if (![c.priced_ms, c.unpriced_ms, c.projected_priced_ms, c.projected_unpriced_ms].every((v) => isInt(v, 0, MAX_MS)) ||
       !isInt(c.usd_micros, 0, MAX_ID) || !isInt(c.projected_usd_micros, 0, MAX_ID)) return false;
-    const fits = (usd, priced, unpriced, total) => priced + unpriced === total && (priced > 0 || usd === 0) && usd <= priced * 10;
+    const fits = (usd, priced, unpriced, total) => priced + unpriced === total && (priced > 0 || usd === 0) && usd <= priced * most;
     return fits(c.usd_micros, c.priced_ms, c.unpriced_ms, s.realized_ms) && fits(c.projected_usd_micros, c.projected_priced_ms, c.projected_unpriced_ms, s.projected_ms);
   }
 
@@ -188,7 +242,7 @@
   function validBreakdown(r) {
     const b = r.breakdown;
     const listed = isObject(b) && Object.hasOwn(b, "classes");
-    if (!exactly(b, listed ? ["jobs", "classes"] : ["jobs"]) || r.cost.rates !== BREAKDOWN_RATES) return false;
+    if (!exactly(b, listed ? ["jobs", "classes"] : ["jobs"]) || r.cost.rates !== (project ? JOB_RATES : BREAKDOWN_RATES)) return false;
     const j = b.jobs;
     const t = r.totals;
     if (!exactly(j, OUTCOMES) || !OUTCOMES.every((k) => isInt(j[k], 0, k === "not_launched" ? MAX_COUNT : t.jobs))) return false;
@@ -196,6 +250,8 @@
     const both = t.jobs - judged - j.other;
     if (judged > t.tracked || j.full > t.ran || j.stooped + j.mixed > t.skipped + t.exited_early ||
       both < 0 || both > Math.min(t.not_run, j.not_launched) || (r.savings.planner_ms > 0 && j.not_launched === 0)) return false;
+    // Outside GitHub nothing is left unlaunched by Stoop, and no job names a runner size.
+    if (project) return !listed && j.not_launched === 0;
     const classes = listed ? b.classes : [];
     if (!Array.isArray(classes)) return false;
     let last = "";
@@ -217,18 +273,26 @@
     return ms === r.cost.priced_ms && usd === r.cost.usd_micros;
   }
 
+  // What names a run. GitHub numbers the run, its attempt and its workflow, and always has the commit. Another provider
+  // gives a run a key, which need not be a number or one this page can hold exactly, and nothing to number beside it.
+  // So there each is null, but for a number that is the key itself, and the commit is the one its row names, if any.
+  function validName(r) {
+    const { id, attempt, workflow_id: workflow, head_sha: sha } = r.run;
+    if (project) return attempt === null && workflow === null && sha === r.commit && (id === null || (isInt(id, 1, MAX_ID) && String(id) === r.key));
+    return isInt(id, 1, MAX_ID) && isInt(attempt, 1, 10000) && isInt(workflow, 1, MAX_ID) && typeof sha === "string" && SHA.test(sha);
+  }
   function validRow(r, mode) {
     const v2 = isObject(r) && r.v === 2;
     const compared = v2 && Object.hasOwn(r, "comparison");
     const broken = v2 && Object.hasOwn(r, "breakdown");
     const read = v2 && Object.hasOwn(r, "badge_snapshot");
-    const keys = v2 ? [...ROW_KEYS_V2, ...(compared ? ["comparison"] : []), ...(broken ? ["breakdown"] : []), ...(read ? ["badge_snapshot"] : [])] : ROW_KEYS;
+    const keys = [...(v2 ? [...ROW_KEYS_V2, ...(compared ? ["comparison"] : []), ...(broken ? ["breakdown"] : []), ...(read ? ["badge_snapshot"] : [])] : ROW_KEYS),
+      ...(project ? PROJECT_ROW_KEYS : [])];
     if (!exactly(r, keys) || (r.v !== 1 && !v2) || r.mode !== mode || typeof r.truncated !== "boolean" || !isLabel(r.branch) || !isLabel(r.workflow)) return false;
     const u = r.run;
     const t = r.totals;
     const s = r.savings;
-    if (!exactly(u, RUN_KEYS) || !isInt(u.id, 1, MAX_ID) || !isInt(u.attempt, 1, 10000) || !isInt(u.workflow_id, 1, MAX_ID) ||
-      typeof u.head_sha !== "string" || !SHA.test(u.head_sha) || !EVENTS.includes(u.event) || !REFS.includes(u.ref_kind) ||
+    if (!exactly(u, RUN_KEYS) || !validName(r) || !EVENTS.includes(u.event) || !REFS.includes(u.ref_kind) ||
       !CONCLUSIONS.includes(u.conclusion) || !(u.pr_number === null || isInt(u.pr_number, 1, MAX_ID)) ||
       !isInt(u.started_at, 0, MAX_ID) || !isInt(u.updated_at, u.started_at, MAX_ID)) return false;
     if (!exactly(t, TOTAL_KEYS) || !isInt(t.jobs, 0, 10000) || !COUNTS.every((k) => isInt(t[k], 0, MAX_COUNT)) || !TIMES.every((k) => isInt(t[k], 0, MAX_MS))) return false;
@@ -240,6 +304,7 @@
     if (compared && !validComparison(r.comparison, s)) return false;
     if (broken && !validBreakdown(r)) return false;
     if (read && !validSnapshot(r.badge_snapshot)) return false;
+    if (project && (!broken || read || s.planner_ms + s.projected_ms > 0 || !validProjectRow(r))) return false;
     if (r.commands === null) return !r.truncated;
     if (!Array.isArray(r.commands) || r.commands.length > 1024 || (r.truncated && r.commands.length !== 1024)) return false;
     // A command carries both timings of its pair or neither, and only in a version 2 record.
@@ -281,7 +346,7 @@
   function validTotal(t, repriced) {
     const over = isObject(t) && Object.hasOwn(t, "overage");
     const interrupted = isObject(t) && Object.hasOwn(t, "interrupted");
-    const keys = [...SUM_KEYS, ...(over ? ["overage"] : []), ...(interrupted ? ["interrupted", "interrupted_unknown"] : [])];
+    const keys = [...SUM_KEYS, ...(over ? ["overage"] : []), ...(interrupted ? ["interrupted", "interrupted_unknown"] : []), ...(project ? ["shared", "net_ms"] : [])];
     if (!exactly(t, keys) || !SUM_NUMBERS.every((k) => isSum(t[k]))) return false;
     if (interrupted && (!isSum(t.interrupted) || !isSum(t.interrupted_unknown) ||
       t.interrupted + t.gappy > t.runs || t.interrupted_unknown > t.unknown ||
@@ -290,6 +355,7 @@
     if (t.measured + t.unpairedRuns + t.left !== t.runs || t.jobs_recorded > t.runs || t.attention > t.runs) return false;
     if (t.planner + t.post !== t.realized || t.without - t.with !== t.realized || t.priced + t.unpriced !== t.realized) return false;
     if (!exactly(t.outcomes, OUTCOMES) || !OUTCOMES.every((k) => isSum(t.outcomes[k])) || !Array.isArray(t.classes)) return false;
+    if (project) return !over && validProjectTotal(t);
     let ms = t.legacy_priced_ms;
     let usd = t.legacy_usd_micros;
     for (const c of t.classes) {
@@ -300,6 +366,11 @@
     const sizes = t.classes.filter((c) => RUNNERS[c.class].overage);
     return ms === t.priced && usd === t.usd && over === (repriced && sizes.length > 0) && (!over || validOverage(t.overage, sizes));
   }
+  // A project's total says what its jobs counted themselves, and holds nothing that only GitHub has: no job left
+  // unlaunched, no runner size, no published price, and so no run at fault for lacking one.
+  const validProjectTotal = (t) => isSum(t.shared) && t.shared <= t.skipped && isSum(t.net_ms) && t.jobs_recorded === t.runs &&
+    t.planner === 0 && t.projected === 0 && t.outcomes.not_launched === 0 && t.dark === 0 &&
+    t.classes.length === 0 && t.legacy_priced_ms === 0 && t.legacy_usd_micros === 0 && (t.priced > 0 || t.usd === 0) && t.usd <= t.priced * MAX_JOB_RATE;
   // most: how much more the whole report comes to at overage rates, or null when it does not say. No line adds more.
   const validGroups = (list, full, isKey, most) => Array.isArray(list) && list.length <= TOP && isInt(full, list.length, MAX_ID) &&
     list.every((g) => {
@@ -312,6 +383,8 @@
   function validSummary(s, opening) {
     const told = opening && isObject(s) && Object.hasOwn(s, LIVE_KEY);
     if (!exactly(s, told ? [...SUMMARY_KEYS, LIVE_KEY] : SUMMARY_KEYS) || (told && typeof s[LIVE_KEY] !== "boolean") || !isSum(s.today) || !isSum(s.kept)) return false;
+    // A project has no workflow to choose and no README badge read for it.
+    if (project && (told || s.badge_snapshot !== null || !Array.isArray(s.workflows) || s.workflows.length > 0 || !Array.isArray(s.by_workflow) || s.by_workflow.length > 0)) return false;
     if (!isObject(s.sources) || !Object.entries(s.sources).every(([k, n]) => REFS.includes(k) && isSum(n))) return false;
     if (!Array.isArray(s.workflows) || !s.workflows.every((w) => exactly(w, ["id", "name"]) && isInt(w.id, 1, MAX_ID) && isLabel(w.name))) return false;
     const repriced = isObject(s.all) && Object.hasOwn(s.all, "overage");
@@ -323,18 +396,23 @@
     return exactly(n, ["source", "workflow", "pr", "branch"]) && validGroups(s.by_source, n.source, (k) => REFS.includes(k), most) && validGroups(s.by_workflow, n.workflow, isNumber, most) &&
       validGroups(s.by_pr, n.pr, isNumber, most) && validGroups(s.by_branch, n.branch, (k) => k !== "" && isLabel(k), most) && (s.badge_snapshot === null || validSnapshot(s.badge_snapshot));
   }
-  const validHead = (h, schema, repo, mode) => h.schema === schema && typeof h.repo === "string" && REPO.test(h.repo) &&
-    (repo === null || h.repo.toLowerCase() === repo.toLowerCase()) && (h.mode === "public" || h.mode === "private") && (mode === null || h.mode === mode);
-  // A run attempt's own page holds that one record, and nothing follows it.
-  const validAttempt = (h, repo) => exactly(h, ["schema", "repo", "mode", "rows", "next"]) && validHead(h, RUN_SCHEMA, repo, null) &&
-    h.next === null && Array.isArray(h.rows) && h.rows.length === 1 && validRow(h.rows[0], h.mode);
+  // Every answer is of the report the page opened on. A repository on GitHub is known by its name. A project is known by
+  // its provider and its path, since its name can be one the service looks up as it answers, and may not have next time.
+  const validHead = (h, schema, repo, mode) => h.schema === schema && typeof h.repo === "string" && (project ? SOURCE : REPO).test(h.repo) &&
+    (project ? validProvider(h.provider) && h.provider.id === project.id && h.provider.path === project.path : repo === null || h.repo.toLowerCase() === repo.toLowerCase()) &&
+    (h.mode === "public" || h.mode === "private") && (mode === null || h.mode === mode);
+  const headKeys = (keys) => (project ? [...keys, "provider"] : keys);
+  // A run attempt's own page holds that one record, and nothing follows it. It lists the commands it has, so it never
+  // points to another page for them.
+  const validAttempt = (h, repo) => exactly(h, headKeys(["schema", "repo", "mode", "rows", "next"])) && validHead(h, project ? PROJECT_RUN_SCHEMA : RUN_SCHEMA, repo, null) &&
+    h.next === null && Array.isArray(h.rows) && h.rows.length === 1 && validRow(h.rows[0], h.mode) && (!project || h.rows[0].detail !== "page");
   // offset: only on the page an older link opens. That link names a place in the history, not a page, so its list
   // starts there and runs to the end of the page that place is on.
   // The pages hold every attempt in view and the list holds every one its page has, so "Runs 21 to 40 of 124" is
   // never said of a list that is short. mode: null for the answer the page came with, which sets it.
   function validReport(h, repo, mode) {
     const placed = isObject(h) && Object.hasOwn(h, "offset");
-    if (!exactly(h, placed ? [...REPORT_KEYS, "offset"] : REPORT_KEYS) || !validHead(h, REPORT_SCHEMA, repo, mode)) return false;
+    if (!exactly(h, headKeys(placed ? [...REPORT_KEYS, "offset"] : REPORT_KEYS)) || !validHead(h, project ? PROJECT_REPORT_SCHEMA : REPORT_SCHEMA, repo, mode)) return false;
     if (!isSum(h.unlabeled) || !queryKeys(h.query, QUERY_KEYS) || !isQuery(h.query) || !validSummary(h.summary, mode === null)) return false;
     const { runs } = h.summary.all;
     if (h.pages !== Math.max(1, Math.ceil(runs / PAGE_SIZE)) || !isInt(h.page, 1, h.pages)) return false;
@@ -347,6 +425,7 @@
   const numbers = new Intl.NumberFormat("en-US");
   const count = (n) => numbers.format(n);
   const plural = (n, one, many = `${one}s`) => `${count(n)} ${n === 1 ? one : many}`;
+  const capital = (s) => `${s[0].toUpperCase()}${s.slice(1)}`;
   const decimal = (v, digits) => new Intl.NumberFormat("en-US", { maximumFractionDigits: digits }).format(v);
   const sig = (v, digits) => new Intl.NumberFormat("en-US", { maximumSignificantDigits: digits }).format(v);
   const exact = (ms) => `${count(ms)} ms`;
@@ -445,6 +524,8 @@
   const arrow = () => sv("svg", { viewBox: "0 0 10 10", "aria-hidden": "true", focusable: "false" }, sv("path", { d: "M3 1.5h5.5V7M8.5 1.5 1.5 8.5" }));
   const chevron = () => sv("svg", { viewBox: "0 0 10 10", "aria-hidden": "true", focusable: "false" }, sv("path", { d: "M3 1.5 7 5l-4 3.5" }));
   const external = (href, ...label) => el("a", { href, class: "ext" }, ...label, arrow());
+  // The same where there is an address, and its words alone where there is none.
+  const outside = (href, ...label) => (href === null ? el("span", null, ...label) : external(href, ...label));
   const na = (text) => el("span", { class: "na", text });
   // The parts sit in a flex row; the spaces between them only matter to readers of the text.
   const spaced = (parts) => parts.flatMap((part, i) => (i ? [" ", part] : [part]));
@@ -455,19 +536,29 @@
   const calm = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   // ---------- the page's data ----------
-  const where = PAGE.exec(location.pathname.replace(/\/+$/, ""));
   let first = null;
   try {
     first = JSON.parse(byId("stoop-data")?.textContent ?? "");
   } catch {
     first = null;
   }
-  const keyOf = (r) => `${r.run.id}/${r.run.attempt}`;
+  if ([PROJECT_RUN_SCHEMA, PROJECT_REPORT_SCHEMA].includes(first?.schema) && validProvider(first.provider)) project = first.provider;
+  // where: the report's path exactly as the service served this page, prefix and case included, the run it is the page
+  // of, and the repository a GitHub path names. Null when the page is read from somewhere else, such as a saved copy.
+  const where = (() => {
+    const path = location.pathname.replace(/\/+$/, "");
+    const at = (project ? PROJECT_PAGE : PAGE).exec(path);
+    if (!at) return null;
+    return project ? { base: at[1], run: at[2] ?? null, repo: null }
+      : { base: `${at[1] ?? ""}/${at[2]}/${at[3]}`, run: at[4] === undefined ? null : `${Number(at[4])}/${Number(at[5])}`, repo: `${at[2]}/${at[3]}` };
+  })();
+  const keyOf = (r) => (project ? r.key : `${r.run.id}/${r.run.attempt}`);
   // A run attempt's page holds its one record; the report holds the totals and a page of runs. The path says which
-  // this is, or the data itself when the page is read from somewhere else, such as a saved copy.
-  const attemptPage = where ? where[4] !== undefined : first?.schema === RUN_SCHEMA;
-  const named = where ? `${where[2]}/${where[3]}` : null;
-  const sound = attemptPage ? validAttempt(first, named) && (!where || keyOf(first.rows[0]) === `${Number(where[4])}/${Number(where[5])}`) : validReport(first, named, null);
+  // this is, or the data itself when there is no path to say.
+  const attemptPage = where ? where.run !== null : first?.schema === (project ? PROJECT_RUN_SCHEMA : RUN_SCHEMA);
+  const named = where?.repo ?? null;
+  const sound = (!project || !where || where.base.toLowerCase() === project.path.toLowerCase()) &&
+    (attemptPage ? validAttempt(first, named) && (!where || keyOf(first.rows[0]) === where.run) : validReport(first, named, null));
   if (!sound) {
     const main = byId("main");
     main.replaceChildren(el("p", { class: "fatal", role: "alert", text: "This report's data did not match the expected format, so nothing is shown." }));
@@ -475,11 +566,46 @@
   }
   const repo = first.repo;
   const mode = first.mode;
-  // base: the report's path exactly as the service served this page, prefix and case included.
-  const base = where ? `${where[1] ?? ""}/${where[2]}/${where[3]}` : null;
-  const slug = repo.replace("/", "-");
+  const base = where?.base ?? null;
+  // A source named by IDs alone, as Bitbucket's can be, is shown by the first block of each (dashboardShort).
+  const shown = repo.replace(/\{([0-9a-f]{8})-[0-9a-f-]{27}\}/g, "{$1…}");
+  const slug = project ? repo.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-|-$/g, "") : repo.replace("/", "-");
   const gh = (path) => `https://github.com/${repo}/${path}`;
-  const pageOf = (u) => `${base}/runs/${u.id}/attempts/${u.attempt}`;
+
+  // ---------- whose CI, in its own words ----------
+  // run and attempt are what one of its runs is called, one the short form of the second, and change is what a pull
+  // request is called where the source is kept. A project's report calls each of its runs by one word throughout.
+  const noun = project
+    ? { host: project.name, run: project.run, attempt: project.run, one: project.run, change: project.change, mark: project.mark }
+    : { host: "GitHub", run: "run", attempt: "run attempt", one: "attempt", change: "pull request", mark: "#" };
+  const NO_MATCH = `no ${noun.attempt} matches the filters`;
+  // "PR #17", or "MR !17" where a pull request is a merge request.
+  const shortChange = (n) => `${noun.change.split(" ").map((w) => w[0].toUpperCase()).join("")} ${noun.mark}${n}`;
+  // What a run came from, by the kind of ref. GitLab queues merges in a train. The ref of a job that named none, or
+  // that an older Stoop reported, is not recorded.
+  const SOURCE_TEXT = Object.fromEntries(SOURCES);
+  if (project) {
+    SOURCE_TEXT.pull_request = `${capital(project.change)}s`;
+    SOURCE_TEXT.merge_queue = project.mark === "!" ? "Merge train" : "Merge queue";
+    SOURCE_TEXT.other = "Not recorded";
+  }
+  // GitHub says when a run started. Elsewhere the page has the first sign of it: the first command a job measured, or
+  // the first report to arrive.
+  const began = project ? "first seen" : "started";
+  // The outcomes a job can have, and no key for one it cannot: only GitHub's planner leaves a job unlaunched.
+  const KINDS = project ? OUTCOMES.filter((k) => k !== "not_launched") : OUTCOMES;
+  // A branch or tag as a reader knows it. Some providers name it by its whole ref.
+  const branchText = (name) => clip(project ? name.replace(/^refs\/(?:heads|tags)\//, "") : name);
+  // The run's own page here; and where its provider shows it, its commit and its change, or null where no address is
+  // known. shaOf: the commit, or null when no job named it.
+  const pageOf = (r) => (project ? `${base}/-/runs/${encodeURIComponent(r.key)}` : `${base}/runs/${r.run.id}/attempts/${r.run.attempt}`);
+  const runLink = (r) => (project ? r.url : gh(`actions/runs/${r.run.id}/attempts/${r.run.attempt}`));
+  const shaOf = (r) => (project ? r.commit : r.run.head_sha);
+  const commitLink = (sha) => (project ? project.commits && project.commits + sha : gh(`commit/${sha}`));
+  const changeLink = (n) => (project ? project.changes && project.changes + n : gh(`pull/${n}`));
+  // The way back in for a reader whose session ended. A project whose reader could sign in at more than one place has
+  // none of its own, and its address offers them all.
+  const signInLink = () => (project ? project.sign_in || location.pathname : `/auth/login?return=${encodeURIComponent(location.pathname)}`);
   // only: the one record of a run attempt's page, and single its key. view: the report as the service last answered,
   // and the only thing drawn from; there is none on a run attempt's page.
   const only = attemptPage ? first.rows[0] : null;
@@ -558,7 +684,7 @@
   }
   // Overage is shown where the report's own totals carry it, so its runs never say more than they do. One attempt's own
   // page has no totals but its record's.
-  const repriced = () => only !== null || Object.hasOwn(view.summary.all, "overage");
+  const repriced = () => !project && (only !== null || Object.hasOwn(view.summary.all, "overage"));
   // One attempt in the shape the service totals a report in, so its own page draws with the same blocks.
   function totalsOf(r) {
     const s = r.savings;
@@ -566,7 +692,8 @@
     const m = measuredOf(r);
     const old = r.v === 2 ? r.cost : null;
     const gap = hasGap(r);
-    const dark = Boolean(m) && savedOf(r) > 0 && pricedOf(r) === 0;
+    // Few jobs outside GitHub are given a rate, so having none is no fault in a run.
+    const dark = !project && Boolean(m) && savedOf(r) > 0 && pricedOf(r) === 0;
     const overage = overageOf(r);
     return {
       ...r.totals, runs: 1, first: r.run.started_at, last: r.run.started_at,
@@ -579,7 +706,7 @@
       dark: dark ? 1 : 0, attention: gap || dark ? 1 : 0,
       jobs_recorded: r.breakdown ? 1 : 0, outcomes: r.breakdown?.jobs ?? { full: 0, mixed: 0, stooped: 0, not_launched: 0, other: 0 },
       classes: classesOf(r), legacy_priced_ms: r.breakdown ? 0 : pricedOf(r), legacy_usd_micros: r.breakdown ? 0 : usdOf(r),
-      ...(overage ? { overage } : {}),
+      ...(overage ? { overage } : {}), ...(project ? { shared: r.shared, net_ms: r.net_ms } : {}),
     };
   }
 
@@ -593,28 +720,28 @@
   // The filters of a choice. The strip names them, and so does every statement of what a total covers.
   function filterWords(c) {
     const what = [];
-    if (c.source !== "all") what.push(SOURCES.find(([v]) => v === c.source)[1]);
+    if (c.source !== "all") what.push(project && c.source === "other" ? "source not recorded" : SOURCE_TEXT[c.source]);
     if (c.workflow !== "all") {
       const name = workflowNames().get(c.workflow) ?? null;
       what.push(name === null ? `workflow ${c.workflow}` : `workflow ${clip(name)}`);
     }
     if (c.q !== "") what.push(`“${clip(c.q)}”`);
     if (c.gaps) what.push("with evidence gaps");
-    if (c.interrupted) what.push("interrupted attempts");
+    if (c.interrupted) what.push(`interrupted ${noun.one}s`);
     if (c.unpriced) what.push("with time not priced");
     return what;
   }
   // "Filters: Pull requests, workflow CI." or "No filters: all branches and workflows."
   function filterStatement() {
     const words = filterWords(view.query);
-    return [el("b", { text: words.length ? "Filters:" : "No filters:" }), ` ${words.length ? `${words.join(", ")}.` : "all branches and workflows."}`];
+    return [el("b", { text: words.length ? "Filters:" : "No filters:" }), ` ${words.length ? `${words.join(", ")}.` : project ? `every ${noun.run} kept.` : "all branches and workflows."}`];
   }
   // Which runs of the ones in view this page lists: "Runs 21 to 40 of 124".
   const startOf = () => view.offset ?? (view.page - 1) * PAGE_SIZE;
   function rangeText() {
     const n = view.rows.length;
     const at = startOf() + 1;
-    return `${n === 1 ? `Run ${count(at)}` : `Runs ${count(at)} to ${count(at + n - 1)}`} of ${count(view.summary.all.runs)}`;
+    return `${capital(noun.run)}${n === 1 ? ` ${count(at)}` : `s ${count(at)} to ${count(at + n - 1)}`} of ${count(view.summary.all.runs)}`;
   }
 
   // ---------- the fragment: which section, and which choice ----------
@@ -634,7 +761,7 @@
     const source = params.get("source");
     if (SOURCES.some(([v]) => v === source)) c.source = source;
     const workflow = params.get("workflow") ?? "";
-    if (isWorkflow(workflow)) c.workflow = workflow;
+    if (!project && isWorkflow(workflow)) c.workflow = workflow;
     c.q = tidy(params.get("q") ?? "");
     c.gaps = params.get("gaps") === "1";
     c.interrupted = params.get("interrupted") === "1";
@@ -828,7 +955,7 @@
     const step = from?.dataset.go ? byId("pager").querySelector(`a[data-go="${from.dataset.go}"]`) : null;
     if (from) (step ?? byId("ledger-note")).focus({ preventScroll: true });
     if (to) show(to);
-    say(view.rows.length ? `${rangeText()}${filtering(view.query) ? `, filtered: ${filterWords(view.query).join(", ")}` : ""}.` : "No run attempt matches the filters.");
+    say(view.rows.length ? `${rangeText()}${filtering(view.query) ? `, filtered: ${filterWords(view.query).join(", ")}` : ""}.` : `${capital(NO_MATCH)}.`);
   }
 
   // A choice made with a control: a new history entry, so Back undoes it, and one question.
@@ -858,7 +985,7 @@
   // Heard once by a screen reader, wherever the reader is on the page.
   const say = (words) => { byId("said").textContent = words; };
   const askedWords = (want) => (!sameFilters(want, view.query) ? "The report with those filters"
-    : want.sort !== view.query.sort || want.dir !== view.query.dir ? "The runs in that order" : `Page ${count(want.page)} of the runs`);
+    : want.sort !== view.query.sort || want.dir !== view.query.dir ? `The ${noun.run}s in that order` : `Page ${count(want.page)} of the ${noun.run}s`);
   function renderNotice() {
     const box = byId("notice");
     box.hidden = trouble === null;
@@ -877,7 +1004,7 @@
     }
     box.replaceChildren(
       el("p", null, el("b", { text: `${askedWords(want)} could not be loaded:` }), ` ${why} What is shown is as it was.`),
-      signin ? el("a", { href: `/auth/login?return=${encodeURIComponent(location.pathname)}`, text: "Sign in again" })
+      signin ? el("a", { href: signInLink(), text: "Sign in again" })
         : el("button", { type: "button", class: "quiet strong", on: { click: () => ask(want) } }, "Try again"));
   }
   // The search button stands out while the field holds words not searched for. The button that clears says when there
@@ -891,7 +1018,7 @@
   function syncForm() {
     const c = heading();
     byId("f-source").value = c.source;
-    renderWorkflowChoice(c.workflow);
+    if (!project) renderWorkflowChoice(c.workflow);
     byId("f-gaps").checked = c.gaps;
     byId("f-unpriced").checked = c.unpriced;
     if (!typing) byId("f-query").value = c.q;
@@ -921,13 +1048,19 @@
       return;
     }
     const u = only.run;
-    const name = `Run ${u.id}, attempt ${u.attempt}`;
-    document.title = `${name} · ${repo} · stoop reports`;
+    const name = titleOf(only);
+    document.title = `${name} · ${shown} · stoop reports`;
     byId("title").textContent = name;
     const run = byId("crumb-run");
     run.hidden = false;
-    run.replaceChildren(el("span", { "aria-current": "page", text: `Run ${u.id} · attempt ${u.attempt}` }));
-    byId("lede").textContent = `One run attempt in ${repo}: its command work in full against the work that ran.`;
+    run.replaceChildren(el("span", { "aria-current": "page", text: project ? name : `Run ${u.id} · attempt ${u.attempt}` }));
+    byId("lede").textContent = `One ${noun.attempt} in ${shown}${project ? `, on ${project.name}` : ""}: its command work in full against the work that ran.`;
+    const context = byId("context");
+    context.hidden = false;
+    if (project) {
+      context.replaceChildren(...[el("li", null, resultOf(only)), el("li", null, cameFrom(only)), only.workflow !== null ? el("li", { text: clip(only.workflow) }) : null].filter(Boolean));
+      return;
+    }
     const pr = u.pr_number !== null ? external(gh(`pull/${u.pr_number}`), `pull request #${u.pr_number}`) : null;
     let source;
     if (u.ref_kind === "pull_request") source = pr ? ["Pull request run for ", pr] : ["Pull request run, ", na("number not available")];
@@ -935,26 +1068,78 @@
     else if (u.ref_kind === "branch") source = only.branch !== null ? ["Push to ", el("span", { class: "mono", text: clip(only.branch) })] : ["Push, ", na("branch name not available")];
     else if (u.ref_kind === "tag") source = only.branch !== null ? ["Tag ", el("span", { class: "mono", text: clip(only.branch) })] : ["Tag, ", na("name not available")];
     else source = EVENT_TEXT[u.event];
-    const context = byId("context");
-    context.hidden = false;
     context.replaceChildren(
-      el("li", null, el("span", { class: `res-mark ${u.conclusion}`, text: RESULT_TEXT[u.conclusion] })),
+      el("li", null, resultOf(only)),
       el("li", null, source),
       el("li", null, only.workflow !== null ? `Workflow ${clip(only.workflow)}` : na(`workflow ${u.workflow_id}, name not available`)));
   }
 
+  // ---------- one run, in words ----------
+  // A run by its key. An ID is as long as a line, so its first block stands for it, as the first digits do for a commit,
+  // and a search finds it by them; its own page has the whole of it. A number is always whole.
+  const shortKey = (key) => (/^[0-9]+$/.test(key) || key.length <= 12 ? key : `${key.slice(0, 8)}…`);
+  const titleOf = (r) => (project ? `${capital(project.run)} ${shortKey(r.key)}` : `Run ${r.run.id}, attempt ${r.run.attempt}`);
+  // How a run ended. GitHub's word for it is in the record. Elsewhere the page asks as it opens, or one of the run's
+  // own jobs said what it saw before the end, and often there is no answer at all, which is never an outcome.
+  function resultOf(r) {
+    if (!project) return el("span", { class: `res-mark ${r.run.conclusion}`, text: RESULT_TEXT[r.run.conclusion] });
+    const f = r.facts;
+    if (f === null) return el("span", { class: "na", title: `${project.name} gave this page no result for the ${project.run}`, text: "Not reported" });
+    // A job reads this while the run is still going, so finding it running says nothing of how it ended.
+    const early = r.snapshot && f.conclusion === "running";
+    const word = early || f.conclusion === "other" ? el("span", { class: "na", text: early ? "Not reported" : "Unknown" })
+      : el("span", { class: `res-mark ${f.conclusion}`, text: f.conclusion === "running" ? "Running" : RESULT_TEXT[f.conclusion] });
+    return r.snapshot ? [word, " ", el("span", { class: "sub", title: `What one of its jobs read from ${project.name} before the ${project.run} ended. The final result can differ.`, text: early ? "last seen running" : "as last seen" })] : word;
+  }
+  // What a project's run came from: the change, the train or queue, the branch or the tag. A name with no kind recorded
+  // beside it is shown as the name it is.
+  function cameFrom(r) {
+    const { ref_kind: kind, pr_number: n } = r.run;
+    const name = r.branch === null ? null : el("span", { class: "mono", text: branchText(r.branch) });
+    const change = n === null ? null : outside(changeLink(n), shortChange(n));
+    if (kind === "pull_request") return change ?? [`${capital(noun.change)}, `, na("number not reported")];
+    if (kind === "merge_queue") return [SOURCE_TEXT.merge_queue, change ? [" for ", change] : null];
+    if (kind === "tag") return ["Tag ", name ?? na("not named")];
+    return name ?? na(kind === "branch" ? "Branch not named" : "Source not recorded");
+  }
+
+  // When a project's run was first and last heard from. The first sign of it is a command's start, or the first report
+  // where every job sent the older kind, which carries no start.
+  function whenText(r) {
+    const { started_at: a, updated_at: b } = r.run;
+    if (!cmpOf(r) && a === b) return `reported ${stamp(a, true)} UTC`;
+    return `${cmpOf(r) ? began : "first report"} ${stamp(a, true)} UTC, last report ${stamp(b, true)} UTC`;
+  }
+  // What stands beside the count of a project's runs that need attention. Only a missing timing is ever the reason.
+  function timingNote(t) {
+    if (!t.runs) return NO_MATCH;
+    if (t.gappy) return single ? "some commands have no timing" : `of ${plural(t.runs, noun.run)}: evidence gaps`;
+    if (single) return t.measured ? "every command timed and matched" : "no paired timings to measure";
+    return t.left || t.unpairedRuns ? `no evidence gaps; some ${noun.run}s have no paired timings` : `every ${noun.run} in view timed and matched`;
+  }
+
+  // ---------- whether there is a cost to show ----------
+  // GitHub's runners have published rates, so its report always gives a cost, or says why there is none. A job elsewhere
+  // has one only if it was given a rate, and most are not. So a project's report says nothing of cost until some of
+  // Saved in view was priced, or the reader asks about it, and then goes on saying it whatever the filters.
+  let costs = !project;
+  function noteCosts(t) {
+    costs ||= t.priced > 0 || (!only && (heading().unpriced || heading().sort === "cost"));
+    for (const node of document.querySelectorAll("[data-priced]")) node.hidden = !costs;
+    byId("runs").classList.toggle("no-cost", !costs);
+  }
+
   // ---------- the band: the total and exactly what it covers ----------
-  const NO_MATCH = "no run attempt matches the filters";
   // The cost tile's qualifier. An estimate of zero cannot be told apart from a free rate, so it is
   // never called free; work with no measurement is never called nothing saved.
   function costNote(t) {
     if (!t.runs) return NO_MATCH;
     if (!t.measured) return "no Full and Ran timings in view";
     if (!t.realized) return t.unknown ? "no measured saving to price" : "nothing saved in view";
-    if (!t.priced) return "no published rate for these runners";
+    if (!t.priced) return project ? "no job was given a rate" : "no published rate for these runners";
     const part = t.unpriced ? `for ${share(t.priced, t.realized)} of Saved` : "";
     if (!t.usd) return `${part ? `${part}; ` : ""}rounds to $0, a free rate or under a millionth`;
-    return part ? `${part}; the rest is not priced` : "an estimate at published rates, not a bill";
+    return part ? `${part}; the rest is not priced` : `an estimate at ${project ? "the jobs' own" : "published"} rates, not a bill`;
   }
   function costWord(t) {
     if (t.priced) return money(t.usd);
@@ -966,12 +1151,12 @@
   const overageUsd = (t) => t.usd + t.overage.added;
   function attentionItems(t) {
     const items = [];
-    if (t.gappy) items.push(single ? el("span", { text: "Evidence gaps in this attempt" }) : drill({ gaps: true }, `${plural(t.gappy, "run")} with evidence gaps`));
+    if (t.gappy) items.push(single ? el("span", { text: `Evidence gaps in this ${noun.one}` }) : drill({ gaps: true }, `${plural(t.gappy, noun.run)} with evidence gaps`));
     if (t.interrupted) {
       const message = `${plural(t.interrupted, "cancelled attempt")} with a partial record; unfinished timings are unknown and left out of Saved`;
       items.push(single ? el("span", { text: message }) : drill({ interrupted: true }, message));
     }
-    if (t.unpricedRuns) {
+    if (t.unpricedRuns && !project) {
       const what = single ? `${dur(t.unpriced)} of Saved not priced` : `${dur(t.unpriced)} not priced, in ${plural(t.unpricedRuns, "run")}`;
       items.push(single ? el("span", { text: what }) : drill({ unpriced: true }, what));
     }
@@ -1010,31 +1195,34 @@
       el("span", { class: "pval num", id: id ?? null, title: exact(v), data: { ms: v }, text: dur(v) }));
     const bar = (v) => el("span", { class: "pf", vars: { "--w": w(v) } });
     const saved = full - ran;
-    const parts = saved > 0 ? [["stooped", "Commands stooped", saved - planner], ["not_launched", "Jobs not launched", planner]] : [];
+    // Only GitHub's planner can leave a job out, so a project's Saved is all of one kind and needs no split.
+    const parts = saved > 0 ? [["stooped", "Commands stooped", saved - planner], ["not_launched", "Jobs not launched", planner]].slice(0, project ? 1 : 2) : [];
     const gain = parts.length ? el("span", { class: "gain", vars: { "--a": w(ran), "--b": w(full) } },
       parts.filter(([, , v]) => v > 0).map(([kind, , v]) => el("span", { class: `k-${kind}`, vars: { "--w": `${(v / saved) * 100}%` } }))) : null;
     return el("div", { class: `pair${small ? " small" : ""}` },
       row("wo", "Full", full, ids.full, bar(full)),
       row("wi", "Ran", ran, ids.ran, bar(ran)),
       row("sv", "Saved", saved, null, gain),
-      gain ? el("dl", { class: "parts" }, parts.map(([kind, label, v]) => el("div", null,
+      gain && !project ? el("dl", { class: "parts" }, parts.map(([kind, label, v]) => el("div", null,
         el("dt", null, el("span", { class: `sw k-${kind}`, "aria-hidden": "true" }), label),
         el("dd", { class: "num", title: exact(v), data: { part: kind, ms: v }, text: dur(v) })))) : null);
   }
+  // Runs whose record carries no Full and Ran: an older one of GitHub's, or a project's whose jobs sent none.
+  const leftText = (n) => (project ? `${plural(n, noun.run)} with no timings` : plural(n, single ? "older record" : "older run"));
   const ofFull = (saved, full) => (full > 0 ? `${pct(saved, full)} of Full` : "");
   const pairedText = (matched, unmatched) => `${count(matched)} of ${plural(matched + unmatched, "command")} paired`;
   // Why there is no Saved beside "Not measured": no command has both timings, or the records carry none.
   function notMeasuredNote(t) {
     if (!t.runs) return NO_MATCH;
-    if (t.unpairedRuns) return single ? "no command in this attempt has both timings" : "no command in view has both timings";
-    return "these records carry no Full and Ran timings";
+    if (t.unpairedRuns) return single ? `no command in this ${noun.one} has both timings` : "no command in view has both timings";
+    return project ? `the jobs of ${single || t.runs === 1 ? `this ${noun.run}` : `these ${noun.run}s`} sent no Full and Ran timings` : "these records carry no Full and Ran timings";
   }
   // The pairing line. It stays when nothing is measured, so the commands without both timings are counted
   // and "0 of 6 commands paired" is never hidden behind "Not measured".
   function coverText(t) {
     const parts = [];
     if (t.matched + t.unmatched > 0) parts.push(pairedText(t.matched, t.unmatched));
-    if (t.left) parts.push(`${plural(t.left, single ? "older record" : "older run")} left out`);
+    if (t.left && !(project && single)) parts.push(`${leftText(t.left)} left out`);
     return parts.join("; ");
   }
   // What became of the jobs, counted one by one and never from time. Attempts published before outcomes were recorded
@@ -1042,6 +1230,8 @@
   const jobsIn = (o) => OUTCOMES.reduce((n, k) => n + o[k], 0);
   function recordedText(t) {
     if (single) return "";
+    // A project's jobs are counted from their own reports, so only the ones that sent one are here.
+    if (project) return `Reported by the jobs of ${t.runs === 1 ? `the 1 ${noun.run}` : `all ${count(t.runs)} ${noun.run}s`} in view.`;
     return t.jobs_recorded === t.runs ? `Recorded in ${t.runs === 1 ? "the 1 run attempt" : `all ${count(t.runs)} run attempts`} in view.`
       : `Recorded in ${count(t.jobs_recorded)} of ${plural(t.runs, "run attempt")}; the others carry no job outcomes and are not counted here.`;
   }
@@ -1051,10 +1241,10 @@
     const known = t.jobs_recorded > 0;
     byId("jobs-n").textContent = known ? plural(total, "job") : "";
     byId("jobs-bar").replaceChildren(...(known ? [stack(OUTCOMES.map((k) => [k, t.outcomes[k]]), total, "tall")] : []));
-    byId("jobs-key").replaceChildren(...(known ? OUTCOMES.map((k) => el("div", null,
+    byId("jobs-key").replaceChildren(...(known ? KINDS.map((k) => el("div", null,
       el("dt", null, el("span", { class: `sw k-${k}`, "aria-hidden": "true" }), OUTCOME_TEXT[k]),
       el("dd", { class: "num", data: { outcome: k }, text: count(t.outcomes[k]) }))) : []));
-    byId("jobs-cover").textContent = known ? recordedText(t) : !t.runs ? "No run attempt matches the filters." : single ? "Not recorded: this attempt carries no job outcomes." : NO_OUTCOMES;
+    byId("jobs-cover").textContent = known ? recordedText(t) : !t.runs ? `${capital(NO_MATCH)}.` : single ? "Not recorded: this attempt carries no job outcomes." : NO_OUTCOMES;
   }
 
   // Beside the name of the comparison: which run attempts it adds up, and that it is gross. The figure over it covers
@@ -1062,8 +1252,8 @@
   function inView(t) {
     if (single || !t.runs) return "";
     const { kept } = view.summary;
-    return filtering(view.query) ? `Gross, for the ${count(t.runs)} of ${plural(kept, "kept run attempt")} the filters match`
-      : `Gross, for ${t.runs === 1 ? "the 1 kept run attempt" : `all ${count(t.runs)} kept run attempts`}, ${span(t.first, t.last)}`;
+    return filtering(view.query) ? `Gross, for the ${count(t.runs)} of ${plural(kept, `kept ${noun.attempt}`)} the filters match`
+      : `Gross, for ${t.runs === 1 ? `the 1 kept ${noun.attempt}` : `all ${count(t.runs)} kept ${noun.attempt}s`}, ${span(t.first, t.last)}`;
   }
 
   // The rows the totals cover: how many attempts, when they started, the filters held, and how far they reach. An
@@ -1072,15 +1262,15 @@
   function rowsCovered(t) {
     const { kept } = view.summary;
     let lead;
-    if (!t.runs) lead = `No run attempt matches the filters. ${plural(kept, "run attempt")} ${kept === 1 ? "is" : "are"} kept.`;
-    else if (filtering(view.query)) lead = `${count(t.runs)} of ${plural(kept, "run attempt")} match the filters, started ${span(t.first, t.last)} (UTC).`;
-    else lead = `${plural(t.runs, "run attempt")} started ${span(t.first, t.last)} (UTC).`;
+    if (!t.runs) lead = `${capital(NO_MATCH)}. ${plural(kept, noun.attempt)} ${kept === 1 ? "is" : "are"} kept.`;
+    else if (filtering(view.query)) lead = `${count(t.runs)} of ${plural(kept, noun.attempt)} match the filters, ${began} ${span(t.first, t.last)} (UTC).`;
+    else lead = `${plural(t.runs, noun.attempt)} ${began} ${span(t.first, t.last)} (UTC).`;
     return [
       lead,
       filterStatement(),
       [el("b", { text: "Coverage:" }), view.unlabeled
-        ? ` partial for this search. ${plural(view.unlabeled, "run attempt")} could not be checked by branch name and may be missing here.`
-        : " the whole kept history when this page was read. Run attempts published since are not included."],
+        ? ` partial for this search. ${plural(view.unlabeled, noun.attempt)} could not be checked by branch name and may be missing here.`
+        : ` the whole kept history when this page was read. ${project ? "Jobs that reported" : "Run attempts published"} since are not included.`],
     ];
   }
   // The same statement above every block of totals, so none is read without it.
@@ -1104,17 +1294,17 @@
     const { today, last30: t } = view.summary;
     const left = t.runs - t.measured;
     let what;
-    if (!t.runs) what = filtering(view.query) ? `${NO_MATCH}.` : "no run attempts started.";
-    else if (!t.measured) what = `not measured, as no command in the ${plural(t.runs, "run attempt")} has both timings.`;
+    if (!t.runs) what = filtering(view.query) ? `${NO_MATCH}.` : `no ${noun.attempt}s ${began}.`;
+    else if (!t.measured) what = `not measured, as no command in the ${plural(t.runs, noun.attempt)} has both timings.`;
     else {
-      const basis = left ? `${count(t.measured)} of ${plural(t.runs, "run attempt")}` : plural(t.measured, "run attempt");
+      const basis = left ? `${count(t.measured)} of ${plural(t.runs, noun.attempt)}` : plural(t.measured, noun.attempt);
       const out = left ? `; ${left === 1 ? "1 has" : `${count(left)} have`} no command with both timings and ${left === 1 ? "is" : "are"} left out` : "";
       what = [el("span", { id: "window-saved", class: "num", title: exact(t.realized), data: { ms: t.realized }, text: dur(t.realized) }), ` saved, gross, from ${basis}${out}.`];
     }
     // Where the page opens with what the badge shows, that says what the badge measures.
     box.replaceChildren(...[
       el("p", null, el("b", { text: `Last ${WINDOW_DAYS} UTC days` }), `, ${span((today - (WINDOW_DAYS - 1)) * DAY, today * DAY)}: `, what, " ", filterStatement()),
-      !badgeKnown()
+      !project && !badgeKnown()
         ? el("p", { id: "badge-note", text: "The README badge is a different measurement: saved time after Stoop's own overhead is taken off, from Stoop Metrics, over CI jobs only." })
         : null,
     ].filter(Boolean));
@@ -1147,16 +1337,18 @@
     cost.dataset.micros = String(t.usd);
     // Where Namespace priced any of it there are two estimates, and the overage one leads: it is the big figure, and
     // the prepaid one stands under it. An amount with no runner size recorded is in both as it is, and the note says so.
-    const over = byId("cost-overage");
     const two = Boolean(t.overage);
-    byId("cost-tile").classList.toggle("two", two);
-    byId("cost-first").hidden = !two;
-    byId("cost-at").hidden = !two;
-    over.textContent = two ? money(overageUsd(t)) : "";
-    over.title = two ? `${microsText(overageUsd(t))} for ${exact(t.priced)} of priced time` : "";
-    over.dataset.micros = two ? String(overageUsd(t)) : "";
-    over.classList.toggle("big", two);
-    cost.classList.toggle("big", !two);
+    if (!project) {
+      const over = byId("cost-overage");
+      byId("cost-tile").classList.toggle("two", two);
+      byId("cost-first").hidden = !two;
+      byId("cost-at").hidden = !two;
+      over.textContent = two ? money(overageUsd(t)) : "";
+      over.title = two ? `${microsText(overageUsd(t))} for ${exact(t.priced)} of priced time` : "";
+      over.dataset.micros = two ? String(overageUsd(t)) : "";
+      over.classList.toggle("big", two);
+      cost.classList.toggle("big", !two);
+    } else renderReported(t);
     const kept = two && t.legacy_priced_ms ? `. Both include ${money(t.legacy_usd_micros)} with no runner size recorded, kept as published.` : "";
     byId("cost-note").textContent = `${costNote(t)}${kept}`;
     byId("cost-how").hidden = !t.priced;
@@ -1164,30 +1356,31 @@
     byId("cost-meter").title = t.realized > 0 ? `Priced: ${share(t.priced, t.realized) ?? "0%"} of Saved` : "";
     const flagged = t.attention;
     const figure = byId("attention");
-    figure.textContent = single ? (flagged ? "Check" : t.interrupted ? "Interrupted" : !t.measured ? "Not measured" : "Clear") : t.runs ? count(flagged) : "No runs";
+    figure.textContent = single ? (flagged ? "Check" : t.interrupted ? "Interrupted" : !t.measured ? "Not measured" : "Clear") : t.runs ? count(flagged) : `No ${noun.run}s`;
     figure.classList.toggle("word", Boolean(single) || !t.runs);
     figure.classList.toggle("calm", flagged === 0);
     // Only the causes present are named: runs with evidence gaps and every minute priced are never said
     // to lack a price.
     const causes = t.gappy && t.dark ? `${count(t.gappy)} with evidence gaps, ${count(t.dark)} with no price` : t.gappy ? "evidence gaps" : "Saved with no price";
-    byId("attention-note").textContent = single
+    byId("attention-note").textContent = project ? timingNote(t) : single
       ? (flagged ? (t.gappy && t.dark ? "evidence gaps, and no runner priced" : t.gappy ? "evidence gaps" : "no runner priced") : t.interrupted ? "partial record from a cancelled attempt" : !t.measured ? "no paired timings to measure" : t.unpricedRuns ? "timed and matched; some of Saved not priced" : "timed, matched and priced throughout")
       : !t.runs ? NO_MATCH : flagged ? `of ${plural(t.runs, "run")}: ${causes}` : t.interrupted ? "no actionable gaps; interrupted attempts are incomplete" : t.left || t.unpairedRuns ? "no actionable gaps; some attempts have no paired timings" : t.unpricedRuns ? "no gaps; some of Saved not priced" : "every run in view timed, matched and priced";
     byId("attention-list").replaceChildren(...attentionItems(t).map((item) => el("li", null, item)));
     renderSpark(days, t);
     let parts;
-    if (only) parts = [`Started ${stamp(only.run.started_at, true)} UTC, last updated ${stamp(only.run.updated_at, true)} UTC.`];
-    else if (!shown) parts = ["No run attempts have been published for this repository in the last 90 days."];
+    if (only) parts = [project ? `${capital(whenText(only))}.` : `Started ${stamp(only.run.started_at, true)} UTC, last updated ${stamp(only.run.updated_at, true)} UTC.`];
+    else if (!shown) parts = [project ? `No job of this project has reported in the last 90 days.` : "No run attempts have been published for this repository in the last 90 days."];
     else {
       // Saved is gross: Stoop's own time is left on, not taken off.
       parts = rowsCovered(t);
       if (t.measured) parts.push([el("b", { text: "Gross:" }), " Stoop's own checking, restoring and replay time is not taken off."]);
     }
+    if (only && project && !t.measured) parts.push(`${capital(notMeasuredNote(t))}.`);
     // A command without both timings may have run, been stooped, or sat in a job the planner left out.
     // Only its own time is unknown, so only it is left out.
     if (t.unknown) {
       // With nothing measured there is no rest of a run to count.
-      const rest = t.measured ? `; the rest of ${t.unknown === 1 ? "its run" : "each run"} still counts` : "";
+      const rest = t.measured ? `; the rest of ${t.unknown === 1 ? `its ${noun.run}` : `each ${noun.run}`} still counts` : "";
       parts.push(t.unknown === 1
         ? `1 command without both timings is left out of the totals${rest}.`
         : `${count(t.unknown)} commands without both timings are left out of the totals${rest}.`);
@@ -1261,6 +1454,28 @@
         el("p", { class: "read-why", text: why })));
   }
 
+  // ---------- what the jobs reported themselves ----------
+  // Outside GitHub each job also sends a saving of its own: for every command it stooped, the recorded duration less
+  // the time spent reusing its pass. Jobs on an older Stoop send it with no Full and Ran beside it, so it covers runs
+  // that Saved cannot. It leaves the time Stoop spent on commands that then ran where it is, so it is no more than its
+  // name says, and it stands apart from Saved: neither is worked out from the other, and nothing adds them.
+  const REPORTED = "as the jobs reported it: the recorded time of each stooped command, less the time spent reusing it";
+  function renderReported(t) {
+    const figure = byId("reported");
+    figure.textContent = t.runs ? dur(t.net_ms) : `No ${noun.run}s`;
+    figure.classList.toggle("word", !t.runs);
+    figure.title = t.runs ? `${exact(t.net_ms)}, ${REPORTED}` : "";
+    figure.dataset.ms = t.runs ? String(t.net_ms) : "";
+    byId("reported-note").textContent = t.runs ? `after reuse time, from ${t.jobs === 1 ? "the 1 job" : `all ${count(t.jobs)} jobs`} that reported` : NO_MATCH;
+  }
+  // Under a run's Saved. A run that saved nothing either way says so once.
+  const reportedUnder = (r) => (project && (!measuredOf(r) || savedOf(r) > 0 || r.net_ms > 0)
+    ? el("span", { class: "sub", title: `${exact(r.net_ms)}, ${REPORTED}` }, el("span", { class: "num", text: dur(r.net_ms) }), " ", el("span", { class: "by", text: "job-reported" })) : null);
+  const reportedLine = (t) => line("Job-reported savings", dur(t.net_ms), "after reuse time; not added to Saved", { title: exact(t.net_ms), data: { metric: "reported-ms" } });
+  const reportedFact = (r) => ["Job-reported, after reuse time", dur(r.net_ms)];
+  const reportedWords = (ms) => `${dur(ms)} job-reported`;
+  const REPORTED_HEADS = ["Job-reported that day", "Job-reported to date"];
+
   // ---------- the strip: the sections, and the filters when there are any ----------
   const seen = new Map();
   let shownSections = "";
@@ -1287,7 +1502,7 @@
     const key = list.map(([id]) => id).join(" ");
     if (key !== shownSections) {
       shownSections = key;
-      byId("section-links").replaceChildren(...list.map(([id, label]) => el("li", null, el("a", { data: { section: id }, href: placeOf(id), text: label }))));
+      byId("section-links").replaceChildren(...list.map(([id, label]) => el("li", null, el("a", { data: { section: id }, href: placeOf(id), text: id === "ledger" ? `${capital(noun.run)}s` : label }))));
       for (const [id] of list) spy.observe(byId(id));
     }
     mark();
@@ -1300,7 +1515,7 @@
       return;
     }
     box.replaceChildren(
-      el("p", null, el("b", { text: "Filtered" }), `: ${filterWords(view.query).join(", ")}. ${count(t.runs)} of ${plural(view.summary.kept, "run attempt")}${view.unlabeled ? ", a partial branch search" : ""}.`),
+      el("p", null, el("b", { text: "Filtered" }), `: ${filterWords(view.query).join(", ")}. ${count(t.runs)} of ${plural(view.summary.kept, noun.attempt)}${view.unlabeled ? ", a partial branch search" : ""}.`),
       el("button", { type: "button", class: "quiet", on: { click: clearFilters } }, "Clear filters"));
   }
 
@@ -1308,7 +1523,8 @@
   // What there is to choose from is the whole kept history, whatever the filters.
   function renderFilterOptions() {
     const { kept, sources, workflows } = view.summary;
-    byId("f-source").replaceChildren(...SOURCES.map(([value, label]) => el("option", { value, text: `${label} (${count(value === "all" ? kept : sources[value] ?? 0)})` })));
+    byId("f-source").replaceChildren(...SOURCES.map(([value]) => el("option", { value, text: `${SOURCE_TEXT[value]} (${count(value === "all" ? kept : sources[value] ?? 0)})` })));
+    if (project) return;
     byId("f-workflow").replaceChildren(el("option", { value: "all", text: "All workflows" }),
       ...workflows.map((w) => el("option", { value: String(w.id), text: w.name === null ? `Workflow ${w.id} (name not available)` : clip(w.name) })));
   }
@@ -1322,8 +1538,8 @@
   function renderCoverage() {
     const { kept } = view.summary;
     byId("coverage").replaceChildren(...spaced([
-      `${plural(kept, "run attempt")} kept, from up to 90 days. The service totals, filters, searches and orders all of them, and lists ${PAGE_SIZE} to a page.`,
-      base ? el("a", { href: `${base}/data.json`, download: `${slug}-history.json`, text: "Newest runs as JSON" }) : null,
+      `${plural(kept, noun.attempt)} kept, from up to 90 days. The service totals, filters, searches and orders all of them, and lists ${PAGE_SIZE} to a page.`,
+      base ? el("a", { href: `${base}/data.json`, download: `${slug}-history.json`, text: `Newest ${noun.run}s as JSON` }) : null,
     ].filter(Boolean)));
   }
 
@@ -1349,6 +1565,10 @@
     ].filter(([n]) => n > 0).map(([n, what]) => `${count(n)} ${what}`);
     const cmdParts = [`${count(t.skipped)} stooped`, `${count(t.ran)} ran${t.failed ? ` (${count(t.failed)} failed)` : ""}`];
     if (t.exited_early) cmdParts.push(`${count(t.exited_early)} exited early`);
+    if (project) {
+      tally.replaceChildren(...projectLines(t, cmdParts));
+      return;
+    }
     const pricedShare = t.realized > 0 ? (t.priced / t.realized) * 100 : 0;
     tally.replaceChildren(...[
       t.measured ? line("Full", dur(t.without), "command work in full", { class: "cmp", title: exact(t.without), data: { metric: "full-ms" } }) : null,
@@ -1380,6 +1600,32 @@
     ].filter(Boolean));
   }
 
+  // The same statement for a project. Its Saved is all of one kind, commands stooped, so it is not split. Its jobs are
+  // the ones that reported, and what the provider ran or skipped besides is on each run's own page and in no total.
+  function projectLines(t, cmdParts) {
+    const priced = `${t.realized > 0 ? (t.priced / t.realized) * 100 : 0}%`;
+    const runs = `${noun.run}s`;
+    return [
+      t.measured ? line("Full", dur(t.without), "command work in full", { class: "cmp", title: exact(t.without), data: { metric: "full-ms" } }) : null,
+      t.measured ? line("Ran", dur(t.with), "command work that ran", { class: "cmp", title: exact(t.with), data: { metric: "ran-ms" } }) : null,
+      t.measured
+        ? line("Saved", dur(t.realized), t.realized === 0 && t.unknown ? "no measured saving" : ofFull(t.realized, t.without),
+          { class: "total", title: exact(t.realized), vars: { "--split": "100%" }, data: { metric: "saved-ms" } })
+        : line("Saved", "Not measured", "no Full and Ran timings in view", { class: "total", data: { metric: "saved-ms" } }),
+      reportedLine(t),
+      t.left ? line(`${capital(runs)} with no timings`, count(t.left), "their jobs are on an older Stoop; left out of Saved", { data: { metric: "left-runs" } }) : null,
+      costs ? line("Estimated cost saved", costWord(t), costNote(t), { class: "cost", title: microsText(t.usd), vars: { "--priced": priced }, data: { metric: "cost-usd-micros", micros: t.usd } }) : null,
+      costs && t.measured ? line("Saved, not priced", dur(t.unpriced), t.unpriced ? "by jobs given no rate" : "every saved minute has a rate", { title: exact(t.unpriced), data: { metric: "unpriced-ms" } }) : null,
+      line("Evidence gaps", count(t.gappy), t.unknown ? `${plural(t.unknown, "untimed command")}; only that work is left out` : t.left || t.unpairedRuns ? `some ${runs} have no paired timings` : "every command read was timed and matched", { class: t.gappy ? "flag" : null }),
+      line("Jobs that reported", count(t.jobs), "each counted once, from its latest report"),
+      line("Commands", count(t.commands), cmdParts.join(", ")),
+      line("Shared passes used", count(t.shared), "of the stooped commands, on a pass another CI job recorded", { data: { metric: "shared" } }),
+      // The same as Ran where every command that ran is paired, so it is a line of its own only where it is not.
+      t.command_ms === t.with ? null : line("Time running commands", dur(t.command_ms), "paired or not", { title: exact(t.command_ms), data: { metric: "command-ms" } }),
+      line("Stoop's lookups", dur(t.lookup_ms), "in neither Full nor Ran", { title: exact(t.lookup_ms), data: { metric: "lookup-ms" } }),
+    ].filter(Boolean);
+  }
+
   // ---------- where the time was saved ----------
   // One breakdown: each line a way into the runs behind it, its share of Saved in view, and
   // any shadow estimate beside it, never added. A line whose runs measured nothing says so, never 0 s.
@@ -1389,8 +1635,8 @@
       el("caption", { text: caption }),
       el("thead", null, el("tr", null,
         el("th", { scope: "col", text: head }),
-        el("th", { scope: "col", class: "n", text: "Attempts" }),
-        el("th", { scope: "col", class: "n", text: "Est. cost" }),
+        el("th", { scope: "col", class: "n", text: `${capital(noun.one)}s` }),
+        costs ? el("th", { scope: "col", class: "n", text: "Est. cost" }) : null,
         el("th", { scope: "col", class: "n", text: "Saved" }))),
       el("tbody", null, groups.map((g) => {
         const notes = [
@@ -1403,13 +1649,13 @@
           return el("tr", null,
             el("th", { scope: "row" }, label(g)),
             el("td", { class: "n num", text: count(g.runs) }),
-            el("td", { class: "n c-cost", colspan: 2 }, el("span", { class: "na", title: "No Full and Ran timings: left out of the totals", text: "Not measured" }), notes));
+            el("td", { class: "n c-cost", colspan: costs ? 2 : null }, el("span", { class: "na", title: "No Full and Ran timings: left out of the totals", text: "Not measured" }), notes));
         }
         const part = share(g.realized, total);
         return el("tr", null,
           el("th", { scope: "row" }, label(g)),
           el("td", { class: "n num", text: count(g.runs) }),
-          el("td", { class: "n c-cost" }, costFigure({ usd: g.usd, over: Object.hasOwn(g, "overage_added") ? g.usd + g.overage_added : null, priced: g.priced, realized: g.realized, unknown: g.unknown, measured: g.measured })),
+          costs ? el("td", { class: "n c-cost" }, costFigure({ usd: g.usd, over: Object.hasOwn(g, "overage_added") ? g.usd + g.overage_added : null, priced: g.priced, realized: g.realized, unknown: g.unknown, measured: g.measured })) : null,
           el("td", { class: "n" },
             el("span", { class: "num", title: exact(g.realized), text: dur(g.realized) }),
             part ? el("span", { class: "share", text: ` ${part}` }) : null,
@@ -1428,12 +1674,15 @@
     const s = view.summary;
     const names = workflowNames();
     byId("where-note").textContent = t.runs
-      ? `${t.measured ? "" : `Not measured: ${notMeasuredNote(t)}, so no line has a Saved. `}Select a name to show only its runs.${t.overage ? " A cost given once is the same in both estimates." : ""}${shadow ? " Shadow estimates are never added." : ""}`
-      : "No run attempt matches the filters, so there is nothing to split.";
+      ? `${t.measured ? "" : `Not measured: ${notMeasuredNote(t)}, so no line has a Saved. `}Select a name to show only its ${noun.run}s.${t.overage ? " A cost given once is the same in both estimates." : ""}${shadow ? " Shadow estimates are never added." : ""}`
+      : `${capital(NO_MATCH)}, so there is nothing to split.`;
     const fill = (id, parts) => byId(id).replaceChildren(...[parts].flat(Infinity).filter(Boolean));
-    const sourceText = Object.fromEntries(SOURCES);
     fill("by-source", s.by_source.length ? splitTable("By source", "Source", s.by_source, s.group_counts.source, t.realized,
-      (g) => drill({ source: g.key }, sourceText[g.key])) : []);
+      (g) => drill({ source: g.key }, SOURCE_TEXT[g.key])) : []);
+    if (project) {
+      renderProjectWhere(s, t, fill);
+      return;
+    }
     fill("by-workflow", s.by_workflow.length ? splitTable("By workflow", "Workflow", s.by_workflow, s.group_counts.workflow, t.realized,
       (g) => {
         const name = names.get(g.key) ?? null;
@@ -1451,6 +1700,23 @@
       splitTable("Branches, from pushes", "Branch", s.by_branch, s.group_counts.branch, t.realized, (g) => drill({ source: "branch", q: g.key }, el("span", { class: "mono", text: clip(g.key) }))),
       reach ? el("p", { class: "more-note", id: "branch-cover", text: reach }) : null,
     ] : pushes ? el("p", { class: "more-note", id: "branch-cover", text: "Branches, from pushes: GitHub gave no branch name for the pushes in view, so they cannot be split by branch." }) : []);
+  }
+
+  // The changes and branches of a project. Its jobs name their own branch and change, so nothing is read from the
+  // provider for this, and a run none of whose jobs named one is on no line here.
+  function renderProjectWhere(s, t, fill) {
+    const queued = SOURCE_TEXT.merge_queue.toLowerCase();
+    fill("by-pr", s.by_pr.length ? splitTable(`${SOURCE_TEXT.pull_request}${s.by_pr.some((g) => g.queue) ? `, with their ${queued} ${noun.run}s` : ""}`, capital(noun.change), s.by_pr, s.group_counts.pr, t.realized, (g) => [
+      drill({ q: `${noun.mark}${g.key}` }, `${noun.mark}${g.key}`),
+      project.changes ? [" ", external(changeLink(g.key), el("span", { class: "vh", text: `${capital(noun.change)} ${noun.mark}${g.key} at its source` }))] : null,
+      g.queue ? el("span", { class: "sub", text: `${plural(g.runs - g.queue, noun.run)}, and ${count(g.queue)} from the ${queued}` }) : null,
+    ]) : []);
+    const pushes = s.by_source.find((g) => g.key === "branch")?.runs ?? 0;
+    const named = s.by_branch.reduce((n, g) => n + g.runs, 0);
+    fill("by-branch", s.by_branch.length ? [
+      splitTable("Branches, from pushes", "Branch", s.by_branch, s.group_counts.branch, t.realized, (g) => drill({ source: "branch", q: g.key }, el("span", { class: "mono", text: branchText(g.key) }))),
+      s.group_counts.branch === s.by_branch.length && named < pushes ? el("p", { class: "more-note", id: "branch-cover", text: `${plural(pushes - named, noun.run)} from a branch no job named ${pushes - named === 1 ? "is" : "are"} not on a line here.` }) : null,
+    ] : []);
   }
 
   // ---------- charts ----------
@@ -1522,13 +1788,12 @@
     const parts = OUTCOMES.filter((k) => o[k] > 0).map((k) => `${count(o[k])} ${OUTCOME_SAID[k]}`);
     return parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : parts[0] ?? "none counted";
   }
-  const NOTHING = "No run attempts in view.";
+  const NOTHING = `No ${noun.attempt}s in view.`;
   function emptyPlot(host, text) {
     host.replaceChildren(el("p", { class: "empty-plot", text }));
   }
 
   // ---------- over time ----------
-  const capital = (s) => `${s[0].toUpperCase()}${s.slice(1)}`;
   // Under the base: each day when there is room, or else the first, the middle and the last.
   function dayLabels(g, f, lo, hi, x, every) {
     if (every) {
@@ -1547,11 +1812,11 @@
     const readout = byId("readout-jobs");
     readout.textContent = "";
     byId("table-jobs").replaceChildren(...(days.length ? [
-      el("thead", null, el("tr", null, ["Day (UTC)", "Run attempts", ...OUTCOMES.map((k) => OUTCOME_TEXT[k])].map((h) => el("th", { scope: "col", text: h })))),
+      el("thead", null, el("tr", null, ["Day (UTC)", `${capital(noun.attempt)}s`, ...KINDS.map((k) => OUTCOME_TEXT[k])].map((h) => el("th", { scope: "col", text: h })))),
       el("tbody", null, days.map(({ day, totals: d }) => el("tr", null,
         el("td", { text: dayText(day, true) }),
         el("td", { class: "num", text: d.jobs_recorded > 0 && d.jobs_recorded < d.runs ? `${count(d.jobs_recorded)} of ${count(d.runs)} recorded` : count(d.runs) }),
-        d.jobs_recorded ? OUTCOMES.map((k) => el("td", { class: "num", text: count(d.outcomes[k]) })) : el("td", { colspan: OUTCOMES.length }, na("Not recorded"))))),
+        d.jobs_recorded ? KINDS.map((k) => el("td", { class: "num", text: count(d.outcomes[k]) })) : el("td", { colspan: OUTCOMES.length }, na("Not recorded"))))),
     ] : []));
     if (!days.length) return emptyPlot(host, NOTHING);
     if (!t.jobs_recorded) return emptyPlot(host, NO_OUTCOMES);
@@ -1570,7 +1835,7 @@
       const at = x(day) + (slot - w) / 2;
       const all = d.jobs_recorded === d.runs;
       const said = `${dayText(day, true)}: ${d.jobs_recorded
-        ? `${plural(jobsIn(d.outcomes), "job")} in ${all ? plural(d.runs, "run attempt") : `the ${count(d.jobs_recorded)} of ${plural(d.runs, "run attempt")} that recorded them`}, ${outcomeWords(d.outcomes)}`
+        ? `${plural(jobsIn(d.outcomes), "job")} in ${all ? plural(d.runs, noun.attempt) : `the ${count(d.jobs_recorded)} of ${plural(d.runs, "run attempt")} that recorded them`}, ${outcomeWords(d.outcomes)}`
         : `${plural(d.runs, "run attempt")}, with no job outcomes recorded`}.`;
       const column = sv("g", { class: "day", data: { day } },
         sv("rect", { class: "hit", x: x(day), y: f.y0, width: slot, height: f.y1 - f.y0 + 9 }),
@@ -1601,29 +1866,32 @@
     const hi = days[days.length - 1].day;
     // The running totals at the start and the end of each day some attempt started on: level between them. Each day
     // counts its measured runs too: a day, or the days to date, with none measured is not measured, never 0 s.
-    const points = [{ at: lo, planner: 0, post: 0, shadow: 0, measured: 0, day: null }];
+    // reported: what a project's jobs reported themselves, which every one of its runs has.
+    const points = [{ at: lo, planner: 0, post: 0, shadow: 0, reported: 0, measured: 0, day: null }];
     for (const { day, totals: d } of days) {
       const last = points[points.length - 1];
       if (day > last.at) points.push({ ...last, at: day, day: null });
-      points.push({ at: day + 1, planner: last.planner + d.planner, post: last.post + d.post, shadow: last.shadow + d.projected, measured: last.measured + d.measured, day, totals: d });
+      points.push({ at: day + 1, planner: last.planner + d.planner, post: last.post + d.post, shadow: last.shadow + d.projected, reported: last.reported + (d.net_ms ?? 0), measured: last.measured + d.measured, day, totals: d });
     }
     const held = points.filter((p) => p.day !== null);
     const unmeasured = () => el("span", { class: "na", text: "Not measured" });
     table.replaceChildren(
-      el("thead", null, el("tr", null, ["Day (UTC)", "Run attempts", "Saved that day", "Saved to date", shadow ? "Historical shadow that day" : null].filter(Boolean).map((h) => el("th", { scope: "col", text: h })))),
+      el("thead", null, el("tr", null, ["Day (UTC)", `${capital(noun.attempt)}s`, "Saved that day", "Saved to date", ...(project ? REPORTED_HEADS : []), shadow ? "Historical shadow that day" : null].filter(Boolean).map((h) => el("th", { scope: "col", text: h })))),
       el("tbody", null, held.map((p) => el("tr", null,
         el("td", { text: dayText(p.day, true) }),
         el("td", { class: "num", text: count(p.totals.runs) }),
         el("td", { class: "num" }, p.totals.measured ? dur(p.totals.realized) : unmeasured()),
         el("td", { class: "num" }, p.measured ? dur(p.planner + p.post) : unmeasured()),
+        project ? [el("td", { class: "num", text: dur(p.totals.net_ms) }), el("td", { class: "num", text: dur(p.reported) })] : null,
         shadow ? el("td", { class: "num", text: dur(p.totals.projected) }) : null))));
     // With no run in view measured there is no Saved to draw. A historical shadow estimate is a series of its own, kept
     // apart from Saved, so older records that hold one still draw it; with neither, the chart says why it is empty.
-    if (!t.measured && !shadow) return emptyPlot(host, `Not measured: ${notMeasuredNote(t)}.`);
+    // A project's jobs report a saving whether or not they send timings, so its chart always has that line.
+    if (!t.measured && !shadow && !project) return emptyPlot(host, `Not measured: ${notMeasuredNote(t)}.`);
     const end = points[points.length - 1];
     const f = frame(host);
     const g = sv("g");
-    const y = grid(g, f, timeScale(Math.max(end.planner + end.post, end.shadow, 1)));
+    const y = grid(g, f, timeScale(Math.max(end.planner + end.post, end.shadow, end.reported, 1)));
     const x = (d) => f.x0 + ((d - lo) / (hi + 1 - lo)) * (f.x1 - f.x0);
     // Saved begins where measuring did, at the start of the first day with a measured run. The days before it have no
     // Saved to draw, which is not a Saved of zero; a measured zero after it is drawn as zero.
@@ -1638,13 +1906,16 @@
       saved.length ? area(() => 0, (p) => p.post, "a-post") : null,
       saved.length ? area((p) => p.post, (p) => p.planner + p.post, "a-planner") : null,
       shadow ? sv("polyline", { class: "l-shadow", points: points.map((p) => `${x(p.at).toFixed(1)},${y(p.shadow).toFixed(1)}`).join(" ") }) : null,
+      project ? sv("polyline", { class: "l-reported", points: points.map((p) => `${x(p.at).toFixed(1)},${y(p.reported).toFixed(1)}`).join(" ") }) : null,
     ]);
     dayLabels(g, f, lo, hi, x, false);
     const guide = sv("line", { class: "guide", y1: f.y0, y2: f.y1, visibility: "hidden" });
     const dot = sv("circle", { class: "dot", r: 3.5, visibility: "hidden" });
-    const total = t.measured
-      ? `${dur(end.planner + end.post)} saved, ${dur(end.post)} in stooped commands and ${dur(end.planner)} in jobs not launched.`
-      : `Saved is not measured, as ${notMeasuredNote(t)}.`;
+    const total = project
+      ? `${t.measured ? `${dur(end.post)} saved, gross` : `Saved is not measured, as ${notMeasuredNote(t)}`}; ${reportedWords(end.reported)}, after reuse time.`
+      : t.measured
+        ? `${dur(end.planner + end.post)} saved, ${dur(end.post)} in stooped commands and ${dur(end.planner)} in jobs not launched.`
+        : `Saved is not measured, as ${notMeasuredNote(t)}.`;
     const resting = `${capital(span(t.first, t.last))}: ${total}${shadow ? ` Historical shadow estimate ${dur(end.shadow)}, not added.` : ""}`;
     readout.textContent = resting;
     const hit = sv("rect", { class: "hit", x: f.x0, y: f.y0, width: f.x1 - f.x0, height: f.y1 - f.y0 });
@@ -1661,8 +1932,9 @@
       dot.setAttribute("cx", x(d + 1));
       dot.setAttribute("cy", y(p.planner + p.post));
       dot.setAttribute("visibility", p.measured ? "visible" : "hidden");
-      const that = p.day !== d ? "No run attempts that day." : `That day: ${plural(p.totals.runs, "run attempt")}, ${p.totals.measured ? `${dur(p.totals.realized)} saved` : "none measured"}.`;
-      const toDate = p.measured ? `${dur(p.planner + p.post)} saved (${dur(p.post)} stooped, ${dur(p.planner)} not launched)` : "nothing measured yet";
+      const that = p.day !== d ? `No ${noun.attempt}s that day.` : `That day: ${plural(p.totals.runs, noun.attempt)}, ${p.totals.measured ? `${dur(p.totals.realized)} saved` : "none measured"}${project ? `, ${reportedWords(p.totals.net_ms)}` : ""}.`;
+      const toDate = project ? `${p.measured ? `${dur(p.post)} saved, gross` : "no Saved measured yet"}; ${reportedWords(p.reported)}`
+        : p.measured ? `${dur(p.planner + p.post)} saved (${dur(p.post)} stooped, ${dur(p.planner)} not launched)` : "nothing measured yet";
       readout.textContent = `By the end of ${dayText(d, true)}: ${toDate}${shadow ? `; historical shadow estimate ${dur(p.shadow)}` : ""}. ${that}`;
     };
     hit.addEventListener("pointermove", point);
@@ -1695,14 +1967,18 @@
   // two rates, overage first, and a line that is the same at both is in both, so each column adds up to its own total.
   function renderPricing(t) {
     const section = byId("pricing");
-    section.hidden = !only && view.summary.kept === 0;
-    byId("pricing-note").hidden = section.hidden || !t.overage;
+    section.hidden = !costs || (!only && view.summary.kept === 0);
+    if (!project) byId("pricing-note").hidden = section.hidden || !t.overage;
     if (section.hidden) return;
     const host = byId("pricing-sum");
     const none = (text) => host.replaceChildren(el("p", { class: "soft", text }));
-    if (!t.runs) return none("No run attempt matches the filters, so there is nothing to price.");
+    if (!t.runs) return none(`${capital(NO_MATCH)}, so there is nothing to price.`);
     if (!t.measured) return none(`Not measured: ${notMeasuredNote(t)}, so there is no Saved to price.`);
     if (!t.realized) return none(t.unknown ? `No measured saving to price. ${plural(t.unknown, "command")} without both timings ${t.unknown === 1 ? "is" : "are"} left out.` : "Every paired command ran, so there is no saving to price.");
+    if (project) {
+      host.replaceChildren(projectSum(t));
+      return;
+    }
     const two = Boolean(t.overage);
     const amount = (micros) => (micros === null ? na("Not priced") : el("span", { class: "num", title: microsText(micros), data: { micros }, text: money(micros) }));
     const sum = (c) => [`${minutesOf(c.realized_ms)} min × ${rateText(c.usd_micros_per_minute)}`, c.usd_micros];
@@ -1745,6 +2021,26 @@
     t.classes.length ? el("p", { class: "more-note", text: `${single ? "Each" : "Each run attempt's"} amount is rounded down to a millionth of a dollar for each runner size${single ? "" : " before they are added up"}, so a line can come to a little less than its minutes times its rate.` }) : null]);
   }
 
+  // What a project's cost adds up from. Each job's part was priced as it was read, at the rate that job was given, so
+  // there is one line for what had a rate and one for what had none.
+  function projectSum(t) {
+    const row = (cls, name, note, ms, figure) => el("tr", { class: cls },
+      el("th", { scope: "row" }, name, el("span", { class: "sub", text: note })),
+      el("td", { class: "n time" }, el("span", { class: "num", title: exact(ms), text: dur(ms) }),
+        el("span", { class: "mini", "aria-hidden": "true", vars: { "--w": `${(ms / t.realized) * 100}%`, "--split": "100%" } })),
+      el("td", { class: "n" }, figure));
+    const total = (data) => el("span", { class: "num", title: microsText(t.usd), data, text: costWord(t) });
+    return el("table", { class: "split-table sum-table" },
+      el("caption", { text: single ? `Saved in this ${noun.one}, by whether it has a price` : "Saved in view, by whether it has a price" }),
+      el("thead", null, el("tr", null, el("th", { scope: "col", text: "Jobs" }), ["Saved", "Est. cost"].map((text) => el("th", { scope: "col", class: "n", text })))),
+      el("tbody", null, [
+        t.priced ? row("size", "Given a rate", "each at its own", t.priced, total({ micros: t.usd })) : null,
+        t.unpriced ? row("unpriced", "Given no rate", "left unpriced", t.unpriced, na("Not priced")) : null,
+      ]),
+      el("tfoot", null, el("tr", null, el("th", { scope: "row", text: "Total" }), el("td", { class: "n time num", title: exact(t.realized), text: dur(t.realized) }),
+        el("td", { class: "n" }, total({ metric: "sum-usd-micros", micros: t.usd })))));
+  }
+
   // ---------- energy and carbon, from measured Saved and two averages ----------
   // A result line: the figure, then either the formula that made it or why there is none.
   function sumLine(label, result, how, { cls = null, formula = false } = {}) {
@@ -1765,18 +2061,18 @@
     if (section.hidden) return;
     const sums = byId("sums");
     if (!t.runs) {
-      sums.replaceChildren(sumLine("Saved", null, "No run attempts in view, so there is nothing to estimate."));
+      sums.replaceChildren(sumLine("Saved", null, `No ${noun.attempt}s in view, so there is nothing to estimate.`));
       return;
     }
     const lines = [];
-    const left = [t.left ? plural(t.left, "older run") : null, t.unknown ? plural(t.unknown, "untimed command") : null].filter(Boolean);
+    const left = [t.left ? leftText(t.left) : null, t.unknown ? plural(t.unknown, "untimed command") : null].filter(Boolean);
     const leftOut = left.length ? `; left out: ${left.join(", ")}` : "";
     if (t.measured) {
       const hours = hoursOf(t.realized);
       const energy = kwhOf(t.realized);
       const grams = energy * GRID_G;
       lines.push(
-        sumLine("Saved", `${hours}\u00a0h`, `${dur(t.realized)} across ${plural(t.measured, "measured run")} in view${leftOut}`),
+        sumLine("Saved", `${hours}\u00a0h`, `${dur(t.realized)} across ${plural(t.measured, `measured ${noun.run}`)} in view${leftOut}`),
         sumLine("Energy", kwhText(energy), `${hours} h × ${ENERGY_W} W ÷ 1,000`, { formula: true }),
         sumLine("Carbon", co2Text(grams), `${sig(energy, 3)} kWh × ${GRID_G} g CO2e/kWh`, { formula: true }),
         sumLine("Same as driving", milesText(grams / CAR_G), `${massText(grams)} ÷ ${CAR_G} g CO2 a mile from a typical car's tailpipe`, { formula: true }));
@@ -1813,11 +2109,15 @@
   function runSummary(r) {
     const u = r.run;
     const s = r.savings;
-    const ref = u.pr_number !== null ? ` · PR #${u.pr_number}` : r.branch !== null ? ` · ${clip(r.branch)}` : "";
-    const head = `${stamp(u.started_at, true)} UTC · run ${u.id}, attempt ${u.attempt}${ref}`;
+    const ref = u.pr_number !== null ? ` · ${shortChange(u.pr_number)}` : r.branch !== null ? ` · ${branchText(r.branch)}` : "";
+    const head = `${stamp(u.started_at, true)} UTC · ${project ? `${project.run} ${shortKey(r.key)}` : `run ${u.id}, attempt ${u.attempt}`}${ref}`;
     const jobs = r.breakdown ? ` ${plural(jobsIn(r.breakdown.jobs), "job")}, ${outcomeWords(r.breakdown.jobs)}.` : " Job outcomes not recorded.";
     const untimed = s.unknown ? `; ${plural(s.unknown, "command")} without both timings, left out` : "";
     const c = cmpOf(r);
+    if (project) {
+      const measured = c?.matched ? `Full ${dur(c.without_ms)}, Ran ${dur(c.with_ms)}, Saved ${dur(s.realized_ms)}${pricedOf(r) > 0 ? `, est. ${money(usdOf(r))}` : ""}` : "not measured, with no Full and Ran timings";
+      return `${head}: ${measured}; ${reportedWords(r.net_ms)}${untimed}.${jobs}`;
+    }
     if (!c) return `${head}: an older record with no Full and Ran timings, left out of the totals.${jobs}`;
     if (!c.matched) return `${head}: not measured, as no command has both timings; left out of the totals.${jobs}`;
     const over = overOf(r);
@@ -1843,7 +2143,7 @@
     const told = rows.filter((r) => r.breakdown).length;
     const hollow = rows.filter((r) => !measuredOf(r)).length;
     const yj = told ? grid(g, jobs, countScale(Math.max(1, ...rows.map((r) => (r.breakdown ? jobsIn(r.breakdown.jobs) : 0))), 2)) : null;
-    const yt = grid(g, time, timeScale(Math.max(1, ...rows.map((r) => Math.max(savedOf(r), r.savings.projected_ms))), 2));
+    const yt = grid(g, time, timeScale(Math.max(1, ...rows.map((r) => Math.max(savedOf(r), r.savings.projected_ms, r.net_ms ?? 0))), 2));
     kids(g, [
       sv("text", { class: "tick lead", x: f.x0, y: jobs.y0 - 9, text: "Jobs" }),
       sv("text", { class: "tick lead", x: f.x0, y: time.y0 - 9, text: "Saved" }),
@@ -1856,9 +2156,9 @@
     const n = rows.length;
     const notes = [
       !told ? `Job outcomes were not recorded for ${n === 1 ? "this run" : "these runs"}.` : told < n ? "A hollow mark above is a run with no job outcomes." : null,
-      hollow === n ? "None is measured, so each has a hollow mark below." : hollow ? "A hollow mark below is a run not measured." : null,
+      hollow === n ? "None is measured, so each has a hollow mark below." : hollow ? `A hollow mark below is a ${noun.run} not measured.` : null,
     ].filter(Boolean);
-    const resting = `${n === 1 ? "The one run on this page" : `The ${count(n)} runs on this page, left to right as listed`}: jobs above, Saved below. ${notes.map((s) => `${s} `).join("")}Select a column to open its row.`;
+    const resting = `${n === 1 ? `The one ${noun.run} on this page` : `The ${count(n)} ${noun.run}s on this page, left to right as listed`}: jobs above, Saved below. ${notes.map((s) => `${s} `).join("")}Select a column to open its row.`;
     readout.textContent = resting;
     rows.forEach((r, i) => {
       const s = r.savings;
@@ -1878,6 +2178,8 @@
         // A run with no Full and Ran timings, an older record or one with no command that has both
         // timings, draws as a hollow mark at the base: a measured zero draws nothing.
         old ? sv("rect", { class: "m-old", x, y: foot - 3, width: w, height: 3 }) : null,
+        // What a project's jobs reported themselves, as a line across its column, whether or not it was measured.
+        r.net_ms > 0 ? sv("line", { class: "m-reported", x1: x, x2: x + w, y1: yt(r.net_ms), y2: yt(r.net_ms) }) : null,
         hasGap(r) ? sv("circle", { class: "m-gap", cx: x0 + slot / 2, cy: foot + 7, r: Math.max(1.2, Math.min(3, slot / 3)) }) : null,
       ];
       const column = sv("g", { class: `slot${k === open ? " sel" : ""}`, data: { key: k } }, parts);
@@ -1895,13 +2197,18 @@
     if (n > 3 && (first.length + last.length + 2) * 6.7 <= n * slot) kids(g, sv("text", { class: "tick", x: f.x0 + n * slot, y: f.height - 6, "text-anchor": "end", text: last }));
     host.replaceChildren(sv("svg", {
       viewBox: `0 0 ${f.width} ${f.height}`, width: f.width, height: f.height, role: "img",
-      "aria-label": `Jobs and Saved for each run listed. ${resting} Every column is also a row in the list.`,
+      "aria-label": `Jobs and Saved for each ${noun.run} listed. ${resting} Every column is also a row in the list.`,
     }, g));
   }
 
   // ---------- one run attempt: in the run list, and on its own page ----------
   function sourceCell(r, names) {
     const u = r.run;
+    if (project) {
+      // Under what a run came from: the branch of a change, and the name its provider gave the run where it has one.
+      const under = [u.pr_number !== null && r.branch !== null ? branchText(r.branch) : null, r.workflow !== null ? clip(r.workflow) : null].filter((v) => v !== null);
+      return [el("span", { class: "lab" }, cameFrom(r)), under.length ? el("span", { class: "sub lab", text: under.join(" · ") }) : null];
+    }
     const pr = u.pr_number !== null ? external(gh(`pull/${u.pr_number}`), `PR #${u.pr_number}`) : null;
     let main;
     if (u.ref_kind === "pull_request") main = pr ?? ["Pull request ", na("(number not available)")];
@@ -1936,7 +2243,7 @@
         ? el("span", { class: "na", title: `${plural(unknown, "command")} without both timings: no measured saving to price`, text: "Not measured" })
         : el("span", { class: "num soft", title: "Nothing saved", text: money(0) });
     }
-    if (priced === 0) return el("span", { class: "na", title: `${exact(realized)} with no published rate`, text: "Not priced" });
+    if (priced === 0) return el("span", { class: "na", title: `${exact(realized)} ${project ? "by jobs given no rate" : "with no published rate"}`, text: "Not priced" });
     const part = priced < realized;
     const how = (micros) => `${microsText(micros)} for ${exact(priced)} of priced time${micros === 0 ? ": rounds to $0, a free rate or under a millionth" : ""}${part ? `; ${exact(realized - priced)} not priced` : ""}`;
     const at = (rate, cls, micros) => el("span", { class: cls, title: `With Namespace at ${rate} rates: ${how(micros)}`, data: { micros } },
@@ -1952,7 +2259,7 @@
   // and the rest is what was stooped and what was never launched.
   function compareCell(r, max) {
     const c = cmpOf(r);
-    if (!c || !c.matched) return el("span", { class: "na", title: c ? "No command in this attempt has both timings" : "An older record: no Full and Ran timings", text: c ? "Not paired" : "Older record" });
+    if (!c || !c.matched) return el("span", { class: "na", title: c ? `No command in this ${noun.one} has both timings` : project ? "Its jobs are on an older Stoop, which sends no Full and Ran timings" : "An older record: no Full and Ran timings", text: c ? "Not paired" : project ? "No timings" : "Older record" });
     const words = `Full ${dur(c.without_ms)}, Ran ${dur(c.with_ms)}`;
     return el("span", { class: "duo", title: `${words}; ${pairedText(c.matched, c.unmatched)}` },
       el("span", { class: "vh", text: words }),
@@ -1978,25 +2285,27 @@
     const isOpen = k === open;
     const toggle = el("button", {
       type: "button", class: "toggle", "aria-expanded": String(isOpen), "aria-controls": isOpen ? `${rowId(k)}-detail` : null,
-      title: `${iso(u.started_at)}. ${isOpen ? "Close" : "Open"} this run attempt.`, data: { key: k },
+      title: `${iso(u.started_at)}. ${isOpen ? "Close" : "Open"} this ${noun.attempt}.`, data: { key: k },
       on: { click: () => choose(isOpen ? null : k, { focus: k }) },
     }, chevron(), stamp(u.started_at));
-    const github = external(gh(`actions/runs/${u.id}/attempts/${u.attempt}`), "GitHub");
+    const number = project ? shortKey(k) : String(u.id);
+    const there = runLink(r) === null ? null : external(runLink(r), noun.host);
     return el("tr", { class: `run${isOpen ? " open" : ""}`, id: rowId(k), data: { key: k } },
       el("td", { class: "c-when" }, toggle),
-      el("td", { class: "c-run" }, el("span", { class: "m-label", text: "Run " }),
-        base ? el("a", { class: "mono", href: pageOf(u), title: `The page for run ${u.id}, attempt ${u.attempt}`, text: String(u.id) }) : el("span", { class: "mono", text: String(u.id) }),
-        el("span", { class: "sub" }, `attempt ${u.attempt} · `, github)),
+      el("td", { class: "c-run" }, el("span", { class: "m-label", text: `${capital(noun.run)} ` }),
+        base ? el("a", { class: "mono", href: pageOf(r), title: `The page for ${project ? `${project.run} ${k}` : `run ${u.id}, attempt ${u.attempt}`}`, text: number }) : el("span", { class: "mono", title: project ? k : null, text: number }),
+        project ? there && el("span", { class: "sub" }, there) : el("span", { class: "sub" }, `attempt ${u.attempt} · `, there)),
       el("td", { class: "c-source" }, sourceCell(r, names)),
-      el("td", { class: "c-result" }, el("span", { class: `res-mark ${u.conclusion}`, text: RESULT_TEXT[u.conclusion] })),
+      el("td", { class: "c-result" }, resultOf(r)),
       el("td", { class: "c-cmp" }, compareCell(r, cmax)),
-      el("td", { class: "c-cost" }, el("span", { class: "m-label", text: "Est. cost " }), costFigure(costOfRun(r))),
+      costs ? el("td", { class: "c-cost" }, el("span", { class: "m-label", text: "Est. cost " }), costFigure(costOfRun(r))) : null,
       el("td", { class: "c-saved" },
         el("span", { class: "m-label", text: "Saved " }),
         measuredOf(r)
-          ? el("span", { class: "num", title: `${exact(s.realized_ms)}: ${dur(s.post_launch_ms)} in stooped commands, ${dur(s.planner_ms)} in jobs not launched`, text: dur(s.realized_ms) })
-          : el("span", { class: "na", title: cmpOf(r) ? "No command in this attempt has both timings: left out of the totals" : "An older record: its own figure is shown in its details and left out of the totals", text: "Not measured" }),
-        s.unknown ? el("span", { class: "gapnote", title: `${plural(s.unknown, "command")} without both timings: ${s.unknown === 1 ? "its" : "their"} time is unknown and left out of Saved, and the rest of this run still counts.`, text: `${count(s.unknown)} untimed, left out` }) : null),
+          ? el("span", { class: "num", title: project ? `${exact(s.realized_ms)}: Full minus Ran` : `${exact(s.realized_ms)}: ${dur(s.post_launch_ms)} in stooped commands, ${dur(s.planner_ms)} in jobs not launched`, text: dur(s.realized_ms) })
+          : el("span", { class: "na", title: cmpOf(r) ? `No command in this ${noun.one} has both timings: left out of the totals` : project ? "Its jobs sent no Full and Ran timings: left out of Saved" : "An older record: its own figure is shown in its details and left out of the totals", text: "Not measured" }),
+        reportedUnder(r),
+        s.unknown ? el("span", { class: "gapnote", title: `${plural(s.unknown, "command")} without both timings: ${s.unknown === 1 ? "its" : "their"} time is unknown and left out of Saved, and the rest of this ${noun.run} still counts.`, text: `${count(s.unknown)} untimed, left out` }) : null),
       shadow ? el("td", { class: "c-shadow" }, el("span", { class: "m-label", text: "Historical shadow " }), el("span", { class: s.projected_ms ? "num" : "num soft", title: exact(s.projected_ms), text: dur(s.projected_ms) })) : null,
       el("td", { class: "c-gaps" }, gapsCell(r)));
   }
@@ -2007,6 +2316,8 @@
   // Saved, in its two parts. An older record keeps its own figure here, apart and not counted.
   function avoidedFacts(r) {
     const s = r.savings;
+    // A project's Saved is all of one kind, and what its jobs reported themselves stands beside it.
+    if (project) return facts("Saved", [["Gross, Full minus Ran", measuredOf(r) ? dur(s.realized_ms) : na("Not measured"), "sum"], reportedFact(r)]);
     const old = !cmpOf(r);
     const aside = [
       s.projected_ms ? ["Historical shadow estimate, not added", dur(s.projected_ms), "aside"] : null,
@@ -2024,6 +2335,7 @@
   // The cost of one attempt, with a line for each runner size that priced it when its record names them. With a
   // Namespace size among them there are two figures to a line, so each has its time under its name.
   function costFacts(r) {
+    if (!costs) return null;
     const c = r.v === 2 ? r.cost : null;
     const s = r.savings;
     const total = costOfRun(r);
@@ -2049,15 +2361,16 @@
     const c = cmpOf(r);
     const box = el("section", { class: "cmp-facts" }, el("h4", { text: "Full and Ran" }));
     if (!c || !c.matched) {
-      box.append(el("p", { class: "soft", text: c ? "Not measured: no command in this attempt has both timings." : "Not measured: an older record with no Full and Ran timings." }));
+      box.append(el("p", { class: "soft", text: c ? `Not measured: no command in this ${noun.one} has both timings.` : project ? "Not measured: its jobs sent no Full and Ran timings." : "Not measured: an older record with no Full and Ran timings." }));
       return box;
     }
     box.append(pairBars(c.without_ms, c.with_ms, r.savings.planner_ms, { small: true }),
       el("p", { class: "cmp-line", text: `${c.without_ms > 0 ? `Saved is ${ofFull(r.savings.realized_ms, c.without_ms)}. ` : ""}${pairedText(c.matched, c.unmatched)}.` }));
     return box;
   }
+  // GitHub's planner leaves receipts to check. A project has none, and its untimed commands are counted with the rest.
   function evidenceFacts(s) {
-    return facts("Evidence", [
+    return project ? null : facts("Evidence", [
       ["Commands without both timings", count(s.unknown)],
       ["Unverified planner receipts", count(s.unverified)],
       ["Conflicting receipts", count(s.conflicts)],
@@ -2068,17 +2381,56 @@
     const o = r.breakdown?.jobs ?? null;
     if (!o) return el("section", null, el("h4", { text: "Jobs by outcome" }), el("p", { class: "soft", text: "Not recorded: this attempt was published without job outcomes." }));
     const total = jobsIn(o);
-    return el("section", null, el("h4", { text: `Jobs by outcome (${count(total)})` }), stack(OUTCOMES.map((k) => [k, o[k]]), total, "line"),
-      el("dl", null, OUTCOMES.map((k) => el("div", null, el("dt", null, el("span", { class: `sw k-${k}`, "aria-hidden": "true" }), OUTCOME_TEXT[k]), el("dd", { text: count(o[k]) })))));
+    return el("section", null, el("h4", { text: `${project ? "Jobs that reported" : "Jobs by outcome"} (${count(total)})` }), stack(OUTCOMES.map((k) => [k, o[k]]), total, "line"),
+      el("dl", null, KINDS.map((k) => el("div", null, el("dt", null, el("span", { class: `sw k-${k}`, "aria-hidden": "true" }), OUTCOME_TEXT[k]), el("dd", { text: count(o[k]) })))));
   }
-  function jobsFacts(t) {
+  // A bar of jobs over the count of each kind, in the same order.
+  function jobKinds(kinds) {
+    return [el("div", { class: "jobsbar", role: "img", "aria-label": kinds.map(([, label, n]) => `${label}: ${count(n)}`).join(", ") },
+      kinds.filter(([, , n]) => n > 0).map(([k, , n]) => el("span", { class: `j-${k}`, vars: { "flex-grow": String(n) } }))),
+    el("dl", null, kinds.map(([, label, n]) => el("div", null, el("dt", { text: label }), el("dd", { text: count(n) }))))];
+  }
+  function jobsFacts(r) {
+    if (project) return providerJobs(r);
+    const t = r.totals;
     const kinds = [["tracked", "Complete record"], ["partial", "Partly read"], ["unavailable", "No readable record"], ["untracked", "Not run by Stoop"], ["not_run", "Did not run"], ["pending", "Still running when reported"]];
-    const bar = el("div", { class: "jobsbar", role: "img", "aria-label": kinds.map(([k, label]) => `${label}: ${count(t[k])}`).join(", ") },
-      kinds.filter(([k]) => t[k] > 0).map(([k]) => el("span", { class: `j-${k}`, vars: { "flex-grow": String(t[k]) } })));
-    return el("section", null, el("h4", { text: `Job records (${count(t.jobs)})` }), bar,
-      el("dl", null, kinds.map(([k, label]) => el("div", null, el("dt", { text: label }), el("dd", { text: count(t[k]) })))));
+    return el("section", null, el("h4", { text: `Job records (${count(t.jobs)})` }), jobKinds(kinds.map(([k, label]) => [k, label, t[k]])));
   }
-  function commandFacts(t) {
+  // The whole run as its provider counts it: every job, and not only the ones that ran Stoop. The ones it skipped are
+  // its own choice, so they stay here, in no total and no Saved. GitLab and Bitbucket are asked for them as the run's
+  // own page opens. Elsewhere there are only the ones a job was set up to read and send while the run was still going.
+  function providerJobs(r) {
+    const { name, run } = project;
+    const j = r.facts?.jobs ?? null;
+    const head = `All jobs at ${name}`;
+    if (j === null) {
+      const later = !only && base && (project.id === "gitlab" || project.id === "bitbucket");
+      return el("section", null, el("h4", { text: head }), el("p", { class: "soft", text: later ? `Read on the ${run}'s own page.` : `Not known: ${name} gave this page no jobs for the ${run}.` }));
+    }
+    const kinds = [["tracked", "Finished, not failed", j.total - j.not_run - j.pending - j.failed], ["failed", "Failed", j.failed], ["partial", "Waiting or running", j.pending], ["not_run", `Skipped by ${name}`, j.not_run]];
+    const said = [
+      r.snapshot ? `As one of its jobs read them, before the ${run} ended.` : null,
+      j.truncated ? "Only some could be read, so there may be more." : null,
+    ].filter(Boolean);
+    return el("section", null, el("h4", { text: `${head} (${count(j.total)}${j.truncated ? " read" : ""})` }), jobKinds(kinds),
+      el("dl", null, el("div", null, el("dt", { text: "Recorded job time" }), el("dd", null, j.runner_ms === null ? na("not known") : el("span", { title: exact(j.runner_ms), text: dur(j.runner_ms) })))),
+      said.length ? el("p", { class: "sub", text: said.join(" ") }) : null);
+  }
+  function commandFacts(r) {
+    const t = r.totals;
+    if (project) {
+      const c = cmpOf(r);
+      return facts(`Commands (${count(t.commands)})`, [
+        ["Stooped", count(t.skipped)],
+        ["Stooped on a shared pass", count(r.shared)],
+        ["Ran", count(t.ran)],
+        ["Exited early", count(t.exited_early)],
+        ["Failed", count(t.failed)],
+        ["Without both timings", count(c ? c.unmatched : t.commands)],
+        ["Time in commands that ran", dur(t.command_ms)],
+        ["Stoop's lookups", dur(t.lookup_ms)],
+      ]);
+    }
     return facts(`Commands (${count(t.commands)})`, [
       ["Stooped", count(t.skipped)],
       ["Ran", count(t.ran)],
@@ -2093,6 +2445,7 @@
   // this page was read.
   function contextFacts(r) {
     const u = r.run;
+    if (project) return projectContext(r);
     const wf = workflowOf(r, workflowNames());
     const pr = u.pr_number !== null ? external(gh(`pull/${u.pr_number}`), `#${u.pr_number}`) : null;
     let source;
@@ -2112,7 +2465,29 @@
       ["Last updated (UTC)", stamp(u.updated_at, true)],
     ], "origin");
   }
+  // The same for a project's run, as its jobs named it. A commit or branch no job named stays unknown.
+  function projectContext(r) {
+    const u = r.run;
+    const sha = shaOf(r);
+    const commit = sha && outside(commitLink(sha), el("span", { class: "mono", text: sha.slice(0, 7) }));
+    return facts("Where it came from", [
+      ["Source", cameFrom(r)],
+      u.ref_kind === "tag" || (u.pr_number === null && r.branch !== null) ? null : ["Branch", r.branch !== null ? el("span", { class: "mono", text: branchText(r.branch) }) : na("not reported")],
+      r.workflow !== null ? [`${capital(project.run)} name`, clip(r.workflow)] : null,
+      ["Result", resultOf(r)],
+      ["Commit", commit ? r.commit_reported ? [commit, el("span", { class: "sub", text: "as a job named it" })] : commit : na("not reported")],
+      [`${capital(cmpOf(r) ? began : "first report")} (UTC)`, stamp(u.started_at, true)],
+      ["Last report (UTC)", stamp(u.updated_at, true)],
+      [`${capital(project.run)} ID`, el("span", { class: "mono", text: r.key })],
+    ].filter(Boolean), "origin");
+  }
+  // Why a project's run lists none of its commands, in place of them.
+  function noCommands(r) {
+    if (r.detail !== "page") return el("p", { class: "cmd-note", text: `No job of this ${project.run} published its commands.` });
+    return el("p", { class: "cmd-note" }, `This ${project.run} has more commands than fit in the list. `, base ? el("a", { href: pageOf(r), text: "Its own page lists them." }) : null);
+  }
   function commandTable(r, heading) {
+    if (project && r.commands === null) return noCommands(r);
     if (r.commands === null) return el("p", { class: "cmd-note", text: "Command detail was not published for this run attempt." });
     if (!r.commands.length) return el("p", { class: "cmd-note", text: "This run attempt published command detail, and it listed no commands." });
     const paired = r.commands.some(pairOf);
@@ -2134,9 +2509,11 @@
           stack([["full", p.with_ms], ["stooped", p.without_ms - p.with_ms]], top)),
       ];
     };
+    const some = project ? r.detail === "some" ? ` ${plural(r.totals.commands - r.commands.length, "other command")} of this ${project.run} ${r.totals.commands - r.commands.length === 1 ? "is" : "are"} counted above and not listed: not published by ${r.totals.jobs === 1 ? "its job" : "their jobs"}, or past what a report lists.` : ""
+      : r.truncated ? " Only the first 1,024 commands were published." : "";
     return el("div", { class: "cmd-table" },
       el(heading, { text: `Command timing (${plural(r.commands.length, "command")})` }),
-      el("p", { class: "cmd-note", text: `Digests only; names never reach the report.${paired ? " A command that ran did the same work either way, so its Full and Ran match. Unpaired commands are left out of both." : " A stooped command's recorded duration is its last run."}${r.truncated ? " Only the first 1,024 commands were published." : ""}` }),
+      el("p", { class: "cmd-note", text: `Digests only; names never reach the report.${paired ? " A command that ran did the same work either way, so its Full and Ran match. Unpaired commands are left out of both." : " A stooped command's recorded duration is its last run."}${some}` }),
       el("div", { class: "scroll" }, el("table", { class: paired ? "paired" : null },
         el("thead", null, el("tr", null, head.map((h) => el("th", { scope: "col", text: h })))),
         el("tbody", null, list.map((c) => el("tr", null,
@@ -2146,12 +2523,25 @@
   }
   function attemptLinks(r, onPage) {
     const u = r.run;
+    if (project) {
+      const n = u.pr_number;
+      const sha = shaOf(r);
+      return [
+        !onPage && base ? el("a", { class: "page-link", href: pageOf(r), text: `Open this ${project.run}'s page` }) : null,
+        runLink(r) !== null ? external(runLink(r), `${capital(project.run)} on ${project.name}`) : null,
+        sha && commitLink(sha) ? external(commitLink(sha), "Commit ", el("span", { class: "mono", text: sha.slice(0, 7) }), r.commit_reported ? ", as a job named it" : null) : null,
+        n !== null && changeLink(n) ? external(changeLink(n), `${capital(noun.change)} ${noun.mark}${n}`) : null,
+        base ? el("a", { href: `${pageOf(r)}/data.json`, download: `${slug}-${project.run}-${r.key}.json`, text: `This ${project.run} as JSON` }) : null,
+        onPage && base && n !== null ? el("a", { href: fromReport({ q: `${noun.mark}${n}` }), text: `${capital(project.run)}s for ${noun.change} ${noun.mark}${n}` }) : null,
+        onPage && base && sha ? el("a", { href: fromReport({ q: sha }), text: `${capital(project.run)}s of this commit` }) : null,
+      ].filter(Boolean);
+    }
     return [
-      !onPage && base ? el("a", { class: "page-link", href: pageOf(u), text: "Open this attempt's page" }) : null,
+      !onPage && base ? el("a", { class: "page-link", href: pageOf(r), text: "Open this attempt's page" }) : null,
       external(gh(`actions/runs/${u.id}/attempts/${u.attempt}`), "Run on GitHub"),
       external(gh(`commit/${u.head_sha}`), "Commit ", el("span", { class: "mono", text: u.head_sha.slice(0, 7) })),
       u.pr_number !== null ? external(gh(`pull/${u.pr_number}`), `Pull request #${u.pr_number}`) : null,
-      base ? el("a", { href: `${pageOf(u)}/data.json`, download: `${slug}-run-${u.id}-attempt-${u.attempt}.json`, text: "This attempt as JSON" }) : null,
+      base ? el("a", { href: `${pageOf(r)}/data.json`, download: `${slug}-run-${u.id}-attempt-${u.attempt}.json`, text: "This attempt as JSON" }) : null,
       onPage && base && u.pr_number !== null ? el("a", { href: fromReport({ q: `#${u.pr_number}` }), text: `Runs for pull request #${u.pr_number}` }) : null,
       onPage && base ? el("a", { href: fromReport({ workflow: String(u.workflow_id) }), text: "Runs of this workflow" }) : null,
     ].filter(Boolean);
@@ -2162,23 +2552,34 @@
     if (!base) return null;
     const u = r.run;
     const across = (change, text) => el("a", { class: "drill", href: linkTo("ledger", { ...blank(), ...change }), text });
-    return el("div", { class: "related" }, el("h4", { text: "Related runs" }), el("p", null, spaced([
+    const block = (links) => el("div", { class: "related" }, el("h4", { text: `Related ${noun.run}s` }), el("p", null, spaced(links.filter(Boolean))));
+    if (project) {
+      const n = u.pr_number;
+      const sha = shaOf(r);
+      const links = [
+        n !== null ? across({ q: `${noun.mark}${n}` }, `Every kept ${noun.run} of ${noun.change} ${noun.mark}${n}`) : null,
+        sha ? across({ q: sha }, `Every kept ${noun.run} of commit ${sha.slice(0, 7)}`) : null,
+      ].filter(Boolean);
+      return links.length ? block(links) : null;
+    }
+    return block([
       u.pr_number !== null ? across({ q: `#${u.pr_number}` }, `Every kept run of pull request #${u.pr_number}, merge queue included`) : null,
       across({ q: String(u.id) }, `Every kept attempt of run ${u.id}`),
-    ].filter(Boolean))));
+    ]);
   }
   function detailFor(r) {
     const u = r.run;
     const k = keyOf(r);
     const panel = el("div", { class: "panel" },
-      el("h3", { text: `Run ${u.id}, attempt ${u.attempt}` }),
-      el("p", { class: "when", text: `${RESULT_TEXT[u.conclusion]} · ${EVENT_TEXT[u.event]} · started ${stamp(u.started_at, true)} UTC · last updated ${stamp(u.updated_at, true)} UTC` }),
+      el("h3", { text: titleOf(r) }),
+      project ? el("p", { class: "when" }, resultOf(r), ` · ${whenText(r)}`)
+        : el("p", { class: "when", text: `${RESULT_TEXT[u.conclusion]} · ${EVENT_TEXT[u.event]} · started ${stamp(u.started_at, true)} UTC · last updated ${stamp(u.updated_at, true)} UTC` }),
       el("ul", { class: "links" }, attemptLinks(r, false).map((a) => el("li", null, a))),
       compareFacts(r),
-      el("div", { class: "facts" }, avoidedFacts(r), outcomeFacts(r), costFacts(r), evidenceFacts(r.savings), jobsFacts(r.totals), commandFacts(r.totals)),
+      el("div", { class: "facts" }, avoidedFacts(r), outcomeFacts(r), costFacts(r), evidenceFacts(r.savings), jobsFacts(r), commandFacts(r)),
       related(r),
       commandTable(r, "h4"));
-    return el("tr", { class: "detail", id: `${rowId(k)}-detail` }, el("td", { colspan: shadow ? "9" : "8" }, panel));
+    return el("tr", { class: "detail", id: `${rowId(k)}-detail` }, el("td", { colspan: String(7 + Number(costs) + Number(shadow)) }, panel));
   }
   function renderAttempt() {
     byId("attempt").hidden = only === null;
@@ -2191,7 +2592,7 @@
         el("div", { class: "facts" }, avoidedFacts(r), costFacts(r), evidenceFacts(r.savings), contextFacts(r))),
       el("div", { class: "block", id: "attempt-jobs" },
         el("h3", { text: "Jobs and commands" }),
-        el("div", { class: "facts" }, outcomeFacts(r), jobsFacts(r.totals), commandFacts(r.totals))),
+        el("div", { class: "facts" }, outcomeFacts(r), jobsFacts(r), commandFacts(r))),
       el("div", { class: "block", id: "attempt-commands" }, commandTable(r, "h3")));
   }
 
@@ -2235,10 +2636,10 @@
     const empty = byId("empty");
     empty.hidden = rows.length > 0;
     empty.replaceChildren(...(rows.length ? [] : past ? [
-      el("p", { text: "This is the end of the kept history: the link that opened this page points past the oldest run attempt." }),
-      el("a", { class: "drill", href: linkTo("ledger", { ...drawn(), page: 1 }), text: "Show the newest runs" }),
+      el("p", { text: `This is the end of the kept history: the link that opened this page points past the oldest ${noun.attempt}.` }),
+      el("a", { class: "drill", href: linkTo("ledger", { ...drawn(), page: 1 }), text: `Show the newest ${noun.run}s` }),
     ] : [
-      el("p", { text: "No run attempt matches the filters." }),
+      el("p", { text: `${capital(NO_MATCH)}.` }),
       el("button", { type: "button", class: "quiet", on: { click: clearFilters } }, "Clear filters"),
     ]));
     const partial = byId("partial");
@@ -2247,8 +2648,8 @@
       ` A search also looks in branch names, which GitHub gives the page as it is read. It gave none for ${plural(unlabeled, "run attempt")}, so ${unlabeled === 1 ? "it" : "any of them"} may match and not be listed or counted here. ${unlabeled === 1 ? "Its report is" : "Their reports are"} kept, and count again when the search is cleared.`] : []));
     const note = byId("ledger-note");
     const order = `${query.sort} ${query.dir}`;
-    note.textContent = rows.length ? `${rangeText()}, ${(repriced() ? COST_ORDER[order] : undefined) ?? ORDER_TEXT[order]}. Open a row for its jobs, commands and cost.`
-      : past ? `None of the ${count(view.summary.all.runs)} run attempts in view is listed here.` : "No runs to list.";
+    note.textContent = rows.length ? `${rangeText()}, ${((repriced() ? COST_ORDER[order] : undefined) ?? ORDER_TEXT[order]).replace("runs", `${noun.run}s`)}. Open a row for its ${costs ? "jobs, commands and cost" : "jobs and commands"}.`
+      : past ? `None of the ${count(view.summary.all.runs)} ${noun.attempt}s in view is listed here.` : `No ${noun.run}s to list.`;
     // The runs above an older link's place are on the same page, which no step leads to when it is the only one.
     if (rows.length && startOf() > (view.page - 1) * PAGE_SIZE) {
       kids(note, [` The link that opened this report starts the list part way down page ${count(view.page)}. `,
@@ -2345,6 +2746,7 @@
   function drawAll() {
     const t = only ? totalsOf(only) : view.summary.all;
     const has = Boolean(only) || view.summary.kept > 0;
+    if (project) noteCosts(t);
     shadow = t.projected > 0;
     for (const node of document.querySelectorAll("[data-shadow]")) node.hidden = !shadow;
     byId("runs").classList.toggle("with-shadow", shadow);
@@ -2397,7 +2799,7 @@
       if (field.value === "" && heading().q !== "") search();
     });
     byId("f-source").addEventListener("change", (event) => pick({ source: event.target.value }));
-    byId("f-workflow").addEventListener("change", (event) => pick({ workflow: event.target.value }));
+    if (!project) byId("f-workflow").addEventListener("change", (event) => pick({ workflow: event.target.value }));
     byId("f-gaps").addEventListener("change", (event) => pick({ gaps: event.target.checked }));
     byId("f-unpriced").addEventListener("change", (event) => pick({ unpriced: event.target.checked }));
     for (const button of document.querySelectorAll("#runs .sort")) {
@@ -2452,7 +2854,7 @@
         byId("stoop-data")?.remove();
         byId("perch").remove();
         byId("main").replaceChildren(el("p", { class: "fatal notice", role: "status" }, "You are signed out, and this page no longer holds the report. ",
-          el("a", { href: `/auth/login?return=${encodeURIComponent(location.pathname)}`, text: "Sign in again" })));
+          el("a", { href: signInLink(), text: "Sign in again" })));
         out.hidden = true;
         return;
       }

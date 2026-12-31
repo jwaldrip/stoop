@@ -36,10 +36,11 @@ const legacy = `<div class="entry-nav">
 <a href="https://reports.stoop.build/">Find a repository report</a>
 </div>`
 
-// lookup is the way to one repository's report: a named repository, never a list of them.
-const lookup = `<p>Enter any GitHub repository. If there’s no report you can read, you’ll see setup steps and any public runs GitHub returns. Sign in to read a private report.</p>
+// lookup is the way to one project's report: a named repository or project, or a report's own address, never a list
+// of them.
+const lookup = `<p>Enter a GitHub repository, a GitLab project as gitlab.com/group/project, or the report address a CI job printed. For a GitHub repository with no report you can read, you’ll see setup steps and any public runs GitHub returns. Sign in to read a private report.</p>
 <form action="/" method="get">
-<label for="repo">GitHub owner and repository</label>
+<label for="repo">Repository, project or report address</label>
 <input id="repo" name="repo" type="text" required autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="owner/repository">
 <button type="submit">Open report</button>
 </form>`

@@ -647,9 +647,320 @@ func TestDashboardBrandCopiesMatchTheirSources(t *testing.T) {
 	}
 }
 
+// dashboardTestJob is one job's report of three commands: two stooped, one ran.
+func dashboardTestJob(run string) *JobRecord {
+	return &JobRecord{
+		Run: run, Job: "build", SHA: strings.Repeat("ab", 20), Ref: "feature/widgets", RefKind: "pull_request", PR: new(int64(7)),
+		StartedAt: 1793750400, UpdatedAt: 1793751000,
+		Totals:     JobTotals{Commands: 3, Skipped: 2, CommandMS: 30000, LookupMS: 900, SavedMS: 59100},
+		Comparison: &Comparison{WithoutMS: 90000, WithMS: 30000, Matched: 3},
+	}
+}
+
+// dashboardTestProject is the report the service makes for the project at path: its provider, and each
+// run added up from its jobs' reports.
+func dashboardTestProject(t *testing.T, path, source, mode string, runs ...[]*JobRecord) projectReport {
+	t.Helper()
+	route, ok := parseProject(path)
+	if !ok {
+		t.Fatalf("no project is served at %s", path)
+	}
+	h := &Handler{providers: &providers{Providers: Providers{GitLab: map[string]string{"gitlab.com": "client"}, BitbucketClientID: "consumer"}}}
+	rows := []projectRow{}
+	for _, jobs := range runs {
+		rows = append(rows, foldProjectRun(jobs, mode))
+	}
+	q := reportQuery{Source: "all", Workflow: "all", Sort: "started", Dir: "desc", Page: 1, Project: true}
+	view := projectReport{Schema: "stoop.project.history/2", Repo: source, Mode: mode, Provider: h.projectProvider(route, Project{Source: source, Mode: mode}), Query: q}
+	view.Summary, view.Rows, view.Page, view.Pages = summarizeRows(rows, nil, q, time.Unix(1793751000, 0), func(row *projectRow) (*RunRecord, *projectRow) {
+		return &row.RunRecord, row
+	})
+	return view
+}
+
+const (
+	dashboardTestIDs    = "0aa10000-0000-4000-a000-000000000001/0bb20000-0000-4000-a000-000000000002"
+	dashboardTestGitLab = "/-/gitlab/gitlab.com/example-group/widgets"
+)
+
+// dashboardTestWords is what a page says before its script runs: its text, and the attributes that are
+// read out.
+func dashboardTestWords(t *testing.T, page string) string {
+	t.Helper()
+	style, script, island := dashboardInline(t, page)
+	page = strings.NewReplacer(style, "", script, "", island, "").Replace(page)
+	var words []string
+	for _, m := range regexp.MustCompile(` (?:title|alt|aria-label|placeholder)="([^"]*)"`).FindAllStringSubmatch(page, -1) {
+		words = append(words, m[1])
+	}
+	return strings.Join(append(words, regexp.MustCompile(`<[^>]*>`).ReplaceAllString(page, "")), "\n")
+}
+
+// Each provider's page is the same pinned page in its own words, and what it says before its script
+// runs, which is all a reader without one gets, never speaks of GitHub's runs or of figures only
+// GitHub's reports have.
+func TestDashboardServesAProjectInItsProvidersWords(t *testing.T) {
+	github := regexp.MustCompile(`(?i)GitHub|\bplanner\b|\battempts?\b|\bshadow\b|\bNamespace\b|\boverage\b|\bbadge\b|\bnet\b`)
+	for _, c := range []struct{ path, source, name, run, home string }{
+		{dashboardTestGitLab, "gitlab.com/example-group/widgets", "GitLab", "pipeline", "https://gitlab.com/example-group/widgets"},
+		{"/-/circleci/" + dashboardTestIDs + "/github.com/example/widgets", "github.com/example/widgets", "CircleCI", "workflow", "https://github.com/example/widgets"},
+		{"/-/buildkite/" + dashboardTestIDs, "github.com/example/atlas", "Buildkite", "build", "https://github.com/example/atlas"},
+		{"/-/bitbucket/" + dashboardTestIDs, "bitbucket.org/example/ledger", "Bitbucket Pipelines", "pipeline", "https://bitbucket.org/example/ledger"},
+		// A repository whose name was not to be had is named by its IDs, with nowhere to link to.
+		{"/-/bitbucket/" + dashboardTestIDs, "bitbucket.org/{0aa10000-0000-4000-a000-000000000001}/{0bb20000-0000-4000-a000-000000000002}", "Bitbucket Pipelines", "pipeline", ""},
+	} {
+		view := dashboardTestProject(t, c.path, c.source, "public", []*JobRecord{dashboardTestJob("4100")}, []*JobRecord{dashboardTestJob("4101")})
+		rec, page := dashboardRender(t, view)
+		style, script, island := dashboardInline(t, page)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Security-Policy"), "script-src '"+dashboardSHA(script)+"'; style-src '"+dashboardSHA(style)+"'") {
+			t.Errorf("%s: status %d, policy %q", c.name, rec.Code, rec.Header().Get("Content-Security-Policy"))
+		}
+		if strings.Contains(page, dashboardToken) {
+			t.Errorf("%s: a token was left in the page", c.name)
+		}
+		short := dashboardShort(c.source)
+		want := []string{
+			"<title>" + short + " on " + c.name + " · stoop reports</title>", `<h1 id="title">` + dashboardHeadline(short) + "</h1>",
+			`<body data-mode="public">`, `<a class="back" id="back" href="` + c.path + `" hidden>All ` + c.run + "s</a>",
+			`<a href="` + c.path + `/data.json">JSON</a>`, "this project's " + c.name + " jobs",
+		}
+		if c.home != "" {
+			want = append(want, `<a class="repo-link" id="repo-link" href="`+c.home+`">Source repository</a>`)
+		} else if strings.Contains(page, `id="repo-link"`) {
+			t.Errorf("%s: a link to a repository with no address", c.source)
+		}
+		for _, s := range want {
+			if !strings.Contains(page, s) {
+				t.Errorf("%s: page lacks %s", c.name, s)
+			}
+		}
+		// Where a source is kept is part of its name.
+		host, _, _ := strings.Cut(c.source, "/")
+		if m := github.FindString(strings.ReplaceAll(dashboardTestWords(t, page), host, "")); m != "" {
+			t.Errorf("%s: page says %q", c.name, m)
+		}
+		body, _ := json.Marshal(view)
+		if island != string(body) {
+			t.Errorf("%s: the data island is not what data.json serves", c.name)
+		}
+	}
+	// A GitHub page keeps to its own words too.
+	_, page := dashboardRender(t, dashboardTestHistory(historyRow{RunRecord: dashboardTestRecord(9001, "public")}))
+	words := dashboardTestWords(t, page)
+	for _, s := range []string{"Source repository", "ob-reported", "his project's", "reuse time"} {
+		if strings.Contains(words, s) {
+			t.Errorf("a GitHub page says %q", s)
+		}
+	}
+	if !strings.Contains(words, "example/widgets on GitHub") {
+		t.Error("a GitHub page lost its link to the repository")
+	}
+}
+
+// One run's page holds that run and the way back to its project, and names a branch or a pipeline
+// only as text.
+func TestDashboardServesAProjectsRunOnItsOwnPage(t *testing.T) {
+	hostile := "</script><script>window.__pwned=1</script><!-- \u2028 & <b>"
+	job := dashboardTestJob("4100")
+	job.Ref = hostile
+	view := dashboardTestProject(t, dashboardTestGitLab, "gitlab.com/example-group/widgets", "private", []*JobRecord{job})
+	row := view.Rows[0]
+	row.Workflow = &hostile
+	_, page := dashboardRender(t, projectRunPage{Schema: "stoop.project.run/1", Repo: view.Repo, Mode: view.Mode, Provider: view.Provider, Rows: []projectRow{row}})
+	_, _, island := dashboardInline(t, page)
+	if strings.ContainsAny(island, "<>&\u2028\u2029") {
+		t.Fatalf("the data island carries raw markup characters: %q", island)
+	}
+	for _, s := range []string{`<a href="` + dashboardTestGitLab + `" id="crumb-repo"`, `<span class="mode">Private report</span>`} {
+		if !strings.Contains(page, s) {
+			t.Errorf("run page lacks %s", s)
+		}
+	}
+	var got struct {
+		Provider struct {
+			SignIn string `json:"sign_in"`
+		}
+		Rows []struct {
+			Key, Branch, Workflow string
+			Run                   struct{ Attempt *int64 }
+		}
+		Next *string
+	}
+	if err := json.Unmarshal([]byte(island), &got); err != nil || len(got.Rows) != 1 || got.Next != nil {
+		t.Fatalf("one run and nothing after it: %+v, %v", got, err)
+	}
+	if r := got.Rows[0]; r.Key != "4100" || r.Branch != hostile || r.Workflow != hostile || r.Run.Attempt != nil {
+		t.Errorf("the run did not reach the page as it is: %+v", r)
+	}
+	if !strings.HasPrefix(got.Provider.SignIn, "/auth/gitlab/login?host=gitlab.com&return=") {
+		t.Errorf("a private page signs in at %q", got.Provider.SignIn)
+	}
+}
+
+// As for GitHub's pages, whatever the service could not mean is refused before a header or a byte goes
+// out: a link that leaves for anywhere but the web, a total that does not add up, or a part of a report
+// only GitHub has.
+func TestDashboardRefusesAProjectWithoutWriting(t *testing.T) {
+	refused := func(name string, data any) {
+		t.Helper()
+		w := &dashboardWatch{}
+		if err := Dashboard(w, data); err == nil || w.wrote || len(w.header) != 0 {
+			t.Errorf("%s: err %v, wrote %v, headers %v", name, err, w.wrote, w.header)
+		}
+	}
+	fresh := func() projectReport {
+		return dashboardTestProject(t, dashboardTestGitLab, "gitlab.com/example-group/widgets", "public", []*JobRecord{dashboardTestJob("4100")}, []*JobRecord{dashboardTestJob("4101")})
+	}
+	dashboardRender(t, fresh())
+	for name, change := range map[string]func(*projectReport){
+		"GitHub's schema":            func(v *projectReport) { v.Schema = "stoop.hosted.history/2" },
+		"no source":                  func(v *projectReport) { v.Repo = "" },
+		"a source with markup":       func(v *projectReport) { v.Repo = "gitlab.com/example/<b>" },
+		"an unknown mode":            func(v *projectReport) { v.Mode = "internal" },
+		"an unknown provider":        func(v *projectReport) { v.Provider.ID = "jenkins" },
+		"another provider's path":    func(v *projectReport) { v.Provider.Path = "/-/bitbucket/" + dashboardTestIDs },
+		"a provider with no words":   func(v *projectReport) { v.Provider.Run = "" },
+		"a word with markup":         func(v *projectReport) { v.Provider.Name = "Git<b>Lab" },
+		"a home that is no web page": func(v *projectReport) { v.Provider.Home = new("javascript:alert(1)") },
+		"changes over plain HTTP":    func(v *projectReport) { v.Provider.Changes = new("http://gitlab.com/x/") },
+		"commits behind a password":  func(v *projectReport) { v.Provider.Commits = new("https://u:p@gitlab.com/x/") },
+		"a sign-in elsewhere":        func(v *projectReport) { v.Provider.SignIn = "//evil.example/login" },
+		"no rows":                    func(v *projectReport) { v.Rows = nil },
+		"a row short":                func(v *projectReport) { v.Rows = v.Rows[:1] },
+		"a page past the last":       func(v *projectReport) { v.Page = 2 },
+		"Saved that is not the gap":  func(v *projectReport) { v.Summary.All.Realized++ },
+		"a planner's saving": func(v *projectReport) {
+			v.Summary.All.Planner, v.Summary.All.Post = 1000, v.Summary.All.Post-1000
+		},
+		"no job-reported saving":   func(v *projectReport) { v.Summary.All.NetMS = nil },
+		"an overage estimate":      func(v *projectReport) { v.Summary.All.Overage = new(reportOverage) },
+		"a cost on unpriced time":  func(v *projectReport) { v.Summary.All.USD = 1 },
+		"a badge's reading":        func(v *projectReport) { v.Summary.BadgeSnapshot = new(BadgeSnapshot) },
+		"a list of workflows":      func(v *projectReport) { v.Summary.Workflows = append(v.Summary.Workflows, reportWorkflow{}) },
+		"a day with a planner":     func(v *projectReport) { v.Summary.Days[0].Totals.Planner = 1 },
+		"a row of another mode":    func(v *projectReport) { v.Rows[0].Mode = "private" },
+		"a key with a slash":       func(v *projectReport) { v.Rows[0].Key = "a/b" },
+		"a link out of the web":    func(v *projectReport) { v.Rows[0].URL = new("data:text/html,x") },
+		"commands it does not say": func(v *projectReport) { v.Rows[0].Detail = "all" },
+		"a last look, in public": func(v *projectReport) {
+			v.Rows[0].Facts, v.Rows[0].Snapshot = &runFacts{Conclusion: "running"}, true
+		},
+		"GitHub's rate sheet": func(v *projectReport) { v.Rows[0].Cost.Rates = "stoop-rates/2" },
+	} {
+		bad := fresh()
+		change(&bad)
+		refused(name, bad)
+	}
+	good := fresh()
+	run := projectRunPage{Schema: "stoop.project.run/1", Repo: good.Repo, Mode: good.Mode, Provider: good.Provider, Rows: good.Rows[:1]}
+	dashboardRender(t, run)
+	for name, change := range map[string]func(*projectRunPage){
+		"a report's schema":     func(v *projectRunPage) { v.Schema = "stoop.project.history/2" },
+		"no run":                func(v *projectRunPage) { v.Rows = nil },
+		"two runs":              func(v *projectRunPage) { v.Rows = good.Rows },
+		"more to come":          func(v *projectRunPage) { v.Next = new("c2") },
+		"commands on this page": func(v *projectRunPage) { v.Rows = []projectRow{good.Rows[0]}; v.Rows[0].Detail = "page" },
+	} {
+		bad := run
+		change(&bad)
+		refused("run page: "+name, bad)
+	}
+}
+
+// The template keeps GitHub's words and a project's apart by lines of their own. A part that never
+// ends, or a marker out of place, would send one reader the other's words, so neither is served.
+func TestDashboardSideKeepsOneKindOfPart(t *testing.T) {
+	template := "a\n  __DASHBOARD_IF_GITHUB__\n  hub\n  __DASHBOARD_ELSE__\n  lab\n  __DASHBOARD_END__\nb\n__DASHBOARD_IF_GITHUB__\nonly\n__DASHBOARD_END__\nc\n"
+	for github, want := range map[bool]string{true: "a\n  hub\nb\nonly\nc\n", false: "a\n  lab\nb\nc\n"} {
+		if got, err := dashboardSide(template, github); err != nil || got != want {
+			t.Errorf("github %v: %q, %v", github, got, err)
+		}
+	}
+	for name, bad := range map[string]string{
+		"a part with no end":    "__DASHBOARD_IF_GITHUB__\nx\n",
+		"a part inside another": "__DASHBOARD_IF_GITHUB__\n__DASHBOARD_IF_GITHUB__\n__DASHBOARD_END__\n",
+		"an end with no part":   "x\n__DASHBOARD_END__\n",
+		"a turn with no part":   "__DASHBOARD_ELSE__\nx\n__DASHBOARD_END__\n",
+		"two turns":             "__DASHBOARD_IF_GITHUB__\n__DASHBOARD_ELSE__\n__DASHBOARD_ELSE__\n__DASHBOARD_END__\n",
+	} {
+		for _, github := range []bool{true, false} {
+			if got, err := dashboardSide(bad, github); err == nil {
+				t.Errorf("%s: %q", name, got)
+			}
+		}
+	}
+}
+
+// A heading breaks between the parts of a source, never at the hyphen in one, except in a part too long
+// for the narrowest screen. An ID is cut to its first block and marked as cut.
+func TestDashboardHeadlineBreaksBetweenParts(t *testing.T) {
+	long := "a-name-of-more-than-twenty"
+	for source, want := range map[string]string{
+		"gitlab.com/my-group/app": `<span class="part">gitlab.com/</span><wbr><span class="part">my-group/</span><wbr><span class="part">app</span>`,
+		"gitlab.com/" + long:      `<span class="part">gitlab.com/</span><wbr>` + long,
+		"bitbucket.org/{0aa10000-0000-4000-a000-000000000001}/{0bb20000-0000-4000-a000-000000000002}": `<span class="part">bitbucket.org/</span><wbr><span class="part">{0aa10000…}/</span><wbr><span class="part">{0bb20000…}</span>`,
+		"a&b/c": `<span class="part">a&amp;b/</span><wbr><span class="part">c</span>`,
+	} {
+		if got := dashboardHeadline(dashboardShort(source)); got != want {
+			t.Errorf("%s: %s", source, got)
+		}
+	}
+}
+
+// dashboardTestProjectRows reads a project's rows back from their JSON. That form leaves out what the
+// service keeps to itself, its sort key and its stand-ins for what only GitHub has, so they are put back
+// as foldProjectRun makes them.
+func dashboardTestProjectRows(t *testing.T, raw json.RawMessage) []projectRow {
+	t.Helper()
+	var rows []projectRow
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&rows); err != nil {
+		t.Fatal(err)
+	}
+	for i := range rows {
+		row := &rows[i]
+		row.Run.ID, row.Run.Attempt, row.Run.WorkflowID, row.Run.HeadSHA = projectRunID(row.Key), 1, 1, unknownProjectSHA
+		if row.Commit != nil {
+			row.Run.HeadSHA = *row.Commit
+		}
+	}
+	return rows
+}
+
+// dashboardTestFold has the service add up each run's own job reports, and checks that the row beside
+// them says the same. The link, names, result and commands are put on a row after that, by the route.
+func dashboardTestFold(t *testing.T, name string, rows []projectRow, jobs [][]*JobRecord, mode string) {
+	t.Helper()
+	if len(rows) != len(jobs) {
+		t.Fatalf("%s: %d rows and %d runs of jobs", name, len(rows), len(jobs))
+	}
+	for i := range rows {
+		row, got := &rows[i], foldProjectRun(jobs[i], mode)
+		got.URL, got.Workflow, got.Facts, got.Snapshot = row.URL, row.Workflow, row.Facts, row.Snapshot
+		got.Detail, got.Commands, got.Truncated = row.Detail, row.Commands, row.Truncated
+		folded, err := json.Marshal(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		given, err := json.Marshal(*row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(folded, given) {
+			t.Fatalf("%s: run %s is\n%s\nand its jobs come to\n%s", name, row.Key, given, folded)
+		}
+		if err := validateProjectRow(row); err != nil {
+			t.Fatalf("%s: run %s: %v", name, row.Key, err)
+		}
+	}
+}
+
 // With STOOP_DASHBOARD_FIXTURES naming a directory of NAME.input.json histories, renders each to
 // NAME.html and NAME.headers.json, so site/test/hosted-dashboard.browser.test.mjs can compare this
-// presenter's pages with the ones it drives in a browser.
+// presenter's pages with the ones it drives in a browser. NAME.records.json holds a question instead:
+// the runs of a report and what is asked of them, answered in NAME.view.json. A project's also holds
+// each run's job reports.
 func TestDashboardRenderFixtures(t *testing.T) {
 	dir := os.Getenv("STOOP_DASHBOARD_FIXTURES")
 	if dir == "" {
@@ -661,11 +972,13 @@ func TestDashboardRenderFixtures(t *testing.T) {
 	}
 	for _, input := range sets {
 		var set struct {
-			Now   int64        `json:"now"`
-			Repo  string       `json:"repo"`
-			Mode  string       `json:"mode"`
-			Rows  []historyRow `json:"rows"`
-			Query struct {
+			Now      int64           `json:"now"`
+			Repo     string          `json:"repo"`
+			Mode     string          `json:"mode"`
+			Rows     json.RawMessage `json:"rows"`
+			Provider *providerView   `json:"provider"`
+			Jobs     [][]*JobRecord  `json:"jobs"`
+			Query    struct {
 				reportQuery
 				Page    int  `json:"page"`
 				Overage bool `json:"overage"`
@@ -680,7 +993,23 @@ func TestDashboardRenderFixtures(t *testing.T) {
 		}
 		q := set.Query.reportQuery
 		q.Page, q.Overage = set.Query.Page, set.Query.Overage
-		view := reportFixtureView(set.Rows, set.Repo, set.Mode, q, time.Unix(set.Now, 0))
+		var view any
+		if set.Provider != nil {
+			q.Project, q.Overage = true, false
+			rows := dashboardTestProjectRows(t, set.Rows)
+			dashboardTestFold(t, input, rows, set.Jobs, set.Mode)
+			report := projectReport{Schema: "stoop.project.history/2", Repo: set.Repo, Mode: set.Mode, Provider: *set.Provider, Query: q}
+			report.Summary, report.Rows, report.Page, report.Pages = summarizeRows(rows, nil, q, time.Unix(set.Now, 0), func(row *projectRow) (*RunRecord, *projectRow) {
+				return &row.RunRecord, row
+			})
+			view = report
+		} else {
+			var rows []historyRow
+			if err := json.Unmarshal(set.Rows, &rows); err != nil {
+				t.Fatal(err)
+			}
+			view = reportFixtureView(rows, set.Repo, set.Mode, q, time.Unix(set.Now, 0))
+		}
 		body, err := json.Marshal(view)
 		if err != nil {
 			t.Fatal(err)
@@ -699,13 +1028,29 @@ func TestDashboardRenderFixtures(t *testing.T) {
 			t.Fatal(err)
 		}
 		var meta struct {
-			Schema string `json:"schema"`
+			Schema string          `json:"schema"`
+			Rows   json.RawMessage `json:"rows"`
 		}
 		if err := json.Unmarshal(raw, &meta); err != nil {
 			t.Fatal(err)
 		}
 		var data any = json.RawMessage(raw)
-		if meta.Schema == "stoop.hosted.history/2" {
+		switch meta.Schema {
+		case "stoop.project.history/2":
+			var view projectReport
+			if err := json.Unmarshal(raw, &view); err != nil {
+				t.Fatalf("%s: %v", input, err)
+			}
+			view.Rows = dashboardTestProjectRows(t, meta.Rows)
+			data = view
+		case "stoop.project.run/1":
+			var view projectRunPage
+			if err := json.Unmarshal(raw, &view); err != nil {
+				t.Fatalf("%s: %v", input, err)
+			}
+			view.Rows = dashboardTestProjectRows(t, meta.Rows)
+			data = view
+		case "stoop.hosted.history/2":
 			var view reportView
 			decoder := json.NewDecoder(bytes.NewReader(raw))
 			decoder.DisallowUnknownFields()

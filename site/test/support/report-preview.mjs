@@ -351,8 +351,8 @@ function rewrite(text, from, to, times) {
   if (n !== times) throw new Error(`found ${n} of ${JSON.stringify(from)}, expected ${times}; check the preview's rewrites`);
   return text.replaceAll(from, to);
 }
-let dash = rewrite(production, "PAGE.exec(location.pathname.replace(", "PAGE.exec(__stoopPreviewPath().replace(", 1);
-dash = rewrite(dash, "encodeURIComponent(location.pathname)", "encodeURIComponent(__stoopPreviewPath())", 2);
+let dash = rewrite(production, "const path = location.pathname.replace(", "const path = __stoopPreviewPath().replace(", 1);
+dash = rewrite(dash, "encodeURIComponent(location.pathname)", "encodeURIComponent(__stoopPreviewPath())", 1);
 dash = rewrite(dash, "await fetch(", "await __stoopPreviewFetch(", 2);
 // Scripts reach the Relik as blob: URLs, which a shell page without a declared charset decodes as
 // windows-1252, so every script here is kept to ASCII with \u escapes.
