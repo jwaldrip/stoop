@@ -469,6 +469,7 @@ fn read() -> Ledger {
 /// The totals a job report sends.
 #[cfg(unix)]
 #[derive(Serialize)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct JobTotals {
     pub(crate) commands: u64,
     skipped: u64,
@@ -488,15 +489,15 @@ pub(crate) struct JobTotals {
     saved_ms: u64,
 }
 
-/// This job's totals so far, counted as `stoop summary` counts them.
+/// Fold the command evidence and the same counts as `stoop summary` from one ledger snapshot.
 #[cfg(unix)]
-pub(crate) fn job_totals() -> JobTotals {
-    let (rows, flushes, _) = read();
+pub(crate) fn job_totals(mut observe: impl FnMut(&Row)) -> JobTotals {
+    let (rows, _, _) = read();
     let mut totals = Totals::new();
     for row in &rows {
         totals.add(row);
+        observe(row);
     }
-    totals.add_shared(&rows, &flushes);
     JobTotals {
         commands: totals.commands,
         skipped: totals.skipped,

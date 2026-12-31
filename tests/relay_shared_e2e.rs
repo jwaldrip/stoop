@@ -2148,7 +2148,14 @@ fn a_bitbucket_step_shares_with_its_token_and_sends_none_addressed_elsewhere() {
             .env("BITBUCKET_BUILD_NUMBER", "7")
             .env("BITBUCKET_STEP_UUID", format!("{{{step}}}"))
             .env("BITBUCKET_STEP_OIDC_TOKEN", token)
+            .env(
+                "BITBUCKET_REPO_UUID",
+                "{66666666-6666-4666-8666-666666666666}",
+            )
             .env("STOOP_HISTORY", history);
+        if history == "private" {
+            command.env("STOOP_HISTORY_COMMANDS", "1");
+        }
         let output = command
             .args(["run", "--root", ".", "--", "sh", "-c", script])
             .output()
@@ -2184,6 +2191,21 @@ fn a_bitbucket_step_shares_with_its_token_and_sends_none_addressed_elsewhere() {
         1,
         "{stderr}"
     );
+    let stderr = run("903", "b", BITBUCKET_TOKEN, "private", "cat input");
+    assert!(stderr.contains("stoop: skip"), "{stderr}");
+    let reports = std::mem::take(&mut *service.job_reports.lock().unwrap());
+    assert_eq!(reports.len(), 1);
+    let report = &reports[0];
+    assert_eq!(report["v"], 2);
+    assert_eq!(report["totals"]["skipped_shared"], 1);
+    assert_eq!(report["comparison"]["matched"], 1);
+    let command = &report["commands"][0];
+    assert_eq!(command["decision"], "skip");
+    assert_eq!(command["with_ms"], 0);
+    assert_eq!(command["without_ms"], command["prior_ms"]);
+    assert_eq!(command["without_ms"], report["comparison"]["without_ms"]);
+    assert!(!report.to_string().contains(BITBUCKET_TOKEN));
+    jobs.wait_for_relays_to_exit();
     let stderr = run("902", "b", BITBUCKET_TOKEN, "off", "cat input");
     assert!(stderr.contains("stoop: skip"), "{stderr}");
     assert!(modes().is_empty(), "{stderr}");
