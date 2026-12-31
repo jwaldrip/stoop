@@ -2169,17 +2169,24 @@ fn a_bitbucket_step_shares_with_its_token_and_sends_none_addressed_elsewhere() {
     let stderr = run("901", "a", BITBUCKET_TOKEN, "", "cat input");
     assert!(!stderr.contains("shared passes off"), "{stderr}");
     assert!(!stderr.contains(BITBUCKET_TOKEN), "{stderr}");
-    // Sharing passes sends no history until the step asks for it.
-    assert!(service.job_reports.lock().unwrap().is_empty(), "{stderr}");
+    // A step that shares passes reports privately unless told otherwise.
+    let modes = || {
+        std::mem::take(&mut *service.job_reports.lock().unwrap())
+            .into_iter()
+            .map(|report| report["mode"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(modes(), ["private"], "{stderr}");
+    assert!(stderr.contains("(STOOP_HISTORY=off stops it)"), "{stderr}");
     jobs.wait_for_relays_to_exit();
     assert_eq!(
         service.published_passes.lock().unwrap().len(),
         1,
         "{stderr}"
     );
-    let stderr = run("902", "b", BITBUCKET_TOKEN, "private", "cat input");
+    let stderr = run("902", "b", BITBUCKET_TOKEN, "off", "cat input");
     assert!(stderr.contains("stoop: skip"), "{stderr}");
-    assert_eq!(service.job_reports.lock().unwrap().len(), 1, "{stderr}");
+    assert!(modes().is_empty(), "{stderr}");
 }
 
 #[test]
