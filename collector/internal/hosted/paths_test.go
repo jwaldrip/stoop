@@ -68,6 +68,46 @@ func TestValidReturn(t *testing.T) {
 	}
 }
 
+func TestProjectRunPathsAndLoginReturns(t *testing.T) {
+	h, _, _ := projectPageFixture(t, 0)
+	const key = "12345678-1234-4123-8111-123456789012"
+	for _, tc := range []struct {
+		base, key                 string
+		github, gitlab, bitbucket bool
+	}{
+		{gitlabReport + "/subgroup/repo", "123", false, true, false},
+		{circleReport, key, true, true, true},
+		{kiteReport, "9223372036854775809", true, true, true},
+		{bbReport, key, false, false, true},
+	} {
+		path := tc.base + "/-/runs/" + tc.key
+		for _, suffix := range []string{"", "/data.json"} {
+			route, ok := parseProject(path + suffix)
+			if !ok || route.JSON != (suffix != "") || route.basePath() != tc.base || route.path() != path || route.Run != tc.key {
+				t.Fatalf("route %q: %+v %v", path+suffix, route, ok)
+			}
+			if h.githubReturn(path+suffix) != (tc.github && suffix == "") ||
+				gitlabReturn(gitlabHost, path+suffix) != (tc.gitlab && suffix == "") ||
+				bitbucketReturn(path+suffix) != (tc.bitbucket && suffix == "") {
+				t.Fatalf("wrong provider return policy: %s", path+suffix)
+			}
+		}
+	}
+	if gitlabReturn("another.example", gitlabReport+"/-/runs/77") {
+		t.Fatal("GitLab instance accepted another host's return")
+	}
+	for _, path := range []string{
+		circleReport + "/-/runs", circleReport + "/-/runs/", circleReport + "/-/runs/../123",
+		circleReport + "/-/runs/0", kiteReport + "/-/runs/+1", kiteReport + "/-/runs/17?x=1",
+		bbReport + "/-/runs/" + key + "#x", gitlabReport + "/-/runs/1/-/runs/2",
+		strings.Replace(circleReport, "github.com/acme/app", "github.com/../app", 1),
+	} {
+		if _, ok := parseProject(path); ok || h.githubReturn(path) || gitlabReturn(gitlabHost, path) || bitbucketReturn(path) {
+			t.Errorf("unsafe project return accepted: %q", path)
+		}
+	}
+}
+
 func TestEntryAndRedirectAvoidReads(t *testing.T) {
 	h, store, gh, _ := fixture(t)
 	for _, tt := range []struct {

@@ -300,12 +300,12 @@ func (b *Breakdown) matchesVisibility(visibility string) bool {
 	return true
 }
 
-func (rec *RunRecord) validateBreakdown() error {
+func (rec *RunRecord) validateBreakdown(portable bool) error {
 	b := rec.Breakdown
 	if b == nil {
 		return nil
 	}
-	if rec.Cost.Rates != "stoop-rates/2" {
+	if !portable && (rec.Cost == nil || rec.Cost.Rates != "stoop-rates/2") {
 		return fmt.Errorf("invalid breakdown rate schedule")
 	}
 	j, t := b.Jobs, &rec.Totals
@@ -319,6 +319,13 @@ func (rec *RunRecord) validateBreakdown() error {
 	if classified > t.Tracked || j.Full > t.Ran || j.Stooped+j.Mixed > t.Skipped+t.ExitedEarly ||
 		!bounded(overlap, min(t.NotRun, j.NotLaunched)) || (rec.Savings.PlannerMS > 0 && j.NotLaunched == 0) {
 		return fmt.Errorf("inconsistent job outcomes")
+	}
+	if portable {
+		// Job publishers have neither GitHub runner classes nor a planner.
+		if len(b.Classes) != 0 || j.NotLaunched != 0 {
+			return fmt.Errorf("invalid portable job breakdown")
+		}
+		return nil
 	}
 	if !b.matchesVisibility(rec.Mode) && (rec.Mode == "public" || !b.matchesVisibility("public")) {
 		return fmt.Errorf("inconsistent runner visibility")
@@ -346,15 +353,32 @@ func (rec *RunRecord) validateBreakdown() error {
 	return nil
 }
 
-// JobReport is the closed body of POST /v1/jobs, published in
-// schema/report-job-v1.json. It names no identity: the token does.
+// JobReport is the closed body of POST /v1/jobs. The identity comes from the
+// token. Source is Buildkite's repository location; SHA is a job's own claim
+// when the token names no commit.
 type JobReport struct {
-	V     int64  `json:"v"`
-	Mode  string `json:"mode"`
-	Seq   int64  `json:"seq"`
-	Shard int64  `json:"shard"`
-	// Source is Buildkite's repository location and SHA the commit of a
-	// job whose token names none. Both are the job's own claim.
+	V          int64       `json:"v"`
+	Mode       string      `json:"mode"`
+	Seq        int64       `json:"seq"`
+	Shard      int64       `json:"shard"`
+	Source     string      `json:"source,omitempty"`
+	SHA        string      `json:"sha,omitempty"`
+	Totals     JobTotals   `json:"totals"`
+	StartedAt  int64       `json:"started_at,omitempty"`
+	RefKind    string      `json:"ref_kind,omitempty"`
+	PR         *int64      `json:"pr,omitempty"`
+	Comparison *Comparison `json:"comparison,omitempty"`
+	Commands   []Command   `json:"commands,omitempty"`
+	Rate       *int64      `json:"rate,omitempty"`
+	Facts      *runFacts   `json:"facts,omitempty"`
+}
+
+// Keep schema/report-job-v1.json closed to later additions.
+type jobReportV1 struct {
+	V      int64     `json:"v"`
+	Mode   string    `json:"mode"`
+	Seq    int64     `json:"seq"`
+	Shard  int64     `json:"shard"`
 	Source string    `json:"source,omitempty"`
 	SHA    string    `json:"sha,omitempty"`
 	Totals JobTotals `json:"totals"`
@@ -380,7 +404,11 @@ type JobTotals struct {
 	SavedMS         int64 `json:"saved_ms" firestore:"saved_ms"`
 }
 
-const maxJobReport = 16 << 10
+const (
+	maxJobReportV1 = 16 << 10
+	maxJobReport   = 64 << 10
+	maxJobCommands = 256
+)
 
 // DecodeJob rejects unknown, missing and duplicate fields and impossible counts.
 func DecodeJob(raw []byte) (JobReport, error) {
@@ -397,7 +425,25 @@ func DecodeJob(raw []byte) (JobReport, error) {
 	if _, err := d.Token(); err != io.EOF {
 		return rep, fmt.Errorf("trailing JSON")
 	}
-	if err := requiredShape(shape, reflect.TypeOf(rep)); err != nil {
+	obj, ok := shape.(map[string]interface{})
+	if !ok {
+		return rep, fmt.Errorf("expected object")
+	}
+	typ := reflect.TypeOf(rep)
+	switch obj["v"] {
+	case json.Number("1"):
+		if len(raw) > maxJobReportV1 {
+			return rep, fmt.Errorf("body too large")
+		}
+		typ = reflect.TypeOf(jobReportV1{})
+	case json.Number("2"):
+		if obj["started_at"] == nil || obj["ref_kind"] == nil || obj["comparison"] == nil {
+			return rep, fmt.Errorf("missing job evidence")
+		}
+	default:
+		return rep, fmt.Errorf("invalid version")
+	}
+	if err := requiredShape(shape, typ); err != nil {
 		return rep, err
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
@@ -405,10 +451,9 @@ func DecodeJob(raw []byte) (JobReport, error) {
 	if err := decoder.Decode(&rep); err != nil {
 		return JobReport{}, err
 	}
-	obj := shape.(map[string]interface{})
 	_, sha := obj["sha"]
 	_, source := obj["source"]
-	if rep.V != 1 || !oneOf(rep.Mode, "public", "private") || rep.Seq < 1 || rep.Seq > maxSafeInteger ||
+	if !oneOf(rep.Mode, "public", "private") || rep.Seq < 1 || rep.Seq > maxSafeInteger ||
 		!bounded(rep.Shard, 9999) || (sha && !sha40.MatchString(rep.SHA)) || (source && rep.Source == "") {
 		return JobReport{}, fmt.Errorf("invalid job report")
 	}
@@ -422,7 +467,64 @@ func DecodeJob(raw []byte) (JobReport, error) {
 		!bounded(t.LookupMS, maxMilliseconds) || !bounded(t.CommandMS, maxMilliseconds) || !bounded(t.SavedMS, maxMilliseconds) {
 		return JobReport{}, fmt.Errorf("invalid totals")
 	}
+	if rep.V == 2 {
+		if err := rep.validateEvidence(); err != nil {
+			return JobReport{}, err
+		}
+	}
 	return rep, nil
+}
+
+func (rep *JobReport) validateEvidence() error {
+	if !bounded(rep.StartedAt, maxSafeInteger) || !oneOf(rep.RefKind, "branch", "tag", "pull_request", "merge_queue", "other") ||
+		(rep.PR != nil && (*rep.PR < 1 || *rep.PR > maxSafeInteger || !oneOf(rep.RefKind, "pull_request", "merge_queue"))) ||
+		(rep.Rate != nil && !bounded(*rep.Rate, 10000000)) || (rep.Facts != nil && rep.Mode != "private") {
+		return fmt.Errorf("invalid job metadata")
+	}
+	if err := validateJobFacts(rep.Facts); err != nil {
+		return err
+	}
+	t := rep.Totals
+	// Failure is a status, not a disjoint decision. Older ledgers may have
+	// decisions with no category in the current totals.
+	if t.Skipped+t.WouldSkip+t.WouldSkipFailed+t.ExitedEarly+t.Ran+t.Recorded+t.Unrecorded+t.Untraced+t.Plain+t.Off > t.Commands {
+		return fmt.Errorf("inconsistent job decisions")
+	}
+	if rep.Commands != nil && int64(len(rep.Commands)) != min(t.Commands, maxJobCommands) {
+		return fmt.Errorf("invalid job command count")
+	}
+	left := *rep.Comparison
+	if !bounded(left.WithoutMS, maxMilliseconds) || !bounded(left.WithMS, maxMilliseconds) ||
+		!bounded(left.Matched, t.Commands) || !bounded(left.Unmatched, t.Commands) || left.Matched+left.Unmatched != t.Commands {
+		return fmt.Errorf("invalid job comparison")
+	}
+	// Subtract the listed prefix. The remainder must be possible for the
+	// unlisted commands, and exactly zero when the list is complete.
+	for i := range rep.Commands {
+		c := &rep.Commands[i]
+		if err := c.validate(); err != nil {
+			return err
+		}
+		switch c.Decision {
+		case "skip":
+			t.Skipped--
+		case "early":
+			t.ExitedEarly--
+		}
+		if c.WithoutMS == nil {
+			left.Unmatched--
+		} else {
+			left.Matched--
+			left.WithoutMS -= *c.WithoutMS
+			left.WithMS -= *c.WithMS
+		}
+	}
+	if t.Skipped < 0 || t.ExitedEarly < 0 || t.Skipped+t.ExitedEarly > left.Matched+left.Unmatched ||
+		left.Matched < 0 || left.Unmatched < 0 || left.WithMS < 0 || left.WithMS > left.WithoutMS ||
+		(left.Matched == 0 && left.WithoutMS != 0) || (left.WithoutMS > left.WithMS && t.Skipped+t.ExitedEarly == 0) {
+		return fmt.Errorf("inconsistent job comparison")
+	}
+	return nil
 }
 
 // add sums another job's totals.
@@ -502,6 +604,12 @@ func DecodeRun(raw []byte) (RunRecord, error) {
 	if err := decoder.Decode(&rec); err != nil {
 		return RunRecord{}, err
 	}
+	return validateRunRecord(rec, false)
+}
+
+// The portable projection uses explicit per-job rates, never the GitHub rate
+// table. Only DecodeRun accepts the wire format posted to the GitHub route.
+func validateRunRecord(rec RunRecord, portable bool) (RunRecord, error) {
 	r, t, s := rec.Run, rec.Totals, rec.Savings
 	if (rec.V != 1 && rec.V != 2) || !oneOf(rec.Mode, "public", "private") ||
 		r.ID < 1 || r.ID > maxSafeInteger || r.WorkflowID < 1 || r.WorkflowID > maxSafeInteger ||
@@ -533,17 +641,24 @@ func DecodeRun(raw []byte) (RunRecord, error) {
 		(s.PostLaunchMS > 0 && t.Skipped+t.ExitedEarly == 0) {
 		return RunRecord{}, fmt.Errorf("inconsistent totals")
 	}
+	if portable && (rec.Cost == nil || rec.Cost.Rates != "job-rates/1") {
+		return RunRecord{}, fmt.Errorf("invalid job rate schedule")
+	}
 	if c := rec.Cost; c != nil {
-		if !ratesID.MatchString(c.Rates) ||
+		maxPerMS := int64(10)
+		if portable {
+			maxPerMS = 167 // ceil(10000000 microdollars / 60000 ms)
+		}
+		if (!portable && !ratesID.MatchString(c.Rates)) ||
 			!bounded(c.USDMicros, maxSafeInteger) || !bounded(c.ProjectedUSDMicros, maxSafeInteger) ||
 			!bounded(c.PricedMS, maxMilliseconds) || !bounded(c.UnpricedMS, maxMilliseconds) ||
 			!bounded(c.ProjectedPricedMS, maxMilliseconds) || !bounded(c.ProjectedUnpricedMS, maxMilliseconds) ||
 			c.PricedMS+c.UnpricedMS != s.RealizedMS || c.ProjectedPricedMS+c.ProjectedUnpricedMS != s.ProjectedMS ||
-			c.USDMicros > c.PricedMS*10 || c.ProjectedUSDMicros > c.ProjectedPricedMS*10 {
+			c.USDMicros > c.PricedMS*maxPerMS || c.ProjectedUSDMicros > c.ProjectedPricedMS*10 {
 			return RunRecord{}, fmt.Errorf("invalid cost")
 		}
 	}
-	if err := rec.validateBreakdown(); err != nil {
+	if err := rec.validateBreakdown(portable); err != nil {
 		return RunRecord{}, err
 	}
 	if c := rec.Comparison; c != nil {
@@ -563,27 +678,32 @@ func DecodeRun(raw []byte) (RunRecord, error) {
 	if len(rec.Commands) > 1024 || (rec.Truncated && len(rec.Commands) != 1024) {
 		return RunRecord{}, fmt.Errorf("invalid command cap")
 	}
-	for _, c := range rec.Commands {
-		if !digest32.MatchString(c.Cmd) || !oneOf(c.Decision, "run", "skip", "early", "unknown") {
-			return RunRecord{}, fmt.Errorf("invalid command")
-		}
-		for _, p := range []*int64{c.MS, c.LookupMS, c.PriorMS} {
-			if p != nil && !bounded(*p, maxSafeInteger) {
-				return RunRecord{}, fmt.Errorf("invalid command duration")
-			}
-		}
-		for _, p := range []*int64{c.WithoutMS, c.WithMS} {
-			if p != nil && !bounded(*p, maxMilliseconds) {
-				return RunRecord{}, fmt.Errorf("invalid command comparison")
-			}
-		}
-		if c.WithoutMS != nil && c.WithMS != nil &&
-			(*c.WithMS > *c.WithoutMS ||
-				(c.Decision == "run" && *c.WithMS != *c.WithoutMS) ||
-				(c.Decision == "skip" && *c.WithMS != 0) ||
-				!oneOf(c.Decision, "run", "skip", "early")) {
-			return RunRecord{}, fmt.Errorf("inconsistent command comparison")
+	for i := range rec.Commands {
+		if err := rec.Commands[i].validate(); err != nil {
+			return RunRecord{}, err
 		}
 	}
 	return rec, nil
+}
+
+func (c *Command) validate() error {
+	if !digest32.MatchString(c.Cmd) || !oneOf(c.Decision, "run", "skip", "early", "unknown") {
+		return fmt.Errorf("invalid command")
+	}
+	for _, p := range []*int64{c.MS, c.LookupMS, c.PriorMS} {
+		if p != nil && !bounded(*p, maxSafeInteger) {
+			return fmt.Errorf("invalid command duration")
+		}
+	}
+	if (c.WithoutMS == nil) != (c.WithMS == nil) {
+		return fmt.Errorf("invalid command comparison")
+	}
+	if c.WithoutMS != nil &&
+		(!bounded(*c.WithoutMS, maxMilliseconds) || !bounded(*c.WithMS, *c.WithoutMS) ||
+			(c.Decision == "run" && *c.WithMS != *c.WithoutMS) ||
+			(c.Decision == "skip" && *c.WithMS != 0) ||
+			!oneOf(c.Decision, "run", "skip", "early")) {
+		return fmt.Errorf("inconsistent command comparison")
+	}
+	return nil
 }

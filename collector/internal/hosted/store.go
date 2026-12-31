@@ -454,15 +454,26 @@ type Project struct {
 	IssuedAt int64 `firestore:"-"`
 }
 
-// JobRecord is the latest totals of one job, or one of its shards.
+// JobRecord is the latest cumulative report of one job or shard. Only the
+// original document holds Commands. Its projection keeps the ID and Listed.
 type JobRecord struct {
-	Run    string    `firestore:"run"`
-	Job    string    `firestore:"job"`
-	Shard  int64     `firestore:"shard"`
-	Seq    int64     `firestore:"seq"`
-	SHA    string    `firestore:"sha"`
-	Ref    string    `firestore:"ref"`
-	Totals JobTotals `firestore:"totals"`
+	ID         string      `firestore:"-"`
+	Run        string      `firestore:"run"`
+	PipelineID string      `firestore:"pipeline_id,omitempty"`
+	Job        string      `firestore:"job"`
+	Shard      int64       `firestore:"shard"`
+	Seq        int64       `firestore:"seq"`
+	SHA        string      `firestore:"sha"`
+	Ref        string      `firestore:"ref"`
+	Totals     JobTotals   `firestore:"totals"`
+	StartedAt  int64       `firestore:"started_at,omitempty"`
+	RefKind    string      `firestore:"ref_kind,omitempty"`
+	PR         *int64      `firestore:"pr,omitempty"`
+	Comparison *Comparison `firestore:"comparison,omitempty"`
+	Rate       *int64      `firestore:"rate,omitempty"`
+	Facts      *runFacts   `firestore:"facts,omitempty"`
+	Listed     bool        `firestore:"listed,omitempty"`
+	Commands   []Command   `firestore:"commands,omitempty"`
 	// Reported marks a SHA the job named rather than its token.
 	Reported  bool  `firestore:"reported"`
 	UpdatedAt int64 `firestore:"updated_at"`
@@ -476,6 +487,10 @@ type ProjectStore interface {
 	PublishJob(ctx context.Context, project Project, record JobRecord) error
 	// Jobs returns the latest rows and whether older ones were left out.
 	Jobs(ctx context.Context, project Project, limit int) ([]JobRecord, bool, error)
+	// Rows returns the retained history, newest update first, without commands.
+	Rows(ctx context.Context, project Project) ([]JobRecord, error)
+	// Detail only returns commands still available in this generation.
+	Detail(ctx context.Context, project Project, ids []string) (map[string][]Command, error)
 	// PinSourceID records id on first use and reports whether it matches. It
 	// records no source created after the tenant's first report.
 	PinSourceID(ctx context.Context, tenant, id string, created time.Time) (bool, error)
@@ -487,7 +502,10 @@ func NewProjectStore(client *firestore.Client) ProjectStore { return &firestoreS
 
 type projectDoc struct {
 	Project
-	ExpireAt time.Time `firestore:"expire_at"`
+	ExpireAt   time.Time `firestore:"expire_at"`
+	Index      *jobIndex `firestore:"job_index,omitempty"`
+	UpdateTime time.Time `firestore:"-"`
+	ReadTime   time.Time `firestore:"-"`
 }
 
 type jobDoc struct {
@@ -523,6 +541,7 @@ func (s *firestoreStore) projectDoc(tx *firestore.Transaction, tenant string) (p
 	if d.Tenant != tenant {
 		return d, false, errors.New("invalid report project")
 	}
+	d.UpdateTime, d.ReadTime = snap.UpdateTime, snap.ReadTime
 	return d, true, nil
 }
 
@@ -588,6 +607,7 @@ func (s *firestoreStore) PublishJob(ctx context.Context, project Project, record
 	id := projectID(project.Tenant)
 	sum := sha256.Sum256([]byte(record.Run + "\x00" + record.Job + "\x00" + strconv.FormatInt(record.Shard, 10)))
 	jobID := hex.EncodeToString(sum[:])
+	record.Listed = record.Commands != nil
 	return s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		old, exists, err := s.projectDoc(tx, project.Tenant)
 		if err != nil {
@@ -612,7 +632,7 @@ func (s *firestoreStore) PublishJob(ctx context.Context, project Project, record
 		keep := exists && old.live(now) && old.Source == next.Source && old.SourceID == next.SourceID &&
 			old.Mode == next.Mode && old.Visibility == next.Visibility
 		if keep {
-			next.Generation = old.Generation
+			next.Generation, next.Index = old.Generation, old.Index
 		}
 		jobRef := s.runs(id, next.Generation).Doc(jobID)
 		snap, err := tx.Get(jobRef)
@@ -661,14 +681,10 @@ func (s *firestoreStore) Jobs(ctx context.Context, project Project, limit int) (
 	err := s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		out, more = nil, false
 		now := time.Now()
-		d, ok, err := s.projectDoc(tx, project.Tenant)
-		if err != nil {
+		if _, err := s.currentProject(tx, project, now); err != nil {
 			return err
 		}
-		if !ok || !d.live(now) || d.Generation != project.Generation {
-			return ErrNotFound
-		}
-		it := tx.Documents(s.runs(projectID(project.Tenant), d.Generation).OrderBy("sort_key", firestore.Desc).Limit(limit + 1))
+		it := tx.Documents(s.jobSummaries(project).OrderBy("sort_key", firestore.Desc).Limit(limit + 1))
 		defer it.Stop()
 		for {
 			snap, err := it.Next()
@@ -682,11 +698,12 @@ func (s *firestoreStore) Jobs(ctx context.Context, project Project, limit int) (
 			if err := snap.DataTo(&row); err != nil {
 				return err
 			}
-			if len(out) == limit {
-				more = true
-				return nil
-			}
 			if row.ExpireAt.After(now) {
+				if len(out) == limit {
+					more = true
+					return nil
+				}
+				row.Record.ID = snap.Ref.ID
 				out = append(out, row.Record)
 			}
 		}
@@ -745,7 +762,7 @@ func (s *firestoreStore) WithdrawProject(ctx context.Context, project Project) e
 			}
 			own = held && holder.ID == projectID(project.Tenant)
 		}
-		d.Mode, d.Generation = "withdrawn", ""
+		d.Mode, d.Generation, d.Index = "withdrawn", "", nil
 		if err := tx.Set(s.repoRef(projectID(project.Tenant)), d); err != nil {
 			return err
 		}

@@ -173,9 +173,14 @@ func TestSignedProviderTokensThroughPassHandler(t *testing.T) {
 	bb["aud"] = []string{"ari:cloud:bitbucket::workspace/" + org, audience, "https://reports.stoop.build/v1/jobs"}
 	bb["workspaceUuid"] = "{" + org + "}"
 	bb["repositoryUuid"] = "{" + project + "}"
-	bb["pipelineUuid"] = "{" + workflow + "}"
+	const pipelineID = "abcdef03-1234-1234-1234-123456789abc"
+	bb["pipelineUuid"] = "{" + pipelineID + "}"
 	bb["pipelineRunUuid"] = "{" + workflow + "}"
 	bb["stepUuid"] = "{" + workflow + "}"
+	bitbucketID, err := verifier.Verify(t.Context(), token(t, keys[bitbucket], bb, "RS256"))
+	if err != nil || bitbucketID.PipelineID != pipelineID || bitbucketID.RunID != workflow {
+		t.Fatalf("Bitbucket pipeline and run IDs: %s %s %v", bitbucketID.PipelineID, bitbucketID.RunID, err)
+	}
 	request := func(bearer string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(http.MethodPost, "/v1/pathsets", strings.NewReader(`{"key":"sample"}`))
 		r.Header.Set("Authorization", "Bearer "+bearer)

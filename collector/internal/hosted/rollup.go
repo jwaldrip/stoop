@@ -32,9 +32,27 @@ type reportQuery struct {
 	Page        int    `json:"-"`
 	Overage     bool   `json:"-"`
 	LegacyGaps  bool   `json:"-"`
+	Project     bool   `json:"-"`
 }
 
 var errReportQuery = errors.New("invalid report query")
+
+func pageQuery(r *http.Request, params url.Values, isJSON bool) (reportQuery, error) {
+	if !isJSON && len(params) > 0 {
+		// Shared links may include unrelated tracking parameters.
+		// Keep the data API strict and validate recognized HTML filters.
+		for key := range params {
+			if !oneOf(key, "view", "before", "page", "source", "workflow", "gaps", "interrupted", "unpriced", "sort", "dir") {
+				delete(params, key)
+			}
+		}
+		if len(params) == 1 && len(params["before"]) == 1 && len(r.Header.Values("X-Stoop-Search")) == 0 {
+			delete(params, "before")
+		}
+		r = &http.Request{URL: &url.URL{RawQuery: params.Encode()}, Header: r.Header}
+	}
+	return parseReportQuery(r)
+}
 
 func parseReportQuery(r *http.Request) (reportQuery, error) {
 	values, err := url.ParseQuery(r.URL.RawQuery)
@@ -297,6 +315,8 @@ type reportTotals struct {
 	LegacyPricedMS  int64          `json:"legacy_priced_ms"`
 	LegacyUSDMicros int64          `json:"legacy_usd_micros"`
 	Overage         *reportOverage `json:"overage,omitempty"`
+	Shared          *int64         `json:"shared,omitempty"`
+	NetMS           *int64         `json:"net_ms,omitempty"`
 }
 
 type reportOverage struct {
@@ -313,6 +333,9 @@ type InterruptionCounts struct {
 
 func (q reportQuery) emptyTotals() reportTotals {
 	t := reportTotals{Classes: []RateClass{}}
+	if q.Project {
+		t.Shared, t.NetMS = new(int64), new(int64)
+	}
 	if !q.LegacyGaps {
 		t.InterruptionCounts = &InterruptionCounts{}
 	}
@@ -333,7 +356,11 @@ func addRateClass(classes *[]RateClass, c RateClass) {
 	(*classes)[i].USDMicros += c.USDMicros
 }
 
-func (t *reportTotals) add(r *RunRecord, overage bool) {
+func (t *reportTotals) add(r *RunRecord, project *projectRow, overage bool) {
+	if project != nil {
+		*t.Shared += project.Shared
+		*t.NetMS += project.NetMS
+	}
 	at := r.Run.StartedAt
 	if t.Runs == 0 {
 		first, last := at, at
@@ -416,7 +443,7 @@ func (t *reportTotals) add(r *RunRecord, overage bool) {
 	if r.Cost.UnpricedMS > 0 {
 		t.UnpricedRuns++
 	}
-	if s.RealizedMS > 0 && r.Cost.PricedMS == 0 {
+	if project == nil && s.RealizedMS > 0 && r.Cost.PricedMS == 0 {
 		t.Dark++
 		if !gap {
 			t.Attention++
@@ -525,7 +552,13 @@ func (groups reportGroups[K]) top() []*reportGroup {
 	return top
 }
 
-func summarize(records []RunRecord, live map[string]labels, query reportQuery, now time.Time) (summary reportSummary, selected []RunRecord, page, pages int) {
+func summarize(records []RunRecord, live map[string]labels, query reportQuery, now time.Time) (reportSummary, []RunRecord, int, int) {
+	return summarizeRows(records, live, query, now, func(r *RunRecord) (*RunRecord, *projectRow) { return r, nil })
+}
+
+// Keep the real project key and its additional counters beside the record
+// through filtering and pagination, without copying the entire history.
+func summarizeRows[T any](records []T, live map[string]labels, query reportQuery, now time.Time, record func(*T) (*RunRecord, *projectRow)) (summary reportSummary, selected []T, page, pages int) {
 	summary = reportSummary{
 		Today: now.UTC().Unix() / secondsPerDay,
 		Kept:  len(records), Sources: make(map[string]int), Days: []*reportDay{},
@@ -537,22 +570,29 @@ func summarize(records []RunRecord, live map[string]labels, query reportQuery, n
 	bySource, byBranch := reportGroups[string]{}, reportGroups[string]{}
 	byWorkflow, byPR := reportGroups[int64]{}, reportGroups[int64]{}
 	search := newReportSearch(query.Q)
-	matches := make([]*RunRecord, 0, len(records))
+	if query.Project {
+		search = newReportSearch(strings.TrimPrefix(strings.TrimSpace(query.Q), "!"))
+	}
+	matches := make([]*T, 0, len(records))
 	for i := range records {
-		r := &records[i]
+		r, project := record(&records[i])
 		run := &r.Run
 		var l labels
-		if len(live) != 0 {
+		if project != nil {
+			l.Branch = project.Branch
+		} else if len(live) != 0 {
 			l = live[reportLabelKey(run)]
 		}
 		// Filter choices and the newest repository-wide badge reading never
 		// depend on the active filter, page, sort order or storage order.
 		summary.Sources[run.RefKind]++
-		previous, seen := workflows[run.WorkflowID]
-		if l.Workflow != nil && (previous == nil || reportChrono(run, previous) > 0) {
-			workflows[run.WorkflowID] = run
-		} else if !seen {
-			workflows[run.WorkflowID] = nil
+		if project == nil {
+			previous, seen := workflows[run.WorkflowID]
+			if l.Workflow != nil && (previous == nil || reportChrono(run, previous) > 0) {
+				workflows[run.WorkflowID] = run
+			} else if !seen {
+				workflows[run.WorkflowID] = nil
+			}
 		}
 		if b := r.BadgeSnapshot; b != nil {
 			best := summary.BadgeSnapshot
@@ -560,14 +600,21 @@ func summarize(records []RunRecord, live map[string]labels, query reportQuery, n
 				summary.BadgeSnapshot, badgeRun = b, run
 			}
 		}
-		if !query.matchesFilters(r) || !search.matches(run, l.Branch) {
+		if !query.matchesFilters(r) {
 			continue
 		}
-		matches = append(matches, r)
-		summary.All.add(r, query.Overage)
+		if project != nil {
+			if !search.matchesProject(project) {
+				continue
+			}
+		} else if !search.matches(run, l.Branch) {
+			continue
+		}
+		matches = append(matches, &records[i])
+		summary.All.add(r, project, query.Overage)
 		day := run.StartedAt / secondsPerDay
 		if day >= summary.Today-29 && day <= summary.Today {
-			summary.Last30.add(r, query.Overage)
+			summary.Last30.add(r, project, query.Overage)
 		}
 		d := days[day]
 		if d == nil {
@@ -575,14 +622,16 @@ func summarize(records []RunRecord, live map[string]labels, query reportQuery, n
 			days[day] = d
 			summary.Days = append(summary.Days, d)
 		}
-		d.Totals.add(r, query.Overage)
+		d.Totals.add(r, project, query.Overage)
 		var added int64
 		var hasOverage bool
 		if query.Overage {
 			added, hasOverage = r.overageAdded()
 		}
 		bySource.add(run.RefKind, r, added, hasOverage)
-		byWorkflow.add(run.WorkflowID, r, added, hasOverage)
+		if project == nil {
+			byWorkflow.add(run.WorkflowID, r, added, hasOverage)
+		}
 		if run.PRNumber != nil {
 			byPR.add(*run.PRNumber, r, added, hasOverage)
 		}
@@ -611,12 +660,20 @@ func summarize(records []RunRecord, live map[string]labels, query reportQuery, n
 
 	// Only sort pointers. Projections are shared with the store, and only
 	// the requested page needs to be copied out for command hydration.
-	slices.SortFunc(matches, query.compare)
+	slices.SortFunc(matches, func(a, b *T) int {
+		ra, pa := record(a)
+		rb, pb := record(b)
+		order := query.compare(ra, rb)
+		if order == 0 && pa != nil {
+			return cmp.Compare(pa.Key, pb.Key)
+		}
+		return order
+	})
 	pages = max(1, (len(matches)+reportPageSize-1)/reportPageSize)
 	page = min(max(query.Page, 1), pages)
 	start := (page - 1) * reportPageSize
 	window := matches[start:min(start+reportPageSize, len(matches))]
-	selected = make([]RunRecord, len(window))
+	selected = make([]T, len(window))
 	for i, r := range window {
 		selected[i] = *r
 	}

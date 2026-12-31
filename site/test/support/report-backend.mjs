@@ -13,7 +13,10 @@
 //   badge: what Stoop Metrics says of the README badge when the page asks for its report (metrics.go): its reading, null
 //          when no CI job has reported, or false when it does not answer. Left out, the service has no such reader, as
 //          an older one has none, and its page says nothing of it.
-export function reportBackend({ repo, mode, rows, now, badge }) {
+//   provider: whose CI a project outside GitHub runs on, as the service describes it (projectProvider in
+//          project_runs.go), and left out for a repository on GitHub. Its rows are the service's project rows. Two of
+//          them never start in the same second here: the service orders those by a number it keeps to itself.
+export function reportBackend({ repo, mode, rows, now, badge, provider = null }) {
   const PAGE_SIZE = 20;
   const GROUPS = 8;
   const MAX_SAFE = Number.MAX_SAFE_INTEGER;
@@ -23,8 +26,8 @@ export function reportBackend({ repo, mode, rows, now, badge }) {
   // What Namespace charges past the minutes a plan includes, in millionths of a dollar a minute (overageV2, schema.go).
   const OVERAGE = { "namespace-linux-amd64-2x4": 3000, "namespace-linux-amd64-4x8": 6000, "namespace-linux-amd64-8x16": 12000 };
   const today = Math.floor(now / 86400);
-  const keyOf = (r) => `${r.run.id}/${r.run.attempt}`;
-  const chrono = (a, b) => a.run.started_at - b.run.started_at || a.run.attempt - b.run.attempt || a.run.id - b.run.id;
+  const keyOf = (r) => (provider ? r.key : `${r.run.id}/${r.run.attempt}`);
+  const chrono = (a, b) => a.run.started_at - b.run.started_at || (provider ? 0 : a.run.attempt - b.run.attempt || a.run.id - b.run.id);
   const order = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
   const blank = () => ({ source: "all", workflow: "all", q: "", gaps: false, interrupted: false, unpriced: false, sort: "started", dir: "desc", page: 1 });
 
@@ -43,10 +46,15 @@ export function reportBackend({ repo, mode, rows, now, badge }) {
     const classes = sizes.map((x) => ({ ...x, usd_micros_per_minute: OVERAGE[x.class], usd_micros: Number((BigInt(x.realized_ms) * BigInt(OVERAGE[x.class])) / 60000n) }));
     return { added: classes.reduce((a, x) => a + x.usd_micros, 0) - sizes.reduce((a, x) => a + x.usd_micros, 0), classes };
   }
-  // A search looks at the run number, the pull request, the start of the commit and the branch name.
-  const wanted = (raw) => raw.trim().toLowerCase().replace(/^#/, "");
+  // A search looks at the run number, the pull request, the start of the commit and the branch name. A project's looks
+  // at its run's own key too, by its start when that is an ID, and takes GitLab's mark for a merge request.
+  const wanted = (raw) => (provider ? raw.trim().replace(/^!/, "") : raw).trim().toLowerCase().replace(/^#/, "");
   function found(r, text, branch) {
     if (text === "") return true;
+    if (provider) {
+      return r.key === text || String(r.run.pr_number) === text ||
+        (text.length >= 4 && ((r.key.length === 36 && r.key.startsWith(text)) || (r.commit ?? "").startsWith(text))) || (branch !== null && branch.toLowerCase().includes(text));
+    }
     if (/^[1-9][0-9]*$/.test(text) && Number(text) <= MAX_SAFE && (String(r.run.id) === text || String(r.run.pr_number) === text)) return true;
     if (text.length >= 4 && r.run.head_sha.startsWith(text)) return true;
     return branch !== null && branch.toLowerCase().includes(text);
@@ -54,7 +62,7 @@ export function reportBackend({ repo, mode, rows, now, badge }) {
 
   const none = () => ({
     ...Object.fromEntries([...COUNTED, ...SUMMED].map((k) => [k, 0])), first: null, last: null,
-    outcomes: { full: 0, stooped: 0, mixed: 0, not_launched: 0, other: 0 }, classes: [],
+    outcomes: { full: 0, stooped: 0, mixed: 0, not_launched: 0, other: 0 }, classes: [], ...(provider ? { shared: 0, net_ms: 0 } : {}),
   });
   // Amounts are added as they came, each already rounded down, and never priced again.
   function merge(classes, x) {
@@ -72,6 +80,10 @@ export function reportBackend({ repo, mode, rows, now, badge }) {
     t.first = t.runs ? Math.min(t.first, at) : at;
     t.last = t.runs ? Math.max(t.last, at) : at;
     t.runs += 1;
+    if (provider) {
+      t.shared += r.shared;
+      t.net_ms += r.net_ms;
+    }
     for (const k of COUNTED) t[k] += j[k];
     t.overlap += s.overlap_commands;
     t.unknown += s.unknown;
@@ -117,7 +129,8 @@ export function reportBackend({ repo, mode, rows, now, badge }) {
     t.priced += r.cost.priced_ms;
     t.unpriced += r.cost.unpriced_ms;
     if (r.cost.unpriced_ms > 0) t.unpricedRuns += 1;
-    if (s.realized_ms > 0 && r.cost.priced_ms === 0) {
+    // Few jobs outside GitHub are given a rate, so having none is no fault there.
+    if (!provider && s.realized_ms > 0 && r.cost.priced_ms === 0) {
       t.dark += 1;
       if (!gap(r)) t.attention += 1;
     }
@@ -167,7 +180,7 @@ export function reportBackend({ repo, mode, rows, now, badge }) {
     const text = wanted(q.q);
     const kept = rows.filter((r) => passes(r, q));
     const list = kept.filter((r) => found(r, text, r.branch));
-    const over = (r) => (overage ? overageOf(r) : null);
+    const over = (r) => (overage && !provider ? overageOf(r) : null);
     const all = none();
     const last30 = none();
     const days = new Map();
@@ -181,13 +194,13 @@ export function reportBackend({ repo, mode, rows, now, badge }) {
     const newest = rows.slice().sort(chrono).reverse();
     const sources = {};
     for (const r of rows) sources[r.run.ref_kind] = (sources[r.run.ref_kind] ?? 0) + 1;
-    const workflows = [...new Set(rows.map((r) => r.run.workflow_id))].map((id) => ({ id, name: newest.find((r) => r.run.workflow_id === id && r.workflow !== null)?.workflow ?? null }));
+    const workflows = provider ? [] : [...new Set(rows.map((r) => r.run.workflow_id))].map((id) => ({ id, name: newest.find((r) => r.run.workflow_id === id && r.workflow !== null)?.workflow ?? null }));
     const label = (w) => (w.name === null ? `workflow ${w.id}` : w.name.toLowerCase());
     workflows.sort((a, b) => order(label(a), label(b)) || a.id - b.id);
     let reading = null;
     for (const r of newest) if (r.badge_snapshot && (reading === null || r.badge_snapshot.as_of > reading.as_of)) reading = r.badge_snapshot;
     const source = grouped(list, (r) => r.run.ref_kind, over);
-    const workflow = grouped(list, (r) => r.run.workflow_id, over);
+    const workflow = grouped(provider ? [] : list, (r) => r.run.workflow_id, over);
     const pr = grouped(list, (r) => r.run.pr_number, over);
     const branch = grouped(list, (r) => (r.run.ref_kind === "branch" && r.branch ? r.branch : null), over);
     // Nothing priced, or nothing measured, sorts below a measured zero. Ties are newest first, either way round.
@@ -200,15 +213,17 @@ export function reportBackend({ repo, mode, rows, now, badge }) {
     const { page: _, ...query } = q;
     if (!query.interrupted) delete query.interrupted;
     return {
-      schema: "stoop.hosted.history/2", repo, mode, rows: sorted.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE), page, pages, query,
+      schema: provider ? "stoop.project.history/2" : "stoop.hosted.history/2", repo, mode, ...(provider ? { provider } : {}),
+      rows: sorted.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE), page, pages, query,
       summary: {
         today, kept: rows.length, labeled: list.filter((r) => r.branch).length, sources, workflows, all, last30,
         days: [...days].sort(([a], [b]) => a - b).map(([day, totals]) => ({ day, totals })),
         by_source: source.lines, by_workflow: workflow.lines, by_pr: pr.lines, by_branch: branch.lines,
         group_counts: { source: source.full, workflow: workflow.full, pr: pr.full, branch: branch.full }, badge_snapshot: reading,
       },
-      // Only a search needs a branch name, and one GitHub does not give cannot be ruled out.
-      unlabeled: text === "" ? 0 : kept.filter((r) => !r.branch && !found(r, text, null)).length,
+      // Only a search needs a branch name, and one GitHub does not give cannot be ruled out. A project's jobs name
+      // their own, so nothing about them waits on anyone else.
+      unlabeled: text === "" || provider ? 0 : kept.filter((r) => !r.branch && !found(r, text, null)).length,
     };
   }
   // The report as its own page carries it. Only there does it say whether its badge reading is the current one: what
@@ -268,9 +283,12 @@ export function reportBackend({ repo, mode, rows, now, badge }) {
       return { status: 200, body: { schema: "stoop.hosted.history/1", repo, mode, rows: newest.rows, next: newest.pages > 1 ? "more" : null } };
     }
     const q = rates === null || rates === "overage" ? parse(search, header) : null;
-    return q === null ? { status: 400, body: null } : { status: 200, body: view(q, rates === "overage") };
+    // A project has no workflow to ask for.
+    return q === null || (provider && q.workflow !== "all") ? { status: 400, body: null } : { status: 200, body: view(q, rates === "overage") };
   }
   // One attempt's own page.
-  const attempt = (key) => ({ schema: "stoop.hosted.history/1", repo, mode, rows: rows.filter((r) => keyOf(r) === key), next: null });
+  const attempt = (key) => ({
+    schema: provider ? "stoop.project.run/1" : "stoop.hosted.history/1", repo, mode, ...(provider ? { provider } : {}), rows: rows.filter((r) => keyOf(r) === key), next: null,
+  });
   return { view, page, placed, parse, answer, attempt };
 }

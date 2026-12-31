@@ -1,4 +1,4 @@
-use crate::metrics::measure::Counters;
+use crate::metrics::measure::Contribution;
 use crate::run::Outcome;
 #[cfg(unix)]
 use crate::run::{self, Decision};
@@ -29,6 +29,13 @@ pub(crate) struct Row {
     pub command_ms: u64,
     #[serde(default)]
     pub saved_ms: u64,
+    // Earlier ledgers recorded only net savings, not the two command clocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_ms: Option<u64>,
     pub dropped: usize,
     pub reason: String,
     #[serde(default)]
@@ -171,13 +178,14 @@ pub(crate) fn append(
     argv: &[OsString],
     root: &Path,
     cwd: &Path,
-    contribution: Option<&Counters>,
+    started: std::time::Instant,
+    contribution: Option<&Contribution>,
 ) {
     capture_outcome(outcome);
     let Some(dir) = directory() else {
         return;
     };
-    let Some(row) = row_for(outcome, argv, root, cwd, contribution) else {
+    let Some(row) = row_for(outcome, argv, root, cwd, started, contribution) else {
         return;
     };
     if let Err(error) = unix::append_row(&dir, &row) {
@@ -194,7 +202,8 @@ pub(crate) fn append(
     _argv: &[OsString],
     _root: &Path,
     _cwd: &Path,
-    _contribution: Option<&Counters>,
+    _started: std::time::Instant,
+    _contribution: Option<&Contribution>,
 ) {
 }
 
@@ -217,7 +226,8 @@ fn row_for(
     argv: &[OsString],
     root: &Path,
     cwd: &Path,
-    contribution: Option<&Counters>,
+    started: std::time::Instant,
+    contribution: Option<&Contribution>,
 ) -> Option<Row> {
     let decision = outcome.report.decision?;
     let relative = crate::pathutil::cwd_key(root, cwd);
@@ -231,7 +241,13 @@ fn row_for(
         full: outcome.report.full,
         lookup_ms: outcome.report.lookup_ms,
         command_ms: outcome.report.command_ms,
-        saved_ms: contribution.map_or(0, |c| c.saved_ms),
+        saved_ms: contribution.map_or(0, |c| c.counters.saved_ms),
+        started_at: std::time::SystemTime::now()
+            .checked_sub(started.elapsed())
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs()),
+        full_ms: contribution.and_then(|c| c.baseline_ms),
+        work_ms: contribution.and_then(|c| c.work_ms),
         dropped: outcome.report.dropped,
         reason: outcome.report.reason.chars().take(200).collect(),
         reason_code: reason_code(outcome.report.reason_code).to_owned(),
@@ -724,6 +740,7 @@ mod tests {
                 &argv,
                 Path::new("/work"),
                 Path::new("/work/sub"),
+                std::time::Instant::now(),
                 None,
             )
             .unwrap();
@@ -740,7 +757,8 @@ mod tests {
             measure: Default::default(),
             report: Report::default(),
         };
-        assert!(row_for(&outcome, &[], Path::new("."), Path::new("."), None).is_none());
+        let dir = Path::new(".");
+        assert!(row_for(&outcome, &[], dir, dir, std::time::Instant::now(), None).is_none());
     }
 
     #[test]
@@ -765,17 +783,20 @@ mod tests {
             },
         };
         let dir = Path::new(".");
-        let counters = outcome.measure.contribution(200);
-        let row = row_for(&outcome, &[], dir, dir, counters.as_ref()).unwrap();
+        let started = std::time::Instant::now();
+        let timing = outcome.measure.timed_contribution(200);
+        let row = row_for(&outcome, &[], dir, dir, started, timing.as_ref()).unwrap();
         assert_eq!(row.saved_ms, 59_800);
+        assert_eq!((row.full_ms, row.work_ms), (Some(60_000), Some(0)));
         outcome.measure = Measure::Skip {
             duration_ms: None,
             age_s: 0,
             inputs: 0,
         };
-        let counters = outcome.measure.contribution(200);
-        let row = row_for(&outcome, &[], dir, dir, counters.as_ref()).unwrap();
+        let timing = outcome.measure.timed_contribution(200);
+        let row = row_for(&outcome, &[], dir, dir, started, timing.as_ref()).unwrap();
         assert_eq!(row.saved_ms, 0);
+        assert_eq!((row.full_ms, row.work_ms), (None, None));
     }
 }
 
@@ -805,6 +826,7 @@ mod windows_tests {
                 &[OsString::from("command")],
                 Path::new("."),
                 Path::new("."),
+                std::time::Instant::now(),
                 None,
             );
             let temp = std::env::var_os("RUNNER_TEMP").unwrap();

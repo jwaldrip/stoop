@@ -85,6 +85,7 @@ h1, h2 { font-family: var(--display); font-weight: 600; line-height: 1.05; margi
 h2 { font-size: clamp(1.6rem, 3.2vw, 2.25rem); margin-bottom: 1rem; }
 .num { font-variant-numeric: tabular-nums; }
 .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+code { font: 0.92em/1 var(--mono); overflow-wrap: anywhere; }
 .soft { color: var(--soft); }
 .vh { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
@@ -162,6 +163,7 @@ button { cursor: pointer; }
 }
 .band .plate img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: 28% 36%; filter: var(--photo); }
 .band h1 { max-width: 46rem; font-size: clamp(1.7rem, 3.2vw, 2.5rem); overflow-wrap: anywhere; text-wrap: balance; }
+.band h1 .part { white-space: nowrap; }
 .intro { max-width: 46rem; }
 .reading[hidden] + .intro { margin-top: -0.55rem; }
 .lede { margin: 0; font-size: 0.9375rem; color: var(--soft); max-width: 34em; }
@@ -277,6 +279,7 @@ button { cursor: pointer; }
   background: color-mix(in srgb, var(--sheet) 95%, transparent); border: 1px solid var(--line); border-top: 3px solid var(--post);
 }
 .t-cost { border-top-color: var(--deep); }
+.t-reported { border-top-color: var(--slate); }
 .t-attn { border-top-color: var(--fail); }
 .t-attn:has(.calm) { border-top-color: var(--gap); }
 .tile-k { margin: 0 0 0.25rem; font: 600 0.8125rem/1.25 var(--text); color: var(--soft); }
@@ -294,8 +297,8 @@ button { cursor: pointer; }
 .two #cost-figure { margin-top: 0.45rem; padding-top: 0.4rem; border-top: 1px solid var(--line); color: var(--soft); }
 .two #cost { font: 600 var(--second)/1.15 var(--display); font-variant-numeric: lining-nums tabular-nums; white-space: nowrap; }
 @media (min-width: 761px) {
-  .lead:has(.two) .compare-body { align-content: space-evenly; }
-  .lead:has(.two) .compare-bars .pt { height: 1.5rem; }
+  .lead:is(:has(.two), :has(.t-reported ~ .t-cost:not([hidden]))) .compare-body { align-content: space-evenly; }
+  .lead:is(:has(.two), :has(.t-reported ~ .t-cost:not([hidden]))) .compare-bars .pt { height: 1.5rem; }
 }
 .spark svg { display: block; width: 100%; height: 1.6rem; margin-top: 0.45rem; }
 .spark rect { fill: var(--post); }
@@ -462,6 +465,7 @@ main[data-asking] :is(.page-chart, .table-wrap, .empty), main[data-asking="all"]
 .jobs-key .sw, .parts .sw, .facts .sw { width: 0.7rem; height: 0.7rem; vertical-align: -0.02rem; }
 .sw.shadow { border: 1.5px dashed var(--shadow); }
 .sw.gap { border: 1.5px solid var(--gap); border-radius: 50%; }
+.sw.reported { height: 0; border-top: 2.5px solid var(--ink); vertical-align: 0.22rem; }
 .plot { position: relative; min-height: 15rem; touch-action: pan-y; }
 .plot svg { display: block; width: 100%; overflow: visible; }
 .plot .empty-plot { margin: 0; padding: 5rem 0; color: var(--soft); text-align: center; }
@@ -473,6 +477,9 @@ main[data-asking] :is(.page-chart, .table-wrap, .empty), main[data-asking="all"]
 .a-planner { fill: var(--planner); }
 .a-post { fill: var(--post); }
 .l-shadow { fill: none; stroke: var(--shadow); stroke-width: 2; stroke-dasharray: 5 4; }
+/* What a project's jobs reported themselves: a line, and never a part of the area or column it is drawn over. */
+.l-reported { fill: none; stroke: var(--ink); stroke-width: 2; stroke-linejoin: round; }
+.m-reported { stroke: var(--ink); stroke-width: 2; }
 .b-shadow { fill: none; stroke: var(--shadow); stroke-width: 1.25; stroke-dasharray: 3 2; }
 .m-old, .m-none { fill: none; stroke: var(--gap); stroke-width: 1; stroke-dasharray: 2 2; }
 .m-gap { fill: none; stroke: var(--gap); stroke-width: 1.5; }
@@ -534,7 +541,7 @@ main[data-asking] :is(.page-chart, .table-wrap, .empty), main[data-asking="all"]
 #runs .c-saved .num, #runs .c-shadow .num, #runs .c-cost .num, #runs .c-cost .na, #runs .c-run a, #runs .c-result, #runs .c-when { white-space: nowrap; }
 #runs .c-cost .na { font-style: normal; }
 #runs .c-run > a { font-weight: 500; }
-#runs .c-run .sub { white-space: nowrap; }
+#runs .c-run .sub, #runs .c-saved .by { white-space: nowrap; }
 #runs .c-saved { min-width: 6.5rem; }
 #runs .c-cost { min-width: 6rem; }
 /* Two estimates take a wider column, which the evidence beside them, words that wrap, makes room for. */
@@ -572,6 +579,7 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
 .res-mark.success::before { background: var(--post); }
 .res-mark.failure::before, .res-mark.timed_out::before, .res-mark.startup_failure::before { background: var(--fail); }
 .res-mark.cancelled::before, .res-mark.skipped::before { background: transparent; border: 1.5px solid var(--gap); }
+.res-mark.running::before { background: var(--cere); }
 .duo { display: block; min-width: 7.5rem; padding-top: 0.35rem; }
 .diff { min-width: 8rem; }
 .diff .stack { height: 0.4rem; max-width: 7rem; margin: 0.25rem 0 0 auto; }
@@ -600,6 +608,7 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
 .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 1.2rem 2.2rem; margin-top: 1.2rem; }
 .facts section h4 { margin: 0 0 0.4rem; font-size: 0.9375rem; font-weight: 600; }
 .facts section > p { margin: 0; font-size: 0.9375rem; }
+.facts section > p.sub { margin-top: 0.45rem; font-size: 0.8125rem; }
 .facts dl { margin: 0; }
 .facts dl > div { display: flex; justify-content: space-between; gap: 1rem; padding: 0.25rem 0; border-bottom: 1px solid var(--line); font-size: 0.9375rem; }
 .facts dt { color: var(--soft); }
@@ -613,6 +622,7 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
 .j-partial { background: var(--haze); }
 .j-unavailable { background: var(--gap); }
 .j-untracked { background: var(--rule); }
+.j-failed { background: var(--fail); }
 .j-not_run, .j-pending { background: var(--none); }
 .related { margin-top: 1.2rem; font-size: 0.9375rem; }
 .related h4 { margin: 0 0 0.3rem; font-size: 0.9375rem; font-weight: 600; }
@@ -675,12 +685,16 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
     grid-template-areas: "when source result cost saved" "run source gaps . cmp"; grid-template-rows: auto 1fr; padding: 0.6rem 0 0.7rem; border-bottom: 1px solid var(--line);
   }
   #runs.tiers.with-shadow > thead > tr, #runs.tiers.with-shadow > tbody > tr.run { grid-template-areas: "when source result cost saved" "run source gaps shadow cmp"; }
+  /* With no cost to show, the other columns share its width. */
+  #runs.tiers.no-cost > thead > tr, #runs.tiers.no-cost > tbody > tr.run {
+    grid-template-columns: 10.25rem minmax(0, 1.6fr) minmax(0, 1.2fr) minmax(0, 1.2fr); grid-template-areas: "when source result saved" "run source gaps cmp";
+  }
   #runs.tiers > thead > tr { padding: 0.35rem 0; border-bottom-color: var(--rule); }
   #runs.tiers > thead > tr > th, #runs.tiers > tbody > tr.run > td { min-width: 0; padding: 0; border: 0; background: none; box-shadow: none; white-space: normal; }
   #runs.tiers > tbody > tr.run:hover, #runs.tiers > tbody > tr.run.open { background: var(--sheet); }
   #runs.tiers > tbody > tr.run.open { box-shadow: inset 3px 0 0 var(--cere); }
   /* The run's number stands under its date, past the arrow that opens it. */
-  #runs.tiers > * > tr > .c-run { padding-left: 1.55rem; }
+  #runs.tiers > thead > tr > .c-run, #runs.tiers > tbody > tr.run > .c-run { padding-left: 1.55rem; }
   #runs.tiers > tbody > tr > .c-cmp { align-self: start; }
   #runs.tiers .c-cost .na, #runs.tiers :is(.c-saved, .c-shadow) :is(.na, .num), #runs.tiers .res-mark, #runs.tiers .gapnote { white-space: normal; }
   /* Two estimates need more of that width, and where there is still too little the name of a rate goes above its figure. */
@@ -819,6 +833,7 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
     padding: 0.7rem 0; border-bottom: 1px solid var(--line);
   }
   #runs.with-shadow tr.run { grid-template-areas: "when saved" "cmp cmp" "source cost" "run result" "shadow gaps"; }
+  #runs.no-cost tr.run { grid-template-areas: "when saved" "cmp cmp" "source result" "run gaps"; }
   #runs .c-source { min-width: 0; }
   #runs .c-cmp { min-width: 0; padding: 0.15rem 0 0.35rem; }
   .duo { padding-top: 0; }

@@ -1,0 +1,24 @@
+{
+  "v": 2,
+  "mode": "private",
+  "seq": 4,
+  "shard": 1,
+  "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "started_at": 1767225600,
+  "ref_kind": "pull_request",
+  "pr": 17,
+  "totals": {
+    "commands": 4, "skipped": 2, "skipped_shared": 1, "would_skip": 0, "would_skip_failed": 0, "exited_early": 1,
+    "ran": 1, "recorded": 0, "unrecorded": 0, "failed": 0, "untraced": 0, "plain": 0, "off": 0,
+    "lookup_ms": 40, "command_ms": 1525, "saved_ms": 650
+  },
+  "comparison": {"without_ms": 2210, "with_ms": 1525, "matched": 3, "unmatched": 1},
+  "commands": [
+    {"cmd": "f19450376ecdbc5ad1b99b111f8cc0ce", "decision": "run", "ms": 1200, "lookup_ms": 10, "prior_ms": null, "without_ms": 1200, "with_ms": 1200},
+    {"cmd": "8a546935682275f659479f84c809d5aa", "decision": "skip", "ms": 0, "lookup_ms": 10, "prior_ms": 450, "without_ms": 450, "with_ms": 0},
+    {"cmd": "cabc1841379501272542929733344461", "decision": "early", "ms": 325, "lookup_ms": 10, "prior_ms": 560, "without_ms": 560, "with_ms": 325},
+    {"cmd": "d641dfa300eb01e2c92c814d91eaec65", "decision": "skip", "ms": 0, "lookup_ms": 10, "prior_ms": null}
+  ],
+  "rate": 0,
+  "facts": {"conclusion": "running", "jobs": {"total": 5, "not_run": 1, "pending": 1, "failed": 0, "runner_ms": 0, "truncated": false}}
+}

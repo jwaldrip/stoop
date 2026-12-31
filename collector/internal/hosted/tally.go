@@ -26,6 +26,14 @@ type Tally struct {
 	SavedMS      int64 `firestore:"saved_ms"`
 	OverheadMS   int64 `firestore:"overhead_ms"`
 	PlannedMS    int64 `firestore:"planned_ms"`
+	// The homepage compares only whole jobs. These counters are a subset
+	// of the job totals above, not another source of time saved.
+	WorkJobs       int64 `firestore:"work_jobs"`
+	WorkChecks     int64 `firestore:"work_checks"`
+	WorkBaselineMS int64 `firestore:"work_baseline_ms"`
+	WorkMS         int64 `firestore:"work_ms"`
+	WorkSavedMS    int64 `firestore:"work_saved_ms"`
+	WorkOverheadMS int64 `firestore:"work_overhead_ms"`
 }
 
 // TallyDay is one UTC day's tally and hashes of the projects outside GitHub
@@ -54,6 +62,11 @@ func jobCounted(tenant string, r JobRecord) Counted {
 	}
 	if t.Commands > 0 {
 		c.OverheadMS = int64(float64(t.LookupMS) * float64(t.Commands-t.Skipped) / float64(t.Commands))
+		if pair := r.Comparison; pair != nil && pair.Unmatched == 0 && pair.Matched == t.Commands && t.SavedMS <= pair.WithoutMS {
+			c.WorkJobs, c.WorkChecks = 1, t.Commands
+			c.WorkBaselineMS, c.WorkMS = pair.WithoutMS, pair.WithMS
+			c.WorkSavedMS, c.WorkOverheadMS = c.SavedMS, c.OverheadMS
+		}
 	}
 	return Counted{Key: fmt.Sprintf("job\x00%s\x00%s\x00%s\x00%d", tenant, r.Run, r.Job, r.Shard), Project: tenant, At: time.Unix(r.UpdatedAt, 0), Seq: r.Seq, Tally: c}
 }
@@ -115,6 +128,26 @@ func includeReports(data *totals.Response, days map[int64]TallyDay) bool {
 			add(&w.Skipped, d.Skipped)
 			add(&w.SavedMS, d.SavedMS)
 			add(&w.OverheadMS, d.OverheadMS)
+			if d.WorkJobs > 0 {
+				// Work must be inside the timed population. Keep the
+				// publisher's gross pair separate from its savings after reuse.
+				if w.Timed == nil {
+					w.Timed = &totals.Timed{}
+				}
+				if w.Work == nil {
+					w.Work = &totals.Work{}
+				}
+				t := w.Timed
+				add(&t.Jobs, d.WorkJobs)
+				add(&t.Checks, d.WorkChecks)
+				add(&t.BaselineMS, d.WorkBaselineMS)
+				add(&t.SavedMS, d.WorkSavedMS)
+				add(&t.OverheadMS, d.WorkOverheadMS)
+				t.NetSavedMS = t.SavedMS - t.OverheadMS
+				add(&w.Work.Jobs, d.WorkJobs)
+				add(&w.Work.BaselineMS, d.WorkBaselineMS)
+				add(&w.Work.WorkMS, d.WorkMS)
+			}
 			for _, p := range d.Projects {
 				projects[p] = true
 			}
@@ -177,14 +210,20 @@ func (s *firestoreStore) Count(ctx context.Context, c Counted) error {
 		shard := fmt.Sprintf("%d-%d", day, sum[0]%tallyShards)
 		if c.Tally != old.Tally {
 			if err := tx.Set(s.client.Collection("tallies").Doc(shard), map[string]any{
-				"day":           day,
-				"jobs":          firestore.Increment(c.Jobs - old.Jobs),
-				"jobs_skipping": firestore.Increment(c.JobsSkipping - old.JobsSkipping),
-				"checks":        firestore.Increment(c.Checks - old.Checks),
-				"skipped":       firestore.Increment(c.Skipped - old.Skipped),
-				"saved_ms":      firestore.Increment(c.SavedMS - old.SavedMS),
-				"overhead_ms":   firestore.Increment(c.OverheadMS - old.OverheadMS),
-				"planned_ms":    firestore.Increment(c.PlannedMS - old.PlannedMS),
+				"day":              day,
+				"jobs":             firestore.Increment(c.Jobs - old.Jobs),
+				"jobs_skipping":    firestore.Increment(c.JobsSkipping - old.JobsSkipping),
+				"checks":           firestore.Increment(c.Checks - old.Checks),
+				"skipped":          firestore.Increment(c.Skipped - old.Skipped),
+				"saved_ms":         firestore.Increment(c.SavedMS - old.SavedMS),
+				"overhead_ms":      firestore.Increment(c.OverheadMS - old.OverheadMS),
+				"planned_ms":       firestore.Increment(c.PlannedMS - old.PlannedMS),
+				"work_jobs":        firestore.Increment(c.WorkJobs - old.WorkJobs),
+				"work_checks":      firestore.Increment(c.WorkChecks - old.WorkChecks),
+				"work_baseline_ms": firestore.Increment(c.WorkBaselineMS - old.WorkBaselineMS),
+				"work_ms":          firestore.Increment(c.WorkMS - old.WorkMS),
+				"work_saved_ms":    firestore.Increment(c.WorkSavedMS - old.WorkSavedMS),
+				"work_overhead_ms": firestore.Increment(c.WorkOverheadMS - old.WorkOverheadMS),
 			}, firestore.MergeAll); err != nil {
 				return err
 			}
@@ -229,6 +268,12 @@ func (s *firestoreStore) Tallies(ctx context.Context, unlisted func(Repository) 
 			add(&d.SavedMS, row.SavedMS)
 			add(&d.OverheadMS, row.OverheadMS)
 			add(&d.PlannedMS, row.PlannedMS)
+			add(&d.WorkJobs, row.WorkJobs)
+			add(&d.WorkChecks, row.WorkChecks)
+			add(&d.WorkBaselineMS, row.WorkBaselineMS)
+			add(&d.WorkMS, row.WorkMS)
+			add(&d.WorkSavedMS, row.WorkSavedMS)
+			add(&d.WorkOverheadMS, row.WorkOverheadMS)
 			for p := range row.Projects {
 				d.Projects = append(d.Projects, p)
 			}

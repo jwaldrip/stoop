@@ -110,6 +110,7 @@ type projectRoute struct {
 	// CircleCI, Buildkite and Bitbucket projects are named by the IDs their
 	// tokens carry, and a CircleCI one also by the source it builds.
 	Org, Project, Source string
+	Run                  string
 	JSON                 bool
 }
 
@@ -117,6 +118,7 @@ var (
 	hostPattern    = regexp.MustCompile(`^[a-z0-9.-]+(:[0-9]+)?$`)
 	segmentPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
 	uuidPattern    = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	runNumber      = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
 )
 
 // validProjectPath accepts a GitLab namespace and project path.
@@ -132,7 +134,19 @@ func validProjectPath(path string) bool {
 	return true
 }
 
+func validProjectRunKey(key string) bool {
+	return runNumber.MatchString(key) || uuidPattern.MatchString(key)
+}
+
 func (r projectRoute) path() string {
+	base := r.basePath()
+	if r.Run != "" {
+		return base + "/-/runs/" + r.Run
+	}
+	return base
+}
+
+func (r projectRoute) basePath() string {
 	if r.Provider == ciauth.GitLab {
 		return "/-/gitlab/" + r.Host + "/" + r.Path
 	}
@@ -159,6 +173,19 @@ func parseProject(path string) (projectRoute, bool) {
 		return route, false
 	}
 	rest, route.JSON = strings.CutSuffix(rest, "/data.json")
+	if base, key, found := strings.Cut(rest, "/-/runs/"); found {
+		if !validProjectRunKey(key) {
+			return projectRoute{}, false
+		}
+		rest, route.Run = base, key
+	}
+	// These paths also round-trip through a login redirect. CircleTenant
+	// checks the signed key's alphabet, but not path traversal segments.
+	for segment := range strings.SplitSeq(rest, "/") {
+		if segment == "." || segment == ".." || segment == "data.json" {
+			return projectRoute{}, false
+		}
+	}
 	provider, rest, _ := strings.Cut(rest, "/")
 	route.Provider = ciauth.Provider(provider)
 	switch route.Provider {
@@ -169,6 +196,14 @@ func parseProject(path string) (projectRoute, bool) {
 		route.Org, rest, _ = strings.Cut(rest, "/")
 		route.Project, route.Source, _ = strings.Cut(rest, "/")
 		_, ok = ciauth.CircleTenant(route.Org, route.Project, route.Source)
+		host, source, _ := strings.Cut(route.Source, "/")
+		if host == "github.com" {
+			_, err := identity.RepositoryProject(source)
+			ok = ok && err == nil
+		} else {
+			ok = ok && validProjectPath(source)
+		}
+		ok = ok && len(route.Source) <= 512
 	case ciauth.Buildkite, ciauth.Bitbucket:
 		route.Org, route.Project, _ = strings.Cut(rest, "/")
 		ok = uuidPattern.MatchString(route.Org) && uuidPattern.MatchString(route.Project)

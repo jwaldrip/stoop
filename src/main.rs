@@ -247,10 +247,14 @@ ENVIRONMENT
   STOOP_REPORT=on   send job totals after checks; end defers to `stoop report`
                     defaults to end on github.com Actions, otherwise off; off disables it
   STOOP_REPORT_URL  report endpoint, HTTPS or HTTP to loopback only
-  STOOP_HISTORY     GitLab, CircleCI and Buildkite job reports on reports.stoop.build. Unset:
-                    a job sharing through the hosted service reports its totals, private;
+  STOOP_HISTORY     GitLab, CircleCI, Buildkite and Bitbucket job reports on reports.stoop.build.
+                    Unset: a job sharing through the hosted service reports privately;
                     off: send nothing; private or public: report whether or not it shares
                     (GitLab needs STOOP_REPORT_TOKEN; DO_NOT_TRACK=1 also stops it)
+  STOOP_HISTORY_COMMANDS=1  include project-scoped command digests and timings in job reports
+  STOOP_HISTORY_USD_MICROS_PER_MINUTE  runner price in microdollars per minute (0 to 10000000)
+  STOOP_HISTORY_CIRCLECI_TOKEN, STOOP_HISTORY_BUILDKITE_TOKEN
+                    optional read tokens for a job snapshot in private reports only
   DO_NOT_TRACK=1    disable reporting; setting or clearing it re-records proofs
 
   The reported project ID is an unsalted hash of the repository host, owner,
@@ -498,7 +502,22 @@ fn doctor_command(args: &[OsString]) -> i32 {
     }
 }
 
+#[cfg(unix)]
+static HISTORY_TOKENS: std::sync::OnceLock<[Option<String>; 2]> = std::sync::OnceLock::new();
+
 fn main() {
+    // Only Stoop's private report reader needs these, never a wrapped command or relay.
+    let names = [
+        "STOOP_HISTORY_CIRCLECI_TOKEN",
+        "STOOP_HISTORY_BUILDKITE_TOKEN",
+    ];
+    #[cfg(unix)]
+    let _ = HISTORY_TOKENS.set(names.map(run::env_str));
+    for name in names {
+        while std::env::var_os(name).is_some() {
+            std::env::remove_var(name);
+        }
+    }
     #[cfg(target_os = "linux")]
     let _ = overlay::launch::startup_descriptors();
     #[cfg(target_os = "linux")]
@@ -1127,13 +1146,7 @@ fn run_and_record(o: Opts, enable_hooks: bool, started: std::time::Instant) -> i
         ci::plan::receipt(&outcome);
     }
     let contribution = metrics::settle(&outcome, started, quiet);
-    ledger::append(
-        &outcome,
-        &argv,
-        &root,
-        &cwd,
-        contribution.as_ref().map(|c| &c.counters),
-    );
+    ledger::append(&outcome, &argv, &root, &cwd, started, contribution.as_ref());
     if always {
         metrics::note_job(contribution);
     } else {
@@ -2349,7 +2362,7 @@ fn shell_publishing(
                     ..run::Report::default()
                 },
             };
-            ledger::append(&outcome, &o.argv, root, &cwd, None);
+            ledger::append(&outcome, &o.argv, root, &cwd, started, None);
         }
         return status;
     }
@@ -2367,13 +2380,7 @@ fn shell_publishing(
     #[cfg(feature = "fault-injection")]
     inject_after();
     let contribution = metrics::settle(&outcome, started, quiet);
-    ledger::append(
-        &outcome,
-        &argv,
-        root,
-        &cwd,
-        contribution.as_ref().map(|c| &c.counters),
-    );
+    ledger::append(&outcome, &argv, root, &cwd, started, contribution.as_ref());
     let finished = (|| -> Result<(), String> {
         let _lock = state.lock()?;
         if state.blocked()? {

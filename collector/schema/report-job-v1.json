@@ -7,7 +7,7 @@
     "audience": "https://reports.stoop.build/v1/jobs",
     "content_type": "application/json"
   },
-  "providers": ["gitlab", "circleci", "buildkite"],
+  "providers": ["gitlab", "circleci", "buildkite", "bitbucket"],
   "max_bytes": 16384,
   "unknown_fields": "reject",
   "duplicate_fields": "reject",
@@ -49,7 +49,7 @@
     "seq increases with every request from one job and shard. A request whose seq is not above the stored one changes nothing.",
     "shard is the node index of a job whose nodes share one job ID (CircleCI parallelism), otherwise 0.",
     "The run, job and project come from the token. Buildkite's source and a missing commit are the only identity the body may name.",
-    "mode public needs a signed public visibility claim, which only GitLab provides.",
+    "Public mode needs GitLab's signed public visibility or a public source check. A signed private visibility is never overridden.",
     "GitHub repositories publish through jwaldrip/stoop/ci-report instead and are refused here.",
     "A Buildkite build whose branch holds a colon (a fork) or is missing is refused as untrusted.",
     "No pass key is involved. A job publishes with or without STOOP_SECRET_KEY."

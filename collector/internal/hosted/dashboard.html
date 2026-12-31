@@ -5,7 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <meta name="color-scheme" content="light dark">
+__DASHBOARD_IF_GITHUB__
 <title>__DASHBOARD_REPO__ · stoop reports</title>
+__DASHBOARD_ELSE__
+<title>__DASHBOARD_SHORT__ on __DASHBOARD_name__ · stoop reports</title>
+__DASHBOARD_END__
 <link rel="icon" type="image/png" sizes="32x32" href="__DASHBOARD_ICON__">
 <style>__DASHBOARD_STYLE__</style>
 </head>
@@ -16,23 +20,39 @@
   <span class="product">reports</span>
   <nav class="crumbs" aria-label="Breadcrumb">
     <ol>
+      __DASHBOARD_IF_GITHUB__
       <li><a href="__DASHBOARD_BASE__" id="crumb-repo">__DASHBOARD_REPO__</a></li>
+      __DASHBOARD_ELSE__
+      <li><a href="__DASHBOARD_BASE__" id="crumb-repo" title="__DASHBOARD_REPO__">__DASHBOARD_SHORT__</a></li>
+      __DASHBOARD_END__
       <li id="crumb-run" hidden></li>
     </ol>
   </nav>
   <div class="who">
     <span class="mode">__DASHBOARD_MODE__</span>
+    __DASHBOARD_IF_GITHUB__
     <a class="repo-link" id="repo-link" href="https://github.com/__DASHBOARD_REPO__">__DASHBOARD_REPO__ on GitHub</a>
+    __DASHBOARD_ELSE__
+    __DASHBOARD_HOME__
+    __DASHBOARD_END__
     <button class="quiet" type="button" id="signout" hidden>Sign out</button>
   </div>
 </header>
 <main id="main">
   <section class="band" id="top" aria-labelledby="title">
     <figure class="plate" aria-hidden="true"><img src="data:image/webp;base64,__DASHBOARD_FOG__" alt="" width="800" height="533"></figure>
+    __DASHBOARD_IF_GITHUB__
     <h1 id="title">__DASHBOARD_REPO__</h1>
+    __DASHBOARD_ELSE__
+    <h1 id="title">__DASHBOARD_HEADLINE__</h1>
+    __DASHBOARD_END__
     <div class="reading" id="reading" hidden></div>
     <div class="intro">
+      __DASHBOARD_IF_GITHUB__
       <p class="lede" id="lede">The command work and jobs this repository's CI would run in full, what ran, and what Stoop left out.</p>
+      __DASHBOARD_ELSE__
+      <p class="lede" id="lede">The command work this project's __DASHBOARD_name__ jobs would run in full, what ran, and what Stoop left out, as the jobs reported it.</p>
+      __DASHBOARD_END__
       <ul class="run-context" id="context" hidden></ul>
     </div>
     <div class="lead">
@@ -61,10 +81,23 @@
         </div>
       </div>
       <div class="tiles" id="tiles" hidden>
+        __DASHBOARD_IF_GITHUB__
         <div class="tile t-cost" id="cost-tile">
+        __DASHBOARD_ELSE__
+        <div class="tile t-reported" id="reported-tile">
+          <h2 class="tile-k">Job-reported savings</h2>
+          <p class="figure"><span class="big" id="reported" data-metric="reported-ms"></span></p>
+          <p class="unit" id="reported-note"></p>
+        </div>
+        <div class="tile t-cost" id="cost-tile" data-priced hidden>
+        __DASHBOARD_END__
           <h2 class="tile-k">Estimated cost saved</h2>
+          __DASHBOARD_IF_GITHUB__
           <p class="figure" id="cost-first" hidden><span class="big" id="cost-overage" data-metric="cost-overage-usd-micros"></span> <span class="at">With Namespace at overage rates</span></p>
           <p class="figure" id="cost-figure"><span class="big" id="cost" data-metric="cost-usd-micros"></span> <span class="at" id="cost-at" hidden>With Namespace at prepaid rates</span></p>
+          __DASHBOARD_ELSE__
+          <p class="figure" id="cost-figure"><span class="big" id="cost" data-metric="cost-usd-micros"></span></p>
+          __DASHBOARD_END__
           <p class="unit"><span id="cost-note"></span> <a id="cost-how" href="#pricing" hidden>How it adds up</a></p>
           <span class="meter" id="cost-meter" aria-hidden="true"></span>
         </div>
@@ -84,7 +117,11 @@
 
   <div class="strip" id="strip">
     <nav class="sections" id="sections" aria-label="Sections of this report" hidden>
+      __DASHBOARD_IF_GITHUB__
       <a class="back" id="back" href="__DASHBOARD_BASE__" hidden>All runs</a>
+      __DASHBOARD_ELSE__
+      <a class="back" id="back" href="__DASHBOARD_BASE__" hidden>All __DASHBOARD_runs__</a>
+      __DASHBOARD_END__
       <ul id="section-links"></ul>
       <div class="filtered" id="filtered" hidden></div>
     </nav>
@@ -93,9 +130,15 @@
   <p class="vh" id="said" role="status"></p>
 
   <section class="nothing" id="nothing" aria-labelledby="nothing-h" hidden>
+    __DASHBOARD_IF_GITHUB__
     <h2 id="nothing-h">Nothing published yet</h2>
     <p>Run attempts show up here once a workflow in this repository publishes its Stoop CI report. Each one then gets its own page, and the totals, charts and run list fill in as they arrive.</p>
     <p><a href="https://stoop.build/docs/ci.html#ci-report-action">How a workflow publishes its CI report</a></p>
+    __DASHBOARD_ELSE__
+    <h2 id="nothing-h">Nothing kept from the last 90 days</h2>
+    <p>A __DASHBOARD_run__ shows up here once one of its jobs reports to Stoop. Each one then gets its own page, and the totals, charts and list fill in as they arrive.</p>
+    <p><a href="https://stoop.build/docs/ci.html#__DASHBOARD_id__">Stoop in __DASHBOARD_name__ jobs</a></p>
+    __DASHBOARD_END__
   </section>
 
   <section class="overview" id="overview" aria-labelledby="overview-h" hidden>
@@ -107,18 +150,28 @@
       <label for="f-source">Source
         <select id="f-source" name="source"></select>
       </label>
+      __DASHBOARD_IF_GITHUB__
       <label for="f-workflow">Workflow
         <select id="f-workflow" name="workflow"></select>
       </label>
+      __DASHBOARD_END__
       <div class="grow find">
+        __DASHBOARD_IF_GITHUB__
         <label for="f-query">Pull request, branch, run or commit</label>
+        __DASHBOARD_ELSE__
+        <label for="f-query">__DASHBOARD_Change__, branch, __DASHBOARD_run__ or commit</label>
+        __DASHBOARD_END__
         <div class="find-row">
           <input id="f-query" name="query" type="search" maxlength="200" autocomplete="off" spellcheck="false" enterkeyhint="search">
           <button class="quiet" type="submit" id="f-search">Search</button>
         </div>
       </div>
       <label class="check" for="f-gaps"><input id="f-gaps" name="gaps" type="checkbox"> Evidence gaps only</label>
+      __DASHBOARD_IF_GITHUB__
       <label class="check" for="f-unpriced"><input id="f-unpriced" name="unpriced" type="checkbox"> Time not priced only</label>
+      __DASHBOARD_ELSE__
+      <label class="check" for="f-unpriced" data-priced hidden><input id="f-unpriced" name="unpriced" type="checkbox"> Time not priced only</label>
+      __DASHBOARD_END__
       <button class="quiet" type="reset" id="f-clear">Clear filters</button>
     </form>
     <div class="statement" id="statement" hidden>
@@ -133,7 +186,9 @@
     <p class="covers" id="where-covers"></p>
     <div class="where-grid">
       <div class="split" id="by-source"></div>
+      __DASHBOARD_IF_GITHUB__
       <div class="split" id="by-workflow"></div>
+      __DASHBOARD_END__
       <div class="split" id="by-pr"></div>
       <div class="split" id="by-branch"></div>
     </div>
@@ -144,7 +199,11 @@
     <p class="covers" id="trend-covers"></p>
     <div class="charts">
       <figure class="chart" id="chart-jobs">
+        __DASHBOARD_IF_GITHUB__
         <figcaption><span class="cap">Jobs, by day</span> <span class="key"><span><span class="sw k-full"></span>ran in full</span> <span><span class="sw k-mixed"></span>mixed</span> <span><span class="sw k-stooped"></span>stooped</span> <span><span class="sw k-not_launched"></span>not launched</span> <span><span class="sw k-other"></span>other</span></span></figcaption>
+        __DASHBOARD_ELSE__
+        <figcaption><span class="cap">Jobs that reported, by day</span> <span class="key"><span><span class="sw k-full"></span>ran in full</span> <span><span class="sw k-mixed"></span>mixed</span> <span><span class="sw k-stooped"></span>stooped</span> <span><span class="sw k-other"></span>other</span></span></figcaption>
+        __DASHBOARD_END__
         <div class="plot" id="plot-jobs"></div>
         <p class="readout" id="readout-jobs"></p>
         <details class="data">
@@ -153,7 +212,11 @@
         </details>
       </figure>
       <figure class="chart" id="chart-days">
+        __DASHBOARD_IF_GITHUB__
         <figcaption><span class="cap">Saved to date, by day</span> <span class="key"><span><span class="sw k-stooped"></span>commands stooped</span> <span><span class="sw k-not_launched"></span>jobs not launched</span> <span data-shadow hidden><span class="sw shadow"></span>shadow, not added</span></span></figcaption>
+        __DASHBOARD_ELSE__
+        <figcaption><span class="cap">Saved to date, by day</span> <span class="key"><span><span class="sw k-stooped"></span>gross, from Full and Ran</span> <span><span class="sw reported"></span>job-reported, after reuse time</span></span></figcaption>
+        __DASHBOARD_END__
         <div class="plot" id="plot-days"></div>
         <p class="readout" id="readout-days"></p>
         <details class="data">
@@ -165,14 +228,26 @@
   </section>
 
   <section class="ledger" id="ledger" aria-labelledby="ledger-h" hidden>
+    __DASHBOARD_IF_GITHUB__
     <h2 id="ledger-h">Runs</h2>
+    __DASHBOARD_ELSE__
+    <h2 id="ledger-h">__DASHBOARD_Runs__</h2>
+    __DASHBOARD_END__
     <div class="ledger-head">
       <p class="ledger-note" id="ledger-note" tabindex="-1"></p>
+      __DASHBOARD_IF_GITHUB__
       <nav class="pager" id="pager" aria-label="Pages of runs" hidden></nav>
+      __DASHBOARD_ELSE__
+      <nav class="pager" id="pager" aria-label="Pages of __DASHBOARD_runs__" hidden></nav>
+      __DASHBOARD_END__
     </div>
     <p class="partial" id="partial" hidden></p>
     <figure class="chart page-chart" id="chart-runs">
+      __DASHBOARD_IF_GITHUB__
       <figcaption><span class="cap">Each run on this page</span> <span class="key"><span><span class="sw k-full"></span>ran in full</span> <span><span class="sw k-mixed"></span>mixed</span> <span><span class="sw k-stooped"></span>stooped</span> <span><span class="sw k-not_launched"></span>not launched</span> <span><span class="sw k-other"></span>other</span> <span data-shadow hidden><span class="sw shadow"></span>shadow</span> <span><span class="sw gap"></span>evidence gap</span></span></figcaption>
+      __DASHBOARD_ELSE__
+      <figcaption><span class="cap">Each __DASHBOARD_run__ on this page</span> <span class="key"><span><span class="sw k-full"></span>ran in full</span> <span><span class="sw k-mixed"></span>mixed</span> <span><span class="sw k-stooped"></span>stooped</span> <span><span class="sw k-other"></span>other</span> <span><span class="sw reported"></span>job-reported</span> <span><span class="sw gap"></span>evidence gap</span></span></figcaption>
+      __DASHBOARD_END__
       <div class="plot" id="plot-runs"></div>
       <p class="readout" id="readout-runs"></p>
     </figure>
@@ -180,14 +255,26 @@
       <table id="runs">
         <thead>
           <tr>
+            __DASHBOARD_IF_GITHUB__
             <th scope="col" class="c-when" aria-sort="descending"><button type="button" class="sort" data-sort="started">Started (UTC)</button></th>
             <th scope="col" class="c-run">Run</th>
             <th scope="col" class="c-source">Source and workflow</th>
+            __DASHBOARD_ELSE__
+            <th scope="col" class="c-when" aria-sort="descending"><button type="button" class="sort" data-sort="started">First seen (UTC)</button></th>
+            <th scope="col" class="c-run">__DASHBOARD_Run__</th>
+            <th scope="col" class="c-source">Source</th>
+            __DASHBOARD_END__
             <th scope="col" class="c-result">Result</th>
             <th scope="col" class="c-cmp">Full and Ran</th>
+            __DASHBOARD_IF_GITHUB__
             <th scope="col" class="c-cost"><button type="button" class="sort" data-sort="cost">Est. cost</button></th>
+            __DASHBOARD_ELSE__
+            <th scope="col" class="c-cost" data-priced hidden><button type="button" class="sort" data-sort="cost">Est. cost</button></th>
+            __DASHBOARD_END__
             <th scope="col" class="c-saved"><button type="button" class="sort" data-sort="saved">Saved</button></th>
+            __DASHBOARD_IF_GITHUB__
             <th scope="col" class="c-shadow" data-shadow hidden>Historical shadow</th>
+            __DASHBOARD_END__
             <th scope="col" class="c-gaps">Evidence</th>
           </tr>
         </thead>
@@ -195,20 +282,33 @@
       </table>
     </div>
     <div class="empty" id="empty" hidden></div>
+    __DASHBOARD_IF_GITHUB__
     <nav class="pager" id="pager-end" aria-label="Pages of runs, after the list" hidden></nav>
+    __DASHBOARD_ELSE__
+    <nav class="pager" id="pager-end" aria-label="Pages of __DASHBOARD_runs__, after the list" hidden></nav>
+    __DASHBOARD_END__
   </section>
 
   <section class="attempt" id="attempt" aria-labelledby="attempt-h" hidden>
+    __DASHBOARD_IF_GITHUB__
     <h2 id="attempt-h">This attempt</h2>
+    __DASHBOARD_ELSE__
+    <h2 id="attempt-h">This __DASHBOARD_run__</h2>
+    __DASHBOARD_END__
     <div class="attempt-body" id="attempt-body"></div>
   </section>
 
   <section class="pricing" id="pricing" aria-labelledby="pricing-h" hidden>
     <h2 id="pricing-h">How the cost adds up</h2>
+    __DASHBOARD_IF_GITHUB__
     <p class="section-note" id="pricing-note" hidden>A report cannot tell which Namespace rate applied, so it prices the same minutes at both. Once a plan's included minutes are used, read the overage figures. Either way this is command time at published rates, not an invoice.</p>
+    __DASHBOARD_ELSE__
+    <p class="section-note" id="pricing-note">Each job is priced at the rate it was given in <code>STOOP_HISTORY_USD_<wbr>MICROS_PER_MINUTE</code>, a figure the project sets for itself. Stoop has no price list for __DASHBOARD_name__ runners, so a job given no rate is left unpriced. This is command time at that rate, not an invoice.</p>
+    __DASHBOARD_END__
     <p class="covers" id="pricing-covers"></p>
     <div class="pricing-grid">
       <div class="split" id="pricing-sum"></div>
+      __DASHBOARD_IF_GITHUB__
       <div class="split sheet">
         <table class="split-table rate-table">
           <caption>Published rates, per minute</caption>
@@ -237,6 +337,7 @@
         </table>
         <p class="more-note">Sources: <a class="ext" href="https://namespace.so/pricing#shape-unit-minutes">Namespace rates<svg viewBox="0 0 10 10" aria-hidden="true" focusable="false"><path d="M3 1.5h5.5V7M8.5 1.5 1.5 8.5"/></svg></a> and <a class="ext" href="https://docs.github.com/en/billing/reference/actions-runner-pricing">GitHub runner rates<svg viewBox="0 0 10 10" aria-hidden="true" focusable="false"><path d="M3 1.5h5.5V7M8.5 1.5 1.5 8.5"/></svg></a>. A run attempt is published on rate sheet stoop-rates/2, with Namespace at prepaid rates, and keeps that amount, so an older one can follow an earlier sheet. Its overage amount is worked out as the report is read.</p>
       </div>
+      __DASHBOARD_END__
     </div>
   </section>
 
@@ -254,10 +355,15 @@
 
   <section class="method" id="method" aria-labelledby="method-h">
     <h2 id="method-h">How it's counted</h2>
+    __DASHBOARD_IF_GITHUB__
     <p class="section-note">Every figure is an estimate from recorded durations. The cost is command time priced as runner time, never an invoice.</p>
+    __DASHBOARD_ELSE__
+    <p class="section-note">Every figure is an estimate from durations the jobs recorded.</p>
+    __DASHBOARD_END__
     <details class="notes" id="how">
       <summary>How this is figured</summary>
       <dl>
+        __DASHBOARD_IF_GITHUB__
         <div><dt>Full, Ran and Saved</dt><dd>Full is the command work a run would have done in full: each command's own duration when it ran, the recorded duration a stooped command relied on, and the recorded durations of commands in jobs the planner did not launch. Ran is the command work that actually ran: a command that ran counts the same on both sides, a stooped one counts nothing, and an early exit counts the part it ran. Saved is Full minus Ran. Stoop's own checking, restoring and replay is counted on neither side. Only commands with both timings count; the rest are listed as not paired, never as zero. These are summed command times, not job or workflow wall time. Saved is gross: Stoop's own time is not taken off it.</dd></div>
         <div><dt>Stooped</dt><dd>A command is stooped when Stoop held a recorded pass for it and did not run it again. Saved has two parts: the time of commands stooped inside jobs that launched, and the time of commands in jobs that were never launched. A run GitHub itself skipped keeps GitHub's word for it.</dd></div>
         <div><dt>Jobs by outcome</dt><dd>Jobs are counted one by one, never from time. Ran in full is a successful job with a complete record whose commands all ran. Stooped is one whose commands were all stooped, so its runner started and repeated none of the work. Mixed is a successful job with some of each, or with an early exit. Not launched is a job the planner left out, so no runner started for it. Other is the rest, such as jobs that failed, were cancelled, have an incomplete record or ran no Stoop command. Run attempts published before outcomes were recorded carry none, and are listed as not recorded, never as zero.</dd></div>
@@ -274,10 +380,31 @@
         <div><dt>Last 30 UTC days</dt><dd>Counted by the day each attempt started, in the last 30 UTC days with today included, under the filters held. Only an attempt with a command that has both timings adds to it, and the line says how many did and how many were left out. With none, it says not measured rather than 0. It is gross, over run attempts. The README badge counts the same 30 days but is a different measurement: saved time after Stoop's own overhead is taken off, from Stoop Metrics, over CI jobs only.</dd></div>
         <div><dt>README badge</dt><dd>The first figure on the page is the one the README badge shows: saved time after Stoop's own overhead is taken off, over the whole repository's CI jobs in the last 30 UTC days. The service asks Stoop Metrics for it as the page opens, and no filter, order or page changes it. Stoop Metrics works it out at most once a minute and GitHub can cache the badge's image, so the two can differ for a while: compare the time beside the figure. It is rounded as the badge rounds it: down to whole minutes, under a minute below 60 seconds, and no saving at zero or below. It is never worked out from the gross figures.</dd></div>
         <div><dt>When it is not current</dt><dd>If the current figure cannot be read, the page shows the newest reading a kept CI report carries, as the reporting job read it, under its own date and never as the current one. The service checks that reading's shape and that it was fresh when published, not its figure. Readings overlap, so they are never added together. With no such reading the page says the figure is not available, and shows none.</dd></div>
+        __DASHBOARD_ELSE__
+        <div><dt>Full, Ran and Saved</dt><dd>Full is the command work the jobs would have done in full: each command's own duration when it ran, and the recorded duration a stooped command relied on. Ran is the command work that actually ran: a command that ran counts the same on both sides, a stooped one counts nothing, and an early exit counts the part it ran. Saved is Full minus Ran. Stoop's own checking, restoring and replay is counted on neither side. Only commands with both timings count; the rest are listed as not paired, never as zero. These are summed command times, not job or __DASHBOARD_run__ wall time. Saved is gross: Stoop's own time is not taken off it.</dd></div>
+        <div><dt>Job-reported savings</dt><dd>Each job also reports a saving of its own. For every command it stooped, it takes the recorded duration, less the time spent reusing that pass, and never less than zero. The time Stoop spent on commands that then ran is not taken off. A job on an older Stoop sends this with no Full and Ran, so job-reported savings cover every __DASHBOARD_run__ in view and Saved may not. The two are never added together.</dd></div>
+        <div><dt>Stooped</dt><dd>A command is stooped when Stoop held a recorded pass for it and did not run it again. A shared pass is one that another CI job recorded and Stoop fetched.</dd></div>
+        <div><dt>Jobs by outcome</dt><dd>Only jobs that reported to Stoop are here, counted one by one and never from time. Ran in full is a job whose commands all ran. Stooped is one whose commands were all stooped, so its runner started and repeated none of the work. Mixed is a job with some of each, or with an early exit. Other is a job with a failed command, or with no command recorded.</dd></div>
+        <div><dt>What __DASHBOARD_name__ says</dt><dd>The result of a __DASHBOARD_run__, its job counts and its recorded job time come from __DASHBOARD_name__. They are read with the page, or by one of the jobs while the __DASHBOARD_run__ was still going, and marked where a job read them. They are in no total here, and a job that was skipped or never started is not a saving by Stoop. Where there is no answer the page says not reported.</dd></div>
+        <div><dt>First seen</dt><dd>When the first Stoop command in the __DASHBOARD_run__ began. A job on an older Stoop sends no start, so the time its report arrived stands in for it. Days are UTC, and a __DASHBOARD_run__ counts on the day it was first seen.</dd></div>
+        <div><dt>Estimated cost saved</dt><dd>An estimate, not a bill. A job can be given a rate in <code>STOOP_HISTORY_USD_<wbr>MICROS_PER_MINUTE</code>, in millionths of a US dollar. Its part of Saved is priced at that rate, rounded down to a millionth of a dollar, then added up. Stoop does not check the rate, and a job given none is left unpriced. An estimate of $0 may be a rate of zero or rounding. Included minutes, discounts and per-job rounding are left out.</dd></div>
+        <div><dt>Zero and unknown</dt><dd>A __DASHBOARD_run__ shows 0 s Saved when its paired commands all ran. One with no command that has both timings is not measured, and shows Not measured instead of 0 s: its commands stay counted as not paired. When none in view was measured, the totals, the breakdowns, the daily chart and the energy say so rather than showing zero. Time that is unknown is left out of every total rather than counted as zero, and only that time: the rest of its job still counts.</dd></div>
+        <div><dt>Untimed commands</dt><dd>Even a successful command can lack a timing, such as one stooped on a pass with no recorded duration, or any command of a job on an older Stoop. Stoop counts only work with both timings. The rest of the __DASHBOARD_run__ still counts. A missing price affects only the cost estimate.</dd></div>
+        <div><dt>Energy and carbon</dt><dd>We model saved runner hours as a Linux runner with 2 vCPUs, whatever the jobs ran on. At half load, Cloud Carbon Footprint's Azure averages give 2 × (0.78 + 0.5 × (3.76 − 0.78)) × 1.185 ≈ 5.4 W, including data center overhead. We multiply saved hours by 5.4 W and divide by 1,000 to get kWh. For emissions we use 460 g CO2e per kWh, rounded from Ember's 2025 global average of 458.29 g CO2e per kWh published by Our World in Data. The drive divides those grams by about 400 g of CO2 a mile, the US EPA's estimate for the tailpipe of a typical passenger vehicle (epa.gov/greenvehicles). It is a rough scale, as one counts CO2e and the other CO2 alone. Nothing here was metered.</dd></div>
+        <div><dt>Stoop's own time</dt><dd>Looking up a proof, restoring and replaying it take time of their own. That time is shown beside the totals as lookups, and is left out of Full and Ran alike, so Saved compares command work with command work.</dd></div>
+        <div><dt>What each record holds</dt><dd>Counts, durations, the __DASHBOARD_run__ and job a report came from, the commit hash, the branch or tag name, the __DASHBOARD_change__ number, timestamps, and any rate the job was given. Commands appear only as one-way digests, and only when a job sets <code>STOOP_HISTORY_COMMANDS=1</code>.</dd></div>
+        <div><dt>Coverage</dt><dd>Reports keep 90 days of history. Each time the page is read, the service adds up all the kept __DASHBOARD_runs__ that match the filters, and sends those totals with one page of them. Filters, searches, order and pages are worked out by the service across that whole history, so moving through the pages changes no total unless a job reported or a __DASHBOARD_run__ expired in between. A job that reports again replaces its earlier report and is counted once.</dd></div>
+        <div><dt>Searches</dt><dd>A search looks at __DASHBOARD_change__ numbers, the number or ID of a __DASHBOARD_run__, the start of commit hashes, and branch and tag names, as the jobs reported them.</dd></div>
+        <div><dt>Last 30 UTC days</dt><dd>Counted by the day each __DASHBOARD_run__ was first seen, in the last 30 UTC days with today included, under the filters held. Only a __DASHBOARD_run__ with a command that has both timings adds to it, and the line says how many did and how many were left out. With none, it says not measured rather than 0. It is gross.</dd></div>
+        __DASHBOARD_END__
       </dl>
     </details>
   </section>
+  __DASHBOARD_IF_GITHUB__
   <noscript><p class="noscript">This report draws its totals, charts and runs with JavaScript. Its newest runs are also available as <a href="__DASHBOARD_BASE__/data.json">JSON</a>.</p></noscript>
+  __DASHBOARD_ELSE__
+  <noscript><p class="noscript">This report draws its totals, charts and __DASHBOARD_runs__ with JavaScript. Its newest __DASHBOARD_runs__ are also available as <a href="__DASHBOARD_BASE__/data.json">JSON</a>.</p></noscript>
+  __DASHBOARD_END__
 </main>
 <footer class="foot">
   <a class="lockup" href="https://stoop.build/" aria-label="stoop">__DASHBOARD_LOGO__</a>

@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { findChrome, launchChrome, newTarget } from "./support/chrome.mjs";
+import { PROVIDERS, SOURCES, UNNAMED_SOURCE, awkward, olderJobs, pageOf, projects, reportsOf } from "./support/provider-reports.mjs";
 import { reportBackend } from "./support/report-backend.mjs";
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -61,6 +62,19 @@ function reportPath(name) {
   const [owner, repo] = name.split("/");
   return `${["auth", "v1", "github"].includes(owner.toLowerCase()) ? "/github/" : "/"}${owner}/${repo}`;
 }
+// What a project's page fills in beside the rest (fill, dashboardShort and dashboardHeadline in dashboard.go): its
+// source by a name short enough to show, broken only between its parts, and its provider's own words.
+const shortSource = (source) => source.replace(/\{([0-9a-f]{8})-[0-9a-f-]{27}\}/g, "{$1…}");
+const capital = (s) => s[0].toUpperCase() + s.slice(1);
+function projectTokens({ repo, provider }) {
+  const short = shortSource(repo);
+  return {
+    BASE: escapeHTML(provider.path), SHORT: escapeHTML(short), id: provider.id, name: provider.name,
+    HEADLINE: short.split(/(?<=\/)/).map((part) => ([...part].length <= 20 ? `<span class="part">${escapeHTML(part)}</span>` : escapeHTML(part))).join("<wbr>"),
+    HOME: provider.home === null ? "" : `<a class="repo-link" id="repo-link" href="${escapeHTML(provider.home)}">Source repository</a>`,
+    run: provider.run, runs: `${provider.run}s`, Run: capital(provider.run), Runs: `${capital(provider.run)}s`, change: provider.change, Change: capital(provider.change),
+  };
+}
 function mirror(history) {
   const css = file("dashboard.css").toString("utf8");
   const js = file("dashboard.js").toString("utf8");
@@ -73,10 +87,12 @@ function mirror(history) {
     REPO: escapeHTML(history.repo),
     MODE: history.mode === "public" ? "Public report" : "Private report",
     MODEKEY: history.mode,
-    BASE: escapeHTML(reportPath(history.repo)),
+    ...(history.provider ? projectTokens(history) : { BASE: escapeHTML(reportPath(history.repo)) }),
     DATA: `<script type="application/json" id="stoop-data">${embed(JSON.stringify(history))}</script>`,
   };
-  let template = file("dashboard.html").toString("utf8");
+  // The template holds two pages: one for a repository on GitHub, and one for a project elsewhere (dashboardSide).
+  let template = file("dashboard.html").toString("utf8")
+    .replace(/^[ \t]*__DASHBOARD_IF_GITHUB__\n([\s\S]*?)(?:^[ \t]*__DASHBOARD_ELSE__\n([\s\S]*?))?^[ \t]*__DASHBOARD_END__\n/gm, (_, github, elsewhere = "") => (history.provider ? elsewhere : github));
   let html = "";
   for (;;) {
     const at = template.indexOf("__DASHBOARD_");
@@ -610,8 +626,39 @@ const FIXTURES = {
   pricedRun: attempt(PRICED[1]),
   olderRun: attempt(SORTED.find((r) => r.v === 1 && r.savings.realized_ms > 0)),
 };
+// ---------- projects whose CI is not GitHub's: each provider's own report, one of its runs, and the runs that leave
+// something out. Their rows are the service's, added up from their jobs' reports (support/provider-reports.mjs).
+const PROJECTS = projects(NOW_S);
+const AWKWARD = awkward(NOW_S, HOSTILE);
+const OLDER_JOBS = olderJobs(NOW_S);
+const ODD = Object.values(AWKWARD);
+const projectOf = (id, rows = PROJECTS[id], { repo = SOURCES[id], provider = PROVIDERS[id], mode = rows[0]?.mode ?? "public" } = {}) => ({ id, repo, provider, mode, rows });
+const PROJECT = {
+  ...Object.fromEntries(Object.keys(PROVIDERS).map((id) => [id, projectOf(id)])),
+  awkward: projectOf("gitlab", ODD), olderJobs: projectOf("circleci", OLDER_JOBS), noJobs: projectOf("bitbucket", []),
+  // A Bitbucket repository known by its IDs alone, with nowhere to link to.
+  idsOnly: projectOf("bitbucket", PROJECTS.bitbucket, { repo: UNNAMED_SOURCE, provider: { ...PROVIDERS.bitbucket, home: null, changes: null, commits: null } }),
+};
+const askProject = ({ repo, provider, mode, rows }) => reportBackend({ repo, provider, mode, rows, now: NOW_S });
+// One run of a project on its own page, where every command its jobs published is listed, and all its jobs when its
+// provider said what they are.
+const projectRun = ({ repo, provider, mode }, row, jobs) => ({ schema: "stoop.project.run/1", repo, mode, provider, rows: [pageOf(row, jobs)], next: null });
+const LATEST = Object.fromEntries(Object.keys(PROVIDERS).map((id) => [id, PROJECTS[id].filter((r) => r.run.pr_number !== null && r.savings.realized_ms > 0).at(-1)]));
+const GITLAB_JOBS = { total: 14, not_run: 3, pending: 0, failed: 1, runner_ms: 1834000, truncated: false };
+const PROJECT_RUNS = {
+  gitlabRun: [PROJECT.gitlab, LATEST.gitlab, GITLAB_JOBS], circleciRun: [PROJECT.circleci, LATEST.circleci], buildkiteRun: [PROJECT.buildkite, LATEST.buildkite],
+  bitbucketRun: [PROJECT.bitbucket, LATEST.bitbucket, { ...GITLAB_JOBS, total: 300, truncated: true, runner_ms: null }],
+  farRun: [PROJECT.awkward, AWKWARD.far], olderJobsRun: [PROJECT.olderJobs, OLDER_JOBS[5]], hostileRun: [PROJECT.awkward, AWKWARD.hostile],
+};
+const addFixture = (name, body) => {
+  if (Object.hasOwn(FIXTURES, name)) throw new Error(`two fixtures are named ${name}`);
+  FIXTURES[name] = body;
+};
+for (const [name, p] of Object.entries(PROJECT)) addFixture(name, askProject(p).view());
+for (const [name, [p, row, jobs]] of Object.entries(PROJECT_RUNS)) addFixture(name, projectRun(p, row, jobs));
 // Where a page of one attempt is served, and everything else at the report's own address.
 const runAt = (at, r) => `${at}/runs/${r.run.id}/attempts/${r.run.attempt}`;
+const projectAt = (p, row = null) => `${ORIGIN}${p.provider.path}${row === null ? "" : `/-/runs/${row.key}`}`;
 const ADDRESS = {
   interruptedRun: runAt(HISTORY, INTERRUPTED[1]),
   single: runAt(HISTORY, SINGLE), reservedRun: runAt(RESERVED, SORTED[3]), readingRun: runAt(HISTORY, READ), unmeasuredRun: runAt(HISTORY, MIX.unpaired[0]),
@@ -619,6 +666,8 @@ const ADDRESS = {
   queried: `${HISTORY}?source=pull_request&page=2`, queriedInterruptions: `${HISTORY}?interrupted=1&page=2`,
   placed: `${HISTORY}?before=c2-older`, pastEnd: `${HISTORY}?before=c9-older`, placedOnly: `${HISTORY}?before=c1-older`,
   livePlaced: `${HISTORY}?before=c3-older`,
+  ...Object.fromEntries(Object.entries(PROJECT).map(([name, p]) => [name, projectAt(p)])),
+  ...Object.fromEntries(Object.entries(PROJECT_RUNS).map(([name, [p, row]]) => [name, projectAt(p, row)])),
 };
 // Questions put to the mock service and to the Go rollup alike: every filter, order, search and page, on their own and
 // together, over runs of every kind. Each is asked twice, by a reader that wants overage and by one from before it.
@@ -636,6 +685,21 @@ const QUESTIONS = Object.fromEntries([
 ].flatMap(([name, rows, choice, mode = "public"]) => [true, false].map((overage) => [`ask-${name}${overage ? "" : "-before"}`, {
   now: NOW_S, repo: REPO, mode, rows, query: { source: "all", workflow: "all", q: "", gaps: false, unpriced: false, sort: "started", dir: "desc", page: 1, ...choice, overage },
 }])));
+// The same of a project, whose runs the Go side first adds up for itself, from the job reports sent with them.
+for (const [name, p, choice = {}] of [
+  ["gitlab", PROJECT.gitlab], ["gitlab-page", PROJECT.gitlab, { page: 3 }], ["gitlab-train", PROJECT.gitlab, { source: "merge_queue" }], ["gitlab-gaps", PROJECT.gitlab, { gaps: true, sort: "saved", dir: "asc" }],
+  ["gitlab-change", PROJECT.gitlab, { q: ` !${LATEST.gitlab.run.pr_number} ` }], ["gitlab-number", PROJECT.gitlab, { q: `#${LATEST.gitlab.run.pr_number}` }], ["gitlab-key", PROJECT.gitlab, { q: LATEST.gitlab.key }],
+  ["gitlab-short-key", PROJECT.gitlab, { q: LATEST.gitlab.key.slice(0, 6) }], ["gitlab-commit", PROJECT.gitlab, { q: LATEST.gitlab.commit.slice(0, 9).toUpperCase() }], ["gitlab-branch", PROJECT.gitlab, { q: "FEATURE/" }],
+  ["circleci", PROJECT.circleci, { page: 2 }], ["circleci-key", PROJECT.circleci, { q: LATEST.circleci.key.slice(0, 8) }], ["circleci-nothing", PROJECT.circleci, { q: "no-such-branch" }],
+  ["buildkite", PROJECT.buildkite], ["buildkite-cost", PROJECT.buildkite, { sort: "cost" }], ["buildkite-cheapest", PROJECT.buildkite, { sort: "cost", dir: "asc", page: 2 }], ["buildkite-unpriced", PROJECT.buildkite, { unpriced: true }],
+  ["bitbucket", PROJECT.bitbucket, { dir: "asc" }], ["awkward", PROJECT.awkward], ["awkward-key", PROJECT.awkward, { q: AWKWARD.longKey.key }], ["olderJobs", PROJECT.olderJobs], ["noJobs", PROJECT.noJobs],
+]) {
+  const { repo, provider, mode, rows } = p;
+  QUESTIONS[`ask-project-${name}`] = {
+    now: NOW_S, repo, provider, mode, rows, jobs: rows.map(reportsOf),
+    query: { source: "all", workflow: "all", q: "", gaps: false, unpriced: false, sort: "started", dir: "desc", page: 1, ...choice, overage: false },
+  };
+}
 const keyOf = (r) => `${r.run.id}/${r.run.attempt}`;
 // Saved counts only measured records, version 2 with Full and Ran; older records are left out.
 const realized = (rows) => rows.reduce((a, r) => a + (r.comparison ? r.savings.realized_ms : 0), 0);
@@ -742,9 +806,9 @@ const probe = ({ hold = false, deaf = false } = {}) => `(() => {
 // The service behind a page: every question is answered by the mock backend over these runs, and kept as it went over
 // the wire. reply, when given, may answer one itself: with a status and body, or null to lose the connection. older: a
 // service from before overage, which takes no notice of the header that asks for it.
-function service(rows, { repo = REPO, mode = "public", reply = null, older = false } = {}) {
-  const at = `${ORIGIN}${reportPath(repo)}/data.json`;
-  const backend = reportBackend({ repo, mode, rows, now: NOW_S });
+function service(rows, { repo = REPO, mode = "public", reply = null, older = false, provider = null } = {}) {
+  const at = `${ORIGIN}${provider ? provider.path : reportPath(repo)}/data.json`;
+  const backend = reportBackend({ repo, mode, rows, now: NOW_S, provider });
   const wire = [];
   const answer = (request) => {
     if (!request.url.startsWith(`${at}?`)) return null;
@@ -795,6 +859,12 @@ async function open({ html, csp }, url = HISTORY, view = DESKTOP, { dark = false
 // A page with the service behind it, over the runs its own first answer was made from.
 const openLive = async (name, { url = ADDRESS[name] ?? HISTORY, view = DESKTOP, rows = ROWS[name], reply = null, older = false, mode = "public", ...opts } = {}) => {
   const live = service(rows, { reply, older, mode });
+  return { live, ...(await open(pages[name], url, view, { answer: live.answer, ...opts })) };
+};
+// The same for a project's report, by the name of its fixture.
+const openProject = async (name, { url = ADDRESS[name], view = DESKTOP, reply = null, ...opts } = {}) => {
+  const { rows, ...project } = PROJECT[name];
+  const live = service(rows, { ...project, reply });
   return { live, ...(await open(pages[name], url, view, { answer: live.answer, ...opts })) };
 };
 // Nothing is on its way: the last question was answered, or failed.
@@ -1093,9 +1163,9 @@ test("the Go presenter and the mirror this test falls back on make the same page
 
 test("the mock service these tests ask answers every question as the Go rollup does", { skip: !rendered && "no Go toolchain here can build the collector offline" }, () => {
   assert.deepEqual(Object.keys(rendered.views).sort(), Object.keys(QUESTIONS).sort());
-  for (const [name, { repo, mode, rows, query: { overage, ...query } }] of Object.entries(QUESTIONS)) {
+  for (const [name, { repo, mode, rows, provider, query: { overage, ...query } }] of Object.entries(QUESTIONS)) {
     // The Go side of this comparison is not asked which branch names it lacked, so it counts none.
-    assert.deepEqual(rendered.views[name], { ...reportBackend({ repo, mode, rows, now: NOW_S }).view(query, overage), unlabeled: 0 }, name);
+    assert.deepEqual(rendered.views[name], { ...reportBackend({ repo, mode, rows, now: NOW_S, provider }).view(query, overage), unlabeled: 0 }, name);
     assert.equal(Object.hasOwn(rendered.views[name].summary.all, "overage"), overage && rendered.views[name].summary.all.classes.some((c) => OVERAGE[c.class]), `${name}: overage only where it was asked for, and where there is Namespace time`);
   }
 });
@@ -3347,6 +3417,34 @@ test("an empty history says so and draws nothing else", async () => {
   await shot(cdp, "empty");
 });
 
+// Everything is inside the screen, at a size a reader can read and press, and no box cuts its words off.
+async function readable(cdp, view, label) {
+  const o = await overflow(cdp);
+  assert.ok(o.page <= o.vw, `${label}: the page scrolls sideways: ${o.page} > ${o.vw}; past the edge: ${o.out.join("; ") || "nothing outside the boxes that scroll on purpose"}`);
+  assert.deepEqual(o.out, [], `${label}: elements leave the screen`);
+  const m = await run(cdp, () => {
+    const px = (el) => parseFloat(getComputedStyle(el).fontSize);
+    const small = [...document.querySelectorAll("main *, header *")].filter((el) => el.childElementCount === 0 && el.textContent.trim() && el.getClientRects().length && !el.closest("svg, .vh, thead, .skip")).map((el) => [px(el), el.className, el.textContent.slice(0, 20)]).filter(([size]) => size < 12);
+    const controls = [...document.querySelectorAll("button, select, input:not([type=checkbox]), .pager a")].filter((el) => el.getClientRects().length && !el.closest("thead"));
+    const clipped = [...document.querySelectorAll("h1, .big, .amt, .res, .toggle, .lede, .scope, .covers, .window p, .why, .pager, .jobs-key dt, .ledger-note, .calc")].filter((el) => el.getClientRects().length && el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).display !== "inline").map((el) => el.className || el.tagName);
+    const listed = document.querySelector("#rows tr.run");
+    return {
+      body: px(document.body), small, clipped,
+      short: controls.map((el) => [el.id || el.className, Math.round(el.getBoundingClientRect().height)]).filter(([, hgt]) => hgt < 40),
+      grid: listed && getComputedStyle(listed).display,
+      charts: [...document.querySelectorAll("#trend .chart")].map((c) => Math.round(c.getBoundingClientRect().top)),
+    };
+  });
+  assert.ok(m.body >= 16, `${label}: body text is ${m.body}px`);
+  assert.deepEqual(m.small, [], `${label}: text below 12px`);
+  assert.deepEqual(m.clipped, [], `${label}: text cut off by its box`);
+  if (view.mobile) {
+    assert.deepEqual(m.short, [], `${label}: controls shorter than 40px`);
+    if (m.grid !== null) assert.equal(m.grid, "grid", `${label}: runs set as statement lines`);
+  } else if (view === DESKTOP) {
+    assert.equal(m.charts[0], m.charts[1], `${label}: the two charts sit side by side`);
+  }
+}
 for (const [name, view, dark, wide] of [
   ["desktop", DESKTOP, false], ["desktop-dark", DESKTOP, true], ["mobile", MOBILE, false], ["mobile-dark", MOBILE, true], ["small", SMALL, false],
   ["small-wide-faces", SMALL, false, true], ["mobile-wide-faces", MOBILE, true, true],
@@ -3357,38 +3455,12 @@ for (const [name, view, dark, wide] of [
     // A run with every kind of detail, opened, on the second page, so the pages, the filters and the details are all drawn.
     await setField(cdp, "#f-query", String(ALL[100].run.id));
     await press(cdp, `#rows tr.run[data-key="${keyOf(ALL[100])}"] .toggle`);
-    const measure = async (label) => {
-      const o = await overflow(cdp);
-      assert.ok(o.page <= o.vw, `${label}: the page scrolls sideways: ${o.page} > ${o.vw}; past the edge: ${o.out.join("; ") || "nothing outside the boxes that scroll on purpose"}`);
-      assert.deepEqual(o.out, [], `${label}: elements leave the screen`);
-      const m = await run(cdp, () => {
-        const px = (el) => parseFloat(getComputedStyle(el).fontSize);
-        const small = [...document.querySelectorAll("main *, header *")].filter((el) => el.childElementCount === 0 && el.textContent.trim() && el.getClientRects().length && !el.closest("svg, .vh, thead, .skip")).map((el) => [px(el), el.className, el.textContent.slice(0, 20)]).filter(([size]) => size < 12);
-        const controls = [...document.querySelectorAll("button, select, input:not([type=checkbox]), .pager a")].filter((el) => el.getClientRects().length && !el.closest("thead"));
-        const clipped = [...document.querySelectorAll("h1, .big, .amt, .res, .toggle, .lede, .scope, .covers, .window p, .why, .pager, .jobs-key dt, .ledger-note, .calc")].filter((el) => el.getClientRects().length && el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).display !== "inline").map((el) => el.className || el.tagName);
-        return {
-          body: px(document.body), small, clipped,
-          short: controls.map((el) => [el.id || el.className, Math.round(el.getBoundingClientRect().height)]).filter(([, hgt]) => hgt < 40),
-          grid: getComputedStyle(document.querySelector("#rows tr.run")).display,
-          charts: [...document.querySelectorAll("#trend .chart")].map((c) => Math.round(c.getBoundingClientRect().top)),
-        };
-      });
-      assert.ok(m.body >= 16, `${label}: body text is ${m.body}px`);
-      assert.deepEqual(m.small, [], `${label}: text below 12px`);
-      assert.deepEqual(m.clipped, [], `${label}: text cut off by its box`);
-      if (view.mobile) {
-        assert.deepEqual(m.short, [], `${label}: controls shorter than 40px`);
-        assert.equal(m.grid, "grid", `${label}: runs set as statement lines`);
-      } else {
-        assert.equal(m.charts[0], m.charts[1], `${label}: the two charts sit side by side`);
-      }
-    };
-    await measure("a run opened");
+    await readable(cdp, view, "a run opened");
     await setField(cdp, "#f-query", "");
     await go(cdp, "next");
     // Its two steps are where a thumb reaches them on a phone, with the place between them, and every page elsewhere.
     assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#pager .page-of, #pager ol")].map((n) => n.getClientRects().length > 0)), view.mobile ? [false, true] : [true, false]);
-    await measure("the second page");
+    await readable(cdp, view, "the second page");
     await clean(cdp, problems, logged, requests, live.allowed);
     await run(cdp, () => window.scrollTo(0, 0));
     await shot(cdp, `history-${name}`);
@@ -4097,4 +4169,415 @@ test("the daily chart draws Saved from the first measured day, keeps a shadow li
   await clean(small.cdp, small.problems, small.logged, small.requests);
   await shotOf(small.cdp, "trend-shadow-only-small", "#chart-days");
 });
+
+// ---------- projects whose CI is not GitHub's
+// What only a GitHub report speaks of, and the one figure only its README badge has. The site a project's source is
+// kept on is part of its name, which is drawn in parts so that it can break between them, so it is taken out first.
+const BORROWED = /GitHub|\bActions\b|\bnet\b|planner|attempt|shadow|Namespace|\boverage\b|launch|badge|webhook/gi;
+const borrowedBy = async (cdp, { repo }) => [...new Set((await wordsOf(cdp)).replaceAll(repo.split("/")[0], "").match(BORROWED))];
+// What a reader can see or hear of the report's own figures once everything that opens is open. A part with nothing to
+// show is not on the page, and how a figure is worked out is said whether or not this report has one.
+const heardOf = (cdp) => run(cdp, () => {
+  document.getElementById("method").hidden = true;
+  for (const d of document.querySelectorAll("details")) d.open = true;
+  const shown = [...document.querySelectorAll("[title], [aria-label]")].filter((n) => n.getClientRects().length);
+  return [document.title, document.body.innerText, ...shown.flatMap((n) => [n.getAttribute("title") ?? "", n.getAttribute("aria-label") ?? ""])].join(" ");
+});
+// The links that leave for anywhere but the addresses the service gave this project: its home, its runs, its commits
+// and its changes. Stoop's own site is the one other place a report leads to.
+const strays = async (cdp, { provider, rows }) => {
+  const known = new Set([provider.home, ...rows.flatMap((r) => [r.url, r.commit && provider.commits + r.commit, r.run.pr_number && provider.changes + r.run.pr_number])]);
+  const out = await run(cdp, () => [...document.querySelectorAll("a[href]")].filter((a) => a.origin !== location.origin).map((a) => a.href));
+  return [...new Set(out)].filter((href) => !known.has(href) && !href.startsWith("https://stoop.build/"));
+};
+const RESULTS = { success: "Succeeded", failure: "Failed", cancelled: "Cancelled" };
+const resultText = ({ facts, snapshot }) => (facts === null ? "Not reported" : !snapshot ? RESULTS[facts.conclusion] : facts.conclusion === "running" ? "Not reported last seen running" : `${RESULTS[facts.conclusion]} as last seen`);
+// "PR #209", or "MR !213" where a pull request is a merge request.
+const changeText = ({ change, mark }, n) => `${change.split(" ").map((w) => w[0].toUpperCase()).join("")} ${mark}${n}`;
+const UNREADABLE = "This report's data did not match the expected format, so nothing is shown.";
+// One run of a project on its own page, by the name of its fixture.
+const openRun = (name, view = DESKTOP, opts = {}) => open(pages[name], ADDRESS[name], view, opts);
+const jobLines = ({ full, mixed, stooped, other }) => [["Ran in full", `${full}`], ["Mixed", `${mixed}`], ["Stooped", `${stooped}`], ["Other", `${other}`]];
+
+for (const [id, provider] of Object.entries(PROVIDERS)) {
+  test(`a ${provider.name} report is told in that CI's words, from its own ${provider.run}s, and links out only to them`, async () => {
+    const p = PROJECT[id];
+    const { repo, rows } = p;
+    const { cdp, live, problems, logged, requests } = await openProject(id);
+    assert.deepEqual(live.wire, [], "opening the report asks for nothing");
+    assert.deepEqual(await run(cdp, () => [document.title, ...["title", "lede"].map((i) => document.getElementById(i).textContent)]), [
+      `${repo} on ${provider.name} · stoop reports`, repo, `The command work this project's ${provider.name} jobs would run in full, what ran, and what Stoop left out, as the jobs reported it.`,
+    ]);
+    const all = (figure) => rows.reduce((sum, r) => sum + figure(r), 0);
+    assert.deepEqual([await msOf(cdp, "#cmp-full"), await msOf(cdp, "#cmp-ran"), await msOf(cdp, "#saved"), await msOf(cdp, "#reported")],
+      [sumOf(rows, "without_ms"), sumOf(rows, "with_ms"), realized(rows), all((r) => r.net_ms)]);
+    assert.equal(await textOf(cdp, "jobs-n"), `${fmtN(all((r) => r.totals.jobs))} jobs`);
+    assert.match(await scopeOf(cdp), new RegExp(`^${rows.length} ${provider.run}s first seen from `));
+    // Every run is drawn under its own key, and leads to its own page here and to its provider, its change and nothing else.
+    assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#rows tr.run")].map((tr) => ({
+      key: tr.dataset.key, own: tr.querySelector(".c-run > a").getAttribute("href"), result: tr.querySelector(".c-result").textContent, saved: tr.querySelector(".c-saved .num")?.title.match(/^([0-9,]+) ms: Full minus Ran/)?.[1].replaceAll(",", "") ?? null,
+      out: [...tr.querySelectorAll("a[href^='http']")].map((a) => [a.textContent, a.getAttribute("href")]),
+    }))), paged(rows.slice().sort(newest)).map((r) => ({
+      key: r.key, own: `${provider.path}/-/runs/${r.key}`, result: resultText(r), saved: isMeasured(r) ? `${r.savings.realized_ms}` : null,
+      out: [...(r.url ? [[provider.name, r.url]] : []), ...(r.run.pr_number ? [[changeText(provider, r.run.pr_number), provider.changes + r.run.pr_number]] : [])],
+    })));
+    assert.deepEqual(await borrowedBy(cdp, p), [], "words that are only GitHub's");
+    assert.deepEqual(await strays(cdp, p), [], "links to somewhere the service did not name");
+    await clean(cdp, problems, logged, requests);
+    await shot(cdp, `project-${id}`);
+  });
+}
+
+test("a project's list turns, filters, searches and orders by its own names, one question each, and Back undoes them", async () => {
+  const rows = PROJECT.gitlab.rows.slice().sort(newest);
+  // A filter by workflow is only GitHub's. An address that carries one opens the whole project, and asks for nothing.
+  const { cdp, live, problems, logged, requests } = await openProject("gitlab", { url: `${ADDRESS.gitlab}#ledger?workflow=101` });
+  await answered(cdp);
+  assert.deepEqual(live.asked(), []);
+  assert.equal(await run(cdp, () => document.getElementById("f-workflow")?.getClientRects().length ?? 0), 0);
+  const from = (kind) => rows.filter((r) => r.run.ref_kind === kind);
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#f-source option")].map((o) => [o.value, o.textContent])), [
+    ["all", `All sources (${rows.length})`], ["pull_request", `Merge requests (${from("pull_request").length})`], ["merge_queue", `Merge train (${from("merge_queue").length})`],
+    ["branch", `Branches (${from("branch").length})`], ["tag", `Tags (${from("tag").length})`], ["other", "Not recorded (0)"],
+  ]);
+  const listed = async (want, label) => assert.deepEqual(await keysShown(cdp), want.map((r) => r.key), label);
+  await listed(paged(rows), "as it opened");
+  await go(cdp, "next");
+  await listed(paged(rows, 2), "the second page");
+  assert.equal(await msOf(cdp, "#saved"), realized(rows), "turning the page moves no total");
+  const trains = from("merge_queue");
+  await setField(cdp, "#f-source", "merge_queue");
+  await listed(trains, "the merge train");
+  assert.equal(await msOf(cdp, "#saved"), realized(trains));
+  assert.match(await scopeOf(cdp), new RegExp(`^${trains.length} of ${rows.length} pipelines match the filters, first seen .+ Filters: Merge train\\.`));
+  await setField(cdp, "#f-source", "all");
+  // A search is by any of the four names a pipeline goes by: its merge request, with its own mark, its number, its
+  // commit or its branch.
+  const [one] = trains;
+  const searches = [
+    [`!${one.run.pr_number}`, (r) => r.run.pr_number === one.run.pr_number], [one.key, (r) => r === one], [one.commit.slice(0, 10), (r) => r === one],
+    ["Gift-Notes", (r) => r.branch.includes("gift-notes")],
+  ];
+  for (const [words, named] of searches) {
+    await setField(cdp, "#f-query", words);
+    assert.ok(rows.some(named) && !rows.every(named), words);
+    await listed(paged(rows.filter(named)), words);
+  }
+  await setField(cdp, "#f-query", "no-such-branch");
+  await listed([], "nothing by that name");
+  assert.match(await scopeOf(cdp), new RegExp(`^No pipeline matches the filters\\. ${rows.length} pipelines are kept\\. Filters: “no-such-branch”\\.`));
+  assert.equal(await textOf(cdp, "saved"), "Not measured");
+  await run(cdp, () => history.back());
+  await until(cdp, () => document.getElementById("f-query").value === "Gift-Notes");
+  await answered(cdp);
+  await listed(paged(rows.filter(searches[3][1])), "back to the last search");
+  await setField(cdp, "#f-query", "");
+  await press(cdp, "#runs .sort[data-sort='saved']");
+  await answered(cdp);
+  const saved = (r) => (isMeasured(r) ? r.savings.realized_ms : -1);
+  assert.deepEqual((await keysShown(cdp)).map((k) => saved(rows.find((r) => r.key === k))), paged(rows.map(saved).sort((a, b) => b - a)));
+  const words = searches.map(([w]) => `page=1 search:${w}`);
+  assert.deepEqual(live.asked(), ["page=2", "page=1&source=merge_queue", "page=1", ...words, "page=1 search:no-such-branch", words[3], "page=1", "page=1&sort=saved"]);
+  assert.equal(await noticeOf(cdp), null);
+  assert.deepEqual(await borrowedBy(cdp, PROJECT.gitlab), []);
+  await clean(cdp, problems, logged, requests, live.allowed);
+});
+
+test("a project stays itself when a later answer names it another way, and an answer from anywhere else is refused", async () => {
+  // The service looks a Bitbucket repository's name up as it answers, and falls back on its IDs, with nowhere to link to.
+  const { provider, rows } = PROJECT.bitbucket;
+  const branches = rows.filter((r) => r.run.ref_kind === "branch").sort(newest);
+  assert.ok(branches.length > 0 && branches.length < rows.length);
+  const answeredBy = (p) => (_, { url, search, rates }) => {
+    const { status, body } = askProject({ ...p, rows }).answer(new URL(url).search, search, rates);
+    return { status, headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
+  };
+  const headed = (cdp) => run(cdp, () => [document.title, ...["title", "lede"].map((i) => document.getElementById(i).textContent), document.getElementById("repo-link")?.href ?? null]);
+  for (const [opened, later] of [["bitbucket", "idsOnly"], ["idsOnly", "bitbucket"]]) {
+    const { cdp, live, problems, logged, requests } = await openProject(opened, { reply: answeredBy(PROJECT[later]) });
+    const before = await headed(cdp);
+    await setField(cdp, "#f-source", "branch");
+    assert.equal(await noticeOf(cdp), null, `${opened}, then ${later}`);
+    assert.deepEqual(await keysShown(cdp), branches.map((r) => r.key));
+    assert.equal(await msOf(cdp, "#saved"), realized(branches));
+    assert.deepEqual(await headed(cdp), before, "the page keeps the name and the links it opened with");
+    await clean(cdp, problems, logged, requests, live.allowed);
+  }
+  for (const [what, elsewhere] of Object.entries({
+    "another repository": { provider: { ...provider, path: PROVIDERS.buildkite.path.replace("buildkite", "bitbucket") } }, "another provider": { provider: { ...PROVIDERS.gitlab, path: provider.path } },
+  })) {
+    const { cdp } = await openProject("bitbucket", { reply: answeredBy({ ...PROJECT.bitbucket, ...elsewhere }) });
+    const before = await keysShown(cdp);
+    await setField(cdp, "#f-source", "branch");
+    assert.deepEqual(await noticeOf(cdp), { words: "The report with those filters could not be loaded: the answer did not match the expected format. What is shown is as it was.", act: "Try again", href: null }, what);
+    assert.deepEqual(await keysShown(cdp), before, what);
+  }
+});
+
+test("a project's run opens on what its jobs and its provider said of it, and says where the rest is", async () => {
+  for (const id of ["gitlab", "buildkite"]) {
+    const { provider } = PROJECT[id];
+    const r = LATEST[id];
+    const t = r.totals;
+    const { cdp, live, problems, logged, requests } = await openProject(id);
+    await press(cdp, `#rows tr.run[data-key="${r.key}"] .toggle`);
+    const facts = await factsOf(cdp);
+    assert.deepEqual(facts[`Jobs that reported (${t.jobs})`], jobLines(r.breakdown.jobs));
+    assert.deepEqual(facts[`Commands (${t.commands})`].slice(0, 6), [
+      ["Stooped", `${t.skipped}`], ["Stooped on a shared pass", `${r.shared}`], ["Ran", `${t.ran}`], ["Exited early", `${t.exited_early}`], ["Failed", `${t.failed}`], ["Without both timings", `${r.savings.unknown}`],
+    ]);
+    const detail = await run(cdp, () => ({ words: document.querySelector("tr.detail").textContent, links: [...document.querySelectorAll("tr.detail .links a")].map((a) => a.getAttribute("href")), commands: document.querySelectorAll("tr.detail .cmd-table tbody tr").length }));
+    // GitLab is asked about all of a pipeline's jobs only on that pipeline's page. A Buildkite job can send its build's.
+    if (id === "gitlab") assert.match(detail.words, /All jobs at GitLabRead on the pipeline's own page\./);
+    else {
+      assert.deepEqual(facts["All jobs at Buildkite (9)"], [["Finished, not failed", "4"], ["Failed", "0"], ["Waiting or running", "3"], ["Skipped by Buildkite", "2"], ["Recorded job time", "not known"]]);
+      assert.match(detail.words, /As one of its jobs read them, before the build ended\./);
+    }
+    assert.deepEqual(detail.links, [
+      `${provider.path}/-/runs/${r.key}`, ...(r.url ? [r.url] : []), provider.commits + r.commit, provider.changes + r.run.pr_number, `${provider.path}/-/runs/${r.key}/data.json`,
+    ]);
+    assert.equal(detail.commands, t.commands);
+    assert.deepEqual(await borrowedBy(cdp, PROJECT[id]), []);
+    assert.deepEqual(live.wire, [], "opening a run asks for nothing");
+    await clean(cdp, problems, logged, requests);
+    await shotOf(cdp, `project-${id}-run-open`, "#rows tr.detail");
+  }
+});
+
+for (const name of ["gitlabRun", "circleciRun", "buildkiteRun", "bitbucketRun"]) {
+  const [p, r, given = r.facts?.jobs ?? null] = PROJECT_RUNS[name];
+  const { provider, repo } = p;
+  test(`a ${provider.name} ${provider.run} has a page of its own, with every command its jobs published and what ${provider.name} said of all its jobs`, async () => {
+    const Run = capital(provider.run);
+    const { cdp, problems, logged, requests } = await openRun(name);
+    // A name of 36 characters is a name to find, not to read: the heading has the first of it, and the facts the whole.
+    const heading = `${Run} ${/^[0-9]+$/.test(r.key) ? r.key : `${r.key.slice(0, 8)}…`}`;
+    assert.deepEqual(await run(cdp, () => [document.title, ...["title", "lede", "crumb-run"].map((i) => document.getElementById(i).textContent)]), [
+      `${heading} · ${repo} · stoop reports`, heading, `One ${provider.run} in ${repo}, on ${provider.name}: its command work in full against the work that ran.`, heading,
+    ]);
+    assert.deepEqual(await run(cdp, () => [document.getElementById("back").textContent, document.getElementById("back").getAttribute("href"), document.getElementById("crumb-repo").getAttribute("href")]), [`All ${provider.run}s`, provider.path, provider.path]);
+    assert.deepEqual([await msOf(cdp, "#cmp-full"), await msOf(cdp, "#cmp-ran"), await msOf(cdp, "#saved")], [r.comparison.without_ms, r.comparison.with_ms, r.savings.realized_ms]);
+    const facts = await run(cdp, () => Object.fromEntries([...document.querySelectorAll("#attempt .facts section")].map((s) => [
+      s.querySelector("h4").textContent, s.querySelector("dl") ? Object.fromEntries([...s.querySelectorAll("dl > div")].map((d) => [d.querySelector("dt").textContent, d.querySelector("dd").textContent])) : s.querySelector("p").textContent,
+    ])));
+    const origin = facts["Where it came from"];
+    assert.deepEqual([origin[`${Run} ID`], origin.Result, origin.Branch, origin.Commit], [r.key, resultText(r), r.branch, r.commit.slice(0, 7)]);
+    assert.deepEqual(Object.entries(facts[`Jobs that reported (${r.totals.jobs})`]), jobLines(r.breakdown.jobs));
+    if (given === null) assert.equal(facts[`All jobs at ${provider.name}`], `Not known: ${provider.name} gave this page no jobs for the ${provider.run}.`);
+    else {
+      assert.deepEqual(facts[`All jobs at ${provider.name} (${given.total}${given.truncated ? " read" : ""})`], {
+        "Finished, not failed": `${given.total - given.not_run - given.pending - given.failed}`, Failed: `${given.failed}`, "Waiting or running": `${given.pending}`, [`Skipped by ${provider.name}`]: `${given.not_run}`,
+        "Recorded job time": given.runner_ms === null ? "not known" : "30 m 34 s",
+      });
+    }
+    assert.equal(await run(cdp, () => document.querySelectorAll("#attempt-commands .cmd-table tbody tr").length), r.totals.commands);
+    const links = await run(cdp, () => [...document.querySelectorAll("#attempt .links a")].map((a) => [a.textContent, a.getAttribute("href"), a.getAttribute("download")]));
+    const n = r.run.pr_number;
+    const slug = repo.replace(/\//g, "-");
+    assert.deepEqual(links, [
+      ...(r.url ? [[`${Run} on ${provider.name}`, r.url, null]] : []), [`Commit ${r.commit.slice(0, 7)}`, provider.commits + r.commit, null], [`${capital(provider.change)} ${provider.mark}${n}`, `${provider.changes}${n}`, null],
+      [`This ${provider.run} as JSON`, `${provider.path}/-/runs/${r.key}/data.json`, `${slug}-${provider.run}-${r.key}.json`],
+      [`${Run}s for ${provider.change} ${provider.mark}${n}`, `${provider.path}#ledger?q=${encodeURIComponent(provider.mark).replace("!", "%21")}${n}`, null], [`${Run}s of this commit`, `${provider.path}#ledger?q=${r.commit}`, null],
+    ]);
+    assert.deepEqual(await borrowedBy(cdp, p), []);
+    assert.deepEqual(await strays(cdp, p), []);
+    await clean(cdp, problems, logged, requests);
+    await shot(cdp, `project-run-${provider.id}`);
+  });
+}
+
+test("jobs on an older Stoop are counted with what they reported, and the timings they did not send are never a zero", async () => {
+  const words = "the jobs of these workflows sent no Full and Ran timings";
+  const { cdp, problems, logged, requests } = await openProject("olderJobs");
+  const h = await headlineOf(cdp);
+  assert.deepEqual([h.state, h.saved, h.word, h.note, h.cover, h.meter, h.bars], ["none", "Not measured", true, words, "6 workflows with no timings left out", false, 0]);
+  assert.equal(await msOf(cdp, "#reported"), OLDER_JOBS.reduce((sum, r) => sum + r.net_ms, 0));
+  assert.deepEqual((await tallyLines(cdp)).Saved, ["Not measured", "no Full and Ran timings in view"]);
+  const drawn = await run(cdp, () => [...document.querySelectorAll("#rows tr.run")].map((tr) => [".c-source", ".c-cmp", ".c-saved"].map((s) => tr.querySelector(s).textContent)));
+  // Some of them name a branch by its whole ref, and one names nothing. What its jobs reported stands under a Saved
+  // that says it is not measured, and never in its place.
+  assert.deepEqual(drawn, OLDER_JOBS.slice().sort(newest).map((r) => [
+    r.branch === null ? "Source not recorded" : r.branch.replace("refs/heads/", ""), "No timings", `Saved Not measured${r.totals.skipped === 4 ? "2 m 26 s" : "1 m 24 s"} job-reported`,
+  ]));
+  assert.ok(Object.values(await sumsOf(cdp)).every(([figure]) => figure === null), "nothing measured is no energy, not none");
+  assert.doesNotMatch(await wordsOf(cdp), /refs\/heads/);
+  await clean(cdp, problems, logged, requests);
+  await shot(cdp, "project-older-jobs");
+  const one = await openRun("olderJobsRun");
+  assert.deepEqual([await textOf(one.cdp, "saved"), await run(one.cdp, () => document.querySelectorAll("#attempt .cmd-table").length)], ["Not measured", 0]);
+  assert.deepEqual(await borrowedBy(one.cdp, PROJECT.olderJobs), []);
+  await clean(one.cdp, one.problems, one.logged, one.requests);
+});
+
+test("a project's Saved has a cost only where a job was given a rate, and no other page speaks of money", async () => {
+  for (const id of ["gitlab", "circleci", "bitbucket"]) {
+    const { cdp } = await openProject(id);
+    assert.deepEqual((await heardOf(cdp)).match(/\$|\bcosts?\b|\b(?:un)?priced\b/gi), null, id);
+    assert.equal(await run(cdp, () => [...document.querySelectorAll("#pricing, #runs .c-cost, #f-unpriced")].filter((n) => n.getClientRects().length).length), 0, id);
+  }
+  const { rows } = PROJECT.buildkite;
+  const { cdp, live, problems, logged, requests } = await openProject("buildkite");
+  assert.equal(await microsOf(cdp, "#cost"), costMicros(rows));
+  assert.ok(unpricedMs(rows) > 0 && costMicros(rows) > 0);
+  const cells = (list) => list.map((r) => [[], isMeasured(r) && r.cost.priced_ms > 0 ? `${r.cost.usd_micros}` : null, null]);
+  assert.deepEqual(await costsOf(cdp, "#rows td.c-cost"), cells(paged(rows.slice().sort(newest))));
+  await setField(cdp, "#f-unpriced", true);
+  const without = rows.filter((r) => r.comparison && r.cost.unpriced_ms > 0).sort(newest);
+  assert.ok(without.length > 0 && without.length < rows.length);
+  assert.deepEqual(await keysShown(cdp), paged(without).map((r) => r.key));
+  await press(cdp, "#runs .sort[data-sort='cost']");
+  await answered(cdp);
+  const byCost = without.slice().sort((a, b) => b.cost.usd_micros - a.cost.usd_micros);
+  assert.deepEqual(await costsOf(cdp, "#rows td.c-cost"), cells(paged(byCost)));
+  assert.deepEqual(live.asked(), ["page=1&unpriced=1", "page=1&unpriced=1&sort=cost"]);
+  assert.deepEqual(await borrowedBy(cdp, PROJECT.buildkite), []);
+  await clean(cdp, problems, logged, requests, live.allowed);
+});
+
+test("a project's reader whose session ended goes back in the way they came, and signing out leaves nothing behind", async () => {
+  const ended = async (cdp) => {
+    await setField(cdp, "#f-source", "branch");
+    return noticeOf(cdp);
+  };
+  const words = "The report with those filters could not be loaded: your session ended. What is shown is as it was.";
+  const one = await openProject("buildkite", { reply: () => plain(401, "Unauthorized") });
+  assert.deepEqual(await ended(one.cdp), { words, act: "Sign in again", href: PROVIDERS.buildkite.sign_in });
+  // A project whose readers can sign in at more than one place has no single way in. Its own address offers them all.
+  const closed = mirror({ ...FIXTURES.gitlab, mode: "private", rows: FIXTURES.gitlab.rows.map((r) => ({ ...r, mode: "private" })) });
+  const many = await open(closed, ADDRESS.gitlab, DESKTOP, { answer: ({ url }) => (url.startsWith(`${ADDRESS.gitlab}/data.json?`) ? plain(401, "Unauthorized") : null) });
+  assert.deepEqual(await ended(many.cdp), { words, act: "Sign in again", href: PROVIDERS.gitlab.path });
+  const out = await openProject("buildkite", { answer: ({ url }) => (url === `${ORIGIN}/auth/logout` ? { status: 303, headers: { location: "/" }, body: "" } : null) });
+  await press(out.cdp, "#signout");
+  await until(out.cdp, () => /You are signed out/.test(document.getElementById("main").textContent));
+  assert.deepEqual(await run(out.cdp, () => [document.querySelector("#main a").getAttribute("href"), document.getElementById("stoop-data"), document.getElementById("sections"), document.querySelectorAll("#rows tr").length]), [PROVIDERS.buildkite.sign_in, null, null, 0]);
+  await clean(out.cdp, out.problems, out.logged, out.requests, [`${ORIGIN}/auth/logout`]);
+});
+
+test("what a project's job left out is said, never guessed, and what it named is only ever text", async () => {
+  const { provider } = PROJECT.awkward;
+  const { cdp, problems, logged, requests } = await openProject("awkward");
+  const drawn = await run(cdp, () => Object.fromEntries([...document.querySelectorAll("#rows tr.run")].map((tr) => [tr.dataset.key, {
+    source: tr.querySelector(".c-source").textContent, result: tr.querySelector(".c-result").textContent, saved: tr.querySelector(".c-saved .num, .c-saved .na").textContent, own: tr.querySelector(".c-run > a").getAttribute("href"),
+  }])));
+  const of = (name) => drawn[AWKWARD[name].key];
+  assert.deepEqual(["nameless", "wholeTag", "numberless", "hostile"].map((k) => of(k).source), ["Source not recorded", "Tag v9.1.0", "Merge request, number not reported", `MR !777${HOSTILE} · ${HOSTILE}`]);
+  assert.deepEqual(["nameless", "noneSure", "running"].map((k) => of(k).result), ["Not reported", "Unknown", "Running"]);
+  // A measured nothing is a figure. Nothing measured is not.
+  assert.deepEqual(["nothingSaved", "unpaired", "noCommands", "nameless", "halfOlder"].map((k) => of(k).saved), ["0 s", "Not measured", "Not measured", "Not measured", "1 m 1 s"]);
+  assert.equal(of("longKey").own, `${provider.path}/-/runs/98765432109876543210`, "a number past what a page can count keeps every digit");
+  assert.deepEqual(await run(cdp, () => [window.__pwned ?? null, document.querySelectorAll("img[src='x'], main b b, main script").length]), [null, 0]);
+  const opened = async (name) => {
+    await press(cdp, `#rows tr.run[data-key="${AWKWARD[name].key}"] .toggle`);
+    const words = await run(cdp, () => document.querySelector("tr.detail").textContent);
+    await press(cdp, `#rows tr.run[data-key="${AWKWARD[name].key}"] .toggle`);
+    return words;
+  };
+  // A commit no token signed is only what the job said, and a job that named none has none to link to.
+  assert.match(await opened("claimed"), /Commit [0-9a-f]{7}, as a job named it/);
+  assert.match(await opened("longKey"), /Commit [0-9a-f]{7}This pipeline as JSON/);
+  assert.doesNotMatch(await opened("nameless"), /Commit [0-9a-f]/);
+  assert.match(await opened("far"), /This pipeline has more commands than fit in the list\. Its own page lists them\./);
+  await clean(cdp, problems, logged, requests);
+  // The page of the run whose commands the list had no room for has them all.
+  const far = await openRun("farRun");
+  assert.equal(await run(far.cdp, () => document.querySelectorAll("#attempt-commands .cmd-table tbody tr").length), AWKWARD.far.totals.commands);
+  await clean(far.cdp, far.problems, far.logged, far.requests);
+  const hostile = await openRun("hostileRun");
+  assert.deepEqual(await run(hostile.cdp, () => [window.__pwned ?? null, document.querySelectorAll("img[src='x'], main b b, main script").length]), [null, 0]);
+  await clean(hostile.cdp, hostile.problems, hostile.logged, hostile.requests);
+});
+
+test("a project nothing has reported to says how it would, and draws nothing else", async () => {
+  const { cdp, problems, logged, requests } = await openProject("noJobs");
+  assert.equal(await scopeOf(cdp), "No job of this project has reported in the last 90 days.");
+  assert.deepEqual(await run(cdp, () => ["figure", "compare", "tiles", "filters", "statement", "overview", "where", "trend", "worth", "ledger", "attempt", "sections"].filter((id) => document.getElementById(id)?.getClientRects().length)), []);
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#nothing a")].map((a) => a.origin)), ["https://stoop.build"]);
+  assert.deepEqual(await borrowedBy(cdp, PROJECT.noJobs), []);
+  await clean(cdp, problems, logged, requests);
+  await shot(cdp, "project-empty");
+});
+
+test("a project's data outside the service's closed shape is refused, and neither kind of report takes the other's", async () => {
+  const good = FIXTURES.buildkite;
+  const at = good.rows.findIndex((r) => r.snapshot && r.cost.priced_ms > 0 && r.totals.skipped > 0);
+  const refused = async (page, url, label) => {
+    const { cdp, problems } = await open(page, url);
+    assert.deepEqual(problems, [], label);
+    assert.equal(await textOf(cdp, "main"), UNREADABLE, label);
+  };
+  const spoil = (body, fn) => {
+    const copy = structuredClone(body);
+    fn(copy, copy.rows[at]);
+    return mirror(copy);
+  };
+  for (const [label, fn] of Object.entries({
+    "a provider it does not know": (h) => { h.provider.id = "jenkins"; },
+    "links to a page that is not on the web": (h) => { h.provider.commits = "javascript:alert(1)//"; },
+    "a run's link that is not to the web": (_, r) => { r.url = "javascript:alert(1)"; },
+    "a number that is not its key": (_, r) => { r.run.id += 1; },
+    "an attempt": (_, r) => { r.run.attempt = 1; },
+    "a commit named two ways": (_, r) => { r.run.head_sha = null; },
+    "a job left unlaunched": (_, r) => { r.breakdown.jobs.not_launched = 1; r.totals.jobs += 1; r.totals.tracked += 1; },
+    "time a planner saved": (_, r) => { r.savings.planner_ms = 1000; r.savings.post_launch_ms -= 1000; },
+    "a published rate sheet": (_, r) => { r.cost.rates = "stoop-rates/2"; },
+    "runner sizes": (_, r) => { r.breakdown.classes = []; },
+    "a result it does not know": (_, r) => { r.facts.conclusion = "green"; },
+    "a job's name": (_, r) => { r.facts.jobs.names = ["build"]; },
+    "more jobs waiting than there are": (_, r) => { r.facts.jobs.pending = 99; },
+    "a last look with nothing seen": (_, r) => { r.facts = null; },
+    "more shared passes than stooped commands": (_, r) => { r.shared = r.totals.skipped + 1; },
+    "less than nothing saved, by its jobs": (_, r) => { r.net_ms = -1; },
+    "a reading of a badge": (h) => { h.summary.badge_snapshot = { reported_ms: 1 }; },
+    "GitHub's schema": (h) => { h.schema = "stoop.hosted.history/2"; },
+  })) await refused(spoil(good, fn), ADDRESS.buildkite, label);
+  // The same report untouched is drawn, so each refusal above is the shape's.
+  const { cdp } = await open(spoil(good, () => {}), ADDRESS.buildkite);
+  assert.equal((await keysShown(cdp)).length, good.rows.length);
+  // A page is of the address it was read at, and a run's page is of that run.
+  await refused(pages.gitlab, ADDRESS.circleci, "another project's address");
+  await refused(pages.gitlabRun, projectAt(PROJECT.gitlab, PROJECTS.gitlab[0]), "another pipeline's address");
+  // GitHub's own reports still take a run only with its number, its attempt, its workflow and its commit.
+  for (const [label, fn] of Object.entries({
+    "no attempt": (h) => { h.rows[0].run.attempt = null; }, "no number": (h) => { h.rows[0].run.id = null; }, "no workflow": (h) => { h.rows[0].run.workflow_id = null; }, "no commit": (h) => { h.rows[0].run.head_sha = null; },
+    "a project's run": (h) => { h.rows[0] = PROJECTS.circleci[0]; }, "a project's schema": (h) => { h.schema = "stoop.project.history/2"; },
+  })) await refused(spoil(report(ALL), fn), HISTORY, `GitHub: ${label}`);
+});
+
+test("a saved copy of a project's page reads as it did, and leads to no page it cannot name", async () => {
+  for (const name of ["gitlab", "gitlabRun"]) {
+    const { cdp, problems, logged, requests } = await open(pages[name], `${ORIGIN}/saved/report.html`);
+    assert.equal(await msOf(cdp, "#saved"), name === "gitlab" ? realized(PROJECTS.gitlab) : LATEST.gitlab.savings.realized_ms);
+    const own = await run(cdp, () => [...document.querySelectorAll("#main a[href]")].filter((a) => a.getClientRects().length && a.origin === location.origin && !a.getAttribute("href").startsWith("#")).map((a) => a.getAttribute("href")));
+    assert.deepEqual(own, [], name);
+    assert.deepEqual(await strays(cdp, PROJECT.gitlab), [], name);
+    await clean(cdp, problems, logged, requests);
+  }
+});
+
+for (const [name, view, dark, wide] of [
+  ["desktop", DESKTOP, false], ["desktop-dark", DESKTOP, true], ["tablet-wide-faces", { width: 900, height: 900, mobile: false }, false, true], ["mobile", MOBILE, false], ["mobile-dark-wide-faces", MOBILE, true, true],
+  ["small", SMALL, false], ["small-wide-faces", SMALL, false, true],
+]) {
+  test(`a project's pages keep everything inside the screen and readable on the ${name} layout`, async () => {
+    // The longest address, the one with a cost, the names no one would choose, and the source known by its IDs.
+    for (const id of ["gitlab", "buildkite", "awkward", "idsOnly"]) {
+      const { cdp, problems, logged, requests } = await openProject(id, { view, dark });
+      if (wide) await wideFaces(cdp);
+      const { key } = id === "awkward" ? AWKWARD.hostile : PROJECT[id].rows.slice().sort(newest)[0];
+      await press(cdp, `#rows tr.run[data-key="${key}"] .toggle`);
+      await readable(cdp, view, `${id}, with a run opened`);
+      assert.deepEqual(await tangled(cdp), [], `${id}: a chart's words run into each other`);
+      await clean(cdp, problems, logged, requests);
+      await run(cdp, () => window.scrollTo(0, 0));
+      await shot(cdp, `project-${id}-${name}`);
+    }
+    for (const id of ["gitlabRun", "circleciRun", "buildkiteRun", "hostileRun"]) {
+      const { cdp, problems, logged, requests } = await openRun(id, view, { dark });
+      if (wide) await wideFaces(cdp);
+      await readable(cdp, view, id);
+      await clean(cdp, problems, logged, requests);
+      await shot(cdp, `project-${id}-${name}`);
+    }
+  });
+}
 

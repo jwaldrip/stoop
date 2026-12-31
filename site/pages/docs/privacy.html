@@ -22,7 +22,7 @@
   <dt>Explicit end-of-job reporting</dt>
   <dd>With <code>STOOP_REPORT=end</code>, run <code>stoop report</code> yourself. Setting the variable disables the Action's automatic post step for reporting.</dd>
   <dt>Everywhere else</dt>
-  <dd>Stoop sends no job counts by default from developer machines, other CI providers, GitHub Enterprise Server, GHE.com or <code>act</code>. Explicit settings still apply. In GitLab CI, CircleCI, Buildkite and Bitbucket Pipelines, a job that uses hosted passes also sends its job totals to Reports, visible only to people who can read the project. Set <code>STOOP_HISTORY=off</code> to stop.</dd>
+  <dd>Developer machines, GitHub Enterprise Server, GHE.com and <code>act</code> send no job counts by default. In GitLab CI, CircleCI, Buildkite and Bitbucket Pipelines, a job that uses hosted passes sends a <a href="#provider-fields">private job report</a>. Set <code>STOOP_HISTORY=off</code> to stop.</dd>
 </dl>
 
 <h2 id="reporter">Jobs without a token</h2>
@@ -57,7 +57,7 @@
 <p>The <a href="../#totals">homepage</a> and <a href="https://reports.stoop.build/">global report</a> start with every accepted CI job, including jobs in private repositories. They add the recorded duration of work the planner kept from starting, once per published run attempt. Both public and private histories contribute. Jobs that report from GitLab CI, CircleCI, Buildkite and Bitbucket Pipelines count too, public or private: their number, checks, skips, time saved and projects. They send lookup time rather than overhead, so Stoop deducts the share spent on commands that ran. The totals include no project names or links.</p>
 <p>When a command runs, Stoop counts the time its wrapper took beyond the command’s own runtime as overhead. When a check stoops, Stoop deducts the time spent checking inputs, restoring outputs and replaying logs from the recorded duration. Only the excess counts as overhead. Without a recorded duration, the whole lookup counts as overhead. That way no cost comes off twice.</p>
 <p>The net figure deducts reported overhead. It excludes runner setup and the planner’s own runtime. The electricity and emissions estimates use positive net hours, an average draw of 5.4 W per runner and 460 g CO2e per kWh. Stoop collects no meter readings.</p>
-<p>The separate command comparison includes only jobs that reported both totals. Each period shows how many qualified.</p>
+<p>The homepage compares only jobs that reported both times for every command, on all five providers. Each period shows how many qualified. A project report can also compare the measured commands in a partially timed job.</p>
 <ol class="steps">
   <li><strong>Full.</strong> Add the runtimes of commands that ran and the recorded durations of commands that stooped. For an early exit, use at least the time the command already ran.</li>
   <li><strong>Ran.</strong> Add the command work that actually ran. A command that stooped before it started contributes zero. Neither side includes lookup, restore or replay time.</li>
@@ -85,7 +85,12 @@
   <dt>Private</dt>
   <dd>With <code>publish: private</code>, report pages and JSON require GitHub sign-in and current read access to the repository's Actions runs. Removing the App cuts off access.</dd>
 </dl>
-<h3 id="history-fields">What an enrolled repository publishes</h3>
+<h3 id="provider-fields">What a GitLab, CircleCI, Buildkite or Bitbucket job publishes</h3>
+<p>Reports keeps the project, source repository, run, job and shard identifiers, ref and commit when available, change number and type, timestamps, command counts, shared skips, lookup and execution times, and totals for commands with both timings. If you set a runner rate, the report includes that rate. Updates replace the earlier counts for the same job and shard.</p>
+<p><code>STOOP_HISTORY_COMMANDS=1</code> adds decisions, timings and project-specific command hashes for up to 256 commands per job or shard, including in a public report. These hashes link repeated commands. Someone who knows the project identifiers can check a guessed key. Reports receives no raw keys, scripts, paths, logs or output.</p>
+<p>Private GitLab reports require access to the project's pipelines. Bitbucket checks repository access. CircleCI and Buildkite check the source repository at its code host. Each report page, run and JSON request checks access again. Public reports use no reader credentials.</p>
+<p>When you view a report, GitLab or Bitbucket can supply live pipeline results, job counts and elapsed job time. For private CircleCI or Buildkite reports, an <a href="ci.html#provider-history">optional read token</a> lets the job capture the workflow state, job counts and recorded job time. That token goes only to the provider. These counts can cover jobs that didn't run Stoop. Missing provider data leaves the job's own measurements intact.</p>
+<h3 id="history-fields">What the GitHub Actions reporter publishes</h3>
 <p>Each publication sends one summary per attempt to <code>reports.stoop.build</code>. The report address uses <code>OWNER/REPO</code>. The service stores a hash for name lookup and gets branch and workflow labels from GitHub when you view the report.</p>
 <ul>
   <li>Numeric repository, owner, installation, workflow and run identifiers, commit SHA, event and ref categories, and PR number when known.</li>
@@ -101,7 +106,7 @@
 <h2 id="passes">Shared passes</h2>
 <p><strong>Who can read a hosted pass depends on who holds its key.</strong> For a public project without a <code>STOOP_SECRET_KEY</code>, Stoop holds the key, so Stoop can read that project's logs and saved outputs, as well as its proofs, path lists and job receipts. For a private project, only your <code>STOOP_SECRET_KEY</code> decrypts them: Stoop never receives that key, and without it none of them are sent to the hosted service. A public project that sets its own key is protected the same way. If a public project becomes private, passes already stored under Stoop's key stay readable by Stoop until they are deleted.</p>
 <p>With <a href="ci.html#managed-passes">hosted passes</a>, now in public beta, runners encrypt proofs, path lists, saved outputs, replay logs and job receipts before sending them to Stoop. The service verifies the CI provider's signed job token, including for a job that shares nothing, and receives project identity, the project's source repository, timing, hashes and pass index information. Treat every job with a project's key or access to its relay as trusted.</p>
-<p>In GitLab CI, CircleCI, Buildkite and Bitbucket Pipelines, a job that uses hosted passes also sends its job totals to Reports, visible only to people who can read the project. Set <code>STOOP_HISTORY=off</code> to stop.</p>
+<p>In GitLab CI, CircleCI, Buildkite and Bitbucket Pipelines, hosted passes also turn on <a href="#provider-fields">private job reports</a>. Set <code>STOOP_HISTORY=off</code> to stop reporting without turning off sharing.</p>
 <p>For GitHub Actions, the service keeps job receipts for seven days. GitHub identifies the repository, run, attempt, check and commit. The encrypted record holds job and matrix identifiers, ordered command outcomes and references to earlier jobs. It contains no scripts, paths or log text. Stopping metrics or hosted reports does not disable managed sharing.</p>
 <p>The relay reports which shared pass a skip used. The service keeps references to encrypted files so it can retain files another pass still needs. Passes <a href="ci.html#service-limits">expire when idle</a>. Firestore and Cloud Storage remove expired data asynchronously.</p>
 <p>Local job files remain plaintext and processes running as the job user can use the relay socket. On GitHub, keep the key on the Action's step, not in logs or job-wide environment. With hosted passes the Action does not use Actions caches or peer artifacts, and does not fall back to plaintext sharing. Metrics and hosted history remain separate.</p>

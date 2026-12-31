@@ -1,0 +1,69 @@
+{
+  "v": 2,
+  "request": {
+    "method": "POST",
+    "url": "https://reports.stoop.build/v1/jobs",
+    "authorization": "Bearer OIDC_ID_TOKEN",
+    "audience": "https://reports.stoop.build/v1/jobs",
+    "content_type": "application/json"
+  },
+  "providers": ["gitlab", "circleci", "buildkite", "bitbucket"],
+  "max_bytes": 65536,
+  "unknown_fields": "reject",
+  "duplicate_fields": "reject",
+  "required": ["v", "mode", "seq", "shard", "totals", "started_at", "ref_kind", "comparison"],
+  "fields": {
+    "v": {"kind":"integer","min":2,"max":2},
+    "mode": {"kind":"enum","values":["public","private"]},
+    "seq": {"kind":"integer","min":1,"max":9007199254740991},
+    "shard": {"kind":"integer","min":0,"max":9999},
+    "source": {"kind":"string","when":"Buildkite only","form":"repository location normalized to host/path"},
+    "sha": {"kind":"hex","length":40,"when":"the token names no commit"},
+    "started_at": {"kind":"safe_integer"},
+    "ref_kind": {"kind":"enum","values":["branch","tag","pull_request","merge_queue","other"]},
+    "pr": {"kind":"integer","min":1,"max":9007199254740991},
+    "totals": {"kind":"object","fields":{
+      "commands":{"kind":"count"},"skipped":{"kind":"count"},"skipped_shared":{"kind":"count"},
+      "would_skip":{"kind":"count"},"would_skip_failed":{"kind":"count"},"exited_early":{"kind":"count"},
+      "ran":{"kind":"count"},"recorded":{"kind":"count"},"unrecorded":{"kind":"count"},"failed":{"kind":"count"},
+      "untraced":{"kind":"count"},"plain":{"kind":"count"},"off":{"kind":"count"},
+      "lookup_ms":{"kind":"duration"},"command_ms":{"kind":"duration"},"saved_ms":{"kind":"duration"}
+    }},
+    "comparison": {"kind":"object","fields":{
+      "without_ms":{"kind":"duration"},"with_ms":{"kind":"duration"},"matched":{"kind":"count"},"unmatched":{"kind":"count"}
+    }},
+    "commands": {"kind":"array","max_items":256,"items":{"kind":"object","required":["cmd","decision","ms","lookup_ms","prior_ms"],"fields":{
+      "cmd":{"kind":"hex","length":32},"decision":{"kind":"enum","values":["run","skip","early","unknown"]},
+      "ms":{"kind":"nullable_safe_integer"},"lookup_ms":{"kind":"nullable_safe_integer"},"prior_ms":{"kind":"nullable_safe_integer"},
+      "without_ms":{"kind":"duration"},"with_ms":{"kind":"duration"}
+    }}},
+    "rate": {"kind":"integer","min":0,"max":10000000},
+    "facts": {"kind":"object","fields":{
+      "conclusion":{"kind":"enum","values":["success","failure","cancelled","timed_out","skipped","neutral","action_required","startup_failure","running","other"]},
+      "jobs":{"kind":"nullable_object","fields":{
+        "total":{"kind":"count"},"not_run":{"kind":"count"},"pending":{"kind":"count"},"failed":{"kind":"count"},
+        "runner_ms":{"kind":"nullable_duration"},"truncated":{"kind":"boolean"}
+      }}
+    }}
+  },
+  "bounds": {
+    "count":{"min":0,"max":1000000},"duration":{"min":0,"max":4320000000000},"nullable_duration":{"min":0,"max":4320000000000},
+    "safe_integer":{"min":0,"max":9007199254740991},"nullable_safe_integer":{"min":0,"max":9007199254740991}
+  },
+  "rules": [
+    "All fields are required unless their object lists required fields. Omit optional fields rather than sending null. Hex is lowercase.",
+    "Identity, public visibility checks and shard selection follow report-job-v1.json. The latest seq for a signed run, job and shard replaces its cumulative report. Repeated or older seq values change nothing.",
+    "started_at is the first measured invocation in Unix seconds. The server clamps it to the interval from seven days before receipt through receipt. pr requires pull_request or merge_queue.",
+    "The disjoint decisions skipped, would_skip, would_skip_failed, exited_early, ran, recorded, unrecorded, untraced, plain and off sum to at most commands. failed is a status bounded by commands. skipped_shared is a subset of skipped.",
+    "matched + unmatched = totals.commands. Sum without_ms and with_ms over matched commands only. Neither is inferred from the separate net saved_ms. Zero matches require both sums to be zero. A positive difference requires a skip or early exit.",
+    "commands is opt-in for both modes. If present it lists the first min(256, totals.commands) entries in ledger order. cmd is a 32-character digest scoped to the provider and project. Never send command text, keys, paths or output.",
+    "Command without_ms and with_ms occur together. with_ms <= without_ms, equal for run and zero for skip. Unknown decisions and skips of unknown duration have no pair. The listed decisions and pairs must fit the totals and comparison, matching exactly for a complete list.",
+    "rate is a job's explicit microdollars per minute. Zero is a known free rate. Absence means unpriced.",
+    "facts is a private CircleCI or Buildkite snapshot, not a final result. Jobs not_run + pending + failed cannot exceed total. Null jobs or runner_ms means that measurement is unavailable. These counts do not contribute to command savings."
+  ],
+  "responses": {
+    "200":{"url":"the report's page"},"400":"invalid body","401":"missing or invalid token or disabled provider",
+    "403":{"refusal":["untrusted","provider","tenant","visibility","source"]},"410":"job reports are off",
+    "422":"the token names no run or job","429":"publication limit reached","503":"try again later"
+  }
+}

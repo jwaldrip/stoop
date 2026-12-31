@@ -199,6 +199,28 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	fail(w, 404)
 }
 
+// The chooser only constructs local HTML routes. The destination performs
+// exactly the same access checks as a link opened from the CI log.
+func (h *Handler) reportLookup(value string) string {
+	if _, err := identity.RepositoryProject(value); err == nil {
+		owner, repo, _ := strings.Cut(value, "/")
+		return reportPath(owner, repo, 0, 0)
+	}
+	path, link := strings.CutPrefix(value, reportsOrigin+"/")
+	if link {
+		path = "/" + path
+		if validReturn(path) {
+			return path
+		}
+	} else {
+		path = "/-/gitlab/" + strings.TrimPrefix(value, "https://")
+	}
+	if route, ok := parseProject(path); ok && !route.JSON && h.providers != nil && h.providers.serves(route) {
+		return route.path()
+	}
+	return ""
+}
+
 func (h *Handler) entry(w http.ResponseWriter, r *http.Request) {
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
@@ -210,16 +232,12 @@ func (h *Handler) entry(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusBadRequest)
 			return
 		}
-		owner, repo, ok := strings.Cut(values[0], "/")
-		if !ok {
+		target := h.reportLookup(strings.TrimSpace(values[0]))
+		if target == "" {
 			fail(w, http.StatusBadRequest)
 			return
 		}
-		if _, err := identity.RepositoryProject(values[0]); err != nil {
-			fail(w, http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Location", reportPath(owner, repo, 0, 0))
+		w.Header().Set("Location", target)
 		w.WriteHeader(http.StatusSeeOther)
 		return
 	}
@@ -797,21 +815,7 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 			return
 		}
 		if !isJSON || params.Has("view") {
-			queryRequest := r
-			if !isJSON && len(params) > 0 {
-				// Shared links may include unrelated tracking parameters.
-				// Keep the data API strict and validate recognized HTML filters.
-				for key := range params {
-					if !oneOf(key, "view", "before", "page", "source", "workflow", "gaps", "interrupted", "unpriced", "sort", "dir") {
-						delete(params, key)
-					}
-				}
-				if len(params) == 1 && len(params["before"]) == 1 && len(r.Header.Values("X-Stoop-Search")) == 0 {
-					delete(params, "before")
-				}
-				queryRequest = &http.Request{URL: &url.URL{RawQuery: params.Encode()}, Header: r.Header}
-			}
-			query, err := parseReportQuery(queryRequest)
+			query, err := pageQuery(r, params, isJSON)
 			if err != nil {
 				fail(w, 400)
 				return
