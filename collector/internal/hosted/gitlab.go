@@ -25,6 +25,7 @@ type gitlabAPI interface {
 	// Pipelines and Branches succeed when the reader may list them.
 	Pipelines(ctx context.Context, host, token string, id int64) error
 	Branches(ctx context.Context, host, token string, id int64) error
+	PipelineFacts(ctx context.Context, host, token string, id int64, rows []projectRow, detail bool)
 }
 
 type gitlabClient struct {

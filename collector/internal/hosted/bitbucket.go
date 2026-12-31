@@ -39,6 +39,7 @@ type bitbucketAPI interface {
 	Repository(ctx context.Context, token, ref string) (bitbucketRepository, error)
 	// Check succeeds while the token holds.
 	Check(ctx context.Context, token string) error
+	PipelineFacts(ctx context.Context, token string, route projectRoute, rows []projectRow, detail bool)
 }
 
 type bitbucketClient struct {
@@ -105,11 +106,17 @@ func (b *bitbucketClient) get(ctx context.Context, token, ref string, out any) e
 	if !ok || workspace == "" || repository == "" || strings.Contains(repository, "/") {
 		return errDenied
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.api+"/repositories/"+url.PathEscape(workspace)+"/"+url.PathEscape(repository), nil)
+	return b.read(ctx, token, "/repositories/"+url.PathEscape(workspace)+"/"+url.PathEscape(repository), out)
+}
+
+func (b *bitbucketClient) read(ctx context.Context, token, path string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.api+path, nil)
 	if err != nil {
 		return errDenied
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	return b.call(req, out)
 }
 

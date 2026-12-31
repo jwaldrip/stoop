@@ -119,6 +119,9 @@ type Identity struct {
 	// Source is the signed code location as host/path, and Visibility the
 	// signed project visibility. Either is empty when the token names none.
 	Source, Visibility string
+	// Bitbucket addresses the pipeline by a different UUID from its run.
+	// Only the reporting client uses this optional, signed REST resource ID.
+	PipelineID string
 	// OwnerID is the provider's stable id of the account that holds the
 	// project: a GitHub owner, a GitLab namespace or an organization.
 	OwnerID string
@@ -524,6 +527,7 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 		id.Tenant = "bitbucket:" + workspace + ":" + repository
 		id.RunID = run
 		id.JobID = step
+		id.PipelineID, _ = bitbucketUUID(f, "pipelineUuid")
 		// The token names no repository path. Bitbucket serves a repository
 		// by the two IDs it does sign.
 		id.Source = BitbucketSource(workspace, repository)

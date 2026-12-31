@@ -142,7 +142,7 @@ func (h *Handler) publishJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rep, err := DecodeJob(raw)
-	if err != nil {
+	if err != nil || (rep.Facts != nil && id.Provider != ciauth.CircleCI && id.Provider != ciauth.Buildkite) {
 		fail(w, 400)
 		return
 	}
@@ -218,7 +218,15 @@ func (h *Handler) publishJob(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	project.IssuedAt = id.IssuedAt
-	record := JobRecord{Run: id.RunID, Job: id.JobID, Shard: rep.Shard, Seq: rep.Seq, SHA: id.SHA, Ref: id.Ref, Totals: rep.Totals, UpdatedAt: time.Now().Unix()}
+	now := time.Now()
+	record := JobRecord{
+		Run: id.RunID, PipelineID: id.PipelineID, Job: id.JobID, Shard: rep.Shard, Seq: rep.Seq, SHA: id.SHA, Ref: id.Ref,
+		Totals: rep.Totals, UpdatedAt: now.Unix(), RefKind: rep.RefKind, PR: rep.PR, Comparison: rep.Comparison,
+		Commands: rep.Commands, Listed: rep.Commands != nil, Rate: rep.Rate, Facts: rep.Facts,
+	}
+	if rep.V == 2 {
+		record.StartedAt = max(now.Add(-7*24*time.Hour).Unix(), min(rep.StartedAt, record.UpdatedAt))
+	}
 	if record.SHA == "" {
 		record.SHA, record.Reported = rep.SHA, rep.SHA != ""
 	}

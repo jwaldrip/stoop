@@ -36,13 +36,25 @@ func (i *attemptIndex) current() bool {
 // Reuse the runs collection group's TTL and record index exemption. The index
 // has a separate path so neither List nor an older collector can see its rows.
 func (s *firestoreStore) indexRuns(d repositoryDoc) *firestore.CollectionRef {
-	return s.repoRef(d.ID).Collection("indexes").Doc(d.Generation + "_" + d.Index.ID).Collection("runs")
+	return s.indexBlocks(d.ID, d.Generation, d.Index.ID)
+}
+
+func (s *firestoreStore) indexBlocks(id, generation, index string) *firestore.CollectionRef {
+	return s.repoRef(id).Collection("indexes").Doc(generation + "_" + index).Collection("runs")
+}
+
+type indexRow interface {
+	blockKey() string
+	deadline() int64
 }
 
 type indexedAttempt struct {
 	Record  RunRecord
 	Expires int64 // Firestore timestamps have microsecond precision.
 }
+
+func (r indexedAttempt) blockKey() string { return attemptKey(r.Record.Run) }
+func (r indexedAttempt) deadline() int64  { return r.Expires }
 
 type attemptBlock struct {
 	SortKey  string    `firestore:"sort_key"`
@@ -67,12 +79,12 @@ func compareAttempt(a, b indexedAttempt) int {
 	return cmp.Compare(a.Record.Run.Attempt, b.Record.Run.Attempt)
 }
 
-func decodeBlock(snap *firestore.DocumentSnapshot) ([]indexedAttempt, error) {
+func decodeBlock[T indexRow](snap *firestore.DocumentSnapshot) ([]T, error) {
 	var block attemptBlock
 	if err := snap.DataTo(&block); err != nil {
 		return nil, err
 	}
-	var entries []indexedAttempt
+	var entries []T
 	err := gob.NewDecoder(bytes.NewReader(block.Record)).Decode(&entries)
 	return entries, err
 }
@@ -81,7 +93,7 @@ func decodeBlock(snap *firestore.DocumentSnapshot) ([]indexedAttempt, error) {
 // well under Firestore's 1 MiB document limit, even for class-heavy records.
 const blockRows = 512
 
-func writeBlocks(lower string, rows []indexedAttempt, write func(string, attemptBlock) error) error {
+func writeBlocks[T indexRow](lower string, rows []T, write func(string, attemptBlock) error) error {
 	if len(rows) == 0 {
 		return nil
 	}
@@ -91,12 +103,12 @@ func writeBlocks(lower string, rows []indexedAttempt, write func(string, attempt
 			return err
 		}
 		if data.Len() <= 768*1024 {
-			// Never extend an older attempt's retention to that of its
-			// neighbors. After TTL removes a block, rebuild its live rows
-			// from the authoritative run documents.
-			earliest := rows[0].Expires
-			for _, row := range rows[1:] {
-				earliest = min(earliest, row.Expires)
+			// Never extend a row's retention to that of its neighbors.
+			// After TTL removes a block, rebuild its live rows from the
+			// authoritative documents.
+			earliest := rows[0].deadline()
+			for i := 1; i < len(rows); i++ {
+				earliest = min(earliest, rows[i].deadline())
 			}
 			return write(lower, attemptBlock{SortKey: lower, Record: data.Bytes(), ExpireAt: time.UnixMicro(earliest).UTC()})
 		}
@@ -108,7 +120,7 @@ func writeBlocks(lower string, rows []indexedAttempt, write func(string, attempt
 	if err := writeBlocks(lower, rows[:mid], write); err != nil {
 		return err
 	}
-	return writeBlocks(attemptKey(rows[mid].Record.Run), rows[mid:], write)
+	return writeBlocks(rows[mid].blockKey(), rows[mid:], write)
 }
 
 func (s *firestoreStore) indexPublish(tx *firestore.Transaction, d *repositoryDoc, r RunRecord, now time.Time) error {
@@ -126,7 +138,7 @@ func (s *firestoreStore) indexPublish(tx *firestore.Transaction, d *repositoryDo
 		it.Stop()
 		if err == nil {
 			lower = snap.Ref.ID
-			rows, err = decodeBlock(snap)
+			rows, err = decodeBlock[indexedAttempt](snap)
 			if err != nil {
 				// A damaged projection must not block the authoritative upload.
 				d.Index = nil
@@ -166,7 +178,7 @@ func (s *firestoreStore) readIndex(tx *firestore.Transaction, d repositoryDoc, n
 		if err != nil {
 			return nil, false, err
 		}
-		rows, err := decodeBlock(snap)
+		rows, err := decodeBlock[indexedAttempt](snap)
 		if err != nil {
 			return nil, false, nil
 		}
@@ -218,22 +230,31 @@ func (s *firestoreStore) installIndex(ctx context.Context, d repositoryDoc, rows
 	d.Index = newAttemptIndex(id)
 	blocks := s.indexRuns(d)
 	slices.SortFunc(rows, compareAttempt)
-	batch := s.client.Batch()
-	err = writeBlocks("0", rows, func(key string, block attemptBlock) error {
-		if d.Index.Blocks > 0 && d.Index.Blocks%8 == 0 {
+	return installBlocks(ctx, s.client, blocks, rows, func(batch *firestore.WriteBatch, count int64) {
+		d.Index.Blocks = count
+		batch.Update(s.repoRef(d.ID), []firestore.Update{{Path: "attempt_index", Value: d.Index}}, firestore.LastUpdateTime(d.UpdateTime))
+	})
+}
+
+// Publish the marker in the final batch. Readers never observe staged blocks.
+func installBlocks[T indexRow](ctx context.Context, db *firestore.Client, blocks *firestore.CollectionRef, rows []T, publish func(*firestore.WriteBatch, int64)) error {
+	batch := db.Batch()
+	var count int64
+	err := writeBlocks("0", rows, func(key string, block attemptBlock) error {
+		if count > 0 && count%8 == 0 {
 			if _, err := batch.Commit(ctx); err != nil {
 				return err
 			}
-			batch = s.client.Batch()
+			batch = db.Batch()
 		}
 		batch.Set(blocks.Doc(key), block)
-		d.Index.Blocks++
+		count++
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	batch.Update(s.repoRef(d.ID), []firestore.Update{{Path: "attempt_index", Value: d.Index}}, firestore.LastUpdateTime(d.UpdateTime))
+	publish(batch, count)
 	_, err = batch.Commit(ctx)
 	return err
 }
