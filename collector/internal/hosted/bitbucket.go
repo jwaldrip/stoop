@@ -142,10 +142,10 @@ func (h *Handler) bitbucketView(w http.ResponseWriter, r *http.Request, route pr
 		fail(w, 503)
 		return
 	}
-	admitted, _ := h.admits(project.Tenant)
+	admitted, listed := h.admits(project.Tenant)
 	found := err == nil && admitted
 	if found && project.Mode == "public" {
-		if !h.permit("project:"+project.Tenant, 200) {
+		if !h.permitView(listed) || !h.permit("project:"+project.Tenant, 200) {
 			fail(w, 429)
 			return
 		}

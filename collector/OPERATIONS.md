@@ -206,7 +206,18 @@ To stop new uploads, remove `publish` from the reporter. To withdraw access, uni
 
 `reports_admission = "open"` (`REPORTS_ADMISSION`), the default, lets any project whose identity verifies publish and be read: any GitHub repository with the reports App installed and a reporter workflow, and any job of an enabled provider. `allowlist` limits reports to the listed owners, repositories and projects. Reports already stored for the others stop being served and expire.
 
-Listed publishers have no daily ceiling. Each unlisted project may publish 1,000 reports and 32 MiB per UTC date, and all unlisted projects together 10,000 reports and 256 MiB; past either, publishing gets 429 `{"refusal":"quota"}`. The counts are in the `usage` collection of the `reports` database. With 90-day retention the shared ceiling bounds what unlisted projects can hold to about 23 GiB before indexes. The ceilings are in `collector/internal/hosted/admission.go`.
+Listed publishers have no daily ceiling. Each unlisted project may publish 1,000 reports and 32 MiB per UTC date, and all unlisted projects together 10,000 reports and 256 MiB; past either, publishing gets 429 `{"refusal":"quota"}`. The counts are in the `usage` collection of the `reports` database, one document per project and date. With 90-day retention the shared ceiling bounds what unlisted projects can hold to about 23 GiB before indexes. A publish is charged before the service asks a provider anything, so one that fails a later check still counts.
+
+The instance also holds these shared limits, each past which the answer is 429. Listed projects are outside all but the last.
+
+| Limit, per minute unless stated | Value |
+|---|---|
+| Publishes of one unlisted project, and of all together | 60, 600 |
+| Views of all unlisted reports together | 120 |
+| Reads of unlisted job rows from the store | 20, each of the latest 200 rows, served again for one minute |
+| Signed-out lookups of a report that no `reports_projects` entry names, listed GitHub and GitLab reports included | 600 |
+
+All ceilings and limits are in `collector/internal/hosted/admission.go`. They live in one instance's memory, apart from the daily counts.
 
 `passes_deny` also refuses reports (`REPORTS_DENY`): a denied GitHub repository ID or project key can neither publish nor be read. Public totals count listed repositories only, so unlisted publishers can't change them.
 

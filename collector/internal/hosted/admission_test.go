@@ -101,7 +101,7 @@ func TestOpenAdmissionForGitHubRepositories(t *testing.T) {
 }
 
 func TestOpenAdmissionChargesUnlistedGitHubPublishes(t *testing.T) {
-	h, s, _, _ := reportFixture(t, map[string]struct{}{"9": {}}, nil)
+	h, s, g, _ := reportFixture(t, map[string]struct{}{"9": {}}, nil)
 	raw, _ := json.Marshal(s.rec)
 	h.Admission = OpenAdmission(NewUsage(hostedDatabase(t)))
 	h.Admission.Project.Reports = 1
@@ -109,8 +109,52 @@ func TestOpenAdmissionChargesUnlistedGitHubPublishes(t *testing.T) {
 		t.Fatalf("unlisted publish: %d %s", w.Code, w.Body.String())
 	}
 	s.published = false
-	if w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil); w.Code != 429 || !strings.Contains(w.Body.String(), `"quota"`) || s.published {
-		t.Fatalf("past the ceiling: %d %s", w.Code, w.Body.String())
+	calls := g.calls
+	for range 2 {
+		if w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil); w.Code != 429 || !strings.Contains(w.Body.String(), `"quota"`) || s.published || g.calls != calls {
+			t.Fatalf("past the ceiling: %d %s, %d GitHub calls", w.Code, w.Body.String(), g.calls-calls)
+		}
+	}
+}
+
+func TestRefusedBuildkiteReportLeavesNoPin(t *testing.T) {
+	f := newProjectFixture(t)
+	source := strings.Replace(jobBody("private", 1, 1, 0), `"v":1,`, `"v":1,"source":"https://github.com/acme/secret.git",`, 1)
+	if w := f.publish("kite", source); w.Code != http.StatusForbidden || len(f.pins) != 0 {
+		t.Fatalf("source refusal pinned %v: %d %s", f.pins, w.Code, w.Body.String())
+	}
+	delete(f.h.providers.Projects, kiteTenant)
+	f.h.Admission = OpenAdmission(NewUsage(hostedDatabase(t)))
+	f.h.Admission.Project = Allowance{}
+	if w := f.publish("kite", strings.Replace(source, "acme/secret", "acme/app", 1)); w.Code != http.StatusTooManyRequests || len(f.pins) != 0 {
+		t.Fatalf("quota refusal pinned %v: %d %s", f.pins, w.Code, w.Body.String())
+	}
+}
+
+func TestUnlistedReportReadsAreBounded(t *testing.T) {
+	f := newProjectFixture(t)
+	f.gitlab.projects["group/app"] = gitlabProject{ID: 42, Visibility: "public"}
+	id := f.jobs["gitlab"]
+	id.Visibility = "public"
+	f.jobs["gitlab"] = id
+	delete(f.h.providers.Projects, id.Tenant)
+	f.h.Admission = OpenAdmission(NewUsage(hostedDatabase(t)))
+	f.published("gitlab", jobBody("public", 1, 1, 0), gitlabReport)
+	first := f.get(gitlabReport+"/data.json", nil)
+	// A later publish shows once the held rows expire, so readers can't
+	// make the store read them again.
+	f.published("gitlab", jobBody("public", 2, 3, 0), gitlabReport)
+	if again := f.get(gitlabReport+"/data.json", nil); first.Code != 200 || again.Body.String() != first.Body.String() {
+		t.Fatalf("rows were read again: %d %s then %s", first.Code, first.Body.String(), again.Body.String())
+	}
+	views := 2
+	for ; views <= unlistedViews; views++ {
+		if f.get(gitlabReport+"/data.json", nil).Code == http.StatusTooManyRequests {
+			break
+		}
+	}
+	if views != unlistedViews {
+		t.Fatalf("unlisted views stopped after %d", views)
 	}
 }
 
@@ -127,6 +171,8 @@ func TestUsageCeilingsAreSharedAndDaily(t *testing.T) {
 		{"two", "2026-01-01", 61, false}, // everyone's bytes
 		{"two", "2026-01-01", 60, true},  // a refusal charged nothing
 		{"one", "2026-01-02", 90, true},  // a new date starts over
+		{"two", "2026-01-01", 1, false},  // a late request still counts on its date
+		{"one", "2026-01-02", 11, false}, // and left the new date's use alone
 	} {
 		got, err := usage.Spend(t.Context(), tc.tenant, tc.day, tc.size, project, all)
 		if err != nil || got != tc.want {

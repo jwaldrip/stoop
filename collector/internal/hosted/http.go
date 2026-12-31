@@ -39,6 +39,8 @@ type Handler struct {
 	sources                        githubSources
 	mu                             sync.Mutex
 	limits                         map[string]window
+	full                           map[string]string // unlisted tenant to the date its allowance ran out
+	rows                           map[string]heldRows
 }
 type window struct {
 	start time.Time
@@ -308,6 +310,13 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request) {
 		fail(w, 403)
 		return
 	}
+	if ok, err := h.reserve(r.Context(), id.RepositoryID, access.listed, len(raw)); err != nil {
+		fail(w, 503)
+		return
+	} else if !ok {
+		refuseReport(w, 429, "quota")
+		return
+	}
 	it, repo, err := h.GitHub.Installation(r.Context(), id.Repository, id.RepositoryID)
 	if err != nil || strconv.FormatInt(repo.ID, 10) != id.RepositoryID || strconv.FormatInt(repo.Owner.ID, 10) != id.OwnerID || repo.Visibility != id.Visibility {
 		fail(w, 403)
@@ -332,13 +341,6 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request) {
 	run, err := h.GitHub.Run(r.Context(), id.Repository, token, rec.Run.ID, rec.Run.Attempt)
 	if err != nil || run.ID != rec.Run.ID || run.Attempt != rec.Run.Attempt || run.HeadSHA != rec.Run.HeadSHA {
 		fail(w, 422)
-		return
-	}
-	if ok, err := h.spend(r.Context(), id.RepositoryID, access.listed, len(raw)); err != nil {
-		fail(w, 503)
-		return
-	} else if !ok {
-		refuseReport(w, 429, "quota")
 		return
 	}
 	if err = h.Store.Publish(r.Context(), id.Repository, Repository{ID: id.RepositoryID, OwnerID: id.OwnerID, InstallationID: inst, Mode: rec.Mode, Visibility: repo.Visibility}, rec); err != nil {
@@ -646,6 +648,10 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 			signed, readerErr = false, nil
 		}
 	}
+	if !signed && !h.permit("signed-out-lookups", signedOutLookups) {
+		fail(w, 429)
+		return
+	}
 	// missing answers for a report that is not stored or not readable here.
 	missing := func() {
 		switch {
@@ -664,7 +670,8 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 		}
 		return
 	}
-	if !h.access(repo.OwnerID, repo.ID, repo.Visibility).allows(repo.Mode) {
+	access := h.access(repo.OwnerID, repo.ID, repo.Visibility)
+	if !access.allows(repo.Mode) {
 		missing()
 		return
 	}
@@ -684,7 +691,7 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 	}
 	// Anonymous views spend the installation's GitHub API budget. Private
 	// views require a signed session and use the reader's own token.
-	if repo.Mode == "public" && !h.permitPublicView(repo.ID) {
+	if !h.permitView(access.listed) || repo.Mode == "public" && !h.permitPublicView(repo.ID) {
 		fail(w, 429)
 		return
 	}
