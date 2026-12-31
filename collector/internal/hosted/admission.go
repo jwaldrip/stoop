@@ -49,8 +49,9 @@ const (
 	// signedOutLookups covers finding any report that no list names.
 	signedOutLookups = 600
 
-	unlistedRows = 200         // job rows an unlisted project's report reads
-	rowsLife     = time.Minute // how long those rows are served again
+	unlistedRows = 200         // raw job documents per legacy or detail read
+	rowsLife     = time.Minute // how long compact projections may be served again
+	maxHeldRows  = 50000       // total across all cached projects and views
 	maxRemember  = 500
 )
 
@@ -58,9 +59,9 @@ const (
 var errBusy = errors.New("unlisted report budget exhausted")
 
 type heldRows struct {
-	rows []JobRecord
-	more bool
-	at   time.Time
+	rows  []JobRecord
+	more  bool
+	until time.Time
 }
 
 // reserve charges an unlisted project for one report before any work is done
@@ -95,37 +96,70 @@ func (h *Handler) permitView(listed bool) bool {
 	return listed || h.permit("unlisted-views", unlistedViews)
 }
 
-// jobs reads a project's rows. An unlisted project has fewer, served again for
-// a while and read from the store within a shared budget, so its readers can't
-// run up reads. Who may see them is still checked on every view.
-func (h *Handler) jobs(ctx context.Context, project Project) ([]JobRecord, bool, error) {
-	if h.providers.Projects[project.Tenant] {
-		return h.providers.store.Jobs(ctx, project, projectRows)
-	}
+// jobs runs after the reader check on every request. The legacy JSON feed
+// keeps its short window. Dashboard pages use the whole compact projection.
+// Neither read includes command detail.
+func (h *Handler) jobs(ctx context.Context, project Project, legacy bool) ([]JobRecord, bool, error) {
+	listed := h.providers.Projects[project.Tenant]
 	key := project.Tenant + "\x00" + project.Generation
-	h.mu.Lock()
-	held, ok := h.rows[key]
-	h.mu.Unlock()
-	if ok && time.Since(held.at) < rowsLife {
-		return held.rows, held.more, nil
+	if legacy {
+		key += "\x00legacy"
 	}
-	if !h.permit("unlisted-scans", unlistedScans) {
-		if ok {
+	if !listed {
+		h.mu.Lock()
+		held, ok := h.rows[key]
+		h.mu.Unlock()
+		if ok && time.Now().Before(held.until) {
 			return held.rows, held.more, nil
 		}
-		return nil, false, errBusy
+		if !h.permit("unlisted-scans", unlistedScans) {
+			return nil, false, errBusy
+		}
 	}
-	rows, more, err := h.providers.store.Jobs(ctx, project, unlistedRows)
-	if err != nil {
-		return nil, false, err
+	var rows []JobRecord
+	var more bool
+	var err error
+	if legacy {
+		limit := projectRows
+		if !listed {
+			limit = unlistedRows
+		}
+		rows, more, err = h.providers.store.Jobs(ctx, project, limit)
+	} else {
+		rows, err = h.providers.store.Rows(ctx, project)
+	}
+	if err == nil && !listed && len(rows) <= maxHeldRows {
+		h.holdJobs(key, rows, more)
+	}
+	return rows, more, err
+}
+
+func (h *Handler) holdJobs(key string, rows []JobRecord, more bool) {
+	now := time.Now()
+	until := now.Add(rowsLife)
+	// Rows are newest first. Never serve the oldest beyond its retention.
+	if len(rows) > 0 {
+		if end := time.Unix(rows[len(rows)-1].UpdatedAt, 0).Add(retention); end.Before(until) {
+			until = end
+		}
 	}
 	h.mu.Lock()
-	if h.rows == nil || len(h.rows) >= maxRemember {
+	defer h.mu.Unlock()
+	size := len(rows)
+	for k, held := range h.rows {
+		if k == key || !now.Before(held.until) {
+			delete(h.rows, k)
+		} else {
+			size += len(held.rows)
+		}
+	}
+	if size > maxHeldRows || len(h.rows) >= maxRemember {
+		return
+	}
+	if h.rows == nil {
 		h.rows = map[string]heldRows{}
 	}
-	h.rows[key] = heldRows{rows, more, time.Now()}
-	h.mu.Unlock()
-	return rows, more, nil
+	h.rows[key] = heldRows{rows, more, until}
 }
 
 // Usage counts what unlisted projects publish.

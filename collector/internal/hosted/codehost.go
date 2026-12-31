@@ -21,7 +21,7 @@ import (
 const (
 	reportsOrigin      = "https://reports.stoop.build"
 	gitlabCallbackPath = "/auth/gitlab/callback"
-	// A page shows the latest runs from at most this many job rows.
+	// The original data.json feed has a bounded window.
 	projectRows = 1000
 	projectRuns = 100
 )
@@ -314,40 +314,44 @@ func projectHistory(rows []JobRecord, more bool) ([]projectRun, bool) {
 }
 
 func (h *Handler) renderProject(w http.ResponseWriter, r *http.Request, route projectRoute, project Project) {
-	rows, more, err := h.jobs(r.Context(), project)
-	if errors.Is(err, ErrNotFound) {
-		h.notShown(w, route, true)
-		return
-	}
-	if errors.Is(err, errBusy) {
+	// Public views already spent their allowance before the visibility check.
+	if project.Mode == "private" && !h.permitView(h.providers.Projects[project.Tenant]) {
 		fail(w, 429)
 		return
 	}
-	if err != nil {
+	data, err := h.projectData(r, route, project)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		h.notShown(w, route, true)
+	case errors.Is(err, errReportQuery):
+		fail(w, 400)
+	case errors.Is(err, ErrHistoryChanged):
+		fail(w, 409)
+	case errors.Is(err, errBusy):
+		fail(w, 429)
+	case err != nil:
 		fail(w, 503)
-		return
+	case route.JSON:
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(data)
+	case Dashboard(w, data) != nil:
+		fail(w, 500)
+	}
+}
+
+func (h *Handler) legacyProject(ctx context.Context, project Project) (any, error) {
+	rows, more, err := h.jobs(ctx, project, true)
+	if err != nil {
+		return nil, err
 	}
 	runs, more := projectHistory(rows, more)
-	if route.JSON {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(struct {
-			Schema    string       `json:"schema"`
-			Source    string       `json:"source"`
-			Mode      string       `json:"mode"`
-			Runs      []projectRun `json:"runs"`
-			Truncated bool         `json:"truncated"`
-		}{"stoop.project.history/1", project.Source, project.Mode, runs, more})
-		return
-	}
-	page := reportentry.Project{Source: project.Source, Public: project.Mode == "public", Truncated: more, JSON: route.path() + "/data.json"}
-	for _, run := range runs {
-		t := run.Totals
-		page.Runs = append(page.Runs, reportentry.ProjectRun{
-			Run: run.Run, SHA: run.SHA, Reported: run.Reported, Ref: run.Ref, Updated: time.Unix(run.UpdatedAt, 0),
-			Jobs: run.Jobs, Commands: t.Commands, Skipped: t.Skipped, Ran: t.Ran, Failed: t.Failed, Saved: time.Duration(t.SavedMS) * time.Millisecond,
-		})
-	}
-	reportentry.ServeProject(w, page)
+	return struct {
+		Schema    string       `json:"schema"`
+		Source    string       `json:"source"`
+		Mode      string       `json:"mode"`
+		Runs      []projectRun `json:"runs"`
+		Truncated bool         `json:"truncated"`
+	}{"stoop.project.history/1", project.Source, project.Mode, runs, more}, nil
 }
 
 // startLogin records a single-use login state bound to its provider and host,

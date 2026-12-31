@@ -15,20 +15,21 @@ import (
 // Run after the ordinary project access check, on the selected page only.
 // A reader token never enriches public data. In particular the source-host
 // token of a CircleCI or Buildkite reader is not a CI credential.
-func (h *Handler) enrichProject(ctx context.Context, r *http.Request, route projectRoute, project Project, rows []projectRow, detail bool) {
+// Return a human-readable source only if the provider confirmed both IDs.
+func (h *Handler) enrichProject(ctx context.Context, r *http.Request, route projectRoute, project Project, rows []projectRow, detail bool) string {
 	if len(rows) == 0 || (route.Provider != ciauth.GitLab && route.Provider != ciauth.Bitbucket) {
-		return
+		return ""
 	}
 	var token string
 	if project.Mode == "private" {
 		s, err := h.Sessions.read(r, "session")
 		if err != nil || s.Provider != string(route.Provider) || s.Host != route.Host || s.Token == "" {
-			return
+			return ""
 		}
 		token = s.Token
 	}
 	if !h.permit("pipeline-facts:"+project.Tenant, 60) {
-		return
+		return ""
 	}
 	// Optional metadata must not hold up the report if a provider is slow.
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -40,8 +41,9 @@ func (h *Handler) enrichProject(ctx context.Context, r *http.Request, route proj
 			h.providers.gitlab.PipelineFacts(ctx, route.Host, token, id, rows, detail)
 		}
 	case ciauth.Bitbucket:
-		h.providers.bitbucket.PipelineFacts(ctx, token, route, rows, detail)
+		return h.providers.bitbucket.PipelineFacts(ctx, token, route, rows, detail)
 	}
+	return ""
 }
 
 // Each provider can report a run outcome even if the jobs request fails.
@@ -227,9 +229,16 @@ type bitbucketPipeline struct {
 			Hash string `json:"hash"`
 		} `json:"commit"`
 	} `json:"target"`
-	Repository struct {
-		Name string `json:"full_name"`
-	} `json:"repository"`
+	Repository bitbucketRepository `json:"repository"`
+}
+
+func (p *bitbucketPipeline) source(route projectRoute) string {
+	repo := &p.Repository
+	if !strings.EqualFold(repo.UUID, "{"+route.Project+"}") || !strings.EqualFold(repo.Workspace.UUID, "{"+route.Org+"}") ||
+		!validProjectPath(repo.FullName) || strings.Count(repo.FullName, "/") != 1 {
+		return ""
+	}
+	return "bitbucket.org/" + repo.FullName
 }
 
 func (p bitbucketPipeline) matches(row *projectRow) bool {
@@ -241,51 +250,54 @@ func (p bitbucketPipeline) matches(row *projectRow) bool {
 		(row.Commit == nil || p.Target.Commit.Hash == *row.Commit)
 }
 
-func (p bitbucketPipeline) apply(row *projectRow, jobs *jobFacts) {
+func (p *bitbucketPipeline) apply(row *projectRow, jobs *jobFacts, source string) {
 	row.Facts = &runFacts{Conclusion: p.State.outcome(), Jobs: jobs}
-	if p.Number > 0 && validProjectPath(p.Repository.Name) && strings.Count(p.Repository.Name, "/") == 1 {
-		link := "https://bitbucket.org/" + p.Repository.Name + "/pipelines/results/" + strconv.FormatInt(p.Number, 10)
+	if p.Number > 0 && source != "" {
+		link := "https://" + source + "/pipelines/results/" + strconv.FormatInt(p.Number, 10)
 		row.URL = &link
 	}
 }
 
 // Only request the fields that can reach the dashboard. In particular, a
 // Pipeline or Step may otherwise include variables and script commands.
-func (b *bitbucketClient) PipelineFacts(ctx context.Context, token string, route projectRoute, rows []projectRow, detail bool) {
+func (b *bitbucketClient) PipelineFacts(ctx context.Context, token string, route projectRoute, rows []projectRow, detail bool) string {
 	base := "/repositories/" + url.PathEscape("{"+route.Org+"}") + "/" + url.PathEscape("{"+route.Project+"}") + "/pipelines/"
-	const fields = "uuid,build_number,run_number,state.name,state.result.name,target.commit.hash,repository.full_name"
+	const fields = "uuid,build_number,run_number,state.name,state.result.name,target.commit.hash,repository.full_name,repository.uuid,repository.workspace.uuid"
 	pages := jobPageLimit
 	if detail && rows[0].pipelineID != "" {
 		row := &rows[0]
 		if !uuidPattern.MatchString(row.pipelineID) {
-			return
+			return ""
 		}
 		path := base + url.PathEscape("{"+row.pipelineID+"}")
 		var p bitbucketPipeline
 		if b.read(ctx, token, path+"?fields="+fields, &p) != nil || !p.matches(row) {
-			return
+			return ""
 		}
+		source := p.source(route)
 		jobs, matched := b.pipelineSteps(ctx, token, path+"/steps/", row.stepID, &pages)
 		// Bitbucket serves the latest run. A retry must not silently
 		// transfer its result to a previous run of that pipeline.
 		if p.Run == 1 || matched {
-			p.apply(row, jobs)
+			p.apply(row, jobs, source)
 		}
-		return
+		return source
 	}
 	var list struct {
 		Values []bitbucketPipeline `json:"values"`
 	}
 	u := base + "?sort=-created_on&pagelen=100&fields=values." + strings.ReplaceAll(fields, ",", ",values.")
-	if b.read(ctx, token, u, &list) != nil {
-		return
+	if b.read(ctx, token, u, &list) != nil || len(list.Values) == 0 {
+		return ""
 	}
+	source := list.Values[0].source(route)
 	for i := range rows {
 		row := &rows[i]
-		for _, p := range list.Values {
+		for k := range list.Values {
+			p := &list.Values[k]
 			if !detail {
 				if p.Run == 1 && p.matches(row) {
-					p.apply(row, nil)
+					p.apply(row, nil, source)
 					break
 				}
 				continue
@@ -299,11 +311,12 @@ func (b *bitbucketClient) PipelineFacts(ctx context.Context, token string, route
 			}
 			jobs, matched := b.pipelineSteps(ctx, token, base+url.PathEscape(p.UUID)+"/steps/", row.stepID, &pages)
 			if matched {
-				p.apply(row, jobs)
+				p.apply(row, jobs, source)
 				break
 			}
 		}
 	}
+	return source
 }
 
 func (b *bitbucketClient) pipelineSteps(ctx context.Context, token, path, stepID string, pages *int) (*jobFacts, bool) {

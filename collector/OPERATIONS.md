@@ -214,7 +214,7 @@ The instance also holds these shared limits, each past which the answer is 429. 
 |---|---|
 | Publishes of one unlisted project, and of all together | 60, 600 |
 | Views of all unlisted reports together | 120 |
-| Reads of unlisted job rows from the store | 20, each of the latest 200 rows, served again for one minute |
+| Reads of unlisted job history from the store | 20, with summaries cached for one minute |
 | Signed-out lookups of a report that no `reports_projects` entry names, listed GitHub and GitLab reports included | 600 |
 
 All ceilings and limits are in `collector/internal/hosted/admission.go`. They live in one instance's memory, apart from the daily counts.
@@ -223,7 +223,11 @@ All ceilings and limits are in `collector/internal/hosted/admission.go`. They li
 
 ### Reports for GitLab, CircleCI, Buildkite and Bitbucket
 
-Jobs on these providers post their own totals to `https://reports.stoop.build/v1/jobs`, described by `collector/schema/report-job-v1.json`, with an identity token whose audience is that URL. No pass key is involved, and publishing and signing in work the same whether or not the job has `STOOP_SECRET_KEY`. GitHub repositories keep using the reporter workflow and are refused at this route.
+Jobs on these providers post cumulative reports to `https://reports.stoop.build/v1/jobs`, with an identity token whose audience is that URL. The endpoint accepts `collector/schema/report-job-v1.json` (totals, 16 KiB) and `report-job-v2.json` (paired timings and optional command detail, price and provider snapshot, 64 KiB). No pass key is involved. GitHub repositories keep using the reporter workflow and are refused at this route.
+
+`/data.json` keeps `stoop.project.history/1` for older clients. `/data.json?view=report` serves `stoop.project.history/2` with summary and paged rows. Append `/-/runs/<run key>` to the project URL for an individual run, or `/-/runs/<run key>/data.json` for `stoop.project.run/1`. The key is the provider's ID, including UUIDs. The same access checks apply to every route. Search text stays in the `X-Stoop-Search` request header.
+
+GitLab and Bitbucket views request pipeline status from the code host. A detail view also requests up to three pages of jobs or steps. These optional reads have a shared two-second deadline per view and a limit of 60 views per project per minute. Public reports use anonymous requests. Bitbucket needs the `pipeline` read scope for this extra data, not for ordinary repository access. A refusal leaves the measurements available. CircleCI and Buildkite readers sign in at the source, so only the CI job can supply a snapshot. See [provider history](https://stoop.build/docs/ci.html#provider-history) for the optional settings.
 
 Each provider is off until its variable is set. GitLab.com, CircleCI, Buildkite and Bitbucket are on; `reports_projects` lists the proof projects, which are outside the open ceilings. Both acceptance switches apply to these routes too. Change the defaults in `collector/terraform/runtime/variables.tf` in a reviewed pull request.
 

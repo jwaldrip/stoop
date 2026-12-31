@@ -16,7 +16,10 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.30.1</h2>
+<h2 id="shipped">Released in 0.31.0</h2>
+<p><strong>One dashboard for all five CI providers.</strong> GitLab CI, CircleCI, Buildkite and Bitbucket Pipelines reports now use the same charts, search, filters and run details as GitHub Actions. Existing reports show shared skips and lookup time. New reports compare command times with and without reuse. <a href="ci.html#provider-history">Command details, job prices and extra provider data</a> are optional.</p>
+
+<h2 id="release-0-30-1">Released in 0.30.1</h2>
 <p><strong>Bitbucket jobs report by default.</strong> A Bitbucket Pipelines step that uses hosted passes now sends its job totals to a private report, as GitLab CI, CircleCI and Buildkite jobs do. The step's <code>oidc</code> audiences need <code>https://reports.stoop.build/v1/jobs</code>. <code>STOOP_HISTORY=off</code> stops it.</p>
 
 <h2 id="release-0-30-0">Released in 0.30.0</h2>

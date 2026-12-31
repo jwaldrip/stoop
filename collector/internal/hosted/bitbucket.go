@@ -39,7 +39,7 @@ type bitbucketAPI interface {
 	Repository(ctx context.Context, token, ref string) (bitbucketRepository, error)
 	// Check succeeds while the token holds.
 	Check(ctx context.Context, token string) error
-	PipelineFacts(ctx context.Context, token string, route projectRoute, rows []projectRow, detail bool)
+	PipelineFacts(ctx context.Context, token string, route projectRoute, rows []projectRow, detail bool) string
 }
 
 type bitbucketClient struct {

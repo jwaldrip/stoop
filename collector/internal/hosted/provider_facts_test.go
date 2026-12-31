@@ -92,7 +92,7 @@ func TestBitbucketPipelineFacts(t *testing.T) {
 	route := projectRoute{Provider: ciauth.Bitbucket, Org: "abc00000-0000-4000-8000-000000000001", Project: "abc00000-0000-4000-8000-000000000002"}
 	base := "/repositories/{" + route.Org + "}/{" + route.Project + "}/pipelines/"
 	path := base + "{" + key + "}"
-	const pipeline = `{"uuid":"{` + key + `}","state":{"name":"COMPLETED","result":{"name":"FAILED"}},"build_number":74,"run_number":1,"repository":{"full_name":"acme/app"}}`
+	pipeline := `{"uuid":"{` + key + `}","state":{"name":"COMPLETED","result":{"name":"FAILED"}},"build_number":74,"run_number":1,"repository":{"full_name":"acme/app","uuid":"{` + route.Project + `}","workspace":{"uuid":"{` + route.Org + `}"}}}`
 	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
@@ -125,8 +125,8 @@ func TestBitbucketPipelineFacts(t *testing.T) {
 	project := Project{Tenant: route.tenant(), Mode: "private"}
 	r := factsRequest(t, h, ciauth.Bitbucket, "")
 	rows := []projectRow{{Key: "bca00000-0000-4000-8000-000000000000", pipelineID: key}}
-	h.enrichProject(t.Context(), r, route, project, rows, false)
-	if rows[0].URL == nil || !strings.HasSuffix(*rows[0].URL, "/pipelines/results/74") || rows[0].Facts == nil || rows[0].Facts.Conclusion != "failure" {
+	source := h.enrichProject(t.Context(), r, route, project, rows, false)
+	if source != "bitbucket.org/acme/app" || rows[0].URL == nil || !strings.HasSuffix(*rows[0].URL, "/pipelines/results/74") || rows[0].Facts == nil || rows[0].Facts.Conclusion != "failure" {
 		t.Fatalf("missing provider status and link: %+v", rows[0])
 	}
 	h.enrichProject(t.Context(), r, route, project, rows, true)
