@@ -199,14 +199,14 @@ variable "reports_buildkite" {
 variable "reports_bitbucket" {
   description = "Accept Bitbucket Pipelines job reports and serve them."
   type        = bool
-  default     = false
+  default     = true
   nullable    = false
 }
 
 variable "reports_bitbucket_client_id" {
   description = "Bitbucket OAuth consumer key. Empty leaves sign-in with Bitbucket off. Setting it mounts stoop-reports-bitbucket-secret version 1."
   type        = string
-  default     = ""
+  default     = "daA1ceJGnwqYmdYJ9cvnCTLbUhahaiuI"
   nullable    = false
   validation {
     condition     = var.reports_bitbucket_client_id == "" || can(regex("^[A-Za-z0-9_.-]{1,128}$", var.reports_bitbucket_client_id))
@@ -231,6 +231,8 @@ variable "reports_projects" {
     "circleci:55dd8c25-dc83-4de6-bb9a-2a2cf2f549c5:9d1f5c97-984b-4209-ab43-a82ca530b621:github.com~jwaldrip~stoop-proof-private",
     "buildkite:01a2c575-6743-465c-94bb-04d6b89a7a84:01a2c5b5-48f3-4969-929c-b6a0d7bbf984",
     "buildkite:01a2c575-6743-465c-94bb-04d6b89a7a84:01a2c5b7-10db-4438-a2ed-a1e413a5cfab",
+    "bitbucket:20aaab33-b295-45be-91e1-90d56a6b621d:82d3704e-3f6f-41e6-aa1b-18b19eae2d63",
+    "bitbucket:20aaab33-b295-45be-91e1-90d56a6b621d:24120f83-d079-44a7-b96b-930d8a344edd",
   ]
   nullable = false
   validation {
