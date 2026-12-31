@@ -20,6 +20,15 @@ func (f *fakeStore) Planned(_ context.Context, _ []string, admit func(Repository
 	return days, accumulatePlanned(days, f.repo, f.history())
 }
 
+func (f *fakeStore) Count(_ context.Context, c Counted) error {
+	f.counted = append(f.counted, c)
+	return f.err
+}
+
+func (f *fakeStore) Tallies(context.Context, func(Repository) bool) (map[int64]TallyDay, error) {
+	return map[int64]TallyDay{}, f.err
+}
+
 func TestGlobalReading(t *testing.T) {
 	h, store, github, _ := fixture(t)
 	rec, err := DecodeRun(sampleV2(t))
@@ -51,7 +60,7 @@ func TestGlobalReading(t *testing.T) {
 		b, _ := json.Marshal(raw)
 		return metricsResponse(200, string(b)), nil
 	})
-	h.metrics.planned = h.plannedTotals
+	h.metrics.reported = h.reportedTotals
 	h.metrics.now = func() time.Time { return time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC) }
 	w := request(h, "GET", "/v1/totals", nil, nil)
 	if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Access-Control-Allow-Origin") != "*" {
@@ -142,7 +151,10 @@ func TestPlannerCoverageWindows(t *testing.T) {
 	v.Last30.From, v.Last30.To = "2026-05-11", "2026-06-09"
 	v.Since.From, v.Since.To = "2025-10-01", v.Last30.To
 	v.Last30.Metrics = totals.Metrics{OverheadMS: 100, NetSavedMS: -100}
-	days := map[int64]int64{d + 1: 999, d: 4, d - 29: 8, d - 30: 16, d - 89: 32, d - 90: 999}
+	days := map[int64]TallyDay{}
+	for day, ms := range map[int64]int64{d + 1: 999, d: 4, d - 29: 8, d - 30: 16, d - 89: 32, d - 90: 999} {
+		days[day] = TallyDay{Tally: Tally{PlannedMS: ms}}
+	}
 	if !includePlanned(&v, days) || v.Last30.NetSavedMS != -88 || v.Since.NetSavedMS != 60 ||
 		v.Last30.Planned.From != v.Last30.From || v.Since.Planned.From != "2026-03-12" || v.Since.Planned.SavedMS != 60 {
 		t.Fatalf("wrong window boundaries: %+v", v)
@@ -151,8 +163,80 @@ func TestPlannerCoverageWindows(t *testing.T) {
 		t.Fatal("added planner time twice")
 	}
 	v.Last30.Planned, v.Since.Planned = nil, nil
-	if includePlanned(&v, map[int64]int64{d: maxJSONInteger}) {
-		t.Fatal("accepted an unsafe total")
+	// However much a report claims, the page's numbers stay exact integers.
+	if !includePlanned(&v, map[int64]TallyDay{d: {Tally: Tally{PlannedMS: maxJSONInteger}}}) || v.Since.SavedMS != maxJSONInteger {
+		t.Fatalf("unsafe total: %+v", v.Since)
+	}
+}
+
+// Jobs of projects outside GitHub and unlisted planner credit reach the public
+// reading, each job once however often it publishes, and no project is named.
+func TestEveryReportReachesTheTotals(t *testing.T) {
+	db := hostedDatabase(t)
+	s := NewStore(db).(*firestoreStore)
+	projects := NewProjectStore(db)
+	h := Handler{Store: s, Owners: map[string]struct{}{"20": {}}, Admission: OpenAdmission(nil)}
+	now := time.Now().UTC()
+	day := now.Unix() / secondsPerDay
+	row := func(job string, seq int64, totals JobTotals) JobRecord {
+		return JobRecord{Run: "1", Job: job, Seq: seq, Totals: totals, UpdatedAt: now.Unix()}
+	}
+	// Stored before reports were tallied: counted on the first read.
+	project := Project{Tenant: "gitlab:gitlab.com:7", Source: "gitlab.com/a/b", Mode: "private", Visibility: "private"}
+	if err := projects.PublishJob(t.Context(), project, row("early", 2, JobTotals{Commands: 2, Skipped: 1, SavedMS: 500, LookupMS: 40})); err != nil {
+		t.Fatal(err)
+	}
+	unlisted := Repository{ID: "12", OwnerID: "22", InstallationID: "32", Mode: "public", Visibility: "public"}
+	rec, err := DecodeRun(sampleV2(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Mode, rec.Run.StartedAt = "public", now.Unix()
+	rec.Run.UpdatedAt = now.Unix()
+	if err := s.Publish(t.Context(), "stranger/app", unlisted, rec); err != nil {
+		t.Fatal(err)
+	}
+	read := func() TallyDay {
+		t.Helper()
+		days, err := h.reportedTotals(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return days[day]
+	}
+	want := Tally{Jobs: 1, JobsSkipping: 1, Checks: 2, Skipped: 1, SavedMS: 500, OverheadMS: 20, PlannedMS: rec.Savings.PlannerMS}
+	if got := read(); got.Tally != want || len(got.Projects) != 1 || rec.Savings.PlannerMS == 0 {
+		t.Fatalf("backfill counted %+v, want %+v", got, want)
+	}
+	count := func(c Counted) {
+		t.Helper()
+		if err := s.Count(t.Context(), c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A repeat, an older report and the backfilled rows add nothing again.
+	count(jobCounted(project.Tenant, row("early", 2, JobTotals{Commands: 2, Skipped: 1, SavedMS: 500, LookupMS: 40})))
+	count(jobCounted(project.Tenant, row("early", 1, JobTotals{Commands: 1})))
+	count(runCounted(unlisted.ID, &rec))
+	// A later report of the same job adds only what it gained.
+	count(jobCounted(project.Tenant, row("early", 3, JobTotals{Commands: 3, Skipped: 1, SavedMS: 500, LookupMS: 60})))
+	count(jobCounted("bitbucket:x:y", row("other", 1, JobTotals{Commands: 1})))
+	want = Tally{Jobs: 2, JobsSkipping: 1, Checks: 4, Skipped: 1, SavedMS: 500, OverheadMS: 40, PlannedMS: rec.Savings.PlannerMS}
+	got := read()
+	if got.Tally != want || len(got.Projects) != 2 {
+		t.Fatalf("tally %+v with %d projects, want %+v", got.Tally, len(got.Projects), want)
+	}
+	for _, p := range got.Projects {
+		if len(p) != 64 {
+			t.Fatalf("a project is named: %q", p)
+		}
+	}
+	date := now.Format(time.DateOnly)
+	listed := int64(5)
+	data := totals.Response{Last30: totals.Window{From: date, To: date, Projects: &listed, Jobs: 10}, Since: totals.SinceWindow{Window: totals.Window{From: date, To: date, Jobs: 10}}}
+	if !includeReports(&data, map[int64]TallyDay{day: got}) || data.Last30.Jobs != 12 || *data.Last30.Projects != 7 || data.Since.Jobs != 12 ||
+		data.Last30.Checks != 4 || data.Last30.NetSavedMS != 460 {
+		t.Fatalf("reading %+v", data.Last30)
 	}
 }
 

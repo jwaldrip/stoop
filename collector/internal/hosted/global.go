@@ -35,9 +35,8 @@ func (h *Handler) serveTotals(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) plannedTotals(ctx context.Context) (map[int64]int64, error) {
-	// Public totals count listed repositories only: anyone can publish under
-	// open admission, and the reading must neither take their word nor grow
-	// with their number.
+	// Only listed histories are scanned, so the read doesn't grow with the
+	// number of publishers. Everyone else's reports are tallied as they arrive.
 	var owners []string
 	for owner := range h.Owners {
 		owners = append(owners, owner)
@@ -145,7 +144,7 @@ func accumulatePlanned(days map[int64]int64, repo Repository, records []RunRecor
 
 // Use the collector's UTC date boundaries, not the time this request happened
 // to finish. Reports expire, so the lifetime reading names its shorter history.
-func includePlanned(data *totals.Response, days map[int64]int64) bool {
+func includePlanned(data *totals.Response, days map[int64]TallyDay) bool {
 	last, since := &data.Last30, &data.Since.Window
 	to, err := time.Parse(time.DateOnly, last.To)
 	if err != nil || since.To != last.To {
@@ -159,11 +158,12 @@ func includePlanned(data *totals.Response, days map[int64]int64) bool {
 		}
 		p := &totals.Planned{From: from.Format(time.DateOnly)}
 		for day := from.Unix() / secondsPerDay; day <= to.Unix()/secondsPerDay; day++ {
-			ms := days[day]
-			if ms < 0 || ms > maxJSONInteger-w.SavedMS-p.SavedMS {
+			ms := days[day].PlannedMS
+			if ms < 0 {
 				return false
 			}
-			p.SavedMS += ms
+			// A report can't claim so much that the page stops adding up.
+			p.SavedMS += min(ms, maxJSONInteger-w.SavedMS-p.SavedMS)
 		}
 		w.Planned = p
 		w.SavedMS += p.SavedMS

@@ -55,7 +55,7 @@ run "bootstrap_resources" {
     error_message = "The reports database must be protected and use the deny-all ruleset."
   }
   assert {
-    condition     = toset(keys(google_firestore_field.reports_expire_at)) == toset(["repos", "names", "runs", "login_states", "login_requests", "logins", "usage"]) && alltrue([for field in google_firestore_field.reports_expire_at : field.database == "reports" && field.field == "expire_at" && length(field.ttl_config) == 1 && length(one(field.index_config).indexes) == 0]) && google_firestore_field.reports_record.database == "reports" && google_firestore_field.reports_record.collection == "runs" && google_firestore_field.reports_record.field == "record" && length(one(google_firestore_field.reports_record.index_config).indexes) == 0
+    condition     = toset(keys(google_firestore_field.reports_expire_at)) == toset(["repos", "names", "runs", "login_states", "login_requests", "logins", "usage", "counted", "seen"]) && alltrue([for field in google_firestore_field.reports_expire_at : field.database == "reports" && field.field == "expire_at" && length(field.ttl_config) == 1 && length(one(field.index_config).indexes) == 0]) && google_firestore_field.reports_record.database == "reports" && google_firestore_field.reports_record.collection == "runs" && google_firestore_field.reports_record.field == "record" && length(one(google_firestore_field.reports_record.index_config).indexes) == 0
     error_message = "Reports collections must expire and stored records must not be indexed."
   }
   assert {

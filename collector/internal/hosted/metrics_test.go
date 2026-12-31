@@ -35,9 +35,9 @@ func metricsResponse(status int, body string) *http.Response {
 
 func testMetrics(f metricsTransport) *metricsReader {
 	return &metricsReader{
-		client:  &http.Client{Transport: f, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		planned: func(context.Context) (map[int64]int64, error) { return nil, nil },
-		now:     func() time.Time { return time.Date(2026, 1, 30, 0, 0, 0, 0, time.UTC) },
+		client:   &http.Client{Transport: f, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		reported: func(context.Context) (map[int64]TallyDay, error) { return nil, nil },
+		now:      func() time.Time { return time.Date(2026, 1, 30, 0, 0, 0, 0, time.UTC) },
 	}
 }
 

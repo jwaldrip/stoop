@@ -721,7 +721,7 @@ def check_after(kind, after, change, project, switches, plan):
         database, collection, field = after.get("database"), after.get("collection"), after.get("field")
         require(after.get("project") == project and (
             (database == "(default)" and collection in {"jobs", "projects", "passes", "pathsets", "reservations"} and field == "expire_at")
-            or (database == "reports" and collection in {"repos", "names", "runs", "login_states", "login_requests", "logins", "usage"} and field == "expire_at")
+            or (database == "reports" and collection in {"repos", "names", "runs", "login_states", "login_requests", "logins", "usage", "counted", "seen"} and field == "expire_at")
             or (database == "reports" and collection == "runs" and field == "record")
         ), "incorrect Firestore field")
         mask = change.get("after_unknown") or {}
@@ -930,6 +930,7 @@ def check_plan(root, plan):
         require(reports_fields == ({("repos", "expire_at"), ("names", "expire_at"),
                                    ("runs", "expire_at"), ("login_states", "expire_at"),
                                    ("login_requests", "expire_at"), ("logins", "expire_at"), ("usage", "expire_at"),
+                                   ("counted", "expire_at"), ("seen", "expire_at"),
                                    ("runs", "record")} if reports_enabled else set()),
                 "reports Firestore fields must match the retention and index contract")
     return count, first_plan, switches
