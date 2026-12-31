@@ -16,7 +16,10 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.30.0</h2>
+<h2 id="shipped">Released in 0.30.1</h2>
+<p><strong>Bitbucket jobs report by default.</strong> A Bitbucket Pipelines step that uses hosted passes now sends its job totals to a private report, as GitLab CI, CircleCI and Buildkite jobs do. The step's <code>oidc</code> audiences need <code>https://reports.stoop.build/v1/jobs</code>. <code>STOOP_HISTORY=off</code> stops it.</p>
+
+<h2 id="release-0-30-0">Released in 0.30.0</h2>
 <p><strong>CircleCI jobs can skip.</strong> CircleCI's machine images and Ubuntu desktops run with umask 0002. Stoop made its own <code>.stoop</code> group-writable there and then refused it, so it stored no log and published no pass. What stoop writes to its store is now never writable by other users. An existing group-writable <code>.stoop</code> is still refused: run <code>chmod -R go-w .stoop</code> or delete it.</p>
 
 <h2 id="release-0-29-1">Released in 0.29.1</h2>
