@@ -164,7 +164,7 @@ func (h *Handler) bitbucketView(w http.ResponseWriter, r *http.Request, route pr
 			}
 		}
 		if public {
-			h.renderProject(w, r, route, project)
+			h.renderProject(w, r, route, project, nil)
 			return
 		}
 		if p.store.WithdrawProject(ctx, project) != nil {
@@ -194,7 +194,7 @@ func (h *Handler) bitbucketView(w http.ResponseWriter, r *http.Request, route pr
 	}
 	// The token signs only IDs; the reader is shown the name Bitbucket gave.
 	project.Source = "bitbucket.org/" + live.FullName
-	h.renderProject(w, r, route, project)
+	h.renderProject(w, r, route, project, nil)
 }
 
 func (h *Handler) bitbucketLogin(w http.ResponseWriter, r *http.Request) {

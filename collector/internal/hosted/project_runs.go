@@ -22,7 +22,7 @@ const (
 
 // projectData is reached only after the live reader or public-source check.
 // Neither a run lookup nor a query error may identify a private project.
-func (h *Handler) projectData(r *http.Request, route projectRoute, project Project) (any, error) {
+func (h *Handler) projectData(r *http.Request, route projectRoute, project Project, public *publicGitLabReport) (any, error) {
 	ctx := r.Context()
 	detail := route.Run != ""
 	var query reportQuery
@@ -92,7 +92,9 @@ func (h *Handler) projectData(r *http.Request, route projectRoute, project Proje
 			}
 		}
 	}
-	if source := h.enrichProject(ctx, r, route, project, rows, detail); source != "" && project.Mode == "public" {
+	if public != nil {
+		public.apply(rows)
+	} else if source := h.enrichProject(ctx, r, route, project, rows, detail); source != "" && project.Mode == "public" {
 		// Display only: the stored source and access checks keep using the
 		// signed UUIDs, even if the Bitbucket workspace or repository moves.
 		project.Source = source

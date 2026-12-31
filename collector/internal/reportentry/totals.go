@@ -187,9 +187,9 @@ func readTotals(data *totals.Response) *view {
 
 	v.From = "The 30 days run from " + span(from, to) + ", UTC."
 	if !noRecent {
-		v.From = "From " + many(last.Jobs, "GitHub Actions job")
+		v.From = "From " + many(last.Jobs, "CI job")
 		if last.Projects != nil {
-			v.From += " in " + plural(*last.Projects, "repository", "repositories")
+			v.From += " in " + many(*last.Projects, "project")
 		}
 		// When counting began inside the 30 days, the launch says which days these are.
 		if !v.Since.Same {

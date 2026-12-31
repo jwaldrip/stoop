@@ -83,12 +83,22 @@ func (h *Handler) gitlabView(w http.ResponseWriter, r *http.Request, route proje
 			return
 		}
 		id := project.Tenant[strings.LastIndexByte(project.Tenant, ':')+1:]
-		live, err := p.gitlab.Project(ctx, route.Host, "", id)
-		if err == nil && live.Visibility == "public" {
-			h.renderProject(w, r, route, project)
+		var public *publicGitLabReport
+		if route.Host == "gitlab.com" {
+			include := (!route.JSON || route.Run != "" || r.URL.Query().Has("view")) && h.permit("pipeline-facts:"+project.Tenant, 60)
+			public, err = p.gitlab.PublicReport(ctx, id, route.Path, route.Run, include)
+		} else {
+			var live gitlabProject
+			live, err = p.gitlab.Project(ctx, route.Host, "", id)
+			if err == nil && (live.Visibility != "public" || strconv.FormatInt(live.ID, 10) != id) {
+				err = errDenied
+			}
+		}
+		if err == nil {
+			h.renderProject(w, r, route, project, public)
 			return
 		}
-		if errors.Is(err, errGitHubTransient) || p.store.WithdrawProject(ctx, project) != nil {
+		if !errors.Is(err, errDenied) || p.store.WithdrawProject(ctx, project) != nil {
 			fail(w, 503)
 			return
 		}
@@ -112,7 +122,7 @@ func (h *Handler) gitlabView(w http.ResponseWriter, r *http.Request, route proje
 		h.notShown(w, route, true)
 		return
 	}
-	h.renderProject(w, r, route, project)
+	h.renderProject(w, r, route, project, nil)
 }
 
 // sourceView checks the reader against the source repository, which is where
@@ -139,7 +149,7 @@ func (h *Handler) sourceView(w http.ResponseWriter, r *http.Request, route proje
 			}
 		}
 		if public {
-			h.renderProject(w, r, route, project)
+			h.renderProject(w, r, route, project, nil)
 			return
 		}
 		if p.store.WithdrawProject(ctx, project) != nil {
@@ -207,7 +217,7 @@ func (h *Handler) sourceView(w http.ResponseWriter, r *http.Request, route proje
 		h.notShown(w, route, true)
 		return
 	}
-	h.renderProject(w, r, route, project)
+	h.renderProject(w, r, route, project, nil)
 }
 
 // checkReader asks a session's provider whether its token still holds.
@@ -313,13 +323,13 @@ func projectHistory(rows []JobRecord, more bool) ([]projectRun, bool) {
 	return runs, more
 }
 
-func (h *Handler) renderProject(w http.ResponseWriter, r *http.Request, route projectRoute, project Project) {
+func (h *Handler) renderProject(w http.ResponseWriter, r *http.Request, route projectRoute, project Project, public *publicGitLabReport) {
 	// Public views already spent their allowance before the visibility check.
 	if project.Mode == "private" && !h.permitView(h.providers.Projects[project.Tenant]) {
 		fail(w, 429)
 		return
 	}
-	data, err := h.projectData(r, route, project)
+	data, err := h.projectData(r, route, project, public)
 	switch {
 	case errors.Is(err, ErrNotFound):
 		h.notShown(w, route, true)
