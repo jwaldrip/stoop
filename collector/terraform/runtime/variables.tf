@@ -378,7 +378,7 @@ variable "passes_key_release" {
 variable "passes_key_release_providers" {
   description = "Providers whose public projects may be given a key."
   type        = list(string)
-  default     = ["github", "gitlab", "circleci", "buildkite"]
+  default     = ["github", "gitlab", "circleci", "buildkite", "bitbucket"]
   nullable    = false
 }
 
@@ -424,6 +424,7 @@ variable "passes_ci_issuers" {
     gitlab    = { issuers = ["https://gitlab.com"] }
     circleci  = {}
     buildkite = {}
+    bitbucket = {}
   }
   nullable = false
 }

@@ -212,24 +212,6 @@ run "passes_hosted_settings" {
   }
 }
 
-run "bitbucket_stays_off_until_named" {
-  command = plan
-  variables {
-    passes_provisioned       = true
-    project_number           = "123456"
-    passes_session_accepted  = true
-    passes_key_release       = true
-    reports_provisioned      = true
-    reports_github_app_id    = "123"
-    reports_github_client_id = "Iv1.example"
-    reports_owners           = "9999999999999999"
-  }
-  assert {
-    condition     = !contains(keys(jsondecode(module.passes[0].environment["PASSES_PROVIDERS"])), "bitbucket") && !strcontains(module.passes[0].environment["PASSES_KEY_RELEASE_PROVIDERS"], "bitbucket") && !contains(keys(module.hosted_reports[0].environment), "REPORTS_BITBUCKET") && !contains(keys(module.hosted_reports[0].environment), "REPORTS_BITBUCKET_CLIENT_ID")
-    error_message = "Bitbucket must be off by default."
-  }
-}
-
 run "bitbucket_turns_on_when_named" {
   command = plan
   variables {
